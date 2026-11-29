@@ -300,8 +300,10 @@ fn export_frames(
 }
 
 /// The document's sound over `from..to` seconds as a temporary 32-bit
-/// float WAV (None when it has none).
-fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64)) -> Result<Option<PathBuf>, String> {
+/// float WAV beside `beside`, the file being written (None when it has no
+/// sound). Beside it rather than in `$TMPDIR`, which many systems keep in
+/// memory: ten minutes of sound is 230 MB.
+fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path) -> Result<Option<PathBuf>, String> {
     let rate = ultrafast_media::audio::RATE as f64;
     let a = (from * rate).round() as usize;
     let b = (to * rate).round() as usize;
@@ -311,13 +313,24 @@ fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64)) -> Result<Opti
     };
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let wav = std::env::temp_dir().join(format!(
-        "ultrafast-export-{}-{}.wav",
+    let wav = beside_dir(beside).join(format!(
+        ".ultrafast-export-{}-{}.wav",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
     write_wav_f32(&wav, &mix.render(a, b.saturating_sub(a))).map_err(|e| e.to_string())?;
     Ok(Some(wav))
+}
+
+/// The folder of `beside`, for a temporary file that goes with it: the
+/// current one for a bare file name, `$TMPDIR` when the folder isn't
+/// there yet.
+fn beside_dir(beside: &Path) -> PathBuf {
+    match beside.parent() {
+        Some(d) if d.as_os_str().is_empty() => PathBuf::from("."),
+        Some(d) if d.is_dir() => d.to_path_buf(),
+        _ => std::env::temp_dir(),
+    }
 }
 
 /// Interleaved float samples as a WAV (IEEE float, the mix's rate and
@@ -378,10 +391,10 @@ fn write_sidecar(
     if s.audio == Some(false) {
         return Ok(());
     }
-    let Some(wav) = audio_wav(base, doc, clock.span())? else {
+    let out = sidecar_path(path, t);
+    let Some(wav) = audio_wav(base, doc, clock.span(), &out)? else {
         return Ok(());
     };
-    let out = sidecar_path(path, t);
     let args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i"]
         .map(String::from)
         .into_iter()
@@ -397,7 +410,7 @@ fn write_sidecar(
 /// Sound alone: the mix, encoded; nothing rendered.
 fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Clock) -> Result<ExportReport, String> {
     let start = Instant::now();
-    let wav = audio_wav(base, doc, clock.span())?.ok_or("the document has no sound to export")?;
+    let wav = audio_wav(base, doc, clock.span(), path)?.ok_or("the document has no sound to export")?;
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i"]
         .map(String::from)
         .to_vec();
@@ -451,7 +464,7 @@ fn export_ffmpeg(
         path.to_string_lossy().into_owned()
     };
     let wav = match t.audio {
-        Some(_) => audio_wav(renderer.base_dir(), doc, clock.span())?,
+        Some(_) => audio_wav(renderer.base_dir(), doc, clock.span(), Path::new(&out))?,
         None => None,
     };
     let mut args: Vec<String> = [
@@ -842,7 +855,7 @@ mod nvenc {
         // in a transport stream that gives each frame its times (with
         // B-frames, decode order is not display order).
         let wav = if t.audio.is_some() {
-            audio_wav(renderer.base_dir(), doc, clock.span()).map_err(failed)?
+            audio_wav(renderer.base_dir(), doc, clock.span(), path).map_err(failed)?
         } else {
             None
         };
@@ -1133,7 +1146,7 @@ pub fn export_parallel(
             .collect();
         std::fs::write(&list, entries).map_err(|e| e.to_string())?;
         let wav = if target.audio.is_some() {
-            audio_wav(&base, doc, clock.span())?
+            audio_wav(&base, doc, clock.span(), path)?
         } else {
             None
         };
@@ -1196,5 +1209,15 @@ mod tests {
         assert_eq!(rate_arg(30.0), "30");
         assert_eq!(rate_arg(30000.0 / 1001.0), "30000/1001");
         assert_eq!(rate_arg(24000.0 / 1001.0), "24000/1001");
+    }
+
+    /// The soundtrack's temporary WAV goes beside the file being written,
+    /// on its disk, not in `$TMPDIR` (memory on many systems).
+    #[test]
+    fn temporary_sound_goes_beside_the_output() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(beside_dir(&here.join("film.mp4")), here);
+        assert_eq!(beside_dir(Path::new("film.mp4")), PathBuf::from("."));
+        assert_eq!(beside_dir(&here.join("frames/{frame:05}.png")), std::env::temp_dir());
     }
 }
