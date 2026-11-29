@@ -106,6 +106,15 @@ fn output_name(name: Option<&str>, container: Container) -> String {
     if has { n } else { format!("{n}.{ext}") }
 }
 
+/// How a frame or a sheet is named for clients that save it.
+fn image_disposition(stem: &str, format: ImageFormat) -> String {
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+    };
+    crate::records::content_disposition(&format!("{stem}.{ext}"))
+}
+
 /// Zips the files of `dir` (an image sequence and its sound) into `out`,
 /// stored as they are: PNG and EXR are compressed already.
 fn zip_dir(dir: &std::path::Path, out: &std::path::Path) -> std::io::Result<()> {
@@ -590,13 +599,18 @@ impl Engine {
                 if let Some(t) = receipt.timings.as_mut() {
                     t.total_s = received.elapsed().as_secs_f64();
                 }
-                let header = serde_json::to_string(&receipt).unwrap_or_default();
+                let header = crate::util::header_json(&receipt);
+                // Named as a stored render would be, so clients that save
+                // the answer (`curl -J`, n8n, mail attachments) keep the
+                // name and the type that goes with its extension.
+                let name = output_name(output.name.as_deref(), enc.container);
                 Ok(Reply::Bytes {
                     content_type,
                     body,
                     headers: vec![
                         ("X-Ultrafast-Receipt".into(), header),
                         ("X-Ultrafast-Sha256".into(), hashes.sha256.clone()),
+                        ("Content-Disposition".into(), crate::records::content_disposition(&name)),
                     ],
                 })
             }
@@ -877,7 +891,10 @@ impl Engine {
         Ok(Reply::Bytes {
             content_type,
             body,
-            headers: vec![("X-Ultrafast-Receipt".into(), header.to_string())],
+            headers: vec![
+                ("X-Ultrafast-Receipt".into(), crate::util::header_json(&header)),
+                ("Content-Disposition".into(), image_disposition("frame", req.format)),
+            ],
         })
     }
 
@@ -1148,7 +1165,10 @@ impl Engine {
         Ok(Reply::Bytes {
             content_type,
             body,
-            headers: vec![("X-Ultrafast-Receipt".into(), header.to_string())],
+            headers: vec![
+                ("X-Ultrafast-Receipt".into(), crate::util::header_json(&header)),
+                ("Content-Disposition".into(), image_disposition("sheet", format)),
+            ],
         })
     }
 

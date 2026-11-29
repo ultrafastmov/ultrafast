@@ -220,10 +220,12 @@ A transparent ProRes master at 4K and 60 fps from the same document
 `200`, the file as the body with its type as `Content-Type` (`video/mp4`,
 `video/quicktime`, `video/x-matroska`, `video/webm`, `image/gif`,
 `application/zip` for an image sequence, `audio/wav`, `audio/mpeg`,
-`audio/mp4`, `audio/flac`, `audio/ogg`), the receipt
-(without `object`, `manifest` and `url`) as compact JSON in the
-`X-Ultrafast-Receipt` header, and the mp4's sha256 (hex) in
-`X-Ultrafast-Sha256`.
+`audio/mp4`, `audio/flac`, `audio/ogg`), its name in `Content-Disposition`
+(`inline; filename="film.mp4"`: named as a stored render is, from
+`output.name`; a name with letters beyond ASCII comes whole as
+`filename*` too), the receipt (without `object`, `manifest` and `url`) as
+compact JSON in the `X-Ultrafast-Receipt` header (characters beyond ASCII
+escaped as `\uXXXX`), and the mp4's sha256 (hex) in `X-Ultrafast-Sha256`.
 
 ### Create-only output and replays
 
@@ -348,7 +350,8 @@ server without one. Estimates are free.
 ```
 
 `200` with the frame at `at` seconds (`t` is accepted too) as `image/png`
-(default) or `image/jpeg`, and a compact receipt (inputs, timings,
+(default) or `image/jpeg`, named `frame.png` or `frame.jpg` in
+`Content-Disposition`, and a compact receipt (inputs, timings,
 `warnings` as a render's receipt has them) in `X-Ultrafast-Receipt`. The
 frame is what a render without alpha shows: black wherever the document
 draws nothing. `"alpha": true` keeps transparency instead (PNG only; with
@@ -363,7 +366,7 @@ JPEG it is `400`). Frames are free.
 A contact sheet: `count` frames spread evenly over the document (default
 9), or the times in `at`, laid out `columns` wide (default 3, or 5 for a
 vertical document) with each frame's time printed on it. Answers like
-`/v1/frame`. Sheets are free.
+`/v1/frame`, named `sheet.png` or `sheet.jpg`. Sheets are free.
 
 ## POST /v1/check
 
@@ -586,3 +589,12 @@ drivers may differ in the last bits.
   `retry_after_s`, and `Retry-After` follows the queue (all additive).
   `ultrafast serve` queues 128 requests by default (was 16) and listens on
   IPv6 as well as IPv4.
+- 2026-11-29: inline renders, frames and sheets name their file in
+  `Content-Disposition`, as `/v1/files` downloads do; a name with letters
+  beyond ASCII comes whole as `filename*` too (they came as `?`), and
+  receipt headers escape such characters as `\uXXXX` (also `?` before).
+  Not additive: a value its param can't take and a text size below 0 are
+  errors, so `/v1/check` answers `ok: false` and renders refuse them with
+  `400 invalid_document`. They were a warning (the render used the param's
+  default, or failed partway for a color or an alignment) and nothing (the
+  text came out upside down).

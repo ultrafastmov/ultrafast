@@ -25,6 +25,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&sha2::Sha256::digest(bytes))
 }
 
+/// JSON to send as a header: every character beyond ASCII escaped as
+/// `\uXXXX`, so the value arrives whole (headers carry ASCII, and JSON
+/// outside its strings is ASCII already).
+pub fn header_json<T: serde::Serialize + ?Sized>(v: &T) -> String {
+    let json = serde_json::to_string(v).unwrap_or_default();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
+}
+
 /// CRC32C big-endian, base64 (as GCS reports it).
 pub fn crc32c_b64(bytes: &[u8]) -> String {
     b64(&crc32c::crc32c(bytes).to_be_bytes())
@@ -247,6 +266,15 @@ mod tests {
         assert!(random_base62(22).bytes().all(|b| b.is_ascii_alphanumeric()));
         assert_ne!(random_base62(22), random_base62(22));
         assert!(constant_eq(b"abc", b"abc") && !constant_eq(b"abc", b"abd") && !constant_eq(b"ab", b"abc"));
+    }
+
+    #[test]
+    fn header_json_is_ascii_and_reads_back() {
+        let v = serde_json::json!({"meta": {"title": "Bienvenue, Zoë 👋"}, "n": 1});
+        let h = header_json(&v);
+        assert!(h.is_ascii(), "{h}");
+        assert!(h.contains("Zo\\u00eb \\ud83d\\udc4b"), "{h}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&h).unwrap(), v);
     }
 
     #[test]

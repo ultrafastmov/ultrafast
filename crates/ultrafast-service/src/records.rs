@@ -78,9 +78,36 @@ pub fn clean_filename(name: &str) -> String {
     out = out.trim_start_matches('.').to_string();
     if out.len() > 120 {
         let ext = crate::refs::extension_of(&out);
-        out = format!("{}{ext}", &out[..120 - ext.len().min(120)]);
+        // At most 120 bytes, cut between letters (most scripts take 2 to
+        // 4 bytes a letter).
+        let mut cut = 120 - ext.len().min(120);
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out = format!("{}{ext}", &out[..cut]);
     }
     if out.is_empty() { "upload".into() } else { out }
+}
+
+/// The `Content-Disposition` of a file served as `name`: inline, with the
+/// name in plain ASCII for every client (`curl -J`, n8n, mail clients) and,
+/// when it has letters beyond ASCII, in full as RFC 6266's `filename*` for
+/// the clients that read it (browsers).
+pub fn content_disposition(name: &str) -> String {
+    let name = clean_filename(name);
+    let plain: String = name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    if plain == name {
+        return format!("inline; filename=\"{name}\"");
+    }
+    let mut full = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            full.push(b as char);
+        } else {
+            full.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("inline; filename=\"{plain}\"; filename*=UTF-8''{full}")
 }
 
 /// A content type from a file name, for uploads that do not say.
@@ -127,5 +154,26 @@ mod tests {
         assert_eq!(clean_filename(".hidden"), "hidden");
         assert_eq!(clean_filename(""), "upload");
         assert_eq!(content_type_for("a.MP4"), "video/mp4");
+        // A long name in a script of 3-byte letters is cut between letters.
+        let long = format!("{}.mp4", "ण".repeat(60));
+        let cut = clean_filename(&long);
+        assert!(
+            cut.len() <= 120 && cut.ends_with(".mp4") && cut.starts_with('ण'),
+            "{cut}"
+        );
+    }
+
+    #[test]
+    fn dispositions() {
+        assert_eq!(content_disposition("film.mp4"), "inline; filename=\"film.mp4\"");
+        assert_eq!(
+            content_disposition("renders/r1/My Film.mov"),
+            "inline; filename=\"My_Film.mov\""
+        );
+        // Beyond ASCII: a plain fallback, then the name in full.
+        assert_eq!(
+            content_disposition("Zoë.mp4"),
+            "inline; filename=\"Zo_.mp4\"; filename*=UTF-8''Zo%C3%AB.mp4"
+        );
     }
 }

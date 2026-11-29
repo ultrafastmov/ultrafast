@@ -57,6 +57,15 @@ fn put_asset(stores: &Stores, cfg: &Config, path: &Path, filename: &str, content
     raw
 }
 
+/// The value of reply header `name`.
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_else(|| panic!("no {name} header in {headers:?}"))
+}
+
 fn ffmpeg(args: &[&str]) -> bool {
     std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-y"])
@@ -398,7 +407,13 @@ fn renders_from_uploads_to_local_storage() {
             panic!("expected the video inline");
         };
         assert_eq!(content_type, "video/webm");
-        let receipt: Receipt = serde_json::from_str(&headers[0].1).unwrap();
+        let receipt: Receipt = serde_json::from_str(header(&headers, "X-Ultrafast-Receipt")).unwrap();
+        // Named for its format, as a stored render is, for clients that
+        // save the answer.
+        assert_eq!(
+            header(&headers, "Content-Disposition"),
+            "inline; filename=\"film.webm\""
+        );
         assert_eq!(
             (receipt.video.format.as_str(), receipt.video.codec.as_str()),
             ("webm", "vp9")
@@ -441,10 +456,15 @@ fn renders_from_uploads_to_local_storage() {
         range: Some([0.0, 0.5]),
         ..Output::default()
     });
-    let Reply::Bytes { headers, .. } = engine.render(typo.clone(), &grants, Instant::now()).unwrap() else {
+    let Reply::Bytes {
+        content_type, headers, ..
+    } = engine.render(typo.clone(), &grants, Instant::now()).unwrap()
+    else {
         panic!("expected the video inline");
     };
-    let receipt: Receipt = serde_json::from_str(&headers[0].1).unwrap();
+    assert_eq!(content_type, "video/mp4");
+    assert_eq!(header(&headers, "Content-Disposition"), "inline; filename=\"film.mp4\"");
+    let receipt: Receipt = serde_json::from_str(header(&headers, "X-Ultrafast-Receipt")).unwrap();
     assert_eq!(
         receipt.warnings,
         ["node `title`: `text` has no param `txt` (did you mean `text`?); it is ignored"]
@@ -453,6 +473,28 @@ fn renders_from_uploads_to_local_storage() {
     let e = engine.render(typo, &grants, Instant::now()).err().unwrap();
     assert_eq!((e.status, e.code.as_str()), (400, "invalid_document"), "{e}");
     assert_eq!(e.extra["issues"][0]["node"], "title");
+
+    // A value its param can't take, or a text size below 0: refused
+    // without `strict`, and `check` says the same (the first rendered
+    // the node's default size, the second upside-down text).
+    for (size, says) in [
+        (serde_json::json!("huge"), "param `size`: expected number, got \"huge\""),
+        (serde_json::json!(-50), "param `size`: -50 is below 0"),
+    ] {
+        let mut bad = request("r11", "a1");
+        bad.document["nodes"]["title"]["params"]["size"] = size;
+        let e = engine.render(bad.clone(), &grants, Instant::now()).err().unwrap();
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_document"), "{e}");
+        assert_eq!(e.extra["issues"][0]["message"], says, "{e}");
+        let Reply::Json(200, body) = engine.check(CheckRequest { document: bad.document }, &grants).unwrap() else {
+            panic!("expected a check report");
+        };
+        let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["issues"][0]["severity"], "error", "{report}");
+        assert_eq!(report["issues"][0]["message"], says, "{report}");
+    }
+    assert!(!m.dir.join("storage/renders/r11").exists());
 
     // Cloud features: bucket output and bucket inputs.
     let mut to_bucket = request("r2", "a1");
@@ -555,5 +597,17 @@ fn frames_are_flattened_over_black_unless_alpha_is_asked_for() {
     assert_eq!(corner(frame(true, ImageFormat::Png).unwrap())[3], 0);
     let e = frame(true, ImageFormat::Jpeg).err().expect("JPEG has no alpha");
     assert_eq!(e.status, 400);
+    // Named for clients that save it.
+    let Reply::Bytes {
+        content_type, headers, ..
+    } = frame(false, ImageFormat::Jpeg).unwrap()
+    else {
+        panic!("expected an image")
+    };
+    assert_eq!(content_type, "image/jpeg");
+    assert_eq!(
+        header(&headers, "Content-Disposition"),
+        "inline; filename=\"frame.jpg\""
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -566,10 +566,7 @@ impl Shared {
         let mut extra = vec![
             ("Accept-Ranges".to_string(), "bytes".to_string()),
             ("Cache-Control".to_string(), "private, max-age=3600".to_string()),
-            (
-                "Content-Disposition".to_string(),
-                format!("inline; filename=\"{}\"", records::clean_filename(&rel)),
-            ),
+            ("Content-Disposition".to_string(), records::content_disposition(&rel)),
         ];
         if status == 206 {
             extra.push((
