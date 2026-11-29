@@ -16,7 +16,9 @@
 //!   ULTRAFAST_USD_PER_MINUTE  price for /v1/estimate (none)
 //!   ULTRAFAST_URL_TTL_HOURS   signed URL lifetime (168)
 //!   ULTRAFAST_MAX_DURATION_S, ULTRAFAST_MAX_UPLOAD_GB
-//!   ULTRAFAST_INPUT_CACHE       input cache directory ($TMPDIR/ultrafast-inputs)
+//!   ULTRAFAST_INPUT_CACHE       fetched inputs and each request's scratch, the video
+//!                               it renders included (inputs-PORT in ultrafast's cache
+//!                               folder, ~/.cache/ultrafast on Linux)
 //!   ULTRAFAST_INPUT_CACHE_GB    its size bound (8)
 //!   ULTRAFAST_MAX_INPUT_GB      bytes a request may download (4)
 //!   ULTRAFAST_IMAGE_DIGEST      the image's digest, for receipts
@@ -234,14 +236,9 @@ impl Config {
                 num("ULTRAFAST_URL_TTL_HOURS").unwrap_or(168.0).max(0.01) * 3600.0,
             ),
             max_upload_bytes: gb("ULTRAFAST_MAX_UPLOAD_GB", 20),
-            // Wiped at start: one per port, so a restart reuses it and two
-            // servers on one machine keep apart.
-            cache_dir: env("ULTRAFAST_INPUT_CACHE").map(PathBuf::from).unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "ultrafast-inputs-{}",
-                    env("PORT").unwrap_or_else(|| "8080".into())
-                ))
-            }),
+            cache_dir: env("ULTRAFAST_INPUT_CACHE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input_cache_for(&env("PORT").unwrap_or_else(|| "8080".into()))),
             cache_bytes: gb("ULTRAFAST_INPUT_CACHE_GB", 8),
             limits,
             image_digest: env("ULTRAFAST_IMAGE_DIGEST").unwrap_or_else(|| "unknown".into()),
@@ -326,4 +323,16 @@ fn load_or_make(path: &std::path::Path, make: impl FnOnce() -> String) -> anyhow
     };
     std::io::Write::write_all(&mut f, format!("{v}\n").as_bytes())?;
     Ok(v)
+}
+
+/// The input cache of a server on `port` when `ULTRAFAST_INPUT_CACHE`
+/// doesn't name one: `inputs-PORT` in ultrafast's cache folder. Wiped at
+/// start; one per port, so a restart reuses it and two servers on one
+/// machine keep apart. On disk with ultrafast's other caches, not in
+/// `$TMPDIR`, which many systems keep in memory: each request's scratch is
+/// here too, the video it renders included.
+pub fn input_cache_for(port: &str) -> PathBuf {
+    ultrafast_shaderc::cache_root()
+        .map(|d| d.join(format!("inputs-{port}")))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("ultrafast-inputs-{port}")))
 }

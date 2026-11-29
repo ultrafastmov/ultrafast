@@ -9,7 +9,8 @@
 #
 # Renders, uploads and job records live in /data. Compiled kernels, pipelines
 # and fetched fonts go to /cache/ultrafast; mount a volume there to keep them
-# between containers.
+# between containers. The render service's fetched inputs and scratch go there
+# too (inputs-PORT, emptied when it starts).
 #
 # The build context is made by packaging/docker/build.sh: the unpacked Linux
 # release archive as ultrafast/ and the NVIDIA Vulkan manifest.

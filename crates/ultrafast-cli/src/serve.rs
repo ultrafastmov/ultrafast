@@ -17,7 +17,7 @@ pub fn run(port: Option<u16>, host: Option<String>) -> Result<()> {
     if let Some(p) = port {
         cfg.port = p;
         if std::env::var_os("ULTRAFAST_INPUT_CACHE").is_none() {
-            cfg.cache_dir = std::env::temp_dir().join(format!("ultrafast-inputs-{p}"));
+            cfg.cache_dir = ultrafast_service::config::input_cache_for(&p.to_string());
         }
     }
     if let Some(h) = host {
