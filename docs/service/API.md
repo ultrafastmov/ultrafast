@@ -147,10 +147,12 @@ A transparent ProRes master at 4K and 60 fps from the same document
   (`504`). Capped at 10 minutes from receipt (synchronous renders are
   capped at 10 minutes of work; Cloud jobs are not).
 - `strict` (optional, default false): refuse a document its check warns
-  about (a param its node doesn't take, a value of the wrong type), with
-  `400 invalid_document` and the warnings as `issues`, before anything is
-  fetched or rendered. Without it the render goes ahead and the warnings
-  are in the receipt. The legacy `POST /render` takes `?strict=1`.
+  about (a param its node doesn't take, more or fewer numbers than a param
+  takes), with `400 invalid_document` and the warnings as `issues`, before
+  anything is fetched or rendered. Without it the render goes ahead and
+  the warnings are in the receipt. What the check calls an error (a value
+  its param can't take, a text size below 0) is refused either way. The
+  legacy `POST /render` takes `?strict=1`.
 
 ### Receipt
 
@@ -367,7 +369,14 @@ vertical document) with each frame's time printed on it. Answers like
 
 `{"document": {}}` → `200 {"ok": false, "issues": [{"node", "severity", "message"}]}`:
 the same as `ultrafast check`, including plan and shader compile errors
-from rendering the first frame. `ok` is false when any issue is an error.
+from rendering the first frame. `ok` is false when any issue is an error,
+and a render refuses what the check calls an error with
+`400 invalid_document`. A value its param can't take is an error: text
+where numbers go (`"size": "huge"`, or `"120"` in quotes), a number where
+text goes, a color that isn't `#hex` or 3 or 4 numbers, an option the param
+doesn't have, as is a text size below 0. A param its node doesn't take, or
+more or fewer numbers than a param takes, is a warning: the render goes
+ahead and its receipt lists it.
 
 ## POST /v1/review
 

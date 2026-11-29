@@ -21,9 +21,10 @@ pub struct RenderRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<String>,
     /// Refuses a document its check warns about (a param its node doesn't
-    /// take, a value of the wrong type): `400 invalid_document` with the
-    /// warnings as `issues`, before anything is fetched or rendered.
-    /// Without it they are the receipt's `warnings`.
+    /// take, more or fewer numbers than a param takes) with
+    /// `400 invalid_document` and the warnings as `issues`, before anything
+    /// is fetched or rendered. Without it they are the receipt's
+    /// `warnings`. What the check calls an error is refused either way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
 }

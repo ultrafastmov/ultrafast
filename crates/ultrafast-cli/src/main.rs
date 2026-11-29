@@ -776,7 +776,8 @@ fn main() -> Result<()> {
             // anything renders.
             let mut jobs = Vec::new();
             // Each warning once, with the first row that has it: a row's
-            // own (a word in a number column, say), not the template's.
+            // own (two numbers in a one-number column, say), not the
+            // template's. A word in a number column is an error.
             let mut warned: std::collections::HashSet<(String, String)> = ultrafast_render::schema::check(&doc)
                 .into_iter()
                 .map(|i| (i.node, i.message))
@@ -788,7 +789,10 @@ fn main() -> Result<()> {
                     .filter(|i| i.severity != "info")
                     .partition(|i| i.severity == "error");
                 if !errors.is_empty() {
-                    let errors: Vec<String> = errors.iter().map(|e| format!("{}: {}", e.node, e.message)).collect();
+                    let errors: Vec<String> = errors
+                        .iter()
+                        .map(|e| format!("node `{}`: {}", e.node, e.message))
+                        .collect();
                     bail!("row {}: {}", i + 1, errors.join("; "));
                 }
                 for w in warnings {

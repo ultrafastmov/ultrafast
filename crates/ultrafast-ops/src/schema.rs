@@ -1616,8 +1616,14 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                                     issue(&path, "error", format!("param `{k}`: {e}"));
                                 }
                             }
-                            if let Some(msg) = type_mismatch(p.1, v) {
-                                issue(&path, "warning", format!("param `{k}`: {msg}"));
+                            if let Some((severity, msg)) = type_mismatch(p, v) {
+                                issue(&path, severity, format!("param `{k}`: {msg}"));
+                            }
+                            if k == "size"
+                                && GLYPH_SIZES.contains(&node.op.as_str())
+                                && let Some(msg) = negative_size(v)
+                            {
+                                issue(&path, "error", format!("param `{k}`: {msg}"));
                             }
                         }
                     }
@@ -1875,7 +1881,15 @@ fn span(a: f64, b: f64) -> String {
     format!("{} to {}", t(a, "the start"), t(b, "the end"))
 }
 
-fn type_mismatch(ty: &str, v: &Param) -> Option<String> {
+/// What is wrong with `v` as a value of param `p`, and how much it
+/// matters. An error when the node can't read it at all (text where
+/// numbers go, numbers where text goes, a color that isn't one, an option
+/// the param doesn't have): the render would fail on it or quietly use the
+/// default, so renders refuse it. A warning when only the count of numbers
+/// is off, which the renderer reads anyway (one number spreads to every
+/// axis, a longer list is cut, a shorter one padded with zeros).
+fn type_mismatch(p: &P, v: &Param) -> Option<(&'static str, String)> {
+    let (ty, default) = (p.1, p.2);
     let numeric = !matches!(v, Param::Text(_) | Param::Bool(_));
     let len = match v {
         Param::Number(_) => Some(1),
@@ -1884,26 +1898,96 @@ fn type_mismatch(ty: &str, v: &Param) -> Option<String> {
         // Drivers: their value's shape at t = 0.
         p => p.eval(0.0).map(|x| x.len()),
     };
-    let ok = match ty {
-        "color" => matches!(v, Param::Text(s) if s.starts_with('#')) || matches!(len, Some(3 | 4)),
-        "number" => len == Some(1),
-        // Scalars broadcast to vectors.
-        "vec2" => matches!(len, Some(1 | 2)),
-        "vec3" => matches!(len, Some(1 | 3)),
-        "vec4" => matches!(len, Some(1 | 4)),
-        "vec2|number" => matches!(len, Some(1 | 2)),
-        "vec3|number" => matches!(len, Some(1 | 3)),
-        "number[]" => numeric,
-        "text" => matches!(v, Param::Text(_)),
-        "text|number[]" => matches!(v, Param::Text(_)) || numeric,
-        "bool" => matches!(v, Param::Bool(_)),
-        t if t.starts_with("enum(") => match v {
-            Param::Text(s) => t[5..t.len() - 1].split('|').any(|o| o == s),
-            _ => false,
-        },
-        _ => true,
+    let counted = |ok: bool| match (ok, numeric) {
+        (true, _) => None,
+        (false, true) => Some("warning"),
+        (false, false) => Some("error"),
     };
-    (!ok).then(|| format!("expected {ty}, got {}", serde_json::to_string(v).unwrap_or_default()))
+    let options = ty.strip_prefix("enum(").and_then(|t| t.strip_suffix(')'));
+    let severity = match (ty, v) {
+        ("color", Param::Text(s)) => crate::ops::parse_hex(s).is_none().then_some("error"),
+        ("color", _) => (!matches!(len, Some(3 | 4))).then_some("error"),
+        ("number", _) => counted(len == Some(1)),
+        ("vec2" | "vec2|number", _) => counted(matches!(len, Some(1 | 2))),
+        ("vec3" | "vec3|number", _) => counted(matches!(len, Some(1 | 3))),
+        ("vec4", _) => counted(matches!(len, Some(1 | 4))),
+        ("number[]", _) => (!numeric).then_some("error"),
+        ("text", _) => (!matches!(v, Param::Text(_))).then_some("error"),
+        ("text|number[]", _) => matches!(v, Param::Bool(_)).then_some("error"),
+        ("bool", _) => (!matches!(v, Param::Bool(_))).then_some("error"),
+        (_, Param::Text(s)) if options.is_some() => {
+            (!options.unwrap_or("").split('|').any(|o| o == s)).then_some("error")
+        }
+        _ => options.map(|_| "error"),
+    }?;
+    // How to write it instead, where that is clear.
+    let numbers = match v {
+        Param::Text(s) if options.is_none() && ty != "bool" => quoted_numbers(s),
+        _ => None,
+    };
+    let hint = match v {
+        Param::Text(_) if numbers.is_some() => format!(" (write {} without quotes)", numbers.unwrap_or_default()),
+        // The documented default, written out: leaving the param out is how
+        // to get it.
+        Param::Text(s) if !default.is_empty() && s.eq_ignore_ascii_case(default) => {
+            format!(" (leave it out for the default: {default})")
+        }
+        Param::Text(s) if options.is_some() => options
+            .unwrap_or("")
+            .split('|')
+            .min_by_key(|o| edit_distance(o, s))
+            .filter(|o| edit_distance(o, s) <= 2)
+            .map(|o| format!(" (did you mean `{o}`?)"))
+            .unwrap_or_default(),
+        Param::Text(s) if ty == "bool" && (s == "true" || s == "false") => format!(" (write {s} without quotes)"),
+        Param::Text(_) if ty == "color" => " (a color is #rgb, #rrggbb, #rrggbbaa or [r, g, b] in 0..1)".into(),
+        Param::Number(x) if ty == "text" => format!(" (write \"{x}\" in quotes)"),
+        _ if ty == "bool" => " (write true or false)".into(),
+        _ => String::new(),
+    };
+    Some((
+        severity,
+        format!(
+            "expected {ty}, got {}{hint}",
+            serde_json::to_string(v).unwrap_or_default()
+        ),
+    ))
+}
+
+/// A number or a comma-separated list of them written as text (`"120"`,
+/// `"1920, 1080"`), as JSON writes it without the quotes.
+fn quoted_numbers(s: &str) -> Option<String> {
+    let parts: Vec<f64> = s
+        .split(',')
+        .map(|x| x.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let list: Vec<String> = parts.iter().filter(|x| x.is_finite()).map(|x| x.to_string()).collect();
+    match list.len() {
+        n if n != parts.len() => None,
+        1 => Some(list[0].clone()),
+        _ => Some(format!("[{}]", list.join(", "))),
+    }
+}
+
+/// Ops whose `size` is the size of the glyphs they set.
+const GLYPH_SIZES: &[&str] = &["text", "captions", "code", "swarm"];
+
+/// What is wrong with a glyph size below 0, as a value or one of its keys
+/// (drivers and expressions aren't judged): `text` and `swarm` draw it
+/// upside down, `code` collapses its panel, `captions` sets the words
+/// larger.
+fn negative_size(v: &Param) -> Option<String> {
+    match v {
+        Param::Number(x) if *x < 0.0 => Some(format!("{x} is below 0")),
+        Param::Vector(x) if x.first().is_some_and(|x| *x < 0.0) => Some(format!("{} is below 0", x[0])),
+        Param::Animated { keys, .. } => keys
+            .iter()
+            .enumerate()
+            .find(|(_, k)| k.v.first().is_some_and(|x| *x < 0.0))
+            .map(|(i, k)| format!("key {} of its `keys` is {}, below 0", i + 1, k.v[0])),
+        _ => None,
+    }
 }
 
 /// Edits from `a` to `b`, two letters swapped counting as one: `valeus`
@@ -2078,5 +2162,103 @@ mod tests {
         assert!(text.iter().any(|t| t.contains("param `radius`")), "{text:?}");
         assert!(text.iter().any(|t| t.contains("param `kind`")), "{text:?}");
         assert!(text.iter().any(|t| t.contains("unknown op `sparkle`")), "{text:?}");
+    }
+
+    /// The issue `check` raises about `param` of node `t` (a `text` node
+    /// with `params`), as (severity, message).
+    fn text_issue(params: &str, param: &str) -> Option<(&'static str, String)> {
+        let doc = Document::from_json(&format!(
+            r#"{{"version":1,"format":{{"width":64,"height":64,"fps":30,"duration":1}},"output":"t",
+            "nodes":{{"t":{{"op":"text","params":{params}}}}}}}"#
+        ))
+        .unwrap();
+        check(&doc)
+            .into_iter()
+            .find(|i| i.node == "t" && i.message.starts_with(&format!("param `{param}`")))
+            .map(|i| (i.severity, i.message))
+    }
+
+    #[test]
+    fn a_value_the_node_cant_read_is_an_error() {
+        // Each of these renders as if the param weren't there, or fails.
+        for (params, param, says) in [
+            (
+                r#"{"text":"Hi","size":"huge"}"#,
+                "size",
+                r#"expected number, got "huge""#,
+            ),
+            (r#"{"text":"Hi","size":"120"}"#, "size", "(write 120 without quotes)"),
+            (
+                r#"{"text":"Hi","position":"540, 960"}"#,
+                "position",
+                "(write [540, 960] without quotes)",
+            ),
+            (
+                r#"{"text":"Hi","color":"white"}"#,
+                "color",
+                "(a color is #rgb, #rrggbb, #rrggbbaa",
+            ),
+            (r##"{"text":"Hi","color":"#12345"}"##, "color", r##"got "#12345""##),
+            (
+                r#"{"text":"Hi","color":[1,0]}"#,
+                "color",
+                "expected color, got [1.0,0.0]",
+            ),
+            (r#"{"text":"Hi","align":"centre"}"#, "align", "(did you mean `center`?)"),
+            (
+                r#"{"text":"Hi","valign":"center"}"#,
+                "valign",
+                "expected enum(top|middle|baseline|bottom)",
+            ),
+            (r#"{"text":"Hi","skim":1}"#, "skim", "(write true or false)"),
+            (r#"{"text":"Hi","skim":"true"}"#, "skim", "(write true without quotes)"),
+            (r#"{"text":2024}"#, "text", r#"(write "2024" in quotes)"#),
+            (
+                r#"{"text":"Hi","reveal":"all"}"#,
+                "reveal",
+                "(leave it out for the default: all)",
+            ),
+            // The default, but as text: what was meant is the number.
+            (r#"{"text":"Hi","size":"64"}"#, "size", "(write 64 without quotes)"),
+            (r#"{"text":"Hi","skim":"1"}"#, "skim", "(write true or false)"),
+        ] {
+            let (severity, message) = text_issue(params, param).unwrap_or_else(|| panic!("{params}: no issue"));
+            assert_eq!(severity, "error", "{params}: {message}");
+            assert!(message.contains(says), "{params}: {message}");
+        }
+    }
+
+    #[test]
+    fn numbers_of_the_wrong_count_are_a_warning() {
+        // The renderer reads them: a longer list is cut, a shorter padded.
+        for (params, param) in [
+            (r#"{"text":"Hi","size":[120,80]}"#, "size"),
+            (r#"{"text":"Hi","position":[1,2,3]}"#, "position"),
+        ] {
+            let (severity, message) = text_issue(params, param).unwrap_or_else(|| panic!("{params}: no issue"));
+            assert_eq!(severity, "warning", "{params}: {message}");
+        }
+        assert_eq!(text_issue(r#"{"text":"Hi","position":540}"#, "position"), None);
+    }
+
+    #[test]
+    fn a_negative_text_size_is_an_error() {
+        let (severity, message) = text_issue(r#"{"text":"Hi","size":-50}"#, "size").unwrap();
+        assert_eq!(severity, "error");
+        assert!(message.ends_with("-50 is below 0"), "{message}");
+        let (severity, message) = text_issue(r#"{"text":"Hi","size":{"keys":[[0,80],[1,-10]]}}"#, "size").unwrap();
+        assert_eq!(severity, "error");
+        assert!(message.ends_with("key 2 of its `keys` is -10, below 0"), "{message}");
+        // Growing from nothing is fine; so is any other op's size.
+        assert_eq!(
+            text_issue(r#"{"text":"Hi","size":{"keys":[[0,0],[1,80]]}}"#, "size"),
+            None
+        );
+        let doc = Document::from_json(
+            r#"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":1},"output":"s",
+            "nodes":{"s":{"op":"checker","params":{"size":-4}}}}"#,
+        )
+        .unwrap();
+        assert!(check(&doc).is_empty(), "{:?}", check(&doc));
     }
 }

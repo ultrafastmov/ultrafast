@@ -488,7 +488,7 @@ pub fn batch_jobs(
         let errors: Vec<String> = ultrafast_render::schema::check(&d)
             .into_iter()
             .filter(|i| i.severity == "error")
-            .map(|i| format!("{}: {}", i.node, i.message))
+            .map(|i| format!("node `{}`: {}", i.node, i.message))
             .collect();
         if !errors.is_empty() {
             return Err(format!("row {}: {}", i + 1, errors.join("; ")));
