@@ -21,23 +21,23 @@
     "background_level": 0.9,
     "orbit": {
      "keys": [
-      [
-       0,
-       [
+      {
+       "t": 0,
+       "v": [
         -35,
         14,
         7.2
        ],
-       "in_out_sine"
-      ],
-      [
-       8,
-       [
+       "ease": "in_out_sine"
+      },
+      {
+       "t": 8,
+       "v": [
         20,
         9,
         6.6
        ]
-      ]
+      }
      ]
     },
     "target": [
@@ -55,18 +55,18 @@
     "samples": 2,
     "k0": {
      "keys": [
-      [
-       0,
-       [
+      {
+       "t": 0,
+       "v": [
         0
        ]
-      ],
-      [
-       8,
-       [
+      },
+      {
+       "t": 8,
+       "v": [
         40
        ]
-      ]
+      }
      ]
     }
    }
@@ -87,37 +87,37 @@
     "tracking": -3,
     "glyph_opacity": {
      "keys": [
-      [
-       0.6,
-       [
+      {
+       "t": 0.6,
+       "v": [
         0
        ]
-      ],
-      [
-       1.2,
-       [
+      },
+      {
+       "t": 1.2,
+       "v": [
         1
        ]
-      ]
+      }
      ]
     },
     "glyph_offset": {
      "keys": [
-      [
-       0.6,
-       [
+      {
+       "t": 0.6,
+       "v": [
         0,
         40
        ],
-       "out_expo"
-      ],
-      [
-       1.6,
-       [
+       "ease": "out_expo"
+      },
+      {
+       "t": 1.6,
+       "v": [
         0,
         0
        ]
-      ]
+      }
      ]
     },
     "stagger": 0.05
@@ -138,18 +138,18 @@
     "valign": "baseline",
     "glyph_opacity": {
      "keys": [
-      [
-       1.4,
-       [
+      {
+       "t": 1.4,
+       "v": [
         0
        ]
-      ],
-      [
-       1.9,
-       [
+      },
+      {
+       "t": 1.9,
+       "v": [
         1
        ]
-      ]
+      }
      ]
     },
     "stagger": 0.012
@@ -170,31 +170,43 @@
     "valign": "baseline",
     "reveal": {
      "keys": [
-      [
-       2.2,
-       [
+      {
+       "t": 2.2,
+       "v": [
         0
        ]
-      ],
-      [
-       2.8,
-       [
+      },
+      {
+       "t": 2.8,
+       "v": [
         9
        ],
-       "linear"
-      ]
+       "ease": "linear"
+      }
      ]
     }
    }
   },
+  "a": {
+   "op": "over",
+   "inputs": {
+    "fg": "name",
+    "bg": "product"
+   }
+  },
+  "b": {
+   "op": "over",
+   "inputs": {
+    "fg": "line",
+    "bg": "a"
+   }
+  },
   "c": {
    "op": "over",
-   "inputs": [
-    "product",
-    "name",
-    "line",
-    "price"
-   ]
+   "inputs": {
+    "fg": "price",
+    "bg": "b"
+   }
   },
   "finish": {
    "op": "film_look",

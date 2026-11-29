@@ -133,10 +133,12 @@ The format follows the output's extension; the settings are the same in
   node.
 - Composite with `over`: its `inputs` are the layers, bottom first, each
   over the ones before it (`["bg", "title", "logo"]`: one node for the
-  whole stack; before ultrafast 0.3.1, `{"fg": "title", "bg": "bg"}`).
+  whole stack). The templates chain two-layer overs,
+  `{"fg": "title", "bg": "bg"}`, the only form before ultrafast 0.3.1.
   Effects take a `source`; cut between shots with `transition` (`a`, `b`,
   `at`, `duration`, `kind`).
-- Any param can be animated. A key is `[t, v]` or `[t, v, ease]`:
+- Any param can be animated. A key is `[t, v]` or `[t, v, ease]`
+  (the templates write `{"t", "v", "ease"}`, which reads the same):
   `{"keys": [[0, 0, "out_expo"], [0.8, 1]]}`,
   `{"wiggle": ...}`, `{"oscillate": ...}`, `{"audio": ...}` or
   `{"expr": "0.5 + 0.5 * sin(t * 3)"}`.
