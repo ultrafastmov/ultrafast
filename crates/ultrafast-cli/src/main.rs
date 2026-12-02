@@ -707,6 +707,7 @@ fn main() -> Result<()> {
                 start: flag("--from").map(|s| s.parse()).transpose()?.unwrap_or(0.0),
                 end: flag("--to").map(|s| s.parse()).transpose()?,
                 deadline: None,
+                cancel: None,
             };
             // Every combination is checked before anything renders.
             let target = opts

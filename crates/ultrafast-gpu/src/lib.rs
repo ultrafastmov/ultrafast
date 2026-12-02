@@ -195,11 +195,15 @@ impl MemoryState {
 /// "812 MB", "12.9 GB": bytes for people (1 GB = 1024 MB).
 pub fn human_bytes(b: u64) -> String {
     let mb = b as f64 / (1u64 << 20) as f64;
-    if mb >= 1000.0 {
-        format!("{:.1} GB", mb / 1024.0)
-    } else if mb >= 10.0 || b == 0 {
+    if b < 1 << 10 {
+        format!("{b} bytes")
+    } else if b < 1 << 20 {
+        format!("{:.0} KB", b as f64 / 1024.0)
+    } else if mb < 10.0 {
+        format!("{mb:.1} MB")
+    } else if mb < 1000.0 {
         format!("{mb:.0} MB")
     } else {
-        format!("{mb:.1} MB")
+        format!("{:.1} GB", mb / 1024.0)
     }
 }

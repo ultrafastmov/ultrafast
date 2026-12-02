@@ -17,6 +17,7 @@
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), target_os = "linux", windows))]
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use ultrafast_graph::Document;
 #[cfg(all(target_os = "macos", not(feature = "vulkan")))]
@@ -27,6 +28,7 @@ use crate::ffmpeg::{self, Pixels};
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), target_os = "linux", windows))]
 use crate::output::Rate;
 use crate::output::{Container, Quality, Settings, Target, VideoCodec};
+use crate::parts::{self, Board, Short};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportOptions {
@@ -38,6 +40,9 @@ pub struct ExportOptions {
     /// Give up with [`DEADLINE_PASSED`] once this passes (a caller that
     /// stops waiting); checked before every frame.
     pub deadline: Option<Instant>,
+    /// Give up with [`CANCELLED`] once this is set (Ctrl-C); checked before
+    /// every frame.
+    pub cancel: Option<&'static AtomicBool>,
 }
 
 impl ExportOptions {
@@ -53,13 +58,13 @@ impl ExportOptions {
 /// The error of an export stopped by [`ExportOptions::deadline`].
 pub const DEADLINE_PASSED: &str = "deadline passed";
 
-impl ExportOptions {
-    fn check_deadline(&self) -> Result<(), String> {
-        match self.deadline {
-            Some(d) if Instant::now() >= d => Err(DEADLINE_PASSED.into()),
-            _ => Ok(()),
-        }
-    }
+/// The error of an export stopped by [`ExportOptions::cancel`].
+pub const CANCELLED: &str = "export cancelled";
+
+/// Whether an export's error is the GPU running out of memory (the
+/// renderer's, CUDA's or the encoder's).
+pub fn is_out_of_memory(e: &str) -> bool {
+    e.contains("out of GPU memory")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,7 +222,7 @@ pub fn export_target(
     opts: ExportOptions,
     progress: impl FnMut(u64, u64),
 ) -> Result<ExportReport, String> {
-    export_target_as(renderer, doc, path, target, opts, progress, Whole::File)
+    export_target_as(renderer, doc, path, target, opts, progress, Run::file(&opts))
 }
 
 /// What an export writes: a whole file, or one run of a parallel export
@@ -231,6 +236,55 @@ enum Whole {
     Run,
 }
 
+/// One run of frames to write: what of the export it is, and when to stop.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    whole: Whole,
+    deadline: Option<Instant>,
+    cancel: Option<&'static AtomicBool>,
+    /// Set when another part has failed.
+    stop: Option<&'a AtomicBool>,
+    /// The document already has the quality level's motion blur.
+    tuned: bool,
+}
+
+impl<'a> Run<'a> {
+    fn file(opts: &ExportOptions) -> Run<'a> {
+        Run {
+            whole: Whole::File,
+            deadline: opts.deadline,
+            cancel: opts.cancel,
+            stop: None,
+            tuned: false,
+        }
+    }
+
+    /// Whether to go on (checked before every frame).
+    fn check(&self) -> Result<(), String> {
+        let set = |f: Option<&AtomicBool>| f.is_some_and(|f| f.load(Ordering::Relaxed));
+        if set(self.cancel) || set(self.stop) {
+            return Err(CANCELLED.into());
+        }
+        match self.deadline {
+            Some(d) if Instant::now() >= d => Err(DEADLINE_PASSED.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `doc` with the motion blur `target`'s quality level renders it with
+/// (None: as it is).
+fn tuned(doc: &Document, target: &Target) -> Option<Document> {
+    let fmt = doc.format;
+    let mb = target.quality.motion_blur(fmt.motion_blur);
+    (mb != fmt.motion_blur.filter(|m| m.samples > 1)).then(|| {
+        let mut d = doc.fork();
+        d.format.motion_blur = mb;
+        d
+    })
+}
+
 fn export_target_as(
     renderer: &mut Renderer,
     doc: &Document,
@@ -238,33 +292,25 @@ fn export_target_as(
     target: Target,
     opts: ExportOptions,
     mut progress: impl FnMut(u64, u64),
-    whole: Whole,
+    run: Run,
 ) -> Result<ExportReport, String> {
     let fmt = doc.format;
     let end = opts.end.unwrap_or(fmt.duration).min(fmt.duration);
     let clock = Clock::new(target.fps, opts.start, end);
     // The quality level's motion blur, on a copy of the document.
-    let tuned;
-    let mb = target.quality.motion_blur(fmt.motion_blur);
-    let doc = if mb != fmt.motion_blur.filter(|m| m.samples > 1) {
-        let mut d = doc.fork();
-        d.format.motion_blur = mb;
-        tuned = d;
-        &tuned
-    } else {
-        doc
-    };
+    let own = if run.tuned { None } else { tuned(doc, &target) };
+    let doc = own.as_ref().unwrap_or(doc);
     if target.video.is_none() {
         return export_audio(renderer.base_dir(), doc, path, target, clock);
     }
     // Another size draws the document at that density (text, paths, blurs
     // and 3D rendered for it, not a scaled image); the renderer goes back to
     // its own size afterwards.
-    let own = renderer.output_size();
+    let own_size = renderer.output_size();
     let size = (!target.native_size(&fmt)).then_some((target.width, target.height));
     renderer.set_output_size(size);
-    let result = export_frames(renderer, doc, path, target, clock, opts, &mut progress, whole);
-    renderer.set_output_size(own);
+    let result = export_frames(renderer, doc, path, target, clock, opts, &mut progress, run);
+    renderer.set_output_size(own_size);
     result
 }
 
@@ -278,17 +324,15 @@ fn export_frames(
     clock: Clock,
     opts: ExportOptions,
     progress: &mut dyn FnMut(u64, u64),
-    whole: Whole,
+    run: Run,
 ) -> Result<ExportReport, String> {
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = whole;
     #[cfg(all(target_os = "macos", not(feature = "vulkan")))]
     if metal::takes(&target, &opts.settings) {
-        return metal::export(renderer, doc, path, target, clock, opts, progress);
+        return metal::export(renderer, doc, path, target, clock, opts, progress, run);
     }
     #[cfg(any(target_os = "linux", windows))]
     if nvenc::takes(&target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0") {
-        match nvenc::export(renderer, doc, path, target, clock, opts, progress, whole) {
+        match nvenc::export(renderer, doc, path, target, clock, progress, run) {
             Ok(r) => return Ok(r),
             Err(nvenc::Error::Unavailable(e)) => {
                 eprintln!("ultrafast: NVENC unavailable ({e}); exporting through ffmpeg with readbacks")
@@ -296,7 +340,7 @@ fn export_frames(
             Err(nvenc::Error::Failed(e)) => return Err(e),
         }
     }
-    export_ffmpeg(renderer, doc, path, target, clock, opts, progress)
+    export_ffmpeg(renderer, doc, path, target, clock, opts, progress, run)
 }
 
 /// The document's sound over `from..to` seconds as a temporary 32-bit
@@ -309,7 +353,6 @@ fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64)) -> Result<Opti
     let Some(mix) = crate::audio_mix::AudioMix::from_doc_range(doc, base, Some((a, b)))? else {
         return Ok(None);
     };
-    use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let wav = std::env::temp_dir().join(format!(
         "ultrafast-export-{}-{}.wav",
@@ -419,6 +462,7 @@ fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Cloc
 }
 
 /// Frames read back and piped to ffmpeg: every codec, any platform.
+#[allow(clippy::too_many_arguments)]
 fn export_ffmpeg(
     renderer: &mut Renderer,
     doc: &Document,
@@ -427,6 +471,7 @@ fn export_ffmpeg(
     clock: Clock,
     opts: ExportOptions,
     progress: &mut dyn FnMut(u64, u64),
+    run: Run,
 ) -> Result<ExportReport, String> {
     use std::io::Write;
     let v = t.video.expect("a picture");
@@ -505,7 +550,7 @@ fn export_ffmpeg(
     }
     let result = (|| -> Result<(), Stop> {
         for i in 0..clock.total {
-            opts.check_deadline().map_err(Stop::Ours)?;
+            run.check().map_err(Stop::Ours)?;
             let c0 = Instant::now();
             let (px, _) = renderer
                 .render_readback(doc, clock.time(i), readback, !v.alpha)
@@ -575,6 +620,7 @@ mod metal {
             && t.audio.is_none_or(|a| a.codec == crate::output::AudioCodec::Aac)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn export(
         renderer: &mut Renderer,
         doc: &Document,
@@ -583,6 +629,7 @@ mod metal {
         clock: Clock,
         opts: ExportOptions,
         mut progress: impl FnMut(u64, u64),
+        run: Run,
     ) -> Result<ExportReport, String> {
         let v = t.video.expect("a picture");
         let codec = match v.codec {
@@ -674,7 +721,7 @@ mod metal {
         };
         let result = (|| -> Result<(), String> {
             for i in 0..total {
-                opts.check_deadline()?;
+                run.check()?;
                 let frame = writer.frame().map_err(|e| e.to_string())?;
                 let c0 = Instant::now();
                 let (sub, _) = renderer
@@ -821,9 +868,8 @@ mod nvenc {
         path: &Path,
         t: Target,
         clock: Clock,
-        opts: ExportOptions,
         progress: &mut dyn FnMut(u64, u64),
-        whole: Whole,
+        run: Run,
     ) -> Result<ExportReport, Error> {
         let total = clock.total;
         let codec = match t.codec() {
@@ -831,12 +877,18 @@ mod nvenc {
             _ => ultrafast_media::Codec::H264,
         };
         let in_flight = in_flight();
-        let rate = rate(&t, whole);
+        let rate = rate(&t, run.whole);
         // Input buffers: frames on the GPU, queued, being handed over, and
         // held by the encoder until their bitstream is read.
         let slots = in_flight + QUEUED + 1 + ultrafast_media::nvenc::frames_held(&rate);
-        let mut enc = Encoder::new(renderer.device(), t.width, t.height, t.fps, codec, rate, slots)
-            .map_err(Error::Unavailable)?;
+        let mut enc = Encoder::new(renderer.device(), t.width, t.height, t.fps, codec, rate, slots).map_err(|e| {
+            // A full GPU is no reason to encode another way.
+            if is_out_of_memory(&e) {
+                Error::Failed(e)
+            } else {
+                Error::Unavailable(e)
+            }
+        })?;
         let failed = |e: String| Error::Failed(e);
         // ffmpeg only muxes: the video stream is copied as NVENC wrote it,
         // in a transport stream that gives each frame its times (with
@@ -910,7 +962,7 @@ mod nvenc {
         let (pitch, rows) = (enc.pitch(), enc.height());
         let bufs: Vec<ultrafast_gpu::Buffer> = (0..slots).map(|i| enc.buffer(i).clone()).collect();
         let mut timing = ExportTiming::default();
-        let encoded = std::sync::atomic::AtomicU64::new(0);
+        let encoded = AtomicU64::new(0);
         // NVENC runs on its own thread: handing it frames and taking their
         // bitstreams overlaps rendering the next ones. This thread waits for
         // each frame's GPU work, then queues the frame's buffer for it.
@@ -923,7 +975,7 @@ mod nvenc {
                     let e0 = Instant::now();
                     enc.encode(slot, &mut *write)?;
                     busy += e0.elapsed().as_secs_f64();
-                    encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    encoded.fetch_add(1, Ordering::Relaxed);
                 }
                 enc.finish(&mut *write)?;
                 Ok(busy)
@@ -945,7 +997,7 @@ mod nvenc {
             };
             let rendered = (|| -> Result<(), String> {
                 for i in 0..total {
-                    opts.check_deadline()?;
+                    run.check()?;
                     while inflight.len() >= in_flight {
                         if !hand_over(&mut inflight, &mut timing)? {
                             return Ok(());
@@ -975,7 +1027,7 @@ mod nvenc {
                         .map_err(|e| e.to_string())?;
                     timing.render_cpu += c0.elapsed().as_secs_f64();
                     inflight.push_back((sub, slot));
-                    progress(encoded.load(std::sync::atomic::Ordering::Relaxed), total);
+                    progress(encoded.load(Ordering::Relaxed), total);
                 }
                 while !inflight.is_empty() {
                     if !hand_over(&mut inflight, &mut timing)? {
@@ -1023,10 +1075,11 @@ mod nvenc {
 }
 
 /// Exports with `workers` renderers on as many threads, each with its own
-/// GPU queue on the same device, each rendering a contiguous run of frames
-/// (a video's runs as streams of their own, starting on a key frame, then
-/// joined without re-encoding and given the soundtrack; a sequence's
-/// straight into its folder). Encoding a frame on the CPU is
+/// GPU queue on the same device, taking turns at the film's parts (a
+/// video's as streams of their own, starting on a key frame, then joined
+/// without re-encoding and given the soundtrack; a sequence's straight into
+/// its folder). Workers that run out of GPU memory stop and leave the rest
+/// to the others. Encoding a frame on the CPU is
 /// single-threaded, so one renderer leaves the GPU idle between frames;
 /// several fill it, without the context switches separate processes cost.
 /// Simulations replay up to each run's first frame. A GIF (one palette
@@ -1042,8 +1095,6 @@ pub fn export_parallel(
     workers: usize,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<ExportReport, String> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     let target = opts.settings.resolve(Some(path), &doc.format)?;
     let fmt = doc.format;
     let end = opts.end.unwrap_or(fmt.duration).min(fmt.duration);
@@ -1060,63 +1111,139 @@ pub fn export_parallel(
     if !sequence {
         std::fs::create_dir_all(&parts_dir).map_err(|e| e.to_string())?;
     }
+    let ranges = parts::split(clock.total, workers);
+    let files: Vec<PathBuf> = (0..ranges.len())
+        .map(|i| match sequence {
+            true => path.to_path_buf(),
+            false => parts_dir.join(format!("part{i:04}.{}", target.container.name())),
+        })
+        .collect();
+    let own = tuned(doc, &target);
+    let film = own.as_ref().unwrap_or(doc);
     let budget = device.memory_bytes() / 3 / workers;
     // Forks share the device's counters: one delta counts every worker.
     let before = device.stats();
     let start = Instant::now();
-    let done: Vec<Arc<AtomicU64>> = (0..workers).map(|_| Arc::new(AtomicU64::new(0))).collect();
-    let mut threads = Vec::new();
-    let mut parts = Vec::new();
-    for w in 0..workers {
-        let a = clock.first + clock.total * w / workers;
-        let b = clock.first + clock.total * (w + 1) / workers;
-        let part = if sequence {
-            path.to_path_buf()
-        } else {
-            parts_dir.join(format!("part{w:02}.{}", target.container.name()))
-        };
-        parts.push(part.clone());
-        let dev = device.fork().map_err(|e| e.to_string())?;
-        let doc = doc.clone();
-        let base = base.clone();
-        let counter = done[w as usize].clone();
-        let mut t = target;
-        t.audio = None;
-        let o = ExportOptions {
-            start: a as f64 / clock.fps,
-            end: Some(b as f64 / clock.fps),
-            settings: Settings {
-                audio: Some(false),
-                ..opts.settings
-            },
-            ..opts
-        };
-        threads.push(std::thread::spawn(move || -> Result<ExportReport, String> {
-            let mut r = Renderer::new_on_demand(dev).map_err(|e| e.to_string())?;
-            r.set_base_dir(&base);
-            r.set_slot_budget(budget);
-            export_target_as(
-                &mut r,
-                &doc,
-                &part,
-                t,
-                o,
-                |d, _| counter.store(d, Ordering::Relaxed),
-                Whole::Run,
-            )
-        }));
-    }
-    while threads.iter().any(|t| !t.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        progress(done.iter().map(|d| d.load(Ordering::Relaxed)).sum(), clock.total);
-    }
+    let board = Board::new(&vec![false; ranges.len()]);
+    // Frames in finished parts, and in the part each worker is on.
+    let finished = AtomicU64::new(0);
+    let current: Vec<AtomicU64> = (0..workers).map(|_| AtomicU64::new(0)).collect();
+    let part_options = |range: &std::ops::Range<u64>| ExportOptions {
+        start: (clock.first + range.start) as f64 / clock.fps,
+        end: Some((clock.first + range.end) as f64 / clock.fps),
+        settings: Settings {
+            audio: Some(false),
+            ..opts.settings
+        },
+        ..opts
+    };
+    let mut part_target = target;
+    part_target.audio = None;
+    let run = Run {
+        whole: Whole::Run,
+        deadline: opts.deadline,
+        cancel: opts.cancel,
+        stop: Some(&board.stop),
+        tuned: true,
+    };
+    // A worker's own queue and renderer.
+    let renderer_for = || -> Result<Renderer, String> {
+        let lane = device.fork().map_err(|e| e.to_string())?;
+        let mut r = Renderer::new_on_demand(lane).map_err(|e| e.to_string())?;
+        r.set_base_dir(&base);
+        r.set_slot_budget(budget);
+        Ok(r)
+    };
+    // One worker: parts one after another until none are left.
+    let work = |current: &AtomicU64| -> ExportTiming {
+        let mut timing = ExportTiming::default();
+        let (mut renderer, mut last) = (None, None);
+        while let Some(taken) = board.take(last) {
+            let range = &ranges[taken.part];
+            let made = match renderer.take() {
+                Some(r) => Ok(r),
+                None => renderer_for(),
+            };
+            let result = made.and_then(|mut r| {
+                let report = export_target_as(
+                    &mut r,
+                    film,
+                    &files[taken.part],
+                    part_target,
+                    part_options(range),
+                    |d, _| current.store(d, Ordering::Relaxed),
+                    run,
+                )?;
+                renderer = Some(r);
+                Ok(report)
+            });
+            current.store(0, Ordering::Relaxed);
+            match result {
+                Ok(report) => {
+                    timing.add(&report.timing);
+                    finished.fetch_add(range.end - range.start, Ordering::Relaxed);
+                    board.done(taken.part);
+                    last = Some(taken.part);
+                }
+                // The renderer and what it held are gone by now.
+                Err(e) if is_out_of_memory(&e) => match board.short_of_memory(taken) {
+                    Short::Stop(left) => {
+                        note(&format!(
+                            "{e}\n  going on with {left} worker{}",
+                            if left == 1 { "" } else { "s" }
+                        ));
+                        return timing;
+                    }
+                    Short::Again => last = None,
+                    Short::Fail => {
+                        board.fail(e);
+                        return timing;
+                    }
+                },
+                Err(e) => {
+                    board.fail(e);
+                    break;
+                }
+            }
+        }
+        board.leave();
+        timing
+    };
     let mut timing = ExportTiming::default();
-    for (w, t) in threads.into_iter().enumerate() {
-        let rep = t
-            .join()
-            .map_err(|_| format!("worker {w} panicked"))?
-            .map_err(|e| format!("worker {w}: {e}"))?;
-        timing.add(&rep.timing);
+    std::thread::scope(|scope| {
+        // Leaving early (a panic in `progress`) stops the workers.
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _stop = StopOnDrop(&board.stop);
+        let threads: Vec<_> = current
+            .iter()
+            .map(|current| {
+                board.join();
+                let (work, board) = (&work, &board);
+                scope.spawn(move || {
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(current)));
+                    done.unwrap_or_else(|p| {
+                        board.fail(format!("a worker stopped: {}", panic_text(&p)));
+                        ExportTiming::default()
+                    })
+                })
+            })
+            .collect();
+        while threads.iter().any(|t| !t.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let on: u64 = current.iter().map(|d| d.load(Ordering::Relaxed)).sum();
+            progress(finished.load(Ordering::Relaxed) + on, clock.total);
+        }
+        for t in threads {
+            timing.add(&t.join().unwrap_or_default());
+        }
+    });
+    if let Some(e) = board.failed() {
+        return Err(e);
     }
     let stats = device.stats() - before;
     let readbacks = stats.readbacks;
@@ -1127,7 +1254,7 @@ pub fn export_parallel(
     } else {
         // Join the runs as they are and add the soundtrack.
         let list = parts_dir.join("parts.txt");
-        let entries: String = parts
+        let entries: String = files
             .iter()
             .map(|p| format!("file '{}'\n", p.file_name().unwrap().to_string_lossy()))
             .collect();
@@ -1178,6 +1305,20 @@ pub fn export_parallel(
         timing,
         target,
     })
+}
+
+/// A line for whoever runs the export, on stderr (closed or not).
+fn note(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "ultrafast: {text}");
+}
+
+/// What a panic said.
+fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "it panicked".into())
 }
 
 #[cfg(test)]
