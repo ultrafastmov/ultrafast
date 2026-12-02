@@ -209,8 +209,8 @@ impl Renderer {
                 height: d.height,
                 format: PixelFormat::Rgba8Unorm,
                 cpu_readable: true,
-            });
-            let mut list = self.device.begin();
+            })?;
+            let mut list = self.device.begin()?;
             list.dispatch(
                 &self.kernels.utility("k_encode_srgb8"),
                 &rgba,
@@ -218,7 +218,7 @@ impl Renderer {
                 &[0.0, 1.0, d.width as f32, d.height as f32, 0.0, 0.0, 0.0],
             );
             list.submit().wait()?;
-            let px = self.device.readback(&rgba);
+            let px = self.device.readback(&rgba)?;
             let (ox, oy) = (placed.origin[0] as i64, placed.origin[1] as i64);
             let (tw, th) = (d.width as usize, d.height as usize);
             // Frame px of the raster to screen px, and how much it scales the

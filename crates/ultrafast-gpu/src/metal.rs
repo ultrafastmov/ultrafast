@@ -12,7 +12,7 @@
 //! | buffer(1..)  | extra storage buffers (geometry, accumulators)  |
 
 use crate::stats::Counters;
-use crate::{GpuError, GpuTiming, PixelFormat, TextureDesc, TransferStats};
+use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, PixelFormat, TextureDesc, TransferStats};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -27,6 +27,7 @@ use objc2_metal::{
     MTLTextureUsage, MTLViewport,
 };
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Metal objects that Apple documents as thread-safe (device, queue,
@@ -67,6 +68,10 @@ struct Inner {
     sampler: Shared<P<dyn MTLSamplerState>>,
     ring: Mutex<(usize, Vec<RingSlot>)>,
     counters: Counters,
+    /// The most memory this process may allocate (0: whatever there is),
+    /// and the most it has held since [`Device::reset_peak`].
+    limit: AtomicU64,
+    peak_bytes: AtomicU64,
 }
 
 /// Handle to the GPU. Cheap to clone and safe to share across threads.
@@ -191,6 +196,13 @@ impl Device {
                 sampler: Shared(sampler),
                 ring: Mutex::new((0, slots)),
                 counters: Counters::default(),
+                limit: AtomicU64::new(
+                    std::env::var("ULTRAFAST_GPU_MEMORY_MB")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map_or(0, |mb| mb << 20),
+                ),
+                peak_bytes: AtomicU64::new(0),
             }),
         })
     }
@@ -245,16 +257,45 @@ impl Device {
         (n, n)
     }
 
-    /// GPU memory the process can use without hurting performance.
+    /// GPU memory the process can use without hurting performance, or the
+    /// memory limit.
     pub fn memory_bytes(&self) -> u64 {
-        if let Some(mb) = std::env::var("ULTRAFAST_GPU_MEMORY_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            // Pretend the GPU is this size (budget testing).
-            return mb << 20;
+        match self.inner.limit.load(Ordering::Relaxed) {
+            0 => self.inner.device.recommendedMaxWorkingSetSize(),
+            limit => limit,
         }
-        self.inner.device.recommendedMaxWorkingSetSize()
+    }
+
+    /// The GPU's memory as this process sees it (Metal doesn't say what
+    /// other programs hold).
+    pub fn memory_state(&self) -> MemoryState {
+        let total = self.memory_bytes();
+        MemoryState {
+            total,
+            used: self.memory_in_use(),
+            budget: total,
+        }
+    }
+
+    /// Limits the memory this process allocates to `bytes` (0: no limit of
+    /// its own); past it texture allocations fail as they do on a full GPU.
+    /// ULTRAFAST_GPU_MEMORY_MB sets it from the start.
+    pub fn set_memory_limit(&self, bytes: u64) {
+        self.inner.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The most memory allocated at once since [`Device::reset_peak`].
+    pub fn memory_peak(&self) -> u64 {
+        self.inner.peak_bytes.load(Ordering::Relaxed).max(self.memory_in_use())
+    }
+
+    /// Memory allocated now, counted as [`Device::memory_peak`] counts it.
+    pub fn memory_live(&self) -> u64 {
+        self.memory_in_use()
+    }
+
+    pub fn reset_peak(&self) {
+        self.inner.peak_bytes.store(self.memory_in_use(), Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> TransferStats {
@@ -283,7 +324,25 @@ impl Device {
         })
     }
 
-    pub fn create_texture(&self, desc: TextureDesc) -> Texture {
+    /// The error for `what` (of `bytes`) not fitting.
+    fn shortage(&self, what: &str, bytes: u64) -> GpuError {
+        GpuError::OutOfMemory(MemoryShortage {
+            what: what.to_string(),
+            bytes,
+            memory: self.memory_state(),
+        })
+    }
+
+    pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture, GpuError> {
+        let bytes = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel() as u64;
+        let shortage = || {
+            let what = format!("texture {}x{} {:?}", desc.width, desc.height, desc.format);
+            self.shortage(&what, bytes)
+        };
+        let limit = self.inner.limit.load(Ordering::Relaxed);
+        if limit > 0 && self.memory_in_use() + bytes > limit {
+            return Err(shortage());
+        }
         let raw = unsafe {
             let d = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 mtl_format(desc.format),
@@ -300,36 +359,35 @@ impl Device {
             };
             d.setStorageMode(storage);
             d.setResourceOptions(options);
-            self.inner
-                .device
-                .newTextureWithDescriptor(&d)
-                .expect("texture allocation")
+            self.inner.device.newTextureWithDescriptor(&d)
         };
+        let raw = raw.ok_or_else(shortage)?;
+        self.inner.peak_bytes.fetch_max(self.memory_in_use(), Ordering::Relaxed);
         Counters::add(&self.inner.counters.textures_created, 1);
-        Texture {
+        Ok(Texture {
             raw: Arc::new(Shared(raw)),
             desc,
-        }
+        })
     }
 
     /// Creates a GPU-private texture filled with `bytes` (tightly packed rows).
     /// Counted as an upload.
     /// Like [`upload_texture`](Self::upload_texture) from bytes already in
     /// a buffer (rows tightly packed).
-    pub fn upload_texture_from(&self, desc: TextureDesc, buffer: &Buffer) -> Texture {
+    pub fn upload_texture_from(&self, desc: TextureDesc, buffer: &Buffer) -> Result<Texture, GpuError> {
         let len = desc.width as usize * desc.height as usize * desc.format.bytes_per_pixel();
         // SAFETY: the buffer was filled before this call and is only read.
         let bytes = unsafe { &buffer.mapped()[..len] };
         self.upload_texture(desc, bytes)
     }
 
-    pub fn upload_texture(&self, desc: TextureDesc, bytes: &[u8]) -> Texture {
+    pub fn upload_texture(&self, desc: TextureDesc, bytes: &[u8]) -> Result<Texture, GpuError> {
         let row = desc.width as usize * desc.format.bytes_per_pixel();
         assert_eq!(bytes.len(), row * desc.height as usize, "upload size mismatch");
         let staging = self.create_texture(TextureDesc {
             cpu_readable: true,
             ..desc
-        });
+        })?;
         unsafe {
             staging.raw.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region(desc.width, desc.height),
@@ -341,7 +399,7 @@ impl Device {
         let tex = self.create_texture(TextureDesc {
             cpu_readable: false,
             ..desc
-        });
+        })?;
         let cb = self.inner.queue.commandBuffer().expect("command buffer");
         let blit = cb.blitCommandEncoder().expect("blit encoder");
         unsafe { blit.copyFromTexture_toTexture(&staging.raw, &tex.raw) };
@@ -349,18 +407,18 @@ impl Device {
         cb.commit();
         Counters::add(&self.inner.counters.uploads, 1);
         Counters::add(&self.inner.counters.upload_bytes, bytes.len() as u64);
-        tex
+        Ok(tex)
     }
 
     /// Creates a shared storage buffer. With `init`, contents are copied in
     /// and the copy is counted as an upload.
-    pub fn create_buffer(&self, len: usize, init: Option<&[u8]>) -> Buffer {
+    pub fn create_buffer(&self, len: usize, init: Option<&[u8]>) -> Result<Buffer, GpuError> {
         let len = len.max(16);
         let raw = self
             .inner
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
-            .expect("buffer allocation");
+            .ok_or_else(|| self.shortage("buffer", len as u64))?;
         if let Some(data) = init {
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), raw.contents().as_ptr().cast(), data.len().min(len));
@@ -368,25 +426,25 @@ impl Device {
             Counters::add(&self.inner.counters.uploads, 1);
             Counters::add(&self.inner.counters.upload_bytes, data.len() as u64);
         }
-        Buffer {
+        Ok(Buffer {
             raw: Arc::new(Shared(raw)),
             len,
-        }
+        })
     }
 
     /// A buffer only the GPU reads and writes (accumulators, simulation
     /// state). `read_buffer` / `write_buffer` must not be used on it.
-    pub fn create_private_buffer(&self, len: usize) -> Buffer {
+    pub fn create_private_buffer(&self, len: usize) -> Result<Buffer, GpuError> {
         let len = len.max(16);
         let raw = self
             .inner
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModePrivate)
-            .expect("buffer allocation");
-        Buffer {
+            .ok_or_else(|| self.shortage("private buffer", len as u64))?;
+        Ok(Buffer {
             raw: Arc::new(Shared(raw)),
             len,
-        }
+        })
     }
 
     /// Overwrites the start of a shared buffer. The caller must ensure the GPU
@@ -415,7 +473,7 @@ impl Device {
     /// ring slot (FRAMES_IN_FLIGHT frames ago) is still executing. Threads
     /// recording at once each get a slot of their own (the ring grows when
     /// more record than it has slots).
-    pub fn begin(&self) -> CommandList {
+    pub fn begin(&self) -> Result<CommandList, GpuError> {
         let (slot, arena) = {
             let mut ring = self.inner.ring.lock().unwrap();
             let n = ring.1.len();
@@ -427,7 +485,7 @@ impl Device {
                         .inner
                         .device
                         .newBufferWithLength_options(ARENA_BYTES, MTLResourceOptions::StorageModeShared)
-                        .expect("param arena");
+                        .ok_or_else(|| self.shortage("param arena", ARENA_BYTES as u64))?;
                     ring.1.push(RingSlot {
                         arena: Shared(arena),
                         pending: None,
@@ -446,7 +504,7 @@ impl Device {
         };
         let cb = self.inner.queue.commandBuffer().expect("command buffer");
         let enc = cb.computeCommandEncoder().expect("compute encoder");
-        CommandList {
+        Ok(CommandList {
             device: self.clone(),
             cb,
             enc,
@@ -454,12 +512,13 @@ impl Device {
             arena,
             arena_used: 0,
             submitted: false,
-        }
+            failed: None,
+        })
     }
 
     /// Copies a CPU-readable texture to CPU memory, tightly packed. Counted
     /// as a readback.
-    pub fn readback(&self, tex: &Texture) -> Vec<u8> {
+    pub fn readback(&self, tex: &Texture) -> Result<Vec<u8>, GpuError> {
         assert!(tex.desc.cpu_readable, "readback of a GPU-private texture");
         let (w, h) = (tex.desc.width as usize, tex.desc.height as usize);
         let row = w * tex.desc.format.bytes_per_pixel();
@@ -474,7 +533,7 @@ impl Device {
         }
         Counters::add(&self.inner.counters.readbacks, 1);
         Counters::add(&self.inner.counters.readback_bytes, out.len() as u64);
-        out
+        Ok(out)
     }
 
     /// Raw Metal device, for platform interop (IOSurface, CoreVideo).
@@ -626,7 +685,13 @@ impl Device {
 
     /// A render attachment: multisampled color, or depth. GPU-only memory
     /// (memoryless on Apple silicon: it never leaves tile memory).
-    pub fn create_attachment(&self, width: u32, height: u32, format: PixelFormat, samples: u32) -> Texture {
+    pub fn create_attachment(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        samples: u32,
+    ) -> Result<Texture, GpuError> {
         let raw = unsafe {
             let d = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 mtl_format(format),
@@ -643,10 +708,10 @@ impl Device {
             self.inner
                 .device
                 .newTextureWithDescriptor(&d)
-                .expect("attachment allocation")
+                .ok_or_else(|| self.shortage(&format!("attachment {width}x{height} {format:?} x{samples}"), 0))?
         };
         Counters::add(&self.inner.counters.textures_created, 1);
-        Texture {
+        Ok(Texture {
             raw: Arc::new(Shared(raw)),
             desc: TextureDesc {
                 width,
@@ -654,7 +719,7 @@ impl Device {
                 format,
                 cpu_readable: false,
             },
-        }
+        })
     }
 }
 
@@ -678,6 +743,9 @@ pub struct CommandList {
     arena: P<dyn MTLBuffer>,
     arena_used: usize,
     submitted: bool,
+    /// What recording ran into (no room for a frame's data): the list is
+    /// not executed, and waiting for it gives this.
+    failed: Option<GpuError>,
 }
 
 impl Drop for CommandList {
@@ -775,12 +843,19 @@ impl CommandList {
         let bytes = data.len().max(16);
         if self.arena_used + bytes > self.arena.length() {
             let len = ARENA_BYTES.max(bytes.next_multiple_of(ARENA_ALIGN));
-            self.arena = self
+            let grown = self
                 .device
                 .inner
                 .device
-                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
-                .expect("overflow arena");
+                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared);
+            let Some(grown) = grown else {
+                // Recording goes on with stand-in data; the list is not
+                // executed (see `failed`).
+                let e = self.device.shortage("param arena", len as u64);
+                self.failed.get_or_insert(e);
+                return 0;
+            };
+            self.arena = grown;
             self.arena_used = 0;
         }
         let offset = self.arena_used;
@@ -920,24 +995,45 @@ impl CommandList {
         self.cb.presentDrawable(drawable.as_mtl());
     }
 
+    /// What recording ran into, if it did.
+    pub fn failed(&self) -> Option<&GpuError> {
+        self.failed.as_ref()
+    }
+
+    /// Hands the list to the GPU. What keeps it from executing (recording
+    /// ran out of memory) is the error of waiting for it.
     pub fn submit(mut self) -> Submitted {
+        if let Some(e) = self.failed.take() {
+            return Submitted {
+                cb: self.cb.clone(),
+                failed: Some(e),
+            };
+        }
         self.enc.endEncoding();
         self.submitted = true;
         self.cb.commit();
         let mut ring = self.device.inner.ring.lock().unwrap();
         ring.1[self.slot].pending = Some(Shared(self.cb.clone()));
         ring.1[self.slot].recording = false;
-        Submitted { cb: self.cb.clone() }
+        Submitted {
+            cb: self.cb.clone(),
+            failed: None,
+        }
     }
 }
 
 pub struct Submitted {
     cb: P<dyn MTLCommandBuffer>,
+    /// It never executed, and why.
+    failed: Option<GpuError>,
 }
 
 impl Submitted {
     /// GPU timing if the frame has finished, without blocking.
     pub fn try_timing(&self) -> Option<Result<GpuTiming, GpuError>> {
+        if let Some(e) = &self.failed {
+            return Some(Err(e.clone()));
+        }
         match self.cb.status() {
             MTLCommandBufferStatus::Completed => Some(Ok(GpuTiming {
                 gpu_ms: (self.cb.GPUEndTime() - self.cb.GPUStartTime()) * 1000.0,
@@ -953,6 +1049,9 @@ impl Submitted {
     }
 
     pub fn wait(self) -> Result<GpuTiming, GpuError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
         self.cb.waitUntilCompleted();
         if self.cb.status() == MTLCommandBufferStatus::Error {
             let msg = self

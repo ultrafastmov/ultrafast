@@ -137,12 +137,15 @@ fn present_writes_letterboxed_bgra() {
     )
     .unwrap();
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
-    let target = r.device().create_texture(TextureDesc {
-        width: 16,
-        height: 16,
-        format: PixelFormat::Bgra8Unorm,
-        cpu_readable: true,
-    });
+    let target = r
+        .device()
+        .create_texture(TextureDesc {
+            width: 16,
+            height: 16,
+            format: PixelFormat::Bgra8Unorm,
+            cpu_readable: true,
+        })
+        .unwrap();
     let (sub, _) = r
         .submit_frame_with(&d, 0.0, |o| {
             let mut p = o.header.to_vec();
@@ -162,7 +165,7 @@ fn present_writes_letterboxed_bgra() {
         })
         .unwrap();
     sub.wait().unwrap();
-    let px = r.device().readback(&target);
+    let px = r.device().readback(&target).unwrap();
     let at = |x: usize, y: usize| px[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4].to_vec();
     // BGRA memory order: red frame inside, blue backdrop outside.
     assert_eq!(at(8, 8), vec![0, 0, 255, 255]);

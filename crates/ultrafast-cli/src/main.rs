@@ -334,11 +334,11 @@ fn main() -> Result<()> {
                     "message": format!("{what} is given twice: only the last one counts"),
                 }));
             }
-            // Render one frame to surface plan errors, shader compile errors
-            // and missing files as well.
+            // Render one small frame to surface plan errors, shader compile
+            // errors and missing files as well.
             let mut r = renderer(&path)?;
-            match r.render_rgba8(&doc, 0.0) {
-                Ok(_) => {}
+            match r.try_small(&doc) {
+                Ok(()) => {}
                 Err(e) => issues.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() })),
             }
             for d in r.diagnostics() {
@@ -381,7 +381,7 @@ fn main() -> Result<()> {
             let path = doc_path()?;
             let doc = load(&path)?;
             let mut r = renderer(&path)?;
-            r.submit_frame(&doc, 0.0, false)?.0.wait()?;
+            r.prepare(&doc)?;
             print!("{}", r.plan().unwrap().describe());
             report_diagnostics(&r);
         }

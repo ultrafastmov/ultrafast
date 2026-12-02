@@ -85,6 +85,35 @@ pub enum RenderError {
     TooManyInputs { node: NodeId, count: usize },
     #[error("kernel setup failed: {0}")]
     Setup(String),
+    /// A frame that doesn't fit in GPU memory, with everything kept from
+    /// earlier frames already let go.
+    #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]
+    OutOfMemory {
+        /// The layer being drawn ("node `hill`"), or "the frame".
+        what: String,
+        t: f64,
+        shortage: ultrafast_gpu::MemoryShortage,
+    },
+}
+
+impl RenderError {
+    pub fn is_out_of_memory(&self) -> bool {
+        match self {
+            RenderError::OutOfMemory { .. } => true,
+            RenderError::Gpu(e) => e.is_out_of_memory(),
+            _ => false,
+        }
+    }
+}
+
+/// What to do about a frame that did not fit.
+fn advice(s: &ultrafast_gpu::MemoryShortage) -> &'static str {
+    let m = s.memory;
+    if m.others() > m.total / 4 && m.others() > m.used {
+        "Other programs hold most of the GPU's memory: wait for them, or close them"
+    } else {
+        "Use fewer --workers, a smaller --size, or fewer motion blur samples (format.motion_blur.max_samples)"
+    }
 }
 
 /// Geometry errors are the render errors of the same name.
@@ -156,6 +185,9 @@ pub struct FrameReport {
     /// decoded yet (live mode draws what it has): a later frame at the same
     /// time will differ, so a paused player draws again.
     pub media_pending: usize,
+    /// The frame ran out of GPU memory at first, and fit once everything
+    /// kept from earlier frames was let go.
+    pub retried: bool,
     pub cpu_encode_ms: f64,
     pub plan_ms: f64,
 }
@@ -291,16 +323,30 @@ fn tex_bytes(d: TextureDesc) -> u64 {
 }
 
 impl TexturePool {
-    fn lease(&mut self, device: &Device, desc: TextureDesc) -> Texture {
+    fn lease(&mut self, device: &Device, desc: TextureDesc) -> Result<Texture, GpuError> {
         self.clock += 1;
         self.last_used.insert(desc, self.clock);
         match self.free.get_mut(&desc).and_then(Vec::pop) {
             Some(t) => {
                 self.free_bytes -= tex_bytes(desc);
-                t
+                Ok(t)
             }
-            None => device.create_texture(desc),
+            None => device.create_texture(desc).or_else(|e| {
+                // Out of memory with textures of other sizes waiting here.
+                if !e.is_out_of_memory() || self.free.is_empty() {
+                    return Err(e);
+                }
+                self.clear();
+                device.create_texture(desc)
+            }),
         }
+    }
+
+    /// Lets go of every free texture.
+    fn clear(&mut self) {
+        self.free.clear();
+        self.last_used.clear();
+        self.free_bytes = 0;
     }
 
     fn give_back(&mut self, tex: Texture) {
@@ -583,6 +629,8 @@ pub struct Renderer {
     mb_frame: Option<MbFrame>,
     mb_acc: Vec<Option<MbAccum>>,
     mb_release: Vec<Texture>,
+    /// The group being encoded (what an allocation that fails was for).
+    encoding: Option<usize>,
     /// Motion blur turned off (a player while it plays: one sample a frame).
     mb_off: bool,
     /// Bytes of resident slot textures before unused ones are given back.
@@ -670,7 +718,7 @@ impl Renderer {
             height: 1,
             format: PixelFormat::Rgba16Float,
             cpu_readable: false,
-        });
+        })?;
         let r = Self {
             device,
             kernels,
@@ -728,6 +776,7 @@ impl Renderer {
             mb_frame: None,
             mb_acc: Vec::new(),
             mb_release: Vec::new(),
+            encoding: None,
             mb_off: false,
             slot_budget: 0,
             sequential: false,
@@ -751,7 +800,7 @@ impl Renderer {
                 r.device.memory_bytes() / 3 / workers
             });
         // New textures are uninitialized; clear the placeholder once.
-        let mut list = r.device.begin();
+        let mut list = r.device.begin()?;
         list.dispatch(
             &r.kernels.utility("k_clear"),
             &r.placeholder,
@@ -837,9 +886,7 @@ impl Renderer {
     pub fn release_document(&mut self) {
         self.active = None;
         self.seen_revision = None;
-        self.pool.free.clear();
-        self.pool.last_used.clear();
-        self.pool.free_bytes = 0;
+        self.pool.clear();
         let base = self.base_dir.clone();
         self.images = ImageCache::new();
         self.images.set_base_dir(&base);
@@ -1914,7 +1961,7 @@ impl Renderer {
         (v.w, v.h)
     }
 
-    fn export_texture(&mut self, w: u32, h: u32, format: PixelFormat) -> Texture {
+    fn export_texture(&mut self, w: u32, h: u32, format: PixelFormat) -> Result<Texture, RenderError> {
         let desc = TextureDesc {
             width: w,
             height: h,
@@ -1922,11 +1969,11 @@ impl Renderer {
             cpu_readable: true,
         };
         match &self.export {
-            Some(t) if t.desc() == desc => t.clone(),
+            Some(t) if t.desc() == desc => Ok(t.clone()),
             _ => {
-                let t = self.device.create_texture(desc);
+                let t = self.device.create_texture(desc)?;
                 self.export = Some(t.clone());
-                t
+                Ok(t)
             }
         }
     }
@@ -1944,7 +1991,7 @@ impl Renderer {
             return self.submit_frame_with(doc, t, |_| {});
         }
         let (w, h) = self.frame_size(doc);
-        let ex = self.export_texture(w, h, PixelFormat::Rgba8Unorm);
+        let ex = self.export_texture(w, h, PixelFormat::Rgba8Unorm)?;
         self.submit_frame_with(doc, t, |o| {
             let mut p = o.header.to_vec();
             p.extend(o.origin);
@@ -1963,58 +2010,30 @@ impl Renderer {
         finish: impl FnOnce(FrameOutput),
     ) -> Result<(Submitted, FrameReport), RenderError> {
         let start = Instant::now();
-        let flat = if needs_flat(doc) {
-            Some(self.flattened(doc)?)
-        } else {
-            None
+        let mut report = FrameReport::default();
+        let (mut list, output) = match self.encode_frame(doc, t, &mut report) {
+            // Everything kept from earlier frames goes, and the frame is
+            // drawn again with the GPU to itself.
+            Err(e) if e.is_out_of_memory() => {
+                // `finish` may be about to write the read-back texture.
+                let export = self.export.take();
+                self.release_gpu();
+                self.export = export;
+                report = FrameReport {
+                    retried: true,
+                    ..Default::default()
+                };
+                match self.encode_frame(doc, t, &mut report) {
+                    Err(e) => {
+                        let e = self.shortage_at(e, t);
+                        self.release_gpu();
+                        return Err(e);
+                    }
+                    ok => ok?,
+                }
+            }
+            other => other?,
         };
-        let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);
-        let chains = flat.as_ref().map(|f| &f.chains);
-        let replanned = self.ensure_plan(doc, chains)?;
-        let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let mut report = FrameReport {
-            replanned,
-            plan_ms,
-            ..Default::default()
-        };
-        self.media_pending = 0;
-        // Under memory pressure (zooming layers replace big textures every
-        // frame), finish the frames in flight and let go of what they and
-        // the pool hold before starting another.
-        if self.device.memory_in_use() > self.device.memory_bytes() / 10 * 7 {
-            self.pool.free.clear();
-            self.pool.last_used.clear();
-            self.pool.free_bytes = 0;
-            self.device.reclaim();
-        }
-        let mut list = self.device.begin();
-        for tex in std::mem::take(&mut self.mb_release) {
-            self.pool.give_back(tex);
-        }
-        // Frames older than the in-flight window are no longer read by the GPU.
-        self.frame_no += 1;
-        while self.retained.front().is_some_and(|(n, _)| *n + 4 < self.frame_no) {
-            self.retained.pop_front();
-        }
-        self.prepare_images(&mut list);
-
-        let mut active = self.active.take().expect("plan");
-        self.trim_slots(&mut active);
-        self.frame_t = t;
-        self.needs.clear();
-        let result = self
-            .sim_catch_up(&mut active, doc, t, &mut list, &mut report)
-            .and_then(
-                |_| match doc.format.motion_blur.filter(|m| m.samples > 1 && !self.mb_off) {
-                    None => self.encode_groups(&mut active, doc, t, &mut list, &mut report),
-                    Some(mb) => self.encode_motion_blur(&mut active, doc, t, mb, &mut list, &mut report),
-                },
-            );
-        self.active = Some(active);
-        let output = result?;
-        // Consumers get the frame in device texels: the texture at the
-        // view's density, its origin and the header's size in texels.
-        let output = self.on_device_grid(output, doc, t, &mut list);
         let v = self.view;
         finish(FrameOutput {
             list: &mut list,
@@ -2029,13 +2048,162 @@ impl Renderer {
         Ok((list.submit(), report))
     }
 
+    /// Plans `doc` (see [`Renderer::plan`]) without drawing a frame of it.
+    pub fn prepare(&mut self, doc: &Document) -> Result<(), RenderError> {
+        let flat = if needs_flat(doc) {
+            Some(self.flattened(doc)?)
+        } else {
+            None
+        };
+        let chains = flat.as_ref().map(|f| &f.chains);
+        self.ensure_plan(flat.as_ref().map(|f| &f.doc).unwrap_or(doc), chains)?;
+        Ok(())
+    }
+
+    /// Draws the first frame small (its long side at most 320 px) and without
+    /// motion blur: everything a document can get wrong shows (nodes that
+    /// don't plan, shaders that don't compile, missing files), for a
+    /// hundredth of the GPU memory of a 4K frame.
+    pub fn try_small(&mut self, doc: &Document) -> Result<(), RenderError> {
+        const SIDE: f64 = 320.0;
+        let (w, h) = (doc.format.width as f64, doc.format.height as f64);
+        let k = (SIDE / w.max(h)).min(1.0);
+        let size = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
+        let (own, off) = (self.out_size.replace(size), std::mem::replace(&mut self.mb_off, true));
+        let drawn = self
+            .submit_frame(doc, 0.0, false)
+            .and_then(|(sub, _)| sub.wait().map_err(Into::into));
+        self.out_size = own;
+        self.mb_off = off;
+        drawn.map(|_| ())
+    }
+
+    /// Records frame `t` and returns it with its output, on the device grid.
+    fn encode_frame(
+        &mut self,
+        doc: &Document,
+        t: f64,
+        report: &mut FrameReport,
+    ) -> Result<(CommandList, Placed), RenderError> {
+        let start = Instant::now();
+        self.encoding = None;
+        let flat = if needs_flat(doc) {
+            Some(self.flattened(doc)?)
+        } else {
+            None
+        };
+        let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);
+        let chains = flat.as_ref().map(|f| &f.chains);
+        report.replanned = self.ensure_plan(doc, chains)?;
+        report.plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.media_pending = 0;
+        // Under memory pressure (zooming layers replace big textures every
+        // frame), finish the frames in flight and let go of what they and
+        // the pool hold before starting another.
+        if self.device.memory_in_use() > self.device.memory_bytes() / 10 * 7 {
+            self.pool.clear();
+            self.device.reclaim();
+        }
+        let mut list = self.device.begin()?;
+        match self.encode_into(doc, t, &mut list, report) {
+            Ok(output) => match list.failed() {
+                Some(e) => Err(e.clone().into()),
+                None => Ok((list, output)),
+            },
+            Err(e) => {
+                // What was recorded so far happens all the same (images
+                // converted, layers drawn): the caches count it as done. Not
+                // the layer the error came from.
+                drop(list.submit());
+                if let Some((a, g)) = self.active.as_mut().zip(self.encoding) {
+                    a.cache[g] = None;
+                    a.drawn[g] = 0;
+                }
+                self.mb_frame = None;
+                self.mb_sample = None;
+                self.mb_acc.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// Records frame `t` on `list` and returns its output.
+    fn encode_into(
+        &mut self,
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+        report: &mut FrameReport,
+    ) -> Result<Placed, RenderError> {
+        for tex in std::mem::take(&mut self.mb_release) {
+            self.pool.give_back(tex);
+        }
+        // Frames older than the in-flight window are no longer read by the GPU.
+        self.frame_no += 1;
+        while self.retained.front().is_some_and(|(n, _)| *n + 4 < self.frame_no) {
+            self.retained.pop_front();
+        }
+        self.prepare_images(list)?;
+
+        let mut active = self.active.take().expect("plan");
+        self.trim_slots(&mut active);
+        self.frame_t = t;
+        self.needs.clear();
+        let result = self.sim_catch_up(&mut active, doc, t, list, report).and_then(|_| {
+            match doc.format.motion_blur.filter(|m| m.samples > 1 && !self.mb_off) {
+                None => self.encode_groups(&mut active, doc, t, list, report),
+                Some(mb) => self.encode_motion_blur(&mut active, doc, t, mb, list, report),
+            }
+        });
+        self.active = Some(active);
+        // Consumers get the frame in device texels: the texture at the
+        // view's density, its origin and the header's size in texels.
+        self.on_device_grid(result?, doc, t, list)
+    }
+
+    /// `e` as the error of the frame at `t`, naming what was being drawn.
+    fn shortage_at(&self, e: RenderError, t: f64) -> RenderError {
+        let RenderError::Gpu(GpuError::OutOfMemory(shortage)) = e else {
+            return e;
+        };
+        let what = self
+            .active
+            .as_ref()
+            .zip(self.encoding)
+            .and_then(|(a, g)| a.plan.groups.get(g).map(|g| group_label(&a.plan, g)))
+            .unwrap_or_else(|| "the frame".into());
+        RenderError::OutOfMemory { what, t, shortage }
+    }
+
+    /// Lets go of everything on the GPU that can be made again: frames in
+    /// flight are waited for, then the document's textures, caches and
+    /// decoders, and the 3D and particle passes' own go.
+    pub fn release_gpu(&mut self) {
+        self.device.reclaim();
+        let diagnostics = std::mem::take(&mut self.diagnostics);
+        self.release_document();
+        self.diagnostics = diagnostics;
+        self.mb_frame = None;
+        self.mb_sample = None;
+        self.mb_acc.clear();
+        self.mb_release.clear();
+        self.three = None;
+        self.sprites = None;
+    }
+
     /// `p` at the view's density: as it is when it already is, else
     /// resampled into a frame-sized texture (given back next frame).
-    fn on_device_grid(&mut self, p: Placed, doc: &Document, t: f64, list: &mut CommandList) -> Placed {
+    fn on_device_grid(
+        &mut self,
+        p: Placed,
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Result<Placed, RenderError> {
         let v = self.view;
         let aligned = |o: f32| (o / v.px - (o / v.px).round()).abs() < 1e-3;
         if p.scale == v.px && aligned(p.origin[0]) && aligned(p.origin[1]) {
-            return p;
+            return Ok(p);
         }
         let desc = TextureDesc {
             width: v.w,
@@ -2043,17 +2211,17 @@ impl Renderer {
             format: PixelFormat::Rgba16Float,
             cpu_readable: false,
         };
-        let tex = self.pool.lease(&self.device, desc);
+        let tex = self.pool.lease(&self.device, desc)?;
         let taps = (v.px / p.scale).ceil().max(1.0);
         let mut prm = header(doc, t, v).to_vec();
         prm.extend([v.px, 0.0, 0.0, p.origin[0], p.origin[1], p.scale, taps]);
         list.dispatch(&self.kernels.utility("k_resample"), &tex, &[&p.tex], &prm);
         self.mb_release.push(tex.clone());
-        Placed {
+        Ok(Placed {
             tex,
             origin: [0.0, 0.0],
             scale: v.px,
-        }
+        })
     }
 
     /// Keeps frame-to-frame GPU memory under the budget: while resident
@@ -2141,13 +2309,13 @@ impl Renderer {
     }
 
     /// Uploads newly decoded images and converts them to the working space.
-    fn prepare_images(&mut self, list: &mut CommandList) {
+    fn prepare_images(&mut self, list: &mut CommandList) -> Result<(), RenderError> {
         let block = self.mode == Mode::Exact;
         let t0 = Instant::now();
-        let fresh = self.images.poll(&self.device, block);
+        let fresh = self.images.poll(&self.device, block)?;
         self.image_wait += t0.elapsed().as_secs_f64();
         if fresh.is_empty() {
-            return;
+            return Ok(());
         }
         let prep = self.kernels.utility("k_prep_srgb8");
         for (src, raw) in fresh {
@@ -2157,10 +2325,11 @@ impl Renderer {
                 height: d.height,
                 format: PixelFormat::Rgba16Float,
                 cpu_readable: false,
-            });
+            })?;
             list.dispatch(&prep, &tex, &[&raw], &[0.0, 0.0, d.width as f32, d.height as f32, 0.0]);
             self.images.mark_ready(&src, tex);
         }
+        Ok(())
     }
 
     fn resource(
@@ -2170,7 +2339,7 @@ impl Renderer {
         doc: &Document,
         t: f64,
         list: &mut CommandList,
-    ) -> (Texture, Option<ResourceInfo>) {
+    ) -> Result<(Texture, Option<ResourceInfo>), RenderError> {
         if let Some(rest) = key.strip_prefix("video:") {
             let path = rest.split('\u{1f}').next().unwrap_or(rest);
             return self.video_frame(path, node, doc, t, list);
@@ -2194,7 +2363,7 @@ impl Renderer {
                 }
             }
             if self.mode == Mode::Exact {
-                self.prepare_images(list);
+                self.prepare_images(list)?;
             }
             resolved.as_str()
         } else {
@@ -2205,7 +2374,7 @@ impl Renderer {
             if !self.images.is_known(raw) {
                 self.images.request(raw);
                 if self.mode == Mode::Exact {
-                    self.prepare_images(list);
+                    self.prepare_images(list)?;
                 }
             }
             raw
@@ -2213,22 +2382,22 @@ impl Renderer {
         match self.images.get(src) {
             Some(images::ImageState::Ready(t)) => {
                 let d = t.desc();
-                (
+                Ok((
                     t.clone(),
                     Some(ResourceInfo {
                         width: d.width,
                         height: d.height,
                     }),
-                )
+                ))
             }
             Some(images::ImageState::Failed(e)) => {
                 let e = e.clone();
                 self.diagnose(node, e);
-                (self.placeholder.clone(), None)
+                Ok((self.placeholder.clone(), None))
             }
             _ => {
                 self.media_pending += 1;
-                (self.placeholder.clone(), None)
+                Ok((self.placeholder.clone(), None))
             }
         }
     }
@@ -2245,7 +2414,7 @@ impl Renderer {
         doc: &Document,
         t: f64,
         list: &mut CommandList,
-    ) -> (Texture, Option<ResourceInfo>) {
+    ) -> Result<(Texture, Option<ResourceInfo>), RenderError> {
         let state = self.videos.entry(node.to_string()).or_default();
         if state.path != path {
             let full = media_path(&self.base_dir, path);
@@ -2261,7 +2430,7 @@ impl Renderer {
         }
         if let Some(e) = state.error.clone() {
             self.diagnose(node, e);
-            return (self.placeholder.clone(), None);
+            return Ok((self.placeholder.clone(), None));
         }
         let source = state.source.as_ref().unwrap();
         let info = ResourceInfo {
@@ -2277,28 +2446,26 @@ impl Renderer {
             Err(e) => {
                 state.error = Some(e.to_string());
                 self.diagnose(node, e.to_string());
-                return (self.placeholder.clone(), None);
+                return Ok((self.placeholder.clone(), None));
             }
         };
         let Some(frame) = frame else {
             self.media_pending += 1;
-            return match &state.prepared {
+            return Ok(match &state.prepared {
                 Some(p) => (p.clone(), Some(info)),
                 None => (self.placeholder.clone(), Some(info)),
-            };
+            });
         };
         if state.prepared.is_none() || state.prepared_pts != Some(frame.pts) {
-            let tex = state
-                .prepared
-                .get_or_insert_with(|| {
-                    self.device.create_texture(TextureDesc {
-                        width: info.width,
-                        height: info.height,
-                        format: PixelFormat::Rgba16Float,
-                        cpu_readable: false,
-                    })
-                })
-                .clone();
+            if state.prepared.is_none() {
+                state.prepared = Some(self.device.create_texture(TextureDesc {
+                    width: info.width,
+                    height: info.height,
+                    format: PixelFormat::Rgba16Float,
+                    cpu_readable: false,
+                })?);
+            }
+            let tex = state.prepared.clone().unwrap();
             let mut p = vec![0.0, 0.0, info.width as f32, info.height as f32];
             p.extend(source.format.params(source.info.rotation));
             let kernel = self.kernels.utility("k_prep_video");
@@ -2320,7 +2487,7 @@ impl Renderer {
             // The decoded frame must outlive the GPU work reading it.
             self.retained.push_back((self.frame_no, frame));
         }
-        (state.prepared.clone().unwrap(), Some(info))
+        Ok((state.prepared.clone().unwrap(), Some(info)))
     }
 
     /// Renders `mb.samples` sub-frames across the shutter (more where
@@ -2493,7 +2660,7 @@ impl Renderer {
             );
         }
         for &g in &pinned {
-            let tex = self.pool.lease(&self.device, active.slot_desc);
+            let tex = self.pool.lease(&self.device, active.slot_desc)?;
             active.raster[g] = Some(Placed {
                 tex,
                 origin: [0.0, 0.0],
@@ -2571,7 +2738,8 @@ impl Renderer {
             }
             for g in 0..ng {
                 if let Some(acc) = self.mb_acc[g].take() {
-                    self.mb_install(active, g, acc, n, t, list, installed);
+                    self.encoding = Some(g);
+                    self.mb_install(active, g, acc, n, t, list, installed)?;
                 }
             }
         }
@@ -2581,12 +2749,19 @@ impl Renderer {
     /// Adds the output of sampled group `gi` (as its readers see it now) to
     /// its average: a running sum when frame-sized, else a copy of each
     /// sample, summed over their union once the wave is done.
-    fn mb_collect(&mut self, gi: usize, out: Placed, bounds: ops::Rect, doc: &Document, list: &mut CommandList) {
+    fn mb_collect(
+        &mut self,
+        gi: usize,
+        out: Placed,
+        bounds: ops::Rect,
+        doc: &Document,
+        list: &mut CommandList,
+    ) -> Result<(), RenderError> {
         let Some((_, n, t, _)) = self.mb_sample else {
-            return;
+            return Ok(());
         };
         let Some(mut acc) = self.mb_acc.get_mut(gi).and_then(Option::take) else {
-            return;
+            return Ok(());
         };
         acc.bounds = [
             acc.bounds[0].min(bounds[0]),
@@ -2610,10 +2785,10 @@ impl Renderer {
         let apart = self.needs.region(gi).is_some() && (d.width, d.height) != (frame.width, frame.height);
         if acc.sum.is_some() && acc.stash.is_empty() && (apart || acc.origin != [0.0, 0.0]) || (apart && large) {
             let first = acc.sum.is_none();
-            let (sum, spare) = acc
-                .sum
-                .take()
-                .unwrap_or_else(|| (self.pool.lease(&self.device, d), self.pool.lease(&self.device, d)));
+            let (sum, spare) = match acc.sum.take() {
+                Some(pair) => pair,
+                None => (self.pool.lease(&self.device, d)?, self.pool.lease(&self.device, d)?),
+            };
             if first {
                 acc.origin = out.origin;
             }
@@ -2624,18 +2799,19 @@ impl Renderer {
             acc.sum = Some((spare, sum));
         } else if acc.sum.is_some() || (large && acc.stash.is_empty()) {
             let first = acc.sum.is_none();
-            let (sum, spare) = acc.sum.take().unwrap_or_else(|| {
-                (
-                    self.pool.lease(&self.device, frame),
-                    self.pool.lease(&self.device, frame),
-                )
-            });
+            let (sum, spare) = match acc.sum.take() {
+                Some(pair) => pair,
+                None => (
+                    self.pool.lease(&self.device, frame)?,
+                    self.pool.lease(&self.device, frame)?,
+                ),
+            };
             let mut p = header(doc, t, self.view).to_vec();
             p.extend([out.origin[0], out.origin[1], 1.0 / n as f32, first as u8 as f32]);
             list.dispatch(&self.kernels.utility("k_accumulate"), &spare, &[&out.tex, &sum], &p);
             acc.sum = Some((spare, sum));
         } else {
-            let tex = self.pool.lease(&self.device, d);
+            let tex = self.pool.lease(&self.device, d)?;
             let p = [t as f32, 1.0, d.width as f32, d.height as f32];
             list.dispatch(&self.kernels.utility("k_copy"), &tex, &[&out.tex], &p);
             acc.stash.push(Placed {
@@ -2645,6 +2821,7 @@ impl Renderer {
             });
         }
         self.mb_acc[gi] = Some(acc);
+        Ok(())
     }
 
     /// Makes a wave's average of group `g` its output for the rest of the
@@ -2660,7 +2837,7 @@ impl Renderer {
         t: f64,
         list: &mut CommandList,
         installed: &mut Vec<usize>,
-    ) {
+    ) -> Result<(), RenderError> {
         // What the averages were summed from goes straight back to the pool
         // (later work in this frame writes it only after these reads).
         let placed = if let Some((sum, spare)) = acc.sum {
@@ -2689,7 +2866,10 @@ impl Renderer {
                 format: PixelFormat::Rgba16Float,
                 cpu_readable: false,
             };
-            let (mut a, mut b) = (self.pool.lease(&self.device, desc), self.pool.lease(&self.device, desc));
+            let (mut a, mut b) = (
+                self.pool.lease(&self.device, desc)?,
+                self.pool.lease(&self.device, desc)?,
+            );
             let k = self.kernels.utility("k_accumulate");
             for (i, s) in acc.stash.iter().enumerate() {
                 let p = [
@@ -2716,7 +2896,7 @@ impl Renderer {
             }
         } else {
             // Not shown during the samples: nothing to average.
-            return;
+            return Ok(());
         };
         let borrowed = std::mem::replace(&mut active.borrowed[g], false);
         if let Some(old) = active.raster[g].replace(placed)
@@ -2728,6 +2908,7 @@ impl Renderer {
         installed.push(g);
         active.alias[g] = None;
         active.bounds[g] = acc.bounds;
+        Ok(())
     }
 
     /// How far (px) the fastest moving layer travels over the shutter
@@ -3040,6 +3221,7 @@ impl Renderer {
                 continue;
             }
             group_used[gi] = self.frame_no;
+            self.encoding = Some(gi);
             let s = g.output;
             // (Drawn elsewhere than the frame: into a texture of its own.)
             let apart = g.coarse.is_none() && gi != last && self.needs.region(gi).is_some();
@@ -3048,7 +3230,7 @@ impl Renderer {
             }
             slot_used[s] = self.frame_no;
             if !resident[s] {
-                slots[s] = self.pool.lease(&self.device, *slot_desc);
+                slots[s] = self.pool.lease(&self.device, *slot_desc)?;
                 resident[s] = true;
                 for &w in &slot_groups[s] {
                     cache[w] = None;
@@ -3082,12 +3264,14 @@ impl Renderer {
             // its average (before anything later can write its slot).
             if collect && gi > 0 && live[gi - 1] && self.mb_acc[gi - 1].is_some() {
                 let out = placed_of(raster, alias, gi - 1);
-                self.mb_collect(gi - 1, out, content[gi - 1], doc, list);
+                self.encoding = Some(gi - 1);
+                self.mb_collect(gi - 1, out, content[gi - 1], doc, list)?;
             }
             if !live[gi] {
                 report.groups_skipped += 1;
                 continue;
             }
+            self.encoding = Some(gi);
             content[gi] = ops::UNBOUNDED;
             // Resolve input textures (placed) and resource sizes.
             let mut inputs: Vec<Placed> = Vec::with_capacity(g.textures.len());
@@ -3119,7 +3303,7 @@ impl Renderer {
                             });
                             continue;
                         }
-                        let (tex, info) = self.resource(src, &user_id, doc, user_t, list);
+                        let (tex, info) = self.resource(src, &user_id, doc, user_t, list)?;
                         if let Some(i) = info {
                             res_info.insert(src.as_str(), i);
                         }
@@ -3470,7 +3654,7 @@ impl Renderer {
                         .and_then(|v| v.first().copied())
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0) as f32;
-                    let placed = self.encode_raster(&geo, prev, opacity, region, doc, t, list);
+                    let placed = self.encode_raster(&geo, prev, opacity, region, doc, t, list)?;
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
                     report.kernels_run += 2;
@@ -3539,7 +3723,7 @@ impl Renderer {
                                     matches!(self.kernels.get(&plan.groups[c].key), Some(KernelState::Ready(_)))
                                 })
                             });
-                        let (placed, b) = self.encode_blur(&src, region, &spread, prev, keep_low, doc, t, list);
+                        let (placed, b) = self.encode_blur(&src, region, &spread, prev, keep_low, doc, t, list)?;
                         raster[gi] = Some(placed);
                         content[gi] = b;
                         report.kernels_run += 2;
@@ -3564,7 +3748,7 @@ impl Renderer {
                                     if let Some(p) = other {
                                         self.pool.give_back(p.tex);
                                     }
-                                    self.pool.lease(&self.device, desc)
+                                    self.pool.lease(&self.device, desc)?
                                 }
                             };
                             list.dispatch(
@@ -3607,9 +3791,10 @@ impl Renderer {
                     };
                     raster[gi] = match (region, held) {
                         (Some(r), held) => Some(Placed {
-                            tex: held
-                                .map(|p| p.tex)
-                                .unwrap_or_else(|| self.pool.lease(&self.device, r.desc())),
+                            tex: match held {
+                                Some(p) => p.tex,
+                                None => self.pool.lease(&self.device, r.desc())?,
+                            },
                             origin: r.origin(px),
                             scale: px,
                         }),
@@ -3641,7 +3826,7 @@ impl Renderer {
                                 format: PixelFormat::Rgba16Float,
                                 cpu_readable: false,
                             };
-                            let tmp = self.pool.lease(&self.device, low);
+                            let tmp = self.pool.lease(&self.device, low)?;
                             self.scratch[1] = v.px / r;
                             list.dispatch(&k, &tmp, &in_tex, &self.scratch);
                             self.scratch[1] = v.px;
@@ -3677,7 +3862,7 @@ impl Renderer {
                     ids.join(" ")
                 };
                 let label = format!("g{gi} {:?} [{names}]", g.kind);
-                let sub = std::mem::replace(list, self.device.begin()).submit();
+                let sub = std::mem::replace(list, self.device.begin()?).submit();
                 // Timed now: a backend may reuse the submission's slot (and
                 // its timestamps) before a later read.
                 let ms = sub.wait()?.gpu_ms;
@@ -3691,7 +3876,8 @@ impl Renderer {
         let gl = plan.groups.len();
         if collect && gl > 0 && live[gl - 1] && self.mb_acc[gl - 1].is_some() {
             let out = placed_of(raster, alias, gl - 1);
-            self.mb_collect(gl - 1, out, content[gl - 1], doc, list);
+            self.encoding = Some(gl - 1);
+            self.mb_collect(gl - 1, out, content[gl - 1], doc, list)?;
         }
         Ok(placed_of(raster, alias, last))
     }
@@ -3883,16 +4069,16 @@ impl Renderer {
                     cpu_readable: false,
                 },
                 &[one[0], one[1], one[0], one[1], one[0], one[1], one[0], one[1]],
-            );
+            )?;
             let shadow_map = self.device.create_texture(TextureDesc {
                 width: SHADOW,
                 height: SHADOW,
                 format: PixelFormat::R32Float,
                 cpu_readable: false,
-            });
+            })?;
             let shadow_depth = self
                 .device
-                .create_attachment(SHADOW, SHADOW, PixelFormat::Depth32Float, 1);
+                .create_attachment(SHADOW, SHADOW, PixelFormat::Depth32Float, 1)?;
             self.three = Some(Three {
                 pipeline,
                 shadow_pipeline,
@@ -3955,7 +4141,7 @@ impl Renderer {
                 let sigma = fw.max(fh) as f64 * 0.025;
                 let spread = Spread::even(sigma);
                 Some(
-                    self.encode_blur(&inputs[i], spread.grow(frame_rect), &spread, None, false, doc, t, list)
+                    self.encode_blur(&inputs[i], spread.grow(frame_rect), &spread, None, false, doc, t, list)?
                         .0,
                 )
             }
@@ -4047,9 +4233,10 @@ impl Renderer {
             .is_none_or(|(c, _)| c.desc().width != dw || c.desc().height != dh)
         {
             three.attachments = Some((
-                self.device.create_attachment(dw, dh, PixelFormat::Rgba16Float, SAMPLES),
                 self.device
-                    .create_attachment(dw, dh, PixelFormat::Depth32Float, SAMPLES),
+                    .create_attachment(dw, dh, PixelFormat::Rgba16Float, SAMPLES)?,
+                self.device
+                    .create_attachment(dw, dh, PixelFormat::Depth32Float, SAMPLES)?,
             ));
         }
         struct MeshDraw {
@@ -4072,10 +4259,10 @@ impl Renderer {
                 let m = scene3d::build_mesh(&pn.id, node, &self.base_dir, &mut self.fonts)?;
                 let vb = self
                     .device
-                    .create_buffer(m.vertices.len() * 4, Some(f32_bytes(&m.vertices)));
+                    .create_buffer(m.vertices.len() * 4, Some(f32_bytes(&m.vertices)))?;
                 let ib = self
                     .device
-                    .create_buffer(m.indices.len() * 4, Some(u32_bytes(&m.indices)));
+                    .create_buffer(m.indices.len() * 4, Some(u32_bytes(&m.indices)))?;
                 let mut lo = [f32::MAX; 3];
                 let mut hi = [f32::MIN; 3];
                 for v in m.vertices.chunks_exact(8) {
@@ -4295,9 +4482,9 @@ impl Renderer {
                     cpu_readable: false,
                 };
                 three.dof = Some((
-                    self.device.create_texture(tex(PixelFormat::R32Float)),
-                    self.device.create_attachment(dw, dh, PixelFormat::Depth32Float, 1),
-                    self.device.create_texture(tex(PixelFormat::Rgba16Float)),
+                    self.device.create_texture(tex(PixelFormat::R32Float))?,
+                    self.device.create_attachment(dw, dh, PixelFormat::Depth32Float, 1)?,
+                    self.device.create_texture(tex(PixelFormat::Rgba16Float))?,
                 ));
             }
             let dist_params: Vec<Vec<f32>> = draws_params
@@ -4386,7 +4573,7 @@ impl Renderer {
                 format: PixelFormat::Rgba16Float,
                 cpu_readable: false,
             };
-            let soft = self.pool.lease(&self.device, half);
+            let soft = self.pool.lease(&self.device, half)?;
             let (tf, dwf, dhf) = (t as f32, dw as f32, dh as f32);
             let ap = aperture / v.px;
             let p = [tf, 2.0, dwf, dhf, focus, ap, (aperture * 2.5).clamp(24.0, 64.0)];
@@ -4402,14 +4589,14 @@ impl Renderer {
                 format: PixelFormat::Rgba16Float,
                 cpu_readable: false,
             };
-            let scene = self.pool.lease(&self.device, frame);
+            let scene = self.pool.lease(&self.device, frame)?;
             list.dispatch(
                 &self.kernels.utility("k_copy"),
                 &scene,
                 &[out],
                 &header(doc, t, self.view),
             );
-            let glass_tex = self.pool.lease(&self.device, frame);
+            let glass_tex = self.pool.lease(&self.device, frame)?;
             let three = self.three.as_ref().unwrap();
             let (color, depth) = three.attachments.as_ref().unwrap();
             let glass: Vec<ultrafast_gpu::Draw> = draws_params
@@ -4467,7 +4654,7 @@ impl Renderer {
         doc: &Document,
         t: f64,
         list: &mut CommandList,
-    ) -> (Placed, ops::Rect) {
+    ) -> Result<(Placed, ops::Rect), RenderError> {
         let r = region;
         // The region on the device grid: texels of the view's size (px
         // frame px each), so a blur at a larger size keeps its detail.
@@ -4500,9 +4687,9 @@ impl Renderer {
             Some(p) if p.tex.desc() == out_desc => p.tex,
             Some(p) => {
                 self.pool.give_back(p.tex);
-                self.pool.lease(&self.device, out_desc)
+                self.pool.lease(&self.device, out_desc)?
             }
-            None => self.pool.lease(&self.device, out_desc),
+            None => self.pool.lease(&self.device, out_desc)?,
         };
         let blur = self.kernels.utility("k_blur_region");
         let resample = self.kernels.utility("k_resample");
@@ -4517,7 +4704,7 @@ impl Renderer {
         // Texel sizes in frame px: the view's, and f of them downscaled.
         let (t1, tf) = (px, f * px);
         let scale = if f == 1.0 {
-            let tmp = self.pool.lease(&self.device, out_desc);
+            let tmp = self.pool.lease(&self.device, out_desc)?;
             list.dispatch(
                 &blur,
                 &tmp,
@@ -4528,7 +4715,7 @@ impl Renderer {
             self.pool.give_back(tmp);
             t1
         } else if keep_low {
-            let b = self.pool.lease(&self.device, out_desc);
+            let b = self.pool.lease(&self.device, out_desc)?;
             list.dispatch(
                 &resample,
                 &out,
@@ -4541,8 +4728,8 @@ impl Renderer {
             tf
         } else {
             let low = desc(bucket(rw.div_ceil(f as u32)), bucket(rh.div_ceil(f as u32)));
-            let a = self.pool.lease(&self.device, low);
-            let b = self.pool.lease(&self.device, low);
+            let a = self.pool.lease(&self.device, low)?;
+            let b = self.pool.lease(&self.device, low)?;
             list.dispatch(
                 &resample,
                 &a,
@@ -4556,14 +4743,14 @@ impl Renderer {
             self.pool.give_back(b);
             t1
         };
-        (
+        Ok((
             Placed {
                 tex: out,
                 origin: [ox, oy],
                 scale,
             },
             [x0 * pxd, y0 * pxd, x1 * pxd, y1 * pxd],
-        )
+        ))
     }
 
     /// Draws a particle system into a texture sized to its bounds.
@@ -4636,8 +4823,8 @@ impl Renderer {
                     cpu_readable: false,
                 },
                 &[one[0], one[1], one[0], one[1], one[0], one[1], one[0], one[1]],
-            );
-            self.sprites = Some((over, add, self.device.create_buffer(16, None), white));
+            )?;
+            self.sprites = Some((over, add, self.device.create_buffer(16, None)?, white));
         }
         // Under motion blur, drawn once, each particle blurs itself along its
         // path over the shutter (within the sampled waves the samples do).
@@ -4686,9 +4873,9 @@ impl Renderer {
             Some(p) if p.tex.desc() == desc => p.tex,
             Some(p) => {
                 self.pool.give_back(p.tex);
-                self.pool.lease(&self.device, desc)
+                self.pool.lease(&self.device, desc)?
             }
-            None => self.pool.lease(&self.device, desc),
+            None => self.pool.lease(&self.device, desc)?,
         };
         // Sequential indices 0..6n, grown as needed.
         let need = sys.count * 6 * 4;
@@ -4696,7 +4883,7 @@ impl Renderer {
         if idx.len() < need {
             let n = (sys.count * 6).next_power_of_two();
             let seq: Vec<u32> = (0..n as u32).collect();
-            idx = self.device.create_buffer(n * 4, Some(u32_bytes(&seq)));
+            idx = self.device.create_buffer(n * 4, Some(u32_bytes(&seq)))?;
             self.sprites.as_mut().unwrap().2 = idx.clone();
         }
         let additive = ops::text(node, "blend") == Some("add");
@@ -4823,25 +5010,26 @@ impl Renderer {
     /// The color glyphs of `geo` for `k_raster_resolve`: their bitmaps put
     /// in the atlas (recorded on `list` before the resolve reads them), and
     /// twelve floats each (see `glyph_images` in lib.slang).
-    fn glyph_records(&mut self, geo: &geom::Geometry, list: &mut CommandList) -> Vec<f32> {
+    fn glyph_records(&mut self, geo: &geom::Geometry, list: &mut CommandList) -> Result<Vec<f32>, GpuError> {
         if geo.images.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let put = self.kernels.utility("k_atlas_put");
-        let atlas = self
-            .glyph_atlas
-            .get_or_insert_with(|| glyph_atlas::GlyphAtlas::new(&self.device));
-        let mut place_all = |atlas: &mut glyph_atlas::GlyphAtlas| -> Vec<Option<[u32; 4]>> {
+        if self.glyph_atlas.is_none() {
+            self.glyph_atlas = Some(glyph_atlas::GlyphAtlas::new(&self.device)?);
+        }
+        let atlas = self.glyph_atlas.as_mut().unwrap();
+        let mut place_all = |atlas: &mut glyph_atlas::GlyphAtlas| -> Result<Vec<Option<[u32; 4]>>, GpuError> {
             geo.images
                 .iter()
                 .map(|im| atlas.place(&self.device, list, &put, &im.bitmap))
                 .collect()
         };
         let generation = atlas.generation;
-        let mut rects = place_all(atlas);
+        let mut rects = place_all(atlas)?;
         // The atlas started over partway: place them all again.
         if atlas.generation != generation {
-            rects = place_all(atlas);
+            rects = place_all(atlas)?;
         }
         let mut out = Vec::with_capacity(geo.images.len() * 12);
         for (im, rect) in geo.images.iter().zip(rects) {
@@ -4869,7 +5057,7 @@ impl Renderer {
                 r[3] as f32,
             ]);
         }
-        out
+        Ok(out)
     }
 
     /// The region (device texels) a raster group draws: the geometry's
@@ -4936,7 +5124,7 @@ impl Renderer {
         doc: &Document,
         t: f64,
         list: &mut CommandList,
-    ) -> Placed {
+    ) -> Result<Placed, RenderError> {
         let [x0, y0, x1, y1] = region;
         let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let bucket = |v: usize| ((v as u32).div_ceil(RASTER_BUCKET) * RASTER_BUCKET).max(RASTER_BUCKET);
@@ -4976,9 +5164,9 @@ impl Renderer {
                     height: room(rh, desc.height),
                     ..desc
                 };
-                self.pool.lease(&self.device, grown)
+                self.pool.lease(&self.device, grown)?
             }
-            None => self.pool.lease(&self.device, desc),
+            None => self.pool.lease(&self.device, desc)?,
         };
 
         // One accumulator plane per color group (grown with room to spare:
@@ -4986,7 +5174,7 @@ impl Renderer {
         let groups = geo.groups.len().max(1);
         let bytes = (rw + 2) * rh * 4 * groups;
         if self.acc.as_ref().is_none_or(|b| b.len() < bytes) {
-            self.acc = Some(self.device.create_private_buffer(bytes + bytes / 2));
+            self.acc = Some(self.device.create_private_buffer(bytes + bytes / 2)?);
         }
         let acc = self.acc.clone().unwrap();
         list.clear_buffer_range(&acc, 0, bytes);
@@ -5031,7 +5219,7 @@ impl Renderer {
         }
         // Color glyphs: their bitmaps in the atlas, and per glyph the map
         // from frame px to its unit square.
-        let records = self.glyph_records(geo, list);
+        let records = self.glyph_records(geo, list)?;
         p.extend([(records.len() / 12) as f32, x0 as f32, y0 as f32, image_opacity]);
         let atlas = match (&self.glyph_atlas, records.is_empty()) {
             (Some(a), false) => a.tex.clone(),
@@ -5053,11 +5241,11 @@ impl Renderer {
                 threadgroup: Some((256, 1)),
             },
         );
-        Placed {
+        Ok(Placed {
             tex,
             origin: [x0 as f32 * self.view.px, y0 as f32 * self.view.px],
             scale: self.view.px,
-        }
+        })
     }
 
     /// Runs a fused group as a chain of tier-0 kernels (one per node, through
@@ -5088,7 +5276,7 @@ impl Renderer {
             let target = if ni == g.root {
                 out.clone()
             } else {
-                let tex = self.pool.lease(&self.device, desc);
+                let tex = self.pool.lease(&self.device, desc)?;
                 leased.push(tex.clone());
                 tex
             };
@@ -5192,7 +5380,7 @@ impl Renderer {
         let (w, h) = self.frame_size(doc);
         let groups = (w.div_ceil(16) * h.div_ceil(16)) as usize;
         if self.diff_buf.as_ref().is_none_or(|b| b.len() < groups * 4) {
-            self.diff_buf = Some(self.device.create_buffer(groups * 4, None));
+            self.diff_buf = Some(self.device.create_buffer(groups * 4, None)?);
         }
         let buf = self.diff_buf.clone().unwrap();
         let (sub, _) = self.submit_frame_with(doc, t, |o| {
@@ -5232,7 +5420,7 @@ impl Renderer {
     pub fn render_rgba8(&mut self, doc: &Document, t: f64) -> Result<(Vec<u8>, FrameReport), RenderError> {
         let (sub, report) = self.submit_frame(doc, t, true)?;
         sub.wait()?;
-        let mut px = self.read_export();
+        let mut px = self.read_export()?;
         clear_transparent(&mut px);
         Ok((px, report))
     }
@@ -5258,7 +5446,7 @@ impl Renderer {
             (_, false) => 0.0,
         };
         let (w, h) = self.frame_size(doc);
-        let ex = self.export_texture(w, h, format);
+        let ex = self.export_texture(w, h, format)?;
         let (sub, report) = self.submit_frame_with(doc, t, |o| {
             let mut p = o.header.to_vec();
             p.extend(o.origin);
@@ -5267,7 +5455,7 @@ impl Renderer {
                 .dispatch(&o.kernels.utility("k_encode_srgb8"), &ex, &[o.texture], &p);
         })?;
         sub.wait()?;
-        let mut px = self.read_export();
+        let mut px = self.read_export()?;
         if kind == Readback::Srgb8 && !opaque {
             clear_transparent(&mut px);
         }
@@ -5291,7 +5479,7 @@ impl Renderer {
             height,
             format: PixelFormat::Rgba8Unorm,
             cpu_readable: true,
-        });
+        })?;
         let (fw, fh) = self.frame_size(doc);
         let (fw, fh) = (fw as f32, fh as f32);
         let (dw, dh) = (width as f32, height as f32);
@@ -5329,11 +5517,11 @@ impl Renderer {
             );
         })?;
         sub.wait()?;
-        Ok(self.device.readback(&view))
+        Ok(self.device.readback(&view)?)
     }
 
     /// Reads the last exported frame. Counted as a readback.
-    pub fn read_export(&self) -> Vec<u8> {
+    pub fn read_export(&self) -> Result<Vec<u8>, GpuError> {
         self.device
             .readback(self.export.as_ref().expect("no frame exported yet"))
     }
@@ -5537,6 +5725,18 @@ fn audio_envelope(pcm: &ultrafast_media::audio::Pcm, band: &str, release: f64) -
 fn live_groups(plan: &Plan, t: impl Into<At>) -> Vec<bool> {
     let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
     live_from(plan, t, &roots)
+}
+
+/// What a group draws, for people: "node `hill`", or "nodes `a`, `b` and 5
+/// more".
+fn group_label(plan: &Plan, g: &plan::Group) -> String {
+    let ids: Vec<String> = g.nodes.iter().map(|&n| format!("`{}`", plan.nodes[n].id)).collect();
+    match &ids[..] {
+        [] => "the frame".into(),
+        [one] => format!("node {one}"),
+        [a, b] => format!("nodes {a} and {b}"),
+        [a, b, rest @ ..] => format!("nodes {a}, {b} and {} more", rest.len()),
+    }
 }
 
 /// Groups needed to evaluate `roots` (node indices) at time `t`.
