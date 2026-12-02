@@ -155,6 +155,16 @@ fn usage_for(cmd: &str) -> String {
     }
 }
 
+/// The version, and the commit it was built from when that is known:
+/// `0.2.3 (1a2b3c4d5)`, or `0.2.3 (1a2b3c4d5-dirty)` from a checkout with
+/// edits that aren't committed.
+fn version() -> String {
+    match env!("ULTRAFAST_COMMIT") {
+        "" => env!("CARGO_PKG_VERSION").to_owned(),
+        commit => format!("{} ({commit})", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 fn main() -> Result<()> {
     quiet_on_closed_stdout();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -164,7 +174,7 @@ fn main() -> Result<()> {
     };
     match cmd.as_str() {
         "--version" | "-V" | "version" => {
-            println!("ultrafast {}", env!("CARGO_PKG_VERSION"));
+            println!("ultrafast {}", version());
             return Ok(());
         }
         "--help" | "-h" | "help" => {
