@@ -200,6 +200,7 @@ class GradientParams(TypedDict, total=False):
     radius: Union[float, Animated, ComponentParam]  # radial radius px. Default: max(w,h)/2.
     space: Union[Literal['linear', 'srgb'], Animated, ComponentParam]  # interpolation space; srgb matches CSS/Figma. Default: linear.
     start: Union[float, Vec2, Animated, ComponentParam]  # linear: start point px. Default: [0,0].
+    steps: Union[float, Animated, ComponentParam]  # 2+: that many flat bands instead of a smooth blend. Default: 0.
     stops: Union[str, Numbers, Animated, ComponentParam]  # "0:#ff0000, 1:#0000ff" or [pos,r,g,b,a,...], up to 8
 
 
@@ -854,6 +855,30 @@ class ToonParams(TypedDict, total=False):
     shade_width: Union[float, Animated, ComponentParam]  # width of shaded edges px. Default: 12.
 
 
+class RelightParams(TypedDict, total=False):
+    """Params of a `relight` node."""
+    amount: Union[float, Animated, ComponentParam]  # 0 = as it was, 1 = all that color; animate it. Default: 0.5.
+    color: Union[Color, Animated, ComponentParam]  # the color it fades toward. Default: #1c2456.
+
+
+class LightPoolParams(TypedDict, total=False):
+    """Params of a `light_pool` node."""
+    center: Union[float, Vec2, Animated, ComponentParam]  # its middle px. Default: frame center.
+    color: Union[Color, Animated, ComponentParam]  # the light's color; its alpha is the middle's strength. Default: #ff9a4a.
+    flicker: Union[float, Animated, ComponentParam]  # 0..1, how much its size wavers. Default: 0.
+    radius: Union[float, Animated, ComponentParam]  # its outer edge px. Default: 400.
+    squash: Union[float, Animated, ComponentParam]  # height over width: 1 a circle, less lies flatter on the ground. Default: 0.31.
+    steps: Union[float, Animated, ComponentParam]  # bands, 1..16. Default: 5.
+
+
+class CastShadowParams(TypedDict, total=False):
+    """Params of a `cast_shadow` node."""
+    color: Union[Color, Animated, ComponentParam]  # shadow color, its alpha the strength. Default: #1b0d2080.
+    foot: Union[float, Vec2, Animated, ComponentParam]  # where the source stands px: the shadow starts there. Default: [w/2, 0.8h].
+    length: Union[float, Animated, ComponentParam]  # shadow length over the source's height. Default: 0.5.
+    light: Union[float, Vec2, Animated, ComponentParam]  # the light on screen px: the shadow falls away from it. Default: [w/4, 0.6h].
+
+
 class DropShadowParams(TypedDict, total=False):
     """Params of a `drop_shadow` node."""
     color: Union[Color, Animated, ComponentParam]  # Default: #000000.
@@ -1080,6 +1105,9 @@ Op = Literal[
     'svg',
     'audio',
     'toon',
+    'relight',
+    'light_pool',
+    'cast_shadow',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1153,6 +1181,9 @@ OPS: Tuple[str, ...] = (
     'svg',
     'audio',
     'toon',
+    'relight',
+    'light_pool',
+    'cast_shadow',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1228,6 +1259,9 @@ PARAMS: Dict[str, Any] = {
     'svg': SvgParams,
     'audio': AudioParams,
     'toon': ToonParams,
+    'relight': RelightParams,
+    'light_pool': LightPoolParams,
+    'cast_shadow': CastShadowParams,
     'drop_shadow': DropShadowParams,
     'glow': GlowParams,
     'vignette': VignetteParams,
@@ -1303,6 +1337,9 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     'svg': (),
     'audio': (),
     'toon': ('source',),
+    'relight': ('source',),
+    'light_pool': (),
+    'cast_shadow': ('source',),
     'drop_shadow': ('source',),
     'glow': ('source',),
     'vignette': ('source',),
@@ -1408,6 +1445,9 @@ __all__ = [
     'SvgParams',
     'AudioParams',
     'ToonParams',
+    'RelightParams',
+    'LightPoolParams',
+    'CastShadowParams',
     'DropShadowParams',
     'GlowParams',
     'VignetteParams',

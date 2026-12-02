@@ -253,6 +253,9 @@ export type OpName =
   | "svg"
   | "audio"
   | "toon"
+  | "relight"
+  | "light_pool"
+  | "cast_shadow"
   | "drop_shadow"
   | "glow"
   | "vignette"
@@ -327,6 +330,9 @@ export const OPS: readonly OpName[] = [
   "svg",
   "audio",
   "toon",
+  "relight",
+  "light_pool",
+  "cast_shadow",
   "drop_shadow",
   "glow",
   "vignette",
@@ -383,6 +389,8 @@ export interface GradientParams {
   space?: Param<"linear" | "srgb">;
   /** linear: start point px. Default: [0,0]. */
   start?: Param<number | [number, number]>;
+  /** 2+: that many flat bands instead of a smooth blend. Default: 0. */
+  steps?: Param<number>;
   /** "0:#ff0000, 1:#0000ff" or [pos,r,g,b,a,...], up to 8 */
   stops?: Param<string | number[]>;
 }
@@ -1896,6 +1904,67 @@ export interface ToonNode {
   timing?: Timing;
 }
 
+/** Params of `relight`. */
+export interface RelightParams {
+  /** 0 = as it was, 1 = all that color; animate it. Default: 0.5. */
+  amount?: Param<number>;
+  /** the color it fades toward. Default: #1c2456. */
+  color?: Param<Color>;
+}
+
+/** A `relight` node. */
+export interface RelightNode {
+  op: "relight";
+  params?: RelightParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { source?: string };
+  timing?: Timing;
+}
+
+/** Params of `light_pool`. */
+export interface LightPoolParams {
+  /** its middle px. Default: frame center. */
+  center?: Param<number | [number, number]>;
+  /** the light's color; its alpha is the middle's strength. Default: #ff9a4a. */
+  color?: Param<Color>;
+  /** 0..1, how much its size wavers. Default: 0. */
+  flicker?: Param<number>;
+  /** its outer edge px. Default: 400. */
+  radius?: Param<number>;
+  /** height over width: 1 a circle, less lies flatter on the ground. Default: 0.31. */
+  squash?: Param<number>;
+  /** bands, 1..16. Default: 5. */
+  steps?: Param<number>;
+}
+
+/** A `light_pool` node. */
+export interface LightPoolNode {
+  op: "light_pool";
+  params?: LightPoolParams;
+  timing?: Timing;
+}
+
+/** Params of `cast_shadow`. */
+export interface CastShadowParams {
+  /** shadow color, its alpha the strength. Default: #1b0d2080. */
+  color?: Param<Color>;
+  /** where the source stands px: the shadow starts there. Default: [w/2, 0.8h]. */
+  foot?: Param<number | [number, number]>;
+  /** shadow length over the source's height. Default: 0.5. */
+  length?: Param<number>;
+  /** the light on screen px: the shadow falls away from it. Default: [w/4, 0.6h]. */
+  light?: Param<number | [number, number]>;
+}
+
+/** A `cast_shadow` node. */
+export interface CastShadowNode {
+  op: "cast_shadow";
+  params?: CastShadowParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { source?: string };
+  timing?: Timing;
+}
+
 /** Params of `drop_shadow`. */
 export interface DropShadowParams {
   /** Default: #000000. */
@@ -2397,6 +2466,9 @@ export type Node =
   | SvgNode
   | AudioNode
   | ToonNode
+  | RelightNode
+  | LightPoolNode
+  | CastShadowNode
   | DropShadowNode
   | GlowNode
   | VignetteNode
@@ -2471,6 +2543,9 @@ export interface OpParams {
   svg: SvgParams;
   audio: AudioParams;
   toon: ToonParams;
+  relight: RelightParams;
+  light_pool: LightPoolParams;
+  cast_shadow: CastShadowParams;
   drop_shadow: DropShadowParams;
   glow: GlowParams;
   vignette: VignetteParams;

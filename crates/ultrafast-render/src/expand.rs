@@ -33,6 +33,10 @@ const PASSES: &[ExpandPass] = &[
         run: Renderer::pass_transitions,
     },
     ExpandPass {
+        used_by: |d| uses_op(d, looks::OPS),
+        run: Renderer::pass_looks,
+    },
+    ExpandPass {
         used_by: |d| uses_op(d, &["captions"]),
         run: Renderer::pass_captions,
     },
@@ -51,7 +55,17 @@ const PASSES: &[ExpandPass] = &[
 ];
 
 /// Ops that read their params as they expand.
-const PER_INSTANCE: &[&str] = &["block", "code", "stack", "captions", "clip_camera", "svg", "lottie"];
+const PER_INSTANCE: &[&str] = &[
+    "block",
+    "code",
+    "stack",
+    "captions",
+    "clip_camera",
+    "svg",
+    "lottie",
+    "light_pool",
+    "cast_shadow",
+];
 
 /// An empty layer.
 fn clear_layer() -> ultrafast_graph::Node {
@@ -87,7 +101,7 @@ fn imported<T, E>(
     Ok(imp)
 }
 
-type Expansion = (Document, Vec<(String, String)>);
+pub(crate) type Expansion = (Document, Vec<(String, String)>);
 
 /// Whether a node of the document or of one of its components is one of
 /// `ops`.
@@ -301,6 +315,10 @@ impl Renderer {
 
     fn pass_transitions(&mut self, doc: &Document) -> Document {
         self.everywhere(doc, transitions::used_by, transitions::expand)
+    }
+
+    fn pass_looks(&mut self, doc: &Document) -> Document {
+        self.everywhere(doc, looks::used_by, looks::expand)
     }
 
     fn everywhere(&mut self, doc: &Document, used_by: UsedBy, expand: fn(&Document) -> Expansion) -> Document {
@@ -588,11 +606,7 @@ impl Renderer {
                         }
                     })
                     .collect();
-                baked.push((
-                    id.clone(),
-                    name.clone(),
-                    ultrafast_graph::Param::Animated { keys, repeat: None },
-                ));
+                baked.push((id.clone(), name.clone(), ultrafast_graph::Param::Animated { keys, repeat: None }));
             }
         }
         for (id, name, p) in baked {

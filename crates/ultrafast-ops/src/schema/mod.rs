@@ -63,6 +63,12 @@ const GRADIENT: &[P] = &[
     ("center", "vec2", "frame center", "radial/conic center px"),
     ("radius", "number", "max(w,h)/2", "radial radius px"),
     ("angle", "number", "0", "conic start angle, degrees"),
+    (
+        "steps",
+        "number",
+        "0",
+        "2+: that many flat bands instead of a smooth blend",
+    ),
 ];
 
 /// Every op, by family, in the order agents read them.
@@ -95,7 +101,7 @@ fn find(op: &str) -> Option<&'static OpSchema> {
 /// not sample them.
 pub fn moves_nothing(op: &str, param: &str) -> bool {
     match (op, param) {
-        (_, "opacity" | "glyph_opacity") | ("adjust" | "levels", _) | ("lut" | "invert", "amount") => true,
+        (_, "opacity" | "glyph_opacity") | ("adjust" | "levels", _) | ("lut" | "invert" | "relight", "amount") => true,
         ("light", "intensity") | ("render3d", "ambient") | ("raymarch", "light_intensity" | "exposure") => true,
         _ => find(op).is_some_and(|s| {
             s.params
@@ -506,6 +512,17 @@ pub fn check(doc: &Document) -> Vec<Issue> {
             }
         }
     }
+    let mut unlit = lights_on_nothing(doc, &doc.nodes, "");
+    for (name, c) in &doc.components {
+        unlit.extend(lights_on_nothing(doc, &c.nodes, &format!("{name}/")));
+    }
+    for id in unlit {
+        issue(
+            &id,
+            "warning",
+            "no path or shape under this light: `toon` lights drawn shapes, not text, footage or shaders".into(),
+        );
+    }
     let mut idle = idle_clocks(doc, &doc.nodes, "");
     for (name, c) in &doc.components {
         idle.extend(idle_clocks(doc, &c.nodes, &format!("{name}/")));
@@ -620,6 +637,53 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                     ),
                 );
             }
+        }
+    }
+    out
+}
+
+/// `toon` nodes of one graph with nothing under them to light.
+fn lights_on_nothing(
+    doc: &Document,
+    nodes: &std::collections::BTreeMap<String, ultrafast_graph::Node>,
+    prefix: &str,
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    // Whether a component draws a shape (or may: through what it expands to).
+    fn draws(doc: &Document, op: &str, seen: &mut BTreeSet<String>) -> bool {
+        if !seen.insert(op.to_string()) {
+            return false;
+        }
+        component(doc, op).is_some_and(|c| c.nodes.values().any(|n| shape(doc, n, seen)))
+    }
+    fn shape(doc: &Document, n: &ultrafast_graph::Node, seen: &mut BTreeSet<String>) -> bool {
+        match n.op.as_str() {
+            "path" | "shape" => !matches!(n.params.get("toon"), Some(Param::Bool(false))),
+            "svg" | "lottie" | "block" | "code" | "captions" | "rig" | "instances" => true,
+            op => draws(doc, op, seen),
+        }
+    }
+    let mut out = Vec::new();
+    for (id, n) in nodes.iter().filter(|(_, n)| n.op == "toon") {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<&str> = n.inputs.values().map(String::as_str).collect();
+        let mut lit = stack.is_empty();
+        while let Some(s) = stack.pop() {
+            if lit || !seen.insert(s.to_string()) {
+                continue;
+            }
+            match nodes.get(s) {
+                Some(n) => {
+                    lit = shape(doc, n, &mut BTreeSet::new());
+                    let items = n.items.iter().flat_map(|i| i.sources().map(|(_, s)| s.as_str()));
+                    stack.extend(n.inputs.values().map(String::as_str).chain(items));
+                }
+                // (A component's input may be anything.)
+                None => lit = true,
+            }
+        }
+        if !lit {
+            out.push(format!("{prefix}{id}"));
         }
     }
     out
@@ -1339,5 +1403,30 @@ mod tests {
         )
         .unwrap();
         assert!(check(&doc).is_empty(), "{:?}", check(&doc));
+    }
+
+    #[test]
+    fn a_light_on_nothing_is_a_warning() {
+        let warned = |nodes: &str| {
+            let doc = Document::from_json(&format!(
+                r##"{{"version":1,"format":{{"width":100,"height":100,"fps":30,"duration":1}},"output":"lit",
+                "components":{{"pair":{{"inputs":["x"],"output":"p","nodes":{{"p":{{"op":"path","params":{{"d":"M0 0H9V9Z"}}}}}}}}}},
+                "nodes":{{"lit":{{"op":"toon","inputs":{{"source":"a"}}}},{nodes}}}}}"##
+            ))
+            .unwrap();
+            check(&doc)
+                .iter()
+                .any(|i| i.node == "lit" && i.message.contains("no path or shape"))
+        };
+        assert!(warned(r##""a":{"op":"text","params":{"text":"hi"}}"##));
+        assert!(warned(r##""a":{"op":"path","params":{"d":"M0 0H9V9Z","toon":false}}"##));
+        assert!(!warned(r##""a":{"op":"path","params":{"d":"M0 0H9V9Z"}}"##));
+        assert!(!warned(
+            r##""a":{"op":"blur","inputs":{"source":"b"}},"b":{"op":"shape"}"##
+        ));
+        assert!(!warned(r##""a":{"op":"pair","inputs":{"x":"b"}},"b":{"op":"solid"}"##));
+        assert!(warned(
+            r##""a":{"op":"glow","inputs":{"source":"b"}},"b":{"op":"solid"}"##
+        ));
     }
 }

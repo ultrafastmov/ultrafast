@@ -34,6 +34,7 @@ pub mod images;
 pub mod kernels;
 pub mod layout;
 pub mod light;
+mod looks;
 pub mod lottie;
 pub mod particles;
 pub mod plan;

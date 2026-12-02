@@ -155,10 +155,10 @@ float4 from_encoded(float4 c) { return float4(srgb_to_linear(unpremul(c)) * c.a,
 // solid [4]: color
 float4 g_solid(Ctx c, uint o) { return pf4(o); }
 
-// Gradients [46]: [0] stop count, [1] space (0 linear, 1 sRGB-encoded),
+// Gradients [47]: [0] stop count, [1] space (0 linear, 1 sRGB-encoded),
 // [2..6] geometry, [6..46] 8 stops of (position, premultiplied rgba in the
-// interpolation space).
-float4 gradient_eval(float u, uint o) {
+// interpolation space), [46] flat steps (0: smooth).
+float4 gradient_stops(float u, uint o) {
     int n = clamp(pi(o), 1, 8);
     uint s = o + 6;
     float4 c = pf4(s + 1);
@@ -177,22 +177,43 @@ float4 gradient_eval(float u, uint o) {
     return pi(o + 1) == 1 ? from_encoded(c) : c;
 }
 
+// The gradient at u (0..1), du a pixel of it; `around` when it meets itself.
+float4 gradient_eval(float u, uint o, float du, bool around) {
+    float n = floor(pf(o + 46) + 0.5);
+    if (n < 2.0) return gradient_stops(u, o);
+    // The nearest edge between two bands, over one pixel.
+    float e = floor(u * n + 0.5);
+    float t = saturate((u * n - e) / max(du * n, 1e-6) + 0.5);
+    float a = e - 1.0, b = e;
+    if (around) {
+        a = a < 0.0 ? n - 1.0 : a;
+        b = b >= n ? 0.0 : b;
+    } else {
+        a = max(a, 0.0);
+        b = min(b, n - 1.0);
+    }
+    return lerp(gradient_stops(a / (n - 1.0), o), gradient_stops(b / (n - 1.0), o), t);
+}
+
 // linear geometry: start, end
 float4 g_gradient_linear(Ctx c, uint o) {
     float2 s = pf2(o + 2), e = pf2(o + 4);
     float2 d = e - s;
-    return gradient_eval(saturate(dot(c.pos - s, d) / max(dot(d, d), 1e-6)), o);
+    float u = saturate(dot(c.pos - s, d) / max(dot(d, d), 1e-6));
+    return gradient_eval(u, o, c.px / max(length(d), 1e-3), false);
 }
 
 // radial geometry: center, radius
 float4 g_gradient_radial(Ctx c, uint o) {
-    return gradient_eval(saturate(length(c.pos - pf2(o + 2)) / max(pf(o + 4), 1e-3)), o);
+    float r = max(pf(o + 4), 1e-3);
+    return gradient_eval(saturate(length(c.pos - pf2(o + 2)) / r), o, c.px / r, false);
 }
 
 // conic geometry: center, start angle (rad)
 float4 g_gradient_conic(Ctx c, uint o) {
     float2 d = c.pos - pf2(o + 2);
-    return gradient_eval(frac((atan2(d.y, d.x) - pf(o + 4)) / (2.0 * PI)), o);
+    float turn = c.px / max(2.0 * PI * length(d), 1e-3);
+    return gradient_eval(frac((atan2(d.y, d.x) - pf(o + 4)) / (2.0 * PI)), o, turn, true);
 }
 
 float sd_round_box(float2 q, float2 b, float r) {
@@ -553,6 +574,16 @@ float4 f_tint(Ctx c, float4 v, uint o) {
     float l = saturate(luma(linear_to_srgb(unpremul(v))));
     float3 rgb = lerp(unpremul(pf4(o)), unpremul(pf4(o + 4)), l);
     return float4(rgb * v.a, v.a);
+}
+
+// relight [4]: color (encoded), amount
+float4 f_relight(Ctx c, float4 v, uint o) {
+    if (v.a <= 0.0) return v;
+    // (Light past white keeps its strength.)
+    float3 rgb = unpremul(v);
+    float3 over = max(rgb, float3(1.0));
+    float3 e = lerp(linear_to_srgb(rgb / over), float3(pf(o), pf(o + 1), pf(o + 2)), saturate(pf(o + 3)));
+    return float4(srgb_to_linear(e) * lerp(over, float3(1.0), saturate(pf(o + 3))) * v.a, v.a);
 }
 
 // threshold [2]: level, softness (encoded luminance)

@@ -53,6 +53,7 @@ fn distributes(op: &str) -> bool {
             | "adjust"
             | "levels"
             | "tint"
+            | "relight"
             | "color_matrix"
             | "lut"
             | "invert"

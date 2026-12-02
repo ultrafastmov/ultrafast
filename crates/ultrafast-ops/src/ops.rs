@@ -83,6 +83,7 @@ pub static OPS: &[OpDef] = &[
     op!("lut", "lut", Map, ["source"], 3),
     op!("invert", "invert", Map, ["source"], 1),
     op!("tint", "tint", Map, ["source"], 8),
+    op!("relight", "relight", Map, ["source"], 4),
     op!("threshold", "threshold", Map, ["source"], 2),
     op!("crop", "crop", Map, ["source"], 5),
     op!("transform", "transform", Warp, ["source"], 7),
@@ -397,6 +398,12 @@ pub fn pack(
             p.color(out, "dark", [0.0, 0.0, 0.0, 1.0])?;
             p.color(out, "light", [1.0, 1.0, 1.0, 1.0])?;
         }
+        "relight" => {
+            let mut c = Vec::new();
+            p.color_straight(&mut c, "color", parse_hex(RELIGHT).unwrap_or_default())?;
+            out.extend(c[..3].iter().map(|v| *v as f32));
+            out.push(p.num("amount", 0.5) as f32);
+        }
         "threshold" => {
             out.push(p.num("level", 0.5) as f32);
             out.push(p.num("softness", 0.01) as f32);
@@ -679,7 +686,7 @@ pub fn bounds(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect], r
             }
             _ => UNBOUNDED,
         },
-        "opacity" | "adjust" | "levels" | "invert" | "tint" | "threshold" => input(0),
+        "opacity" | "adjust" | "levels" | "invert" | "tint" | "relight" | "threshold" => input(0),
         "crop" => {
             let r = p.vecn("rect", &[0.0, 0.0, w, h]);
             intersect(input(0), [r[0] - 1.0, r[1] - 1.0, r[0] + r[2] + 1.0, r[1] + r[3] + 1.0])
@@ -775,7 +782,7 @@ pub fn opaque(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect]) -
         },
         "shape" => packed().map(|v| shape_interior(&v)).unwrap_or(EMPTY),
         "opacity" if one(p.num("opacity", 1.0)) => input(0),
-        "adjust" | "levels" | "lut" | "invert" | "tint" | "threshold" => input(0),
+        "adjust" | "levels" | "lut" | "invert" | "tint" | "relight" | "threshold" => input(0),
         // Alpha passes through when its row is the identity.
         "color_matrix" => match packed() {
             Some(v) if v[15..20] == [0.0, 0.0, 0.0, 1.0, 0.0] => input(0),
@@ -887,9 +894,12 @@ pub fn hidden_bg(def: &OpDef, node: &Node, t: f64, fg: Rect) -> Rect {
     if hides { fg } else { EMPTY }
 }
 
+/// The color `relight` pulls toward unless told another: night.
+pub const RELIGHT: &str = "#1c2456";
+
 /// Gradient block: stop count, space, 4 geometry floats, 8 stops of
-/// (position, premultiplied rgba).
-pub const GRADIENT_PARAMS: usize = 6 + 8 * 5;
+/// (position, premultiplied rgba), flat steps.
+pub const GRADIENT_PARAMS: usize = 6 + 8 * 5 + 1;
 
 /// Parses gradient stops: `"0:#ff0000, 0.5:#00ff0080, 1:#0000ff"`, or a
 /// flat vector of `[pos, r, g, b, a]` groups (sRGB, straight alpha).
@@ -1037,6 +1047,7 @@ impl Packer<'_> {
             let ch = |x: f64| if encoded { x * al } else { srgb_to_linear(x) * al };
             out.extend([pos as f32, ch(c[0]) as f32, ch(c[1]) as f32, ch(c[2]) as f32, al as f32]);
         }
+        out.push(self.num("steps", 0.0) as f32);
         Ok(())
     }
 

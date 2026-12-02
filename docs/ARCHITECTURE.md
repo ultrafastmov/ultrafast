@@ -318,6 +318,19 @@ transforms are pushed down):
   flickering light does not redraw a still layer six times.
 - A thin shape narrows its shade and keeps its lit edge.
 
+Around it:
+
+- `relight` fades a group toward a color, in sRGB as the moods mix. It works
+  pixel by pixel, so cameras and lights pass through it to the shapes.
+- `light_pool` and `cast_shadow` stand for a few other nodes (`looks.rs`):
+  a pool is a stepped gradient, squashed, as the matte of the light's color;
+  a shadow is the source's outline in one color, flipped and skewed away from
+  the light. Settings that need maths become computed params. Only the paint
+  carries the time window: outside it nothing shows, and nothing is passed
+  through.
+- A gradient's `steps` are flat bands with edges one pixel wide, whatever
+  zooms it.
+
 ### Bounds
 
 Every group tracks where its output can be non-transparent (computed on the
