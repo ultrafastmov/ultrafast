@@ -35,6 +35,7 @@ pub mod particles;
 pub mod plan;
 pub mod pushdown;
 pub mod raymarch;
+mod reach;
 pub mod review;
 pub mod scene3d;
 mod sim;
@@ -505,8 +506,12 @@ pub struct Renderer {
     /// checking that skipped work was really redundant).
     no_skip: bool,
     /// ULTRAFAST_NO_FRAMED: rasterize off-frame content even when nothing reads
-    /// it (a reference for checking [`plan::Plan::framed`]).
+    /// it (a reference for checking [`Renderer::needs`]).
     no_framed: bool,
+    /// Per group, this frame: where its output may be read (frame px; see
+    /// [`reach::needs`]), or None for anywhere. Empty until the frame's
+    /// times are known.
+    needs: Vec<Option<ops::Rect>>,
     /// Exact renders wait for a group's fused kernel (default); without,
     /// groups whose ops all have tier-0 kernels render op by op while it
     /// compiles (a new look starts at once; see `set_wait_for_fused`).
@@ -619,6 +624,9 @@ struct VideoState {
 /// Raster output textures are allocated in steps of this many pixels so
 /// small changes in bounds reuse the same texture.
 const RASTER_BUCKET: u32 = 64;
+/// Motion blur samples a composite reading at least this many moving
+/// layers instead of averaging each.
+const MB_SAMPLE_COMPOSITE: usize = 8;
 /// Largest raster region side, in pixels.
 const MAX_RASTER: i64 = 8192;
 /// Frames of an image sequence decoded ahead of the playhead.
@@ -682,6 +690,7 @@ impl Renderer {
             profile: None,
             no_skip: std::env::var_os("ULTRAFAST_NO_SKIP").is_some(),
             no_framed: std::env::var_os("ULTRAFAST_NO_FRAMED").is_some(),
+            needs: Vec::new(),
             wait_fused: true,
             fonts: geom::Fonts::new(),
             base_dir: PathBuf::from("."),
@@ -910,6 +919,28 @@ impl Renderer {
     /// off (or ULTRAFAST_NO_SKIP) renders a reference to check it against.
     pub fn set_skip_redundant(&mut self, on: bool) {
         self.no_skip = !on;
+    }
+
+    /// Whether vector layers are rasterized only as far past the frame as
+    /// anything reading them reaches (a blur's radius, a camera's view, a
+    /// running transition). On by default; off (or ULTRAFAST_NO_FRAMED)
+    /// draws them up to a frame past it on every side, a reference to
+    /// check it against.
+    pub fn set_raster_reach(&mut self, on: bool) {
+        self.no_framed = !on;
+    }
+
+    /// GPU memory (bytes) the current plan's vector layers (paths, text)
+    /// hold from frame to frame.
+    pub fn raster_bytes(&self) -> u64 {
+        let Some(a) = &self.active else { return 0 };
+        a.plan
+            .groups
+            .iter()
+            .zip(a.raster.iter().zip(&a.borrowed))
+            .filter(|(g, (_, b))| g.kind == GroupKind::Raster && !**b)
+            .filter_map(|(_, (p, _))| p.as_ref().map(|p| tex_bytes(p.tex.desc())))
+            .sum()
     }
 
     /// Renders `frames` frames from `from` seconds with every group timed
@@ -1955,6 +1986,7 @@ impl Renderer {
         let mut active = self.active.take().expect("plan");
         self.trim_slots(&mut active);
         self.frame_t = t;
+        self.needs.clear();
         let result = self
             .sim_catch_up(&mut active, doc, t, &mut list, &mut report)
             .and_then(
@@ -2322,7 +2354,22 @@ impl Renderer {
                 *l |= m;
             }
         }
-        let here: Vec<bool> = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| moving[m])).collect();
+        let mut here: Vec<bool> = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| moving[m])).collect();
+        // A composite of several moving layers (a camera move pushed down
+        // onto every vector layer) is sampled with them: an average of
+        // each layer on its own would hold a texture per layer through the
+        // frame (hundreds under a camera), its own samples one; and the
+        // average of the composites is the exact blur where layers overlap.
+        for (g, gr) in plan.groups.iter().enumerate() {
+            if gr.kind == GroupKind::Fused && !here[g] && !plan.post[g] {
+                let moving_in = gr
+                    .textures
+                    .iter()
+                    .filter(|ts| matches!(ts, TexSource::Group(i) if here[*i]))
+                    .count();
+                here[g] = moving_in >= MB_SAMPLE_COMPOSITE;
+            }
+        }
         // Phases in plan order (inputs come first). A group that reads
         // nothing moving: 0. One holding a moving node: odd, the wave of the
         // sampled groups it reads, or the next one after anything else it
@@ -2350,11 +2397,32 @@ impl Renderer {
                 (true, false) => p.max(2),
             };
         }
+        // A moving vector layer (it reads nothing, and draws into a texture
+        // of its own) can be sampled in any wave: in the first that reads
+        // it, so that what reads it there takes its samples rather than its
+        // average.
+        let mut reader = vec![u32::MAX; ng];
+        for g in (0..ng).rev() {
+            if here[g] && plan.groups[g].kind == GroupKind::Raster && reader[g] != u32::MAX && reader[g] % 2 == 1 {
+                phase[g] = reader[g];
+            }
+            for ts in &plan.groups[g].textures {
+                if let TexSource::Group(i) = *ts {
+                    reader[i] = reader[i].min(phase[g]);
+                }
+            }
+        }
         let sampled: Vec<bool> = phase.iter().map(|p| p % 2 == 1).collect();
         if !(0..ng).any(|g| sampled[g] && live[g]) {
             report.mb_samples = 1;
             return self.encode_groups(active, doc, t, list, report);
         }
+        // Where outputs are read at any instant of the shutter: one region
+        // for the whole frame, so layers that hold still are drawn once.
+        let times: Vec<f64> = std::iter::once(t)
+            .chain((0..n).map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64))
+            .collect();
+        self.needs = reach::needs(plan, doc, &times, self.view.px as f64);
         let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); ng];
         for (c, gr) in plan.groups.iter().enumerate() {
             for ts in &gr.textures {
@@ -2894,6 +2962,7 @@ impl Renderer {
         list: &mut CommandList,
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
+        self.needs = reach::needs(&active.plan, doc, &[t], self.view.px as f64);
         self.encode_groups_masked(active, doc, t, list, report, Pass::default())
     }
 
@@ -3224,6 +3293,11 @@ impl Renderer {
                 };
                 (rc.node, outer, key, lt, on)
             });
+            // Where a raster group's output is read now (see `reach`).
+            let need = match self.no_framed {
+                true => None,
+                false => self.needs.get(gi).copied().flatten(),
+            };
 
             // Static groups rerun only when params, inputs or upstream changed.
             // The time/frame header is excluded: static means time-invariant.
@@ -3233,6 +3307,11 @@ impl Renderer {
                 let mut ids: Vec<usize> = inputs.iter().map(|p| p.tex.id()).collect();
                 if let Some((_, _, key, _, _)) = raster_geo {
                     ids.push(key as usize);
+                    // Read further past the frame than it was drawn.
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    need.map(|r| r.map(f64::to_bits)).hash(&mut h);
+                    ids.push(h.finish() as usize);
                 }
                 if g.kind == GroupKind::Render3D {
                     ids.push(scene_key(plan, g, doc, t) as usize);
@@ -3287,14 +3366,20 @@ impl Renderer {
             match g.kind {
                 GroupKind::Raster => {
                     let (rn, outer, key, lt, on) = raster_geo.expect("raster group");
-                    let framed = plan.framed[gi] && !self.no_framed;
-                    // The same geometry in the same paint as last time: its
-                    // texture still holds it (text that has settled, shapes
-                    // between keys, motion-blur samples of still layers).
+                    let geo = if on {
+                        self.geometry(&plan.nodes[rn].id, doc, lt, outer, key)?
+                    } else {
+                        Arc::new(geom::Geometry::default())
+                    };
+                    let region = self.raster_region(&geo, need);
+                    // The same geometry in the same paint over the same
+                    // region as last time: its texture still holds it (text
+                    // that has settled, shapes between keys, motion-blur
+                    // samples of still layers).
                     let paint = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
-                        (key, on, framed).hash(&mut h);
+                        (key, on, region).hash(&mut h);
                         for v in &self.scratch[4..9] {
                             v.to_bits().hash(&mut h);
                         }
@@ -3309,11 +3394,6 @@ impl Renderer {
                         continue;
                     }
                     drawn[gi] = paint;
-                    let geo = if on {
-                        self.geometry(&plan.nodes[rn].id, doc, lt, outer, key)?
-                    } else {
-                        Arc::new(geom::Geometry::default())
-                    };
                     let prev = raster[gi].take();
                     // Color glyphs keep their own colors and fade with the
                     // node's opacity only.
@@ -3324,7 +3404,7 @@ impl Renderer {
                         .and_then(|v| v.first().copied())
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0) as f32;
-                    let placed = self.encode_raster(&geo, prev, opacity, framed, doc, t, list);
+                    let placed = self.encode_raster(&geo, prev, opacity, region, doc, t, list);
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
                     report.kernels_run += 2;
@@ -4712,35 +4792,33 @@ impl Renderer {
         out
     }
 
-    /// Rasterizes geometry into a texture covering its bounds: clear the
-    /// accumulator rows it touches, deposit segment areas, prefix-sum rows
-    /// into coverage times color. Reuses `prev` when its size still fits.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_raster(
-        &mut self,
-        geo: &geom::Geometry,
-        prev: Option<Placed>,
-        image_opacity: f32,
-        framed: bool,
-        doc: &Document,
-        t: f64,
-        list: &mut CommandList,
-    ) -> Placed {
-        // The region covers the geometry's bounds, even off-frame: content
-        // placed outside the frame may be moved in by later warps, blurs or
-        // shaders. It is limited to a window around the frame, to the frame
-        // itself when nothing downstream looks outside it (layers zoomed far
-        // past the frame then cost a frame, not nine), and to the texture
-        // size limit.
+    /// The region (device texels) a raster group draws: the geometry's
+    /// bounds, even off-frame, as far as `need` (frame px; see
+    /// [`reach::needs`]) says anything reads them, within a window of a frame
+    /// around the frame (when anything may be read, content placed outside
+    /// may be moved in by later warps or shaders) and the texture size
+    /// limit. Layers zoomed far past the frame then cost a frame plus what
+    /// their readers reach, not nine.
+    fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>) -> [i64; 4] {
         // In device texels: the geometry was built on the view's grid.
         let (fw, fh) = (self.view.w as i64, self.view.h as i64);
-        let (wx0, wy0, wx1, wy1) = if framed {
-            (0, 0, fw, fh)
-        } else {
-            (-fw, -fh, 2 * fw, 2 * fh)
-        };
+        let (mut wx0, mut wy0, mut wx1, mut wy1) = (-fw, -fh, 2 * fw, 2 * fh);
+        if let Some(r) = need {
+            let px = self.view.px as f64;
+            let at = |v: f64, up: bool| {
+                (if up {
+                    (v / px - 1e-6).ceil()
+                } else {
+                    (v / px + 1e-6).floor()
+                }) as i64
+            };
+            wx0 = wx0.max(at(r[0], false));
+            wy0 = wy0.max(at(r[1], false));
+            wx1 = wx1.min(at(r[2], true));
+            wy1 = wy1.min(at(r[3], true));
+        }
         let b = geo.bounds;
-        let (mut x0, mut y0, mut x1, mut y1) = if geo.is_empty() || b[0] > b[2] {
+        let (x0, y0, mut x1, mut y1) = if geo.is_empty() || b[0] > b[2] {
             (0, 0, 1, 1)
         } else {
             (
@@ -4753,8 +4831,27 @@ impl Renderer {
         x1 = x1.min(x0 + MAX_RASTER);
         y1 = y1.min(y0 + MAX_RASTER);
         if x1 <= x0 || y1 <= y0 {
-            (x0, y0, x1, y1) = (0, 0, 1, 1);
+            return [0, 0, 1, 1];
         }
+        [x0, y0, x1, y1]
+    }
+
+    /// Rasterizes geometry into a texture covering `region` (device texels,
+    /// from [`Renderer::raster_region`]): clear the accumulator rows it
+    /// touches, deposit segment areas, prefix-sum rows into coverage times
+    /// color. Reuses `prev` when its size still fits.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_raster(
+        &mut self,
+        geo: &geom::Geometry,
+        prev: Option<Placed>,
+        image_opacity: f32,
+        region: [i64; 4],
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Placed {
+        let [x0, y0, x1, y1] = region;
         let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let bucket = |v: usize| ((v as u32).div_ceil(RASTER_BUCKET) * RASTER_BUCKET).max(RASTER_BUCKET);
         let desc = TextureDesc {

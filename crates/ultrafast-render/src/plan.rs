@@ -153,10 +153,6 @@ pub struct Plan {
     pub overlay: Vec<bool>,
     /// Nodes present in the document but not reachable from the output.
     pub eliminated: Vec<NodeId>,
-    /// Per group: its output is only ever read where it lands in the frame
-    /// (per-pixel ops all the way to the output), so content outside the
-    /// frame is never seen and need not be drawn.
-    pub framed: Vec<bool>,
 }
 
 /// Hash of everything that shapes the plan. Cheap enough to compute after
@@ -583,10 +579,8 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             };
         }
     }
-    let framed = framed_groups(&nodes, &groups, &group_of);
     Ok(Plan {
         signature: signature(doc, chains),
-        framed,
         nodes,
         groups,
         group_of,
@@ -600,60 +594,6 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         prefix,
         overlay,
     })
-}
-
-/// [`Plan::framed`]: which groups' outputs are read only at their own frame
-/// positions. The output is; a group read by a fused group's per-pixel ops
-/// (inputs evaluated where the output pixel is) inherits that group's
-/// answer; any warp, displacement, blur tap, shader, sprite or 3D material
-/// reading it may look outside the frame.
-fn framed_groups(nodes: &[PlanNode], groups: &[Group], group_of: &[usize]) -> Vec<bool> {
-    let n = groups.len();
-    // Per producer group: (consumer group, read at the consumer's own pixel).
-    let mut reads: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
-    for (ci, c) in groups.iter().enumerate() {
-        if c.kind != GroupKind::Fused {
-            for t in &c.textures {
-                if let TexSource::Group(p) = t {
-                    reads[*p].push((ci, false));
-                }
-            }
-            continue;
-        }
-        // Whether each node of the group is evaluated at the output pixel.
-        let mut here: HashMap<usize, bool> = HashMap::new();
-        here.insert(c.root, true);
-        for &m in c.nodes.iter().rev() {
-            let at = *here.get(&m).unwrap_or(&false);
-            let pn = &nodes[m];
-            for (port, &src) in pn.inputs.iter().enumerate() {
-                let passes = at
-                    && match pn.def.form {
-                        Form::Map => true,
-                        // The map is read in place; the source displaced.
-                        Form::Displace => port == 1,
-                        _ => false,
-                    };
-                if c.nodes.contains(&src) {
-                    // Evaluated inline: at this node's pixel only if every
-                    // consumer here passes its own.
-                    let e = here.entry(src).or_insert(true);
-                    *e &= passes;
-                } else if group_of[src] < n {
-                    reads[group_of[src]].push((ci, passes));
-                }
-            }
-        }
-    }
-    let mut framed = vec![false; n];
-    for g in (0..n).rev() {
-        framed[g] = if g + 1 == n {
-            true
-        } else {
-            !reads[g].is_empty() && reads[g].iter().all(|&(c, here)| here && framed[c])
-        };
-    }
-    framed
 }
 
 /// [`Plan::owner`] of a node several groups evaluate.

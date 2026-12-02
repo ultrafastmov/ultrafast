@@ -173,4 +173,13 @@ samples each runs; `ultrafast plan film.json` shows how the graph fused into
 kernels. Static parts are cached and settled type is not redrawn; what
 costs most is usually a large layer that moves under motion blur (every
 sample redraws the kernels holding moving layers; the layers around them
-render once a frame, on the moving layers' averages).
+render once a frame, on the moving layers' averages, unless 8 or more moving
+layers meet in one composite, as under a camera: that is sampled whole).
+
+GPU memory goes mostly to vector layers: each visible path or text keeps a
+texture of the part of it on screen (8 bytes a pixel, so 66 MB for one that
+fills a 4K frame). Layers read directly by a blur keep its radius more on
+each side; layers read directly by a shader node, `corner_pin`, `wave`,
+`twirl`, `tile` or a mesh keep up to nine frames, so lay them over a
+composite first when only the frame matters. `ULTRAFAST_DEBUG_MEM=2` prints
+where memory goes every 2 frames, and `--workers N` needs N times as much.

@@ -141,6 +141,41 @@ fn num(node: &Node, k: &str, d: f64) -> f64 {
         .unwrap_or(d)
 }
 
+/// What a transition's shader `node` (made by [`expand`]) reads of its two
+/// shots when drawn over `at` (frame px), for every progress: `None` for
+/// any other shader.
+pub(crate) fn reads(node: &Node, at: [f64; 4], fmt: &ultrafast_graph::Format) -> Option<[f64; 4]> {
+    match node.params.get("code") {
+        Some(Param::Text(c)) if c == SHADER => {}
+        _ => return None,
+    }
+    let grow = |r: [f64; 4], x: f64, y: f64| [r[0] - x, r[1] - y, r[2] + x, r[3] + y];
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let kind = KINDS.get(num(node, "u0", 0.0).round().max(0.0) as usize).copied();
+    Some(match kind {
+        // Shots moved along `direction` are read only inside the frame.
+        Some("push" | "slide") => grow([at[0].min(0.0), at[1].min(0.0), at[2].max(w), at[3].max(h)], 1.0, 1.0),
+        // Scaled about `center` by at most 1 / 0.97 (the streak's spread).
+        Some("zoom") => {
+            let (cx, cy) = (num(node, "u7", w / 2.0), num(node, "u8", h / 2.0));
+            let mut r = [at[0].min(cx), at[1].min(cy), at[2].max(cx), at[3].max(cy)];
+            for (x, y) in [(at[0], at[1]), (at[2], at[1]), (at[0], at[3]), (at[2], at[3])] {
+                let (px, py) = (cx + (x - cx) * 1.04, cy + (y - cy) * 1.04);
+                r = [r[0].min(px), r[1].min(py), r[2].max(px), r[3].max(py)];
+            }
+            grow(r, 2.0, 2.0)
+        }
+        Some("blur") => {
+            let r = num(node, "u3", 1.0).abs() * 90.0 + 2.0;
+            grow(at, r, r)
+        }
+        // Rows torn sideways by up to an eighth of the frame, channels split
+        // by 18 px.
+        Some("glitch") => grow(at, 0.125 * w + 20.0, 1.0),
+        _ => grow(at, 1.0, 1.0),
+    })
+}
+
 /// Linear-light RGB of a color string (#rrggbb).
 pub(crate) fn linear(hex: &str) -> [f64; 3] {
     let h = hex.trim_start_matches('#');

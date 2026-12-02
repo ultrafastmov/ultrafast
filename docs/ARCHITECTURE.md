@@ -220,7 +220,11 @@ is sampled:
 - Groups that read nothing moving run once, at the frame time. Groups
   holding a moving layer run once per sample, chained to the moving groups
   they read; a group that reads them and holds nothing moving runs once, on
-  their average, so each layer blurs on its own, as in a compositor. The
+  their average, so each layer blurs on its own, as in a compositor. A
+  composite reading many moving layers (8 or more: a camera move, which is
+  pushed down onto every vector layer) is sampled with them instead: an
+  average per layer would hold a texture per layer through the frame, and
+  the average of the whole picture is exact where layers cross. The
   finishing looks after the image every moving layer reaches (color, blurs
   and glows, shaders, overlays) run once on the blurred result, as on a
   camera's exposure. A frame where nothing moves renders once.
@@ -329,7 +333,15 @@ rasters). Two things use it:
   budget (a third of GPU memory, split between the renderers of a parallel
   export; `ULTRAFAST_SLOT_BUDGET_MB` overrides it), and the ones no frame
   needed lately are given back first, dropping their groups' caches.
-  The pool's free lists are capped in bytes. Raster textures are reused
+  The pool's free lists are capped in bytes. A raster covers its layer's
+  bounds only as far past the frame as anything reading it looks, worked
+  out each frame from its readers: nothing for composites (they draw into
+  frame-sized slots), a blur's radius, the area a camera maps into the
+  frame, what a transition's kind moves (only while it runs). Agent
+  shaders, meshes, sprites, simulations and other warps may look anywhere,
+  so layers they read keep up to a frame on every side (nine frames of
+  texture). `ULTRAFAST_NO_FRAMED` draws every layer that far, to compare.
+  Raster textures are reused
   while geometry fits and grow with headroom, so zooming type does not
   allocate per frame. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes every N
   frames.

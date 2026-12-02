@@ -223,3 +223,75 @@ fn fast_motion_takes_more_samples() {
     r.render_rgba8(&d, 1.55).unwrap();
     assert_eq!(r.render_rgba8(&d, 1.55).unwrap().1.mb_samples, 8);
 }
+
+/// `n` small vector layers moving fast in every direction, over one another
+/// and across the frame's edge; layer `soft` (if any) under its own blur.
+fn movers(n: usize, soft: Option<usize>) -> Document {
+    let mut nodes = json!({"bg": {"op": "solid", "params": {"color": "#182028"}}});
+    let mut under = "bg".to_string();
+    for i in 0..n {
+        let (x, y) = (20.0 + 21.0 * i as f64, 20.0 + 11.0 * i as f64);
+        let (dx, dy) = [(-260.0, 30.0), (180.0, -90.0), (40.0, 150.0), (-30.0, 8.0)][i % 4];
+        nodes[format!("p{i}")] = json!({"op": "path", "params": {
+            "d": format!("M {x} {y} l 18 -6 l 6 14 l -20 8 Z"),
+            "color": format!("#{:02x}{:02x}c0", 60 + i * 12, 220 - i * 10)}});
+        nodes[format!("m{i}")] = json!({"op": "transform", "inputs": {"source": format!("p{i}")}, "params": {
+            "anchor": [0, 0],
+            "position": {"keys": [{"t": 0, "v": [0, 0]}, {"t": 0.3, "v": [dx, dy]}, {"t": 2, "v": [dx, dy]}]}}});
+        let mut layer = format!("m{i}");
+        if soft == Some(i) {
+            nodes["soft"] = json!({"op": "blur", "inputs": {"source": layer}, "params": {"radius": 1.5}});
+            layer = "soft".into();
+        }
+        nodes[format!("o{i}")] = json!({"op": "over", "inputs": {"fg": layer, "bg": under}});
+        under = format!("o{i}");
+    }
+    Document::from_json(
+        &json!({"version": 1, "output": under, "nodes": nodes,
+            "format": {"width": 320, "height": 180, "fps": 30, "duration": 2, "motion_blur": {"samples": 12, "shutter": 1.0}}})
+        .to_string(),
+    )
+    .unwrap()
+}
+
+/// A composite of many moving layers is sampled with them rather than laid
+/// from an average of each, so it matches sampling everything even where
+/// they cross (averages of layers that cross do not add up to the average
+/// picture).
+#[test]
+fn a_composite_of_many_moving_layers_is_sampled_with_them() {
+    let d = movers(14, None);
+    let mut fast = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut full = Renderer::new(Device::new().unwrap()).unwrap();
+    full.set_full_motion_blur(true);
+    for t in [0.05, 0.15, 0.28] {
+        let (a, ra) = fast.render_rgba8(&d, t).unwrap();
+        let (b, _) = full.render_rgba8(&d, t).unwrap();
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (*x as i32 - *y as i32).abs())
+            .max()
+            .unwrap();
+        assert!(worst <= 1, "t={t}: differs by {worst}");
+        assert_eq!((ra.mb_samples, ra.mb_once), (12, 0), "t={t}");
+    }
+}
+
+/// One blurred layer among them (its blur runs once, on its average) does
+/// not turn the others into averages: they are sampled where they are read.
+#[test]
+fn a_blurred_layer_leaves_the_others_sampled() {
+    let d = movers(14, Some(5));
+    let mut fast = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut full = Renderer::new(Device::new().unwrap()).unwrap();
+    full.set_full_motion_blur(true);
+    for t in [0.05, 0.15, 0.28] {
+        let (a, ra) = fast.render_rgba8(&d, t).unwrap();
+        let (b, _) = full.render_rgba8(&d, t).unwrap();
+        let off = a.iter().zip(&b).filter(|(x, y)| x.abs_diff(**y) > 2).count();
+        // Only around the blurred layer, where it crosses another.
+        assert!(off * 50 < a.len(), "t={t}: {off} of {} channels differ", a.len());
+        assert_eq!((ra.mb_samples, ra.mb_once), (12, 1), "t={t}");
+    }
+}

@@ -94,9 +94,15 @@ fn edges_crossing_the_frame_sides_keep_their_slope() {
     let shapes: &[(&str, &[(f64, f64)])] = &[
         ("off the left", &[(-100.0, -20.0), (60.0, 80.0), (-100.0, 80.0)]),
         ("off the right", &[(20.0, -10.0), (170.0, 60.0), (170.0, -10.0)]),
-        ("across both sides", &[(-80.0, 2.0), (150.0, 40.0), (150.0, 60.0), (-80.0, 60.0)]),
+        (
+            "across both sides",
+            &[(-80.0, 2.0), (150.0, 40.0), (150.0, 60.0), (-80.0, 60.0)],
+        ),
         ("in from the top left", &[(-120.0, -90.0), (50.0, 30.0), (-120.0, 30.0)]),
-        ("thin sliver across", &[(-200.0, 10.0), (260.0, 30.0), (260.0, 33.0), (-200.0, 13.0)]),
+        (
+            "thin sliver across",
+            &[(-200.0, 10.0), (260.0, 30.0), (260.0, 33.0), (-200.0, 13.0)],
+        ),
     ];
     for (name, poly) in shapes {
         let (e, x, y) = worst(&mut r, poly);
@@ -116,6 +122,11 @@ fn a_blurred_shape_past_the_frame_matches_one_drawn_whole() {
     let near = [at(far[0], far[1], -40.0), far[1], at(far[2], far[1], -40.0)];
     let (a, _) = r.render_rgba8(&doc(&far, Some(4.0)), 0.0).unwrap();
     let (b, _) = r.render_rgba8(&doc(&near, Some(4.0)), 0.0).unwrap();
-    let diff = a.iter().zip(&b).map(|(p, q)| (*p as i32 - *q as i32).abs()).max().unwrap();
+    let diff = a
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (*p as i32 - *q as i32).abs())
+        .max()
+        .unwrap();
     assert!(diff <= 3, "blurred far and near shapes differ by {diff}");
 }
