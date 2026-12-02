@@ -307,3 +307,210 @@ fn a_layer_stamped_many_times_at_once_is_drawn_once() {
     r.render_rgba8(&shots(8, true), 0.05).unwrap();
     assert_eq!(r.raster_bytes(), 8 * one.raster_bytes());
 }
+/// A figure drawn around `o` in its own space, put into the frame by the
+/// transforms over it: the picture is the same wherever `o` is.
+fn placed(o: [f64; 2], make: &dyn Fn([f64; 2]) -> Value) -> Value {
+    let mut nodes = make(o);
+    nodes["bg"] = json!({"op": "solid", "params": {"color": "#304050"}});
+    nodes["out"] = over("top", "bg");
+    nodes
+}
+
+fn bar(o: [f64; 2], x: f64, y: f64, w: f64, h: f64, color: &str) -> Value {
+    json!({"op": "path", "params": {"d": format!("M {} {} l {w} 0 l 0 {h} l {} 0 Z", o[0] + x, o[1] + y, -w), "color": color}})
+}
+
+fn put(source: &str, anchor: [f64; 2], position: Value, scale: Value, rotation: f64) -> Value {
+    json!({"op": "transform", "inputs": {"source": source},
+        "params": {"anchor": anchor, "position": position, "scale": scale, "rotation": rotation}})
+}
+
+/// Draws `make`'s figure inside the frame, around (0, 0) and far outside
+/// it, and compares.
+fn whole_anywhere(name: &str, make: &dyn Fn([f64; 2]) -> Value) {
+    for mb in [None, Some(4)] {
+        let at = |o: [f64; 2]| {
+            let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+            r.render_rgba8(&doc_with(placed(o, make), "out", mb), 1.0).unwrap().0
+        };
+        let want = at([160.0, 90.0]);
+        let lit = want.chunks_exact(4).filter(|p| p[0] > 180).count();
+        assert!(lit > 1500, "{name}: the figure is in the picture ({lit} pixels)");
+        for o in [[0.0, 0.0], [2000.0, 2000.0], [-900.0, 60.0]] {
+            let got = at(o);
+            let off = got.iter().zip(&want).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+            assert!(
+                off < 60,
+                "{name}, drawn around {o:?}, motion blur {mb:?}: {off} channels differ"
+            );
+        }
+    }
+}
+
+/// Films lost parts of their figures: a group under two stacked transforms
+/// was drawn before the outer one moved it, as far as the frame reaches.
+#[test]
+fn a_transform_of_a_transform_loses_nothing() {
+    // More layers than one kernel binds textures; a breathing scale on the
+    // body, a transform that places it.
+    let many = |o: [f64; 2]| {
+        let mut n = json!({});
+        let mut top = String::new();
+        for i in 0..24 {
+            n[format!("b{i}")] = bar(o, -48.0 + 4.0 * i as f64, -30.0, 3.0, 60.0, "#f06040");
+            top = match i {
+                0 => "b0".into(),
+                _ => {
+                    n[format!("o{i}")] = over(&format!("b{i}"), &top);
+                    format!("o{i}")
+                }
+            };
+        }
+        let breath = json!({"keys": [{"t": 0, "v": [1, 1], "ease": "linear"}, {"t": 2, "v": [1, 1.1]}]});
+        n["body"] = put(&top, o, json!(o), breath, 0.0);
+        n["top"] = put("body", o, json!([150, 80]), json!(1.2), 10.0);
+        n
+    };
+    whole_anywhere("24 layers", &many);
+    // Still parts, one limb that swings, stacked under a walk.
+    let puppet = |o: [f64; 2]| {
+        let walk = json!({"keys": [{"t": 0, "v": [100, 90], "ease": "linear"}, {"t": 2, "v": [200, 90]}]});
+        let mut n = json!({
+            "torso": bar(o, -20.0, -30.0, 40.0, 50.0, "#f0a040"),
+            "head": {"op": "shape", "params": {"kind": "ellipse", "center": [o[0], o[1] - 42.0], "size": [26, 26], "color": "#f0c080"}},
+            "limb": bar(o, -8.0, 18.0, 16.0, 36.0, "#e05050"),
+            "swing": put("limb", [o[0], o[1] + 18.0], json!([o[0], o[1] + 18.0]), json!(1), 25.0),
+            "b1": over("head", "torso"),
+            "b2": over("swing", "b1"),
+            "pose": put("b2", o, json!(o), json!(1), 0.0),
+            "still": put("pose", o, json!(o), json!([1.1, 1.0]), 0.0),
+            "top": put("still", o, walk, json!(1), 0.0),
+        });
+        n["swing"]["params"]["rotation"] =
+            json!({"keys": [{"t": 0, "v": [-30], "ease": "linear"}, {"t": 2, "v": [80]}]});
+        n
+    };
+    whole_anywhere("a puppet", &puppet);
+}
+
+/// One fill, texture or part read by several figures, each under its own
+/// transform, is drawn whole for each.
+#[test]
+fn a_part_several_transforms_read_is_whole_for_each() {
+    let fills = [
+        ("a solid", json!({"op": "solid", "params": {"color": "#f0a020"}})),
+        (
+            "a shader",
+            json!({"op": "shader", "params": {"code": "float4 shade(float2 pos, float px) { return float4(1.0, 0.5, 0.0, 1.0); }"}}),
+        ),
+        (
+            "noise",
+            json!({"op": "noise", "params": {"a": "#f0a020", "b": "#f0a020"}}),
+        ),
+    ];
+    for (name, fill) in fills {
+        let masked = |o: [f64; 2]| {
+            json!({
+                "fill": fill,
+                "p": bar(o, -30.0, -30.0, 60.0, 60.0, "#ffffff"),
+                "q": bar(o, -20.0, -40.0, 40.0, 80.0, "#ffffff"),
+                "m1": {"op": "mask", "inputs": {"source": "fill", "matte": "p"}},
+                "m2": {"op": "mask", "inputs": {"source": "fill", "matte": "q"}},
+                "a": put("m1", o, json!([80, 90]), json!(1), 0.0),
+                "b": put("m2", o, json!([240, 90]), json!(1), 90.0),
+                "top": over("a", "b"),
+            })
+        };
+        whole_anywhere(name, &masked);
+    }
+    let shape = |o: [f64; 2]| {
+        json!({
+            "leg": {"op": "shape", "params": {"kind": "rect", "center": o, "size": [40, 60], "color": "#f0a020"}},
+            "half": {"op": "opacity", "inputs": {"source": "leg"}, "params": {"opacity": 0.98}},
+            "a": put("leg", o, json!([80, 90]), json!(1), 0.0),
+            "b": put("half", o, json!([240, 90]), json!(1), 30.0),
+            "c": put("leg", o, json!([160, 90]), json!(0.8), 60.0),
+            "ab": over("a", "b"),
+            "top": over("c", "ab"),
+        })
+    };
+    whole_anywhere("a shape", &shape);
+}
+
+/// Blurs, shadows, warps and crops of figures, and figures under an
+/// `opacity`, wherever they are drawn.
+#[test]
+fn looks_on_a_figure_lose_nothing() {
+    let walk = || json!({"keys": [{"t": 0, "v": [140, 90], "ease": "linear"}, {"t": 2, "v": [180, 90]}]});
+    let looks: [(&str, &dyn Fn([f64; 2]) -> Value); 8] = [
+        (
+            "blur",
+            &|_| json!({"op": "blur", "inputs": {"source": "pair"}, "params": {"radius": 4}}),
+        ),
+        (
+            "blur of a path",
+            &|_| json!({"op": "blur", "inputs": {"source": "b"}, "params": {"radius": 4}}),
+        ),
+        (
+            "drop shadow",
+            &|_| json!({"op": "drop_shadow", "inputs": {"source": "pair"}, "params": {"radius": 5, "offset": [10, 12]}}),
+        ),
+        (
+            "glow",
+            &|_| json!({"op": "glow", "inputs": {"source": "pair"}, "params": {"radius": 6}}),
+        ),
+        (
+            "wave",
+            &|_| json!({"op": "wave", "inputs": {"source": "pair"}, "params": {"amplitude": 0}}),
+        ),
+        (
+            "crop",
+            &|o: [f64; 2]| json!({"op": "crop", "inputs": {"source": "pair"}, "params": {"rect": [o[0] - 30.0, o[1] - 35.0, 70, 60]}}),
+        ),
+        (
+            "opacity",
+            &|_| json!({"op": "opacity", "inputs": {"source": "pair"}, "params": {"opacity": {"keys": [{"t": 0, "v": [0.9]}, {"t": 2, "v": [1]}]}}}),
+        ),
+        (
+            "lut",
+            &|_| json!({"op": "adjust", "inputs": {"source": "pair"}, "params": {"saturation": 0.9}}),
+        ),
+    ];
+    for (name, look) in looks {
+        let figure = |o: [f64; 2]| {
+            json!({
+                "a": bar(o, -35.0, -30.0, 50.0, 40.0, "#f0a020"),
+                "b": bar(o, -10.0, -20.0, 45.0, 45.0, "#f06060"),
+                "pair": over("b", "a"),
+                "look": look(o),
+                "top": put("look", o, walk(), json!(1), 0.0),
+            })
+        };
+        whole_anywhere(name, &figure);
+    }
+}
+
+/// A blurred mark far off in a wide world, with the camera on it, and the
+/// world seen small.
+#[test]
+fn a_camera_finds_a_blurred_mark_far_outside_the_frame() {
+    let world = |position: [f64; 2], scale: f64| {
+        json!({
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "mark": {"op": "path", "params": {"d": "M 1970 60 l 60 0 l 0 60 l -60 0 Z", "color": "#ffffff"}},
+            "soft": {"op": "blur", "inputs": {"source": "mark"}, "params": {"radius": 6}},
+            "cam": put("soft", [2000.0, 90.0], json!(position), json!(scale), 0.0),
+            "out": over("cam", "bg"),
+        })
+    };
+    for (scale, most) in [(1.0, 60.0), (0.4, 24.0)] {
+        let px = frame(world([160.0, 90.0], scale), "out", 0.0);
+        let row: Vec<u8> = (0..W).map(|x| px[(90 * W + x) * 4]).collect();
+        // (As wide as it is, at half its brightness in linear light.)
+        let wide = row.iter().filter(|v| **v > 188).count() as f64;
+        assert!(
+            (wide - most).abs() <= 4.0,
+            "at scale {scale}: {wide} px wide, {most} drawn"
+        );
+    }
+}

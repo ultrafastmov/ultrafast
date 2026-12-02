@@ -23,18 +23,17 @@
 //! before. (Shaders and other generators that read nothing are evaluated
 //! where the transform puts each pixel, so they stay sharp.)
 //!
-//! A composite that binds more textures (images, video, vector layers) than
-//! one kernel can is pushed through too, even without vector layers: the
-//! planner has to split it into several passes, and a pass rendered below
-//! the transform would be drawn where the layers sit before it moves them,
-//! mostly outside the frame (a camera flying over many plates showed
-//! nothing). With the transform on each layer every pass is drawn moved.
+//! What a transform moves must not be drawn before it moves: a kernel's
+//! picture is the size of the frame, so a part drawn around (0, 0) to be
+//! moved into place would lose all but its lower right quarter. Two things
+//! would make a kernel draw it first:
 //!
-//! A vector layer takes a transform into its geometry only when nothing
-//! else reads it. One read by several transforms (a world two cameras
-//! look at) would be drawn once, unmoved and far past the frame, and
-//! stretched by each: so each transform gets its own copy of it, named
-//! `layer/transform` (it reports as `layer`).
+//! - More textures than one kernel can bind: the planner splits it. With the
+//!   transform on each layer, every part is drawn moved.
+//! - Another reader. A layer several transforms read (a world two cameras
+//!   look at, one fill in every part of a figure) would be drawn once,
+//!   unmoved, and stretched by each: so each transform gets its own copy of
+//!   it, named `layer/transform` (it reports as `layer`).
 
 use std::collections::{BTreeMap, HashMap};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
@@ -205,6 +204,37 @@ fn worth_moving(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> 
 /// than drawn each time. (Cameras that show it in turn, one a shot, can be
 /// any number.)
 pub const MAX_COPIES: usize = 8;
+/// The same for a generator worth caching (a shader, noise): copies are
+/// evaluated again for every pixel.
+const MAX_HEAVY_COPIES: usize = 4;
+
+/// How a layer several transforms read is given to each.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Copies {
+    /// Copied with everything under it, for any number of readers.
+    Any,
+    /// Copied (a vector layer alone, anything else with all under it) for
+    /// readers with at most this many on screen at once.
+    AtOnce(usize),
+}
+
+/// Whether and how `id` is copied for a transform that reads it.
+fn copies(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Option<Copies> {
+    if drawn(nodes, id) {
+        return Some(Copies::AtOnce(MAX_COPIES));
+    }
+    let b = below(nodes, id, known);
+    if b.inline && b.size <= LEAF {
+        return Some(match b.heavy {
+            true => Copies::AtOnce(MAX_HEAVY_COPIES),
+            false => Copies::Any,
+        });
+    }
+    // A transform over a picture with a pass of its own: that stays, and
+    // each reader moves it in one step.
+    (nodes.get(id)?.op == "transform").then_some(Copies::Any)
+}
+
 /// Times (seconds) something is on screen: sorted, apart.
 type Spans = Vec<(f64, f64)>;
 
@@ -304,7 +334,7 @@ fn seldom(spans: &[&Spans], most: usize) -> Vec<bool> {
 }
 
 /// Transforms over a layer something else reads too that get a copy of it.
-fn shared(flat: &Flat) -> Vec<(NodeId, NodeId)> {
+fn shared(flat: &Flat, known: &mut Known) -> Vec<(NodeId, NodeId)> {
     let doc = &flat.doc;
     let Ok(order) = doc.reachable_topo_order() else {
         return Vec::new();
@@ -323,21 +353,24 @@ fn shared(flat: &Flat) -> Vec<(NodeId, NodeId)> {
     let mut on = None;
     let mut found = Vec::new();
     for id in &order {
+        // (Inputs first, so this never goes deep.)
+        below(&doc.nodes, id, known);
         let Some(ts) = readers.get(id.as_str()) else { continue };
         let total = reads[id.as_str()];
         if total < 2 {
             continue;
         }
-        if !drawn(&doc.nodes, id) {
+        let Some(how) = copies(&doc.nodes, id, known) else {
             continue;
-        }
-        let fits = if total > MAX_COPIES {
-            let on = on.get_or_insert_with(|| on_screen(doc, &flat.chains));
-            let none = Spans::new();
-            let spans: Vec<&Spans> = ts.iter().map(|t| on.get(*t).unwrap_or(&none)).collect();
-            seldom(&spans, MAX_COPIES)
-        } else {
-            vec![true; ts.len()]
+        };
+        let fits = match how {
+            Copies::AtOnce(most) if total > most => {
+                let on = on.get_or_insert_with(|| on_screen(doc, &flat.chains));
+                let none = Spans::new();
+                let spans: Vec<&Spans> = ts.iter().map(|t| on.get(*t).unwrap_or(&none)).collect();
+                seldom(&spans, most)
+            }
+            _ => vec![true; ts.len()],
         };
         // The last reader keeps the layer itself.
         let mut left = total;
@@ -351,22 +384,36 @@ fn shared(flat: &Flat) -> Vec<(NodeId, NodeId)> {
     found
 }
 
-/// Gives each transform over a shared vector layer its own copy of it.
+/// A copy of the node `id` for the transform `t`, with everything under it
+/// when it is evaluated whole inside a kernel. Returns its id.
+fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known) -> NodeId {
+    let deep = below(&flat.doc.nodes, id, known).inline;
+    let name = format!("{id}/{t}");
+    let mut copy = flat.doc.nodes[id].clone();
+    if deep {
+        for s in copy.inputs.values_mut() {
+            *s = copy_for(flat, t, s, known);
+        }
+    }
+    if let Some(c) = flat.chains.get(id).cloned() {
+        flat.chains.insert(name.clone(), c);
+    }
+    flat.doc.nodes.insert(name.clone(), copy);
+    name
+}
+
+/// Gives each transform over a shared layer its own copy of it.
 fn unshare(flat: &mut Flat) {
     // A copied transform reads what it moves once more, so this repeats
     // until the layers at the bottom have one reader each.
+    let mut known = Known::new();
     loop {
-        let found = shared(flat);
+        let found = shared(flat, &mut known);
         if found.is_empty() {
             return;
         }
         for (t, s) in found {
-            let id = format!("{s}/{t}");
-            let copy = flat.doc.nodes[&s].clone();
-            flat.doc.nodes.insert(id.clone(), copy);
-            if let Some(c) = flat.chains.get(&s).cloned() {
-                flat.chains.insert(id.clone(), c);
-            }
+            let id = copy_for(flat, &t, &s, &mut known);
             let n = flat.doc.nodes.get_mut(&t).expect("transform");
             n.inputs.insert("source".into(), id);
         }
@@ -505,20 +552,23 @@ pub fn distribute(flat: &mut Flat) {
         // (Inputs first, so this never goes deep.)
         below(&doc.nodes, id, &mut known);
     }
-    let targets: Vec<(String, String)> = order
-        .iter()
-        .filter_map(|id| {
-            let n = doc.nodes.get(id)?;
-            let s = n.inputs.get("source").filter(|_| n.op == "transform")?;
-            worth_moving(&doc.nodes, s, &mut known).then(|| (id.clone(), s.clone()))
-        })
-        .collect();
     let mut p = Push {
         nodes: &mut flat.doc.nodes,
         chains: &mut flat.chains,
         known,
     };
-    for (t, s) in targets {
+    for t in order {
+        // (As it is by now: the transform of a transform moves what that one
+        // gave way to.)
+        let Some(n) = p.nodes.get(&t).filter(|n| n.op == "transform") else {
+            continue;
+        };
+        let Some(s) = n.inputs.get("source").cloned() else {
+            continue;
+        };
+        if !worth_moving(p.nodes, &s, &mut p.known) {
+            continue;
+        }
         let tnode = p.nodes[&t].clone();
         let mut memo = HashMap::new();
         let moved = p.push(&t, &tnode, &s, &mut memo);

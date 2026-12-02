@@ -54,10 +54,29 @@ fn blur_reach(sigma: f64, px: f64) -> f64 {
     3.0 * sigma + 4.0 + 32.0 * px.max(1.0)
 }
 
-/// The area of the frame's plane a blur that reaches `pad` px is drawn over:
-/// the frame and as far past it as it spreads.
-pub(crate) fn window(pad: f64, fmt: &Format) -> Rect {
-    grow([0.0, 0.0, fmt.width as f64, fmt.height as f64], pad, pad)
+/// The area of the frame's plane a blur that reaches `pad` px is drawn over
+/// (whatever it has to blur there) when `ask` is read of it: the frame and
+/// as far past it as it spreads, and wherever else it is read. No more than
+/// three frames each way: when that is too far apart, only where it is read,
+/// and when that is too wide, around the frame.
+pub(crate) fn window(ask: Option<Rect>, pad: f64, fmt: &Format) -> Rect {
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let near = grow([0.0, 0.0, w, h], pad, pad);
+    let Some(r) = ask else { return near };
+    let both = [
+        near[0].min(r[0]),
+        near[1].min(r[1]),
+        near[2].max(r[2]),
+        near[3].max(r[3]),
+    ];
+    let fits = |r: Rect| r[2] - r[0] <= 3.0 * w + 2.0 * pad && r[3] - r[1] <= 3.0 * h + 2.0 * pad;
+    if fits(both) {
+        both
+    } else if fits(r) {
+        r
+    } else {
+        near
+    }
 }
 
 /// What `node` (evaluated over `at`, at local time `lt`) reads of the input
@@ -134,16 +153,12 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 Some(GroupKind::Fused) => Need::Rect(frame),
                 // (Out of its window it shows its source as it is.)
                 Some(GroupKind::Blur) if on => {
-                    let limit = window(spread.expect("blur").reach(), &doc.format);
-                    match ask {
-                        Need::Rect(r) => Need::Rect([
-                            r[0].max(limit[0]),
-                            r[1].max(limit[1]),
-                            r[2].min(limit[2]),
-                            r[3].min(limit[3]),
-                        ]),
-                        _ => Need::Rect(limit),
-                    }
+                    let ask = match ask {
+                        Need::Rect(r) => Some(r),
+                        _ => None,
+                    };
+                    let reach = spread.expect("blur").reach();
+                    Need::Rect(window(ask, reach, &doc.format))
                 }
                 _ => ask,
             };

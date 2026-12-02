@@ -3303,7 +3303,14 @@ impl Renderer {
                     _ => extent(&inputs[0]),
                 };
                 let spread = Spread::of(&plan.nodes[g.root], doc, when, self.scratch[4] as f64);
-                let window = reach::window(spread.reach(), &doc.format);
+                // (Compared with drawing without the reach: a frame around.)
+                let (fw, fh) = (frame_rect[2], frame_rect[3]);
+                let ask = if self.no_framed {
+                    Some([-fw, -fh, 2.0 * fw, 2.0 * fh])
+                } else {
+                    need
+                };
+                let window = reach::window(ask, spread.reach(), &doc.format);
                 (src, intersect(spread.grow(src), window), spread)
             });
             if g.is_static {
@@ -4792,29 +4799,35 @@ impl Renderer {
 
     /// The region (device texels) a raster group draws: the geometry's
     /// bounds, even off-frame, as far as `need` (frame px; see
-    /// [`reach::needs`]) says anything reads them, within a window of a frame
-    /// around the frame (when anything may be read, content placed outside
-    /// may be moved in by later warps or shaders) and the texture size
-    /// limit. Layers zoomed far past the frame then cost a frame plus what
+    /// [`reach::needs`]) says anything reads them (when that is anywhere, or
+    /// more than three frames across, within a frame around the frame:
+    /// content placed outside may be moved in by later warps or shaders),
+    /// and the texture size limit. Layers zoomed far past the frame then cost a frame plus what
     /// their readers reach, not nine.
     fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>) -> [i64; 4] {
         // In device texels: the geometry was built on the view's grid.
         let (fw, fh) = (self.view.w as i64, self.view.h as i64);
-        let (mut wx0, mut wy0, mut wx1, mut wy1) = (-fw, -fh, 2 * fw, 2 * fh);
-        if let Some(r) = need {
-            let px = self.view.px as f64;
-            let at = |v: f64, up: bool| {
-                (if up {
-                    (v / px - 1e-6).ceil()
-                } else {
-                    (v / px + 1e-6).floor()
-                }) as i64
-            };
-            wx0 = wx0.max(at(r[0], false));
-            wy0 = wy0.max(at(r[1], false));
-            wx1 = wx1.min(at(r[2], true));
-            wy1 = wy1.min(at(r[3], true));
-        }
+        let around = [-fw, -fh, 2 * fw, 2 * fh];
+        let [wx0, wy0, wx1, wy1] = match need {
+            None => around,
+            Some(r) => {
+                let px = self.view.px as f64;
+                let down = |v: f64| (v / px + 1e-6).floor() as i64;
+                let up = |v: f64| (v / px - 1e-6).ceil() as i64;
+                let r = [down(r[0]), down(r[1]), up(r[2]), up(r[3])];
+                // A camera looking elsewhere reads it there; one looking at
+                // more than three frames each way, around the frame only.
+                let side = |lo: i64, hi: i64, size: i64, k: usize| {
+                    if hi - lo <= 3 * size {
+                        (lo, hi)
+                    } else {
+                        (lo.max(around[k]), hi.min(around[k + 2]))
+                    }
+                };
+                let ((x0, x1), (y0, y1)) = (side(r[0], r[2], fw, 0), side(r[1], r[3], fh, 1));
+                [x0, y0, x1, y1]
+            }
+        };
         let b = geo.bounds;
         let (x0, y0, mut x1, mut y1) = if geo.is_empty() || b[0] > b[2] {
             (0, 0, 1, 1)
