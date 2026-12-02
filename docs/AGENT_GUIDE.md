@@ -161,6 +161,10 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
   their own. What a zoom still softens: whatever is under a shader that
   reads it (`in0`), `twirl`, `tile`, `corner_pin`, 3D, particles and footage.
   Lay those over the moved picture instead where you can.
+- One set can serve any number of shots, each with its own camera: every
+  camera draws the set's text and paths for itself, sharp, and only while
+  its shot is on screen. A layer more than 8 transforms show at the same
+  moment is drawn once and stretched for each.
 - In components, `"$name"` refers to a component param; elsewhere text
   starting with `$` is literal.
 

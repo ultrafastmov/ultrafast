@@ -200,54 +200,167 @@ fn worth_moving(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> 
         || (n.op == "crop" && (!b.inline || b.size > LEAF))
 }
 
-/// More readers than this keep one shared drawing of a layer: a mark
-/// stamped all over the frame is cheaper stretched than drawn each time.
-const MAX_COPIES: usize = 8;
+/// With more readers than this on screen at once, a vector layer keeps one
+/// shared drawing: a mark stamped all over the frame is cheaper stretched
+/// than drawn each time. (Cameras that show it in turn, one a shot, can be
+/// any number.)
+pub const MAX_COPIES: usize = 8;
+/// Times (seconds) something is on screen: sorted, apart.
+type Spans = Vec<(f64, f64)>;
 
-/// Transforms over a vector layer (or over the transforms stacked on one)
-/// that something else reads too, with what they move, and how many inputs
-/// read that.
-fn shared(doc: &Document) -> (Vec<(NodeId, NodeId)>, HashMap<NodeId, usize>) {
-    let over: Vec<(&NodeId, &NodeId)> = doc
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.op == "transform")
-        .filter_map(|(id, n)| Some((id, n.inputs.get("source")?)))
-        .filter(|(_, s)| drawn(&doc.nodes, s))
-        .collect();
-    let mut reads: HashMap<NodeId, usize> = over.iter().map(|(_, s)| ((*s).clone(), 0)).collect();
-    if reads.is_empty() {
-        return (Vec::new(), reads);
-    }
-    for s in doc.nodes.values().flat_map(|n| n.inputs.values()).chain([&doc.output]) {
-        if let Some(r) = reads.get_mut(s) {
-            *r += 1;
+const ALWAYS: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+fn join(a: &mut Spans, b: &[(f64, f64)]) {
+    a.extend_from_slice(b);
+    a.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Spans = Vec::with_capacity(a.len());
+    for &(s, e) in a.iter() {
+        match out.last_mut() {
+            Some(l) if s <= l.1 => l.1 = l.1.max(e),
+            _ => out.push((s, e)),
         }
     }
-    let found = over
-        .into_iter()
-        .filter(|(_, s)| (2..=MAX_COPIES).contains(&reads[*s]))
-        .map(|(t, s)| (t.clone(), s.clone()))
-        .collect();
-    (found, reads)
+    *a = out;
 }
 
-/// Gives each transform over a shared vector layer its own copy of it (the
-/// last reader keeps the layer itself).
+fn within(a: &[(f64, f64)], w: (f64, f64)) -> Spans {
+    a.iter()
+        .map(|&(s, e)| (s.max(w.0), e.min(w.1)))
+        .filter(|(s, e)| s < e)
+        .collect()
+}
+
+/// When the windows of a timing chain are open, in composition time (at
+/// least: what a loop repeats is taken as always open).
+fn window(chain: &[Timing]) -> (f64, f64) {
+    let mut w = ALWAYS;
+    // Local time is `(t - start) * speed`.
+    let (mut start, mut speed) = (0.0, 1.0);
+    for c in chain {
+        if speed > 0.0 {
+            let t = |l: f64| l / speed + start;
+            w.0 = c.in_point.map_or(w.0, |v| w.0.max(t(v)));
+            w.1 = c.out_point.map_or(w.1, |v| w.1.min(t(v)));
+        }
+        if c.loop_duration.is_some() || c.speed <= 0.0 || speed <= 0.0 {
+            return w;
+        }
+        start += c.offset / speed;
+        speed *= c.speed;
+    }
+    w
+}
+
+/// When each node can reach the output.
+fn on_screen(doc: &Document, chains: &HashMap<NodeId, Vec<Timing>>) -> HashMap<NodeId, Spans> {
+    let mut on: HashMap<NodeId, Spans> = HashMap::new();
+    let Ok(order) = doc.reachable_topo_order() else {
+        return on;
+    };
+    on.insert(doc.output.clone(), vec![ALWAYS]);
+    for id in order.iter().rev() {
+        let Some(mine) = on.get(id).cloned() else { continue };
+        let n = &doc.nodes[id];
+        let open = chains.get(id).map_or(ALWAYS, |c| window(c));
+        let shown = within(&mine, open);
+        // Closed, a composite shows its background and an effect its source.
+        let through = n.inputs.get("bg").or_else(|| n.inputs.get("source"));
+        for s in n.inputs.values() {
+            let spans = if open != ALWAYS && through == Some(s) {
+                &mine
+            } else {
+                &shown
+            };
+            join(on.entry(s.clone()).or_default(), spans);
+        }
+    }
+    on
+}
+
+/// Of readers on screen during `spans`, those that never share it with more
+/// than `most` readers, themselves included.
+fn seldom(spans: &[&Spans], most: usize) -> Vec<bool> {
+    let mut edges: Vec<(f64, i32)> = spans
+        .iter()
+        .flat_map(|s| s.iter().flat_map(|&(a, b)| [(a, 1), (b, -1)]))
+        .collect();
+    // (A reader that ends where another begins is gone by then.)
+    edges.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    // Stretches where too many show.
+    let (mut at_once, mut crowded): (i32, Spans) = (0, Vec::new());
+    for (t, d) in edges {
+        let was = at_once;
+        at_once += d;
+        if was <= most as i32 && at_once > most as i32 {
+            crowded.push((t, f64::INFINITY));
+        } else if was > most as i32 && at_once <= most as i32 {
+            crowded.last_mut().expect("opened").1 = t;
+        }
+    }
+    spans
+        .iter()
+        .map(|s| !s.iter().any(|a| crowded.iter().any(|c| a.0 < c.1 && c.0 < a.1)))
+        .collect()
+}
+
+/// Transforms over a layer something else reads too that get a copy of it.
+fn shared(flat: &Flat) -> Vec<(NodeId, NodeId)> {
+    let doc = &flat.doc;
+    let Ok(order) = doc.reachable_topo_order() else {
+        return Vec::new();
+    };
+    let mut readers: HashMap<&str, Vec<&NodeId>> = HashMap::new();
+    let mut reads: HashMap<&str, usize> = HashMap::from([(doc.output.as_str(), 1)]);
+    for id in &order {
+        let n = &doc.nodes[id];
+        for s in n.inputs.values() {
+            *reads.entry(s).or_default() += 1;
+        }
+        if let Some(s) = n.inputs.get("source").filter(|_| n.op == "transform") {
+            readers.entry(s).or_default().push(id);
+        }
+    }
+    let mut on = None;
+    let mut found = Vec::new();
+    for id in &order {
+        let Some(ts) = readers.get(id.as_str()) else { continue };
+        let total = reads[id.as_str()];
+        if total < 2 {
+            continue;
+        }
+        if !drawn(&doc.nodes, id) {
+            continue;
+        }
+        let fits = if total > MAX_COPIES {
+            let on = on.get_or_insert_with(|| on_screen(doc, &flat.chains));
+            let none = Spans::new();
+            let spans: Vec<&Spans> = ts.iter().map(|t| on.get(*t).unwrap_or(&none)).collect();
+            seldom(&spans, MAX_COPIES)
+        } else {
+            vec![true; ts.len()]
+        };
+        // The last reader keeps the layer itself.
+        let mut left = total;
+        for (t, ok) in ts.iter().zip(fits) {
+            if ok && left > 1 {
+                left -= 1;
+                found.push(((*t).clone(), id.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// Gives each transform over a shared vector layer its own copy of it.
 fn unshare(flat: &mut Flat) {
     // A copied transform reads what it moves once more, so this repeats
     // until the layers at the bottom have one reader each.
     loop {
-        let (found, mut reads) = shared(&flat.doc);
+        let found = shared(flat);
         if found.is_empty() {
             return;
         }
         for (t, s) in found {
-            let left = reads.get_mut(&s).expect("read");
-            if *left < 2 {
-                continue;
-            }
-            *left -= 1;
             let id = format!("{s}/{t}");
             let copy = flat.doc.nodes[&s].clone();
             flat.doc.nodes.insert(id.clone(), copy);
@@ -260,16 +373,26 @@ fn unshare(flat: &mut Flat) {
     }
 }
 
-/// Whether any transform in `doc` may move what is under it, or a vector
-/// layer something else reads too.
+/// Whether any transform in `doc` may move what is under it, or a layer
+/// something else reads too.
 pub fn wanted(doc: &Document) -> bool {
-    doc.nodes.values().any(|n| {
-        n.op == "transform"
-            && n.inputs
-                .get("source")
-                .and_then(|s| doc.nodes.get(s))
-                .is_some_and(|n| passes(&doc.nodes, n))
-    }) || !shared(doc).0.is_empty()
+    let mut over: HashMap<&str, usize> = HashMap::new();
+    for n in doc.nodes.values().filter(|n| n.op == "transform") {
+        let Some(s) = n.inputs.get("source") else { continue };
+        if doc.nodes.get(s).is_some_and(|n| passes(&doc.nodes, n)) {
+            return true;
+        }
+        over.insert(s, 0);
+    }
+    if over.is_empty() {
+        return false;
+    }
+    for s in doc.nodes.values().flat_map(|n| n.inputs.values()).chain([&doc.output]) {
+        if let Some(n) = over.get_mut(s.as_str()) {
+            *n += 1;
+        }
+    }
+    over.values().any(|&n| n > 1)
 }
 
 fn node<const P: usize, const I: usize>(op: &str, params: [(&str, Param); P], inputs: [(&str, NodeId); I]) -> Node {

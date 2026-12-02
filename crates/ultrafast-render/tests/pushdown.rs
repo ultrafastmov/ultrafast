@@ -246,3 +246,64 @@ fn a_word_a_moved_crop_cuts_away_is_not_on_screen() {
     assert!(seen([100, 60, 100, 60]));
     assert!(!seen([0, 0, 60, 40]));
 }
+/// `n` shots in turn, each its own camera on the same word.
+fn shots(n: usize, at_once: bool) -> Document {
+    let mut nodes = json!({
+        "word": {"op": "text", "params": {"text": "Aa", "size": 24, "color": "#ffffff", "font": "ultrafast:sans", "position": [140, 80]}},
+        "bg": {"op": "solid", "params": {"color": "#000000"}},
+    });
+    let mut under = "bg".to_string();
+    for i in 0..n {
+        nodes[format!("c{i}")] = json!({"op": "transform", "inputs": {"source": "word"},
+            "params": {"position": [160, 90], "anchor": [160, 90], "scale": 6.0}});
+        let mut shot = over(&format!("c{i}"), &under);
+        if !at_once {
+            shot["timing"] = json!({"in": 0.1 * i as f64, "out": 0.1 * (i + 1) as f64});
+        }
+        nodes[format!("o{i}")] = shot;
+        under = format!("o{i}");
+    }
+    doc_with(nodes, &under, None)
+}
+
+/// Any number of shots may show one layer: each camera draws it sharp, and
+/// holds no more memory than the only camera would.
+#[test]
+fn a_layer_many_shots_show_stays_sharp_in_each() {
+    let mut one = Renderer::new(Device::new().unwrap()).unwrap();
+    let (want, _) = one.render_rgba8(&shots(1, false), 0.05).unwrap();
+    for n in [9, 35] {
+        let d = shots(n, false);
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        for i in [0, 4, n - 1] {
+            let (got, _) = r.render_rgba8(&d, 0.1 * i as f64 + 0.05).unwrap();
+            assert!(
+                worst(&got, &want) <= 1,
+                "shot {i} of {n}: differs by {}",
+                worst(&got, &want)
+            );
+        }
+        let mut fresh = Renderer::new(Device::new().unwrap()).unwrap();
+        fresh.render_rgba8(&d, 0.15).unwrap();
+        assert_eq!(fresh.raster_bytes(), one.raster_bytes(), "{n} shots");
+    }
+}
+
+/// A mark stamped all over one picture keeps one drawing.
+#[test]
+fn a_layer_stamped_many_times_at_once_is_drawn_once() {
+    let mut one = Renderer::new(Device::new().unwrap()).unwrap();
+    one.render_rgba8(&shots(1, true), 0.05).unwrap();
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.render_rgba8(&shots(30, true), 0.05).unwrap();
+    assert!(
+        r.raster_bytes() <= one.raster_bytes(),
+        "{} bytes, {} for one",
+        r.raster_bytes(),
+        one.raster_bytes()
+    );
+    // (Up to eight each have their own.)
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.render_rgba8(&shots(8, true), 0.05).unwrap();
+    assert_eq!(r.raster_bytes(), 8 * one.raster_bytes());
+}
