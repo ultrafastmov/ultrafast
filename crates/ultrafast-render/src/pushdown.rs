@@ -18,6 +18,12 @@
 //! transform would be drawn where the layers sit before it moves them,
 //! mostly outside the frame (a camera flying over many plates showed
 //! nothing). With the transform on each layer every pass is drawn moved.
+//!
+//! A vector layer takes a transform into its geometry only when nothing
+//! else reads it. One read by several transforms (a world two cameras
+//! look at) would be drawn once, unmoved and far past the frame, and
+//! stretched by each: so each transform gets its own copy of it, named
+//! `layer/transform` (it reports as `layer`).
 
 use std::collections::{BTreeMap, HashMap};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Timing};
@@ -94,8 +100,90 @@ fn worth_moving(
     has_vector(nodes, id, seen) || footage(nodes, id, counts) > FOOTAGE_BUDGET
 }
 
-/// Whether any transform in `doc` moves a composite worth pushing through.
+/// More readers than this keep one shared drawing of a layer: a mark
+/// stamped all over the frame is cheaper stretched than drawn each time.
+const MAX_COPIES: usize = 8;
+
+/// Whether `id` is a vector layer, or transforms stacked on one.
+fn movable(nodes: &BTreeMap<NodeId, Node>, id: &str) -> bool {
+    let mut at = id;
+    // (No further than a chain can be: a document may hold a loop, which
+    // is reported later.)
+    for _ in 0..=nodes.len() {
+        match nodes.get(at) {
+            Some(n) if matches!(n.op.as_str(), "text" | "path") => return true,
+            Some(n) if n.op == "transform" => match n.inputs.get("source") {
+                Some(s) => at = s,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Transforms over a vector layer (or over the transforms stacked on one)
+/// that something else reads too, with what they move, and how many inputs
+/// read that.
+fn shared(doc: &Document) -> (Vec<(NodeId, NodeId)>, HashMap<NodeId, usize>) {
+    let over: Vec<(&NodeId, &NodeId)> = doc
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.op == "transform")
+        .filter_map(|(id, n)| Some((id, n.inputs.get("source")?)))
+        .filter(|(_, s)| movable(&doc.nodes, s))
+        .collect();
+    let mut reads: HashMap<NodeId, usize> = over.iter().map(|(_, s)| ((*s).clone(), 0)).collect();
+    if reads.is_empty() {
+        return (Vec::new(), reads);
+    }
+    for s in doc.nodes.values().flat_map(|n| n.inputs.values()).chain([&doc.output]) {
+        if let Some(r) = reads.get_mut(s) {
+            *r += 1;
+        }
+    }
+    let found = over
+        .into_iter()
+        .filter(|(_, s)| (2..=MAX_COPIES).contains(&reads[*s]))
+        .map(|(t, s)| (t.clone(), s.clone()))
+        .collect();
+    (found, reads)
+}
+
+/// Gives each transform over a shared vector layer its own copy of it (the
+/// last reader keeps the layer itself).
+fn unshare(flat: &mut Flat) {
+    // A copied transform reads what it moves once more, so this repeats
+    // until the layers at the bottom have one reader each.
+    loop {
+        let (found, mut reads) = shared(&flat.doc);
+        if found.is_empty() {
+            return;
+        }
+        for (t, s) in found {
+            let left = reads.get_mut(&s).expect("read");
+            if *left < 2 {
+                continue;
+            }
+            *left -= 1;
+            let id = format!("{s}/{t}");
+            let copy = flat.doc.nodes[&s].clone();
+            flat.doc.nodes.insert(id.clone(), copy);
+            if let Some(c) = flat.chains.get(&s).cloned() {
+                flat.chains.insert(id.clone(), c);
+            }
+            let n = flat.doc.nodes.get_mut(&t).expect("transform");
+            n.inputs.insert("source".into(), id);
+        }
+    }
+}
+
+/// Whether any transform in `doc` moves a composite worth pushing through,
+/// or a vector layer something else reads too.
 pub fn wanted(doc: &Document) -> bool {
+    if !shared(doc).0.is_empty() {
+        return true;
+    }
     let mut seen = HashMap::new();
     let mut counts = HashMap::new();
     doc.nodes.values().any(|n| {
@@ -194,4 +282,5 @@ pub fn distribute(flat: &mut Flat) {
             }
         }
     }
+    unshare(flat);
 }

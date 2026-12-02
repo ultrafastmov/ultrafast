@@ -185,3 +185,45 @@ fn a_layer_passed_through_is_seen_past_the_frame() {
         assert!(worst <= 1, "{op}: frames differ by {worst}");
     }
 }
+
+/// Two cameras over one world: each draws the world's layers through its
+/// own move, as sharp and as small as a camera with the world to itself.
+#[test]
+fn a_world_two_cameras_share_is_drawn_through_each() {
+    let cameras = |two: bool| {
+        let mut nodes = json!({
+            "word": {"op": "text", "params": {"text": "Rome", "size": 24, "position": [160, 90], "align": "center"}},
+            "world": {"op": "over", "inputs": {"fg": "word", "bg": "beam"}},
+            "near": {"op": "transform", "inputs": {"source": "world"}, "timing": {"in": 1.0},
+                "params": {"anchor": [160, 90], "position": [160, 90], "scale": [5, 5]}},
+            "out": {"op": "over", "inputs": {"fg": "near", "bg": "bg"}},
+        });
+        if two {
+            nodes["wide"] = json!({"op": "transform", "inputs": {"source": "world"}, "timing": {"in": 0.0, "out": 1.0},
+                "params": {"position": [150, 90]}});
+            nodes["first"] = json!({"op": "over", "inputs": {"fg": "wide", "bg": "bg"}, "timing": {"out": 1.0}});
+            nodes["out"]["inputs"]["bg"] = json!("first");
+            nodes["out"]["timing"] = json!({"in": 1.0});
+        }
+        doc(nodes, "out", false)
+    };
+    let mut alone = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut shared = Renderer::new(Device::new().unwrap()).unwrap();
+    let (a, _) = alone.render_rgba8(&cameras(false), 1.5).unwrap();
+    let d = cameras(true);
+    let (b, _) = shared.render_rgba8(&d, 1.5).unwrap();
+    let worst = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (*x as i32 - *y as i32).abs())
+        .max()
+        .unwrap();
+    assert!(worst <= 1, "differs by {worst} from a camera of its own");
+    assert_eq!(alone.raster_bytes(), shared.raster_bytes());
+    // The copies report as the layers they are of.
+    let seen: Vec<String> = shared.visible(&d, 1.5).into_iter().map(|v| v.element.node).collect();
+    assert!(
+        seen.contains(&"word".to_string()) && seen.contains(&"beam".to_string()),
+        "{seen:?}"
+    );
+}
