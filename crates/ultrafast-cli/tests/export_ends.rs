@@ -25,10 +25,16 @@ impl Scratch {
             "nodes": {
                 "ground": {"op": "noise", "params": {"evolution": {"expr": "t"}}},
                 "soft": {"op": "blur", "inputs": {"source": "ground"}, "params": {"radius": 3}},
-                "wave": {"op": "wave", "inputs": {"source": "soft"}, "params": {"amplitude": 4}}
+                "wave": {"op": "wave", "inputs": {"source": "soft"}, "params": {"amplitude": 4}},
+                "tone": {"op": "audio", "params": {"src": "tone.wav"}}
             }
         });
         std::fs::write(dir.join("film.json"), film.to_string()).unwrap();
+        // (Without ffmpeg there is nothing to test.)
+        let _ = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=1"])
+            .arg(dir.join("tone.wav"))
+            .status();
         Scratch(dir)
     }
 
@@ -53,13 +59,13 @@ impl Scratch {
         c
     }
 
-    /// What is in the folder besides the film.
+    /// What is in the folder besides the film and its sound.
     fn files(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&self.0)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n != "film.json")
+            .filter(|n| !matches!(n.as_str(), "film.json" | "tone.wav"))
             .collect();
         v.sort();
         v
@@ -110,7 +116,7 @@ fn an_interrupted_export_leaves_nothing() {
             let s = Scratch::new(&format!("signal{workers}{signal}"), [1920, 1080], 120.0);
             std::fs::write(s.0.join("out.mp4"), "the last one").unwrap();
             let mut child = s
-                .export(&["--workers", workers, "--no-audio"])
+                .export(&["--workers", workers])
                 .stderr(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
@@ -211,7 +217,7 @@ fn a_failed_export_leaves_what_was_there() {
         std::fs::write(s.0.join("out.mp4"), "the last one").unwrap();
         let o = s
             .export(args)
-            .args(["--no-audio", "--log", "out.log"])
+            .args(["--log", "out.log"])
             .env("ULTRAFAST_GPU_MEMORY_MB", "150")
             .env_remove("ULTRAFAST_NVENC")
             .output()

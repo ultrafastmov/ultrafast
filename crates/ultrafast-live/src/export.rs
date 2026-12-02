@@ -441,11 +441,28 @@ fn export_frames(
     export_ffmpeg(renderer, doc, path, target, clock, opts, progress, run)
 }
 
+/// A temporary file, taken away when nothing needs it any more, however the
+/// export ends.
+struct Temp(PathBuf);
+
+impl std::ops::Deref for Temp {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The document's sound over `from..to` seconds as a temporary 32-bit
 /// float WAV beside `beside`, the file being written (None when it has no
 /// sound). Beside it rather than in `$TMPDIR`, which many systems keep in
 /// memory: ten minutes of sound is 230 MB.
-fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path) -> Result<Option<PathBuf>, String> {
+fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path) -> Result<Option<Temp>, String> {
     let rate = ultrafast_media::audio::RATE as f64;
     let a = (from * rate).round() as usize;
     let b = (to * rate).round() as usize;
@@ -454,11 +471,11 @@ fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path)
         return Ok(None);
     };
     static N: AtomicU64 = AtomicU64::new(0);
-    let wav = beside_dir(beside).join(format!(
+    let wav = Temp(beside_dir(beside).join(format!(
         ".ultrafast-export-{}-{}.wav",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
-    ));
+    )));
     write_wav_f32(&wav, &mix.render(a, b.saturating_sub(a))).map_err(|e| e.to_string())?;
     Ok(Some(wav))
 }
@@ -554,7 +571,7 @@ fn write_sidecar(
         .chain([out.to_string_lossy().into_owned()])
         .collect();
     let r = run_ffmpeg(&args, "write the sequence's sound");
-    let _ = std::fs::remove_file(&wav);
+    drop(wav);
     r
 }
 
@@ -570,7 +587,7 @@ fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Cloc
     args.extend(ffmpeg::mux_args(&t, 0));
     args.push(path.to_string_lossy().into_owned());
     let r = run_ffmpeg(&args, "encode the sound");
-    let _ = std::fs::remove_file(&wav);
+    drop(wav);
     r?;
     Ok(ExportReport {
         frames: 0,
@@ -698,9 +715,7 @@ fn export_ffmpeg(
     renderer.set_mode(prev_mode);
     renderer.set_sequential(false);
     let status = child.wait().map_err(|e| e.to_string())?;
-    if let Some(wav) = &wav {
-        let _ = std::fs::remove_file(wav);
-    }
+    drop(wav);
     match (result, status.success()) {
         // ffmpeg then fails too, on the frames it never got: not its fault.
         (Err(Stop::Ours(e)), _) => return Err(e),
@@ -1203,9 +1218,7 @@ mod nvenc {
         let flushed = ts.flush().map_err(|e| format!("muxer: {e}"));
         drop(ts);
         let status = child.wait().map_err(|e| failed(e.to_string()))?;
-        if let Some(wav) = &wav {
-            let _ = std::fs::remove_file(wav);
-        }
+        drop(wav);
         result.map_err(failed)?;
         if !status.success() {
             return Err(failed(format!("ffmpeg (mux) failed ({status})")));
@@ -1660,9 +1673,7 @@ pub fn export_parallel(
         args.extend(ffmpeg::mux_args(&target, clock.first));
         args.push(out.file.to_string_lossy().into_owned());
         let r = run_ffmpeg(&args, "join the runs");
-        if let Some(wav) = &wav {
-            let _ = std::fs::remove_file(wav);
-        }
+        drop(wav);
         r?;
     }
     let bytes = out.finish()?;

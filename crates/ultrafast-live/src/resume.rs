@@ -118,6 +118,11 @@ impl<'a> Keys<'a> {
         if !shut || self.doc.components.contains_key(&n.op) {
             return all();
         }
+        // A list of layers shows its bottom one (a single one, nothing).
+        if let Some(layers) = n.layers() {
+            let under = layers.first().filter(|_| layers.len() > 1);
+            return under.map(|s| s.as_str()).into_iter().collect();
+        }
         let Ok(def) = ops::resolve(id, n) else { return all() };
         let Ok(ports) = ops::connected_ports(def, id, n) else {
             return all();
@@ -364,6 +369,29 @@ mod tests {
             k(r#"{"audio_bitrate": "64k"}"#),
             "sound is mixed in at the end"
         );
+    }
+
+    #[test]
+    fn a_list_of_layers_shows_its_bottom_one_outside_its_window() {
+        let film = |top: &str, bottom: &str| {
+            Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+                "nodes": {
+                    "bottom": {"op": "solid", "params": {"color": bottom}},
+                    "top": {"op": "solid", "params": {"color": top}},
+                    "mid": {"op": "path", "params": {"kind": "circle", "radius": 5, "center": [10, 10]}},
+                    "film": {"op": "over", "inputs": ["bottom", "mid", "top"], "timing": {"in": 10, "out": 20}}
+                }})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let a = film("#ff0000", "#000000");
+        let (top, bottom) = (film("#00ff00", "#000000"), film("#ff0000", "#111111"));
+        assert_eq!(key(&a, 0.0, 5.0), key(&top, 0.0, 5.0));
+        assert_ne!(key(&a, 0.0, 5.0), key(&bottom, 0.0, 5.0));
+        assert_ne!(key(&a, 12.0, 18.0), key(&top, 12.0, 18.0));
+        assert_ne!(key(&a, 12.0, 18.0), key(&bottom, 12.0, 18.0));
     }
 
     #[test]
