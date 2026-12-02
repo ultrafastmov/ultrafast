@@ -381,6 +381,10 @@ and zero uploads beyond uniforms**.
   encoding they expect (`space`).
 - Colors in documents are **straight (unpremultiplied) sRGB-encoded** for
   ergonomics; the engine linearizes and premultiplies on ingest.
+- `adjust` and `levels` do not clip: light past white stays past white (a
+  bloom after a grade still finds its highlights). Color brighter than its
+  alpha is light, as a glow shader writes it, and is graded at the strength
+  it shines whatever its alpha, even 0.
 - Blend modes operate on premultiplied linear values. Porter-Duff ops are exact;
   separable/non-separable blend modes follow the W3C compositing formulas
   applied in linear space. `over` and `blend` take `space: srgb` to composite

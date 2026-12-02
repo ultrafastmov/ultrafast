@@ -189,7 +189,7 @@ crossfade
 - `t`: number = 0.5 - 0 = a, 1 = b
 
 ## adjust(source)
-exposure, contrast, saturation, hue, brightness, gamma
+exposure, contrast, saturation, hue, brightness, gamma; keeps light past white, and glows
 - `exposure`: number = 0 - stops (linear light)
 - `contrast`: number = 1 - around mid grey
 - `saturation`: number = 1 - 0 = grey
@@ -198,7 +198,7 @@ exposure, contrast, saturation, hue, brightness, gamma
 - `gamma`: number = 1 - gamma
 
 ## levels(source)
-input/output levels with gamma
+input/output levels with gamma; keeps light past white, and glows
 - `in_black`: number = 0 
 - `in_white`: number = 1 
 - `gamma`: number = 1 

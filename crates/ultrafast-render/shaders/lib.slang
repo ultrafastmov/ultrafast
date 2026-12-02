@@ -356,13 +356,15 @@ float soft_light1(float b, float s) {
 }
 float dodge1(float b, float s) { return b <= 0.0 ? 0.0 : (s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s))); }
 float burn1(float b, float s) { return b >= 1.0 ? 1.0 : (s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - b) / s)); }
-float hard1(float b, float s) { return s <= 0.5 ? b * 2.0 * s : 1.0 - (1.0 - b) * (1.0 - (2.0 * s - 1.0)); }
+// (Two highlights past white would come out darker than either.)
+float screen1(float b, float s) { return max(b + s - b * s, max(b, s)); }
+float hard1(float b, float s) { return s <= 0.5 ? b * 2.0 * s : screen1(b, 2.0 * s - 1.0); }
 
 // W3C compositing blend functions B(cb, cs), straight color.
 float3 blend_fn(int m, float3 b, float3 s) {
     switch (m) {
     case 1: return b * s;
-    case 2: return b + s - b * s;
+    case 2: return float3(screen1(b.r, s.r), screen1(b.g, s.g), screen1(b.b, s.b));
     case 3: return float3(hard1(s.r, b.r), hard1(s.g, b.g), hard1(s.b, b.b));
     case 4: return min(b, s);
     case 5: return max(b, s);
@@ -410,7 +412,7 @@ float4 f_composite(Ctx c, float4 s, float4 d, uint o) {
 // mask [1]: mode (0 alpha, 1 inverted alpha, 2 luma, 3 inverted luma)
 float4 f_mask(Ctx c, float4 src, float4 m, uint o) {
     int mode = pi(o);
-    float k = mode >= 2 ? luma(unpremul(m)) * m.a : m.a;
+    float k = mode >= 2 ? saturate(luma(unpremul(m))) * m.a : m.a;
     if (mode == 1 || mode == 3) k = 1.0 - k;
     return src * k;
 }
@@ -418,12 +420,27 @@ float4 f_mask(Ctx c, float4 src, float4 m, uint o) {
 // mix [1]: t (0 = a, 1 = b)
 float4 f_mix(Ctx c, float4 a, float4 b, uint o) { return lerp(a, b, pf(o)); }
 
-// adjust [6]: exposure (stops, linear), contrast, saturation, hue (rad),
-// brightness, gamma. All but exposure act on sRGB-encoded straight color.
-float4 f_adjust(Ctx c, float4 v, uint o) {
-    if (v.a <= 0.0) return v;
-    float3 rgb = unpremul(v) * exp2(pf(o));
-    rgb = linear_to_srgb(rgb);
+// What a grade takes as the opacity of `v`: its alpha, unless its color is
+// far brighter than that covers. Such a pixel is light (a glow, which may
+// have no alpha at all) and is graded as if it shone on opaque black, less
+// what the grade makes of the black (`light_only`).
+float grade_alpha(float4 v) {
+    float a = saturate(v.a);
+    float m = max(v.r, max(v.g, v.b));
+    return a >= 1.0 ? v.a : lerp(v.a, 1.0, smoothstep(4.0, 8.0, m / max(a, 1e-6)));
+}
+
+// The brightest a pixel comes out of a grade (16-bit floats end at 65504).
+static const float GRADE_MAX = 1.0e4;
+
+// A graded straight color (`black`: what the grade makes of black) laid back
+// at the opacity `a` the grade took it at, in a pixel of alpha `alpha`.
+float4 light_only(float3 graded, float3 black, float a, float alpha) {
+    return float4(clamp(graded * a - black * (a - alpha), float3(0.0), float3(GRADE_MAX)), alpha);
+}
+
+float3 adjusted(float3 rgb, uint o) {
+    rgb = linear_to_srgb(rgb * exp2(pf(o)));
     rgb = (rgb - 0.5) * pf(o + 1) + 0.5 + pf(o + 4);
     float l = luma(rgb);
     rgb = lerp(float3(l), rgb, pf(o + 2));
@@ -434,18 +451,40 @@ float4 f_adjust(Ctx c, float4 v, uint o) {
         float ch = cos(h), sh = sin(h);
         rgb = rgb * ch + cross(k, rgb) * sh + k * dot(k, rgb) * (1.0 - ch);
     }
-    rgb = pow(max(rgb, float3(0.0)), float3(1.0 / max(pf(o + 5), 1e-3)));
-    return float4(srgb_to_linear(saturate(rgb)) * v.a, v.a);
+    rgb = max(rgb, float3(0.0));
+    // (Past white gamma changes nothing, as it does not at white.)
+    rgb = max(rgb, float3(1.0)) * pow(min(rgb, float3(1.0)), float3(1.0 / max(pf(o + 5), 1e-3)));
+    return srgb_to_linear(rgb);
 }
 
-// levels [5]: in black, in white, gamma, out black, out white (encoded)
-float4 f_levels(Ctx c, float4 v, uint o) {
-    if (v.a <= 0.0) return v;
-    float3 e = linear_to_srgb(unpremul(v));
+// adjust [6]: exposure (stops, linear), contrast, saturation, hue (rad),
+// brightness, gamma. All but exposure act on sRGB-encoded straight color,
+// and highlights past white stay past it.
+float4 f_adjust(Ctx c, float4 v, uint o) {
+    float a = grade_alpha(v);
+    if (a <= 0.0) return v;
+    float3 rgb = adjusted(max(v.rgb, float3(0.0)) / a, o);
+    return light_only(rgb, a > v.a ? adjusted(float3(0.0), o) : float3(0.0), a, v.a);
+}
+
+float3 leveled(float3 x, uint o) {
+    float white = max(pf(o + 1), 1.0);
+    float3 over = max(x / srgb_to_linear1(white), float3(1.0));
+    float3 e = min(linear_to_srgb(x), float3(white));
     e = saturate((e - pf(o)) / max(pf(o + 1) - pf(o), 1e-4));
     e = pow(e, float3(1.0 / max(pf(o + 2), 1e-3)));
     e = lerp(float3(pf(o + 3)), float3(pf(o + 4)), e);
-    return float4(srgb_to_linear(e) * v.a, v.a);
+    return srgb_to_linear(e) * over;
+}
+
+// levels [5]: in black, in white, gamma, out black, out white (encoded). A
+// highlight past white (and past in white) comes out as many times brighter
+// than one at white as it went in.
+float4 f_levels(Ctx c, float4 v, uint o) {
+    float a = grade_alpha(v);
+    if (a <= 0.0) return v;
+    float3 rgb = leveled(max(v.rgb, float3(0.0)) / a, o);
+    return light_only(rgb, a > v.a ? leveled(float3(0.0), o) : float3(0.0), a, v.a);
 }
 
 // color_matrix [20]: 4x5 row-major on straight linear RGBA
@@ -486,14 +525,14 @@ float4 f_lut(Ctx c, float4 v, uint o, Texture2D<float4> t) {
 float4 f_invert(Ctx c, float4 v, uint o) {
     if (v.a <= 0.0) return v;
     float3 e = linear_to_srgb(unpremul(v));
-    e = lerp(e, 1.0 - e, pf(o));
+    e = max(lerp(e, 1.0 - e, pf(o)), float3(0.0));
     return float4(srgb_to_linear(e) * v.a, v.a);
 }
 
 // tint [8]: color for shadows, color for highlights (premultiplied linear;
 // only their rgb is used), mapped by luminance
 float4 f_tint(Ctx c, float4 v, uint o) {
-    float l = luma(linear_to_srgb(unpremul(v)));
+    float l = saturate(luma(linear_to_srgb(unpremul(v))));
     float3 rgb = lerp(unpremul(pf4(o)), unpremul(pf4(o + 4)), l);
     return float4(rgb * v.a, v.a);
 }

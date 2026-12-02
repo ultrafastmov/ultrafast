@@ -490,7 +490,7 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         name: "adjust",
-        summary: "exposure, contrast, saturation, hue, brightness, gamma",
+        summary: "exposure, contrast, saturation, hue, brightness, gamma; keeps light past white, and glows",
         ports: &["source"],
         params: &[
             ("exposure", "number", "0", "stops (linear light)"),
@@ -504,7 +504,7 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         name: "levels",
-        summary: "input/output levels with gamma",
+        summary: "input/output levels with gamma; keeps light past white, and glows",
         ports: &["source"],
         params: &[
             ("in_black", "number", "0", ""),
