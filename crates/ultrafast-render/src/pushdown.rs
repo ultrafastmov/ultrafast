@@ -589,3 +589,109 @@ pub fn distribute(flat: &mut Flat) {
     }
     unshare(flat);
 }
+
+/// What transforms still stretch in a document they were pushed through, as
+/// (node, message): layers too many of them show at once, and zooms over
+/// looks that are drawn before they move.
+pub fn notes(flat: &Flat) -> Vec<(NodeId, String)> {
+    let doc = &flat.doc;
+    let Ok(order) = doc.reachable_topo_order() else {
+        return Vec::new();
+    };
+    // As the document names it: copies are `transform~layer`, `layer/transform`.
+    let named = |id: &str| {
+        let id = id.rsplit('~').next().unwrap_or(id);
+        id.split('#').next().unwrap_or(id).to_string()
+    };
+    let mut out: Vec<(NodeId, String)> = Vec::new();
+    let mut known = Known::new();
+    let mut movers: HashMap<&str, usize> = HashMap::new();
+    for id in &order {
+        let n = &doc.nodes[id];
+        if let Some(s) = n.inputs.get("source").filter(|_| n.op == "transform") {
+            *movers.entry(s).or_default() += 1;
+        }
+    }
+    // Whether text or paths are anywhere under a node.
+    let mut lines: HashMap<&str, bool> = HashMap::new();
+    for id in &order {
+        let n = &doc.nodes[id];
+        below(&doc.nodes, id, &mut known);
+        let has = matches!(n.op.as_str(), "text" | "path")
+            || n.inputs
+                .values()
+                .any(|s| lines.get(s.as_str()).copied().unwrap_or(false));
+        lines.insert(id, has);
+        // (What could have a copy for each was given one.)
+        if let Some(&readers) = movers.get(id.as_str()).filter(|n| **n > 1)
+            && let Some(Copies::AtOnce(most)) = copies(&doc.nodes, id, &mut known)
+        {
+            let cost = match drawn(&doc.nodes, id) {
+                true => "a zoom softens it",
+                false => "what lies outside the frame before it moves is cut off",
+            };
+            out.push((
+                named(id),
+                format!(
+                    "{readers} transforms show it, more than {most} of them at the same moment, so it is drawn once and stretched by each: {cost}. Give the ones that zoom or move it far a copy of their own"
+                ),
+            ));
+        }
+    }
+    for id in &order {
+        let n = &doc.nodes[id];
+        let Some(s) = n.inputs.get("source").filter(|_| n.op == "transform") else {
+            continue;
+        };
+        let look = &doc.nodes[s];
+        let stops = match look.op.as_str() {
+            "twirl" | "tile" | "corner_pin" => true,
+            // (A transition's own shader runs only while it lasts.)
+            "shader" => !look.inputs.is_empty() && !crate::transitions::is_shader(look),
+            _ => false,
+        };
+        if !stops || !lines.get(s.as_str()).copied().unwrap_or(false) {
+            continue;
+        }
+        let zoom = zoom(n, doc, flat.chains.get(id));
+        if zoom > 1.2 {
+            let camera = id.split('~').next().unwrap_or(id).to_string();
+            let found = (
+                camera,
+                format!(
+                    "zooms in up to {zoom:.1} times over `{}` ({}), which draws what it reads before the zoom: text and paths under it come out soft. Put the zoom under `{}` instead, on what it reads",
+                    named(s),
+                    look.op,
+                    named(s)
+                ),
+            );
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+    }
+    // One film can hold thousands of the same.
+    let more = out.len().saturating_sub(NOTES);
+    out.truncate(NOTES);
+    if let Some(last) = out.last_mut().filter(|_| more > 0) {
+        last.1 += &format!(" (and {more} more like these)");
+    }
+    out
+}
+
+/// Notes are listed one by one up to this many.
+const NOTES: usize = 12;
+
+/// The most a transform scales while it is on screen.
+fn zoom(n: &Node, doc: &Document, chain: Option<&Vec<Timing>>) -> f64 {
+    let end = doc.format.duration;
+    (0..=200)
+        .filter_map(|i| ultrafast_graph::resolve_chain(chain.map_or(&[], |c| c), end * i as f64 / 200.0))
+        .map(|t| {
+            ultrafast_ops::ops::transform_affine(n, &doc.format, t)
+                .det()
+                .abs()
+                .sqrt()
+        })
+        .fold(0.0, f64::max)
+}

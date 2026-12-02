@@ -201,7 +201,9 @@ impl Engine {
         let doc = Document::from_json(&text).map_err(|e| {
             ApiError::new(400, "invalid_document", format!("{e}")).with(
                 "issues",
-                vec![serde_json::json!({"node": "", "severity": "error", "message": e.to_string()})],
+                vec![
+                    serde_json::json!({"node": e.node().unwrap_or(""), "severity": "error", "message": e.to_string()}),
+                ],
             )
         })?;
         let (issues, warnings): (Vec<Value>, Vec<Value>) = ultrafast_render::schema::check(&doc)
@@ -1173,7 +1175,7 @@ impl Engine {
             Ok(d) => d,
             Err(e) => {
                 return answer(vec![
-                    serde_json::json!({"node": "", "severity": "error", "message": e.to_string()}),
+                    serde_json::json!({"node": e.node().unwrap_or(""), "severity": "error", "message": e.to_string()}),
                 ]);
             }
         };
@@ -1191,6 +1193,9 @@ impl Engine {
             }
             for d in r.diagnostics() {
                 found.push(serde_json::json!({"node": d.node, "severity": d.severity(), "message": d.message}));
+            }
+            for (node, message) in r.camera_notes(&m.doc) {
+                found.push(serde_json::json!({"node": node, "severity": "warning", "message": message}));
             }
             Ok(found)
         });

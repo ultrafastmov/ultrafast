@@ -141,13 +141,17 @@ fn num(node: &Node, k: &str, d: f64) -> f64 {
         .unwrap_or(d)
 }
 
+/// Whether `node` is a transition's own shader.
+pub(crate) fn is_shader(node: &Node) -> bool {
+    matches!(node.params.get("code"), Some(Param::Text(c)) if c == SHADER)
+}
+
 /// What a transition's shader `node` (made by [`expand`]) reads of its two
 /// shots when drawn over `at` (frame px), for every progress: `None` for
 /// any other shader.
 pub(crate) fn reads(node: &Node, at: [f64; 4], fmt: &ultrafast_graph::Format) -> Option<[f64; 4]> {
-    match node.params.get("code") {
-        Some(Param::Text(c)) if c == SHADER => {}
-        _ => return None,
+    if !is_shader(node) {
+        return None;
     }
     let grow = |r: [f64; 4], x: f64, y: f64| [r[0] - x, r[1] - y, r[2] + x, r[3] + y];
     let (w, h) = (fmt.width as f64, fmt.height as f64);

@@ -301,12 +301,21 @@ fn next_instance() -> u64 {
 pub enum DocumentError {
     #[error("parse error: {0}")]
     Parse(#[from] serde_json::Error),
+    /// A parse error, with where in the document it is (a one-line document's
+    /// column says little).
+    #[error("parse error in {at}: {error}")]
+    ParseAt {
+        node: NodeId,
+        at: String,
+        error: serde_json::Error,
+    },
     #[error("output node `{0}` does not exist")]
     MissingOutput(NodeId),
     #[error("node `{node}` input `{port}` references missing node `{target}`")]
     MissingInput { node: NodeId, port: String, target: NodeId },
-    #[error("cycle through node `{0}`")]
-    Cycle(NodeId),
+    /// Nodes that read one another in a ring, in that order.
+    #[error("cycle: {}", ring(.0))]
+    Cycle(Vec<NodeId>),
     #[error("component: {0}")]
     Component(String),
     /// A param value that is none of the param forms, located.
@@ -316,13 +325,119 @@ pub enum DocumentError {
     BadParam { at: String, param: String, value: String },
 }
 
+impl DocumentError {
+    /// The node the problem is at, when it is at one.
+    pub fn node(&self) -> Option<&str> {
+        match self {
+            DocumentError::ParseAt { node, .. } => Some(node.as_str()).filter(|n| !n.is_empty()),
+            DocumentError::MissingInput { node, .. } => Some(node),
+            DocumentError::Cycle(nodes) => nodes.first().map(String::as_str),
+            DocumentError::BadParam { at, .. } => at.split('`').nth_back(1),
+            _ => None,
+        }
+    }
+}
+
+/// `a` reads `b` reads `a`.
+fn ring(nodes: &[NodeId]) -> String {
+    nodes
+        .iter()
+        .chain(nodes.first())
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(" reads ")
+}
+
+/// A parse error with the node and key it is at.
+fn located(s: &str, error: serde_json::Error) -> DocumentError {
+    let keys = keys_at(s, error.line(), error.column());
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (component, rest) = match keys[..] {
+        ["components", name, ref rest @ ..] => (format!("component `{name}` "), rest),
+        _ => (String::new(), &keys[..]),
+    };
+    let (node, at) = match *rest {
+        ["nodes", id, "params", param, ..] => (id, format!("{component}node `{id}` param `{param}`")),
+        ["nodes", id] => (id, format!("{component}node `{id}`")),
+        ["nodes", id, ref keys @ ..] => (id, format!("{component}node `{id}` `{}`", keys.join("."))),
+        [] if component.is_empty() => return DocumentError::Parse(error),
+        [] => ("", component.trim_end().to_string()),
+        ref keys => ("", format!("{component}`{}`", keys.join("."))),
+    };
+    DocumentError::ParseAt {
+        node: node.to_string(),
+        at,
+        error,
+    }
+}
+
+/// The keys (and list positions) of the value at a line and column of JSON
+/// text, outermost first. The text may be broken there.
+fn keys_at(s: &str, line: usize, column: usize) -> Vec<String> {
+    enum In {
+        Object { key: Option<String> },
+        List { at: usize },
+    }
+    let start: usize = s.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+    let end = (start + column).min(s.len());
+    let mut stack: Vec<In> = Vec::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if i >= end {
+            break;
+        }
+        match c {
+            '{' => stack.push(In::Object { key: None }),
+            '[' => stack.push(In::List { at: 0 }),
+            '}' | ']' => {
+                stack.pop();
+            }
+            ',' => match stack.last_mut() {
+                Some(In::Object { key }) => *key = None,
+                Some(In::List { at }) => *at += 1,
+                None => {}
+            },
+            '"' => {
+                let from = i + 1;
+                let mut to = s.len();
+                let mut escaped = false;
+                for (j, c) in chars.by_ref() {
+                    match c {
+                        _ if escaped => escaped = false,
+                        '\\' => escaped = true,
+                        '"' => {
+                            to = j;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                // The first string of an entry is its key.
+                if let Some(In::Object { key: key @ None }) = stack.last_mut() {
+                    *key = Some(s[from..to].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for f in stack {
+        match f {
+            In::Object { key: Some(k) } => out.push(k),
+            In::Object { key: None } => break,
+            In::List { at } => out.push(at.to_string()),
+        }
+    }
+    out
+}
+
 impl Document {
     pub fn from_json(s: &str) -> Result<Self, DocumentError> {
         let mut doc: Document = match serde_json::from_str(s) {
             Ok(d) => d,
             // serde's message for a bad param names neither the node nor the
             // param (and a one-line document's column says little): find it.
-            Err(e) => return Err(locate_bad_param(s).unwrap_or(DocumentError::Parse(e))),
+            Err(e) => return Err(locate_bad_param(s).unwrap_or_else(|| located(s, e))),
         };
         doc.validate()?;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
@@ -492,6 +607,11 @@ impl Document {
     /// Nodes reachable from the output, dependencies first. Unreachable nodes
     /// are omitted: this is dead-node elimination.
     pub fn reachable_topo_order(&self) -> Result<Vec<NodeId>, DocumentError> {
+        // The walk's path to the node at hand is its entries still open.
+        fn cycle(stack: &[(&str, bool)], back: &str) -> DocumentError {
+            let path = stack.iter().filter(|(_, open)| *open).map(|(id, _)| *id);
+            DocumentError::Cycle(path.skip_while(|id| *id != back).map(String::from).collect())
+        }
         #[derive(Clone, Copy, PartialEq)]
         enum Mark {
             Visiting,
@@ -509,7 +629,7 @@ impl Document {
             }
             match marks.get(id) {
                 Some(Mark::Done) => continue,
-                Some(Mark::Visiting) => return Err(DocumentError::Cycle(id.to_string())),
+                Some(Mark::Visiting) => return Err(cycle(&stack, id)),
                 None => {}
             }
             marks.insert(id, Mark::Visiting);
@@ -520,7 +640,7 @@ impl Document {
             for target in node.inputs.values() {
                 match marks.get(target.as_str()) {
                     Some(Mark::Done) => {}
-                    Some(Mark::Visiting) => return Err(DocumentError::Cycle(target.clone())),
+                    Some(Mark::Visiting) => return Err(cycle(&stack, target)),
                     None => stack.push((target.as_str(), false)),
                 }
             }
@@ -620,6 +740,52 @@ mod tests {
         let mut d = doc();
         d.nodes.get_mut("bg").unwrap().inputs.insert("x".into(), "comp".into());
         assert!(matches!(d.validate(), Err(DocumentError::Cycle(_))));
+    }
+
+    #[test]
+    fn a_cycle_names_every_node_in_it() {
+        let e = Document::from_json(
+            r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":1},"output":"out","nodes":{
+            "bg":{"op":"solid"},
+            "out":{"op":"over","inputs":{"fg":"a","bg":"bg"}},
+            "a":{"op":"blur","inputs":{"source":"b"}},
+            "b":{"op":"over","inputs":{"fg":"c","bg":"bg"}},
+            "c":{"op":"opacity","inputs":{"source":"a"}}}}"##,
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "cycle: `a` reads `b` reads `c` reads `a`");
+        assert_eq!(e.node(), Some("a"));
+    }
+
+    /// One long line says little by its column: the node and key are named.
+    #[test]
+    fn a_parse_error_names_where_it_is() {
+        let doc = |nodes: &str| {
+            format!(
+                r##"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":1}},"output":"a","nodes":{{"a":{{"op":"solid"}},{nodes}}}}}"##
+            )
+        };
+        let at = |text: &str| {
+            let e = Document::from_json(text).unwrap_err();
+            (e.node().unwrap_or("").to_string(), e.to_string())
+        };
+        // Broken JSON (a missing comma, deep in a list), a wrong type, a
+        // missing field, and a bad value.
+        let (node, m) = at(&doc(
+            r##""b":{"op":"text","params":{"text":"it \"is\" {here]","position":[1 2]}}"##,
+        ));
+        assert!(node == "b" && m.contains("node `b` param `position`"), "{m}");
+        let (node, m) = at(&doc(r##""b":{"op":"solid","timing":{"in":"soon"}}"##));
+        assert!(node == "b" && m.contains("node `b` `timing.in`"), "{m}");
+        let (node, m) = at(&doc(r##""b":{"params":{}}"##));
+        assert!(node == "b" && m.contains("missing field `op`"), "{m}");
+        let (node, m) = at(&doc(r##""b":{"op":"solid","params":{"color":{"key":1}}}"##));
+        assert!(node == "b" && m.contains("param `color`"), "{m}");
+        let (node, m) = at(&doc("").replace(r##""fps":30"##, r##""fps":"fast""##));
+        assert!(node.is_empty() && m.contains("`format.fps`"), "{m}");
+        // Over several lines, the same.
+        let (node, m) = at(&doc("\n\n\"b\": {\n\"op\": 5\n}"));
+        assert!(node == "b" && m.contains("`op`"), "{m}");
     }
 
     #[test]

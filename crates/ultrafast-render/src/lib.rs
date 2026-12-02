@@ -1477,6 +1477,12 @@ impl Renderer {
         Ok(f)
     }
 
+    /// What transforms in `doc` stretch rather than draw moved, for `check`,
+    /// as (node, message).
+    pub fn camera_notes(&mut self, doc: &Document) -> Vec<(NodeId, String)> {
+        self.flattened(doc).map(|f| pushdown::notes(&f)).unwrap_or_default()
+    }
+
     /// Runs an expansion pass on the document's own nodes and on each
     /// component's (`scope` names where, for the components a pass makes),
     /// adding what it makes to the document's components.

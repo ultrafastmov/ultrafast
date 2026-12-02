@@ -248,6 +248,9 @@ pub fn check(r: &mut Renderer, doc: &Document) -> Value {
     for d in r.diagnostics() {
         issues.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
     }
+    for (node, message) in r.camera_notes(doc) {
+        issues.push(json!({ "node": node, "severity": "warning", "message": message }));
+    }
     json_text(&json!({ "issues": issues }))
 }
 

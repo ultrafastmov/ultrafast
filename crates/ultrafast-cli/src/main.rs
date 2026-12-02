@@ -297,13 +297,27 @@ fn main() -> Result<()> {
         }
         "check" => {
             let path = doc_path()?;
-            let doc = load(&path)?;
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let doc = match Document::from_json(&text) {
+                Ok(d) => d,
+                // A document that cannot be read is the problem to report.
+                Err(e) => {
+                    let issue = serde_json::json!({
+                        "node": e.node().unwrap_or(""), "severity": "error", "message": e.to_string(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "issues": [issue] }))?
+                    );
+                    std::process::exit(1);
+                }
+            };
             let mut issues: Vec<serde_json::Value> = ultrafast_render::schema::check(&doc)
                 .into_iter()
                 .map(|i| serde_json::json!({ "node": i.node, "severity": i.severity, "message": i.message }))
                 .collect();
             // A key written twice parses as its last value, the first lost.
-            for p in ultrafast_graph::duplicate_keys(&std::fs::read_to_string(&path)?) {
+            for p in ultrafast_graph::duplicate_keys(&text) {
                 let (node, what) = match p.strip_prefix("nodes.").and_then(|r| r.split_once('.')) {
                     Some((id, rest)) => (
                         id.to_string(),
@@ -329,6 +343,9 @@ fn main() -> Result<()> {
             }
             for d in r.diagnostics() {
                 issues.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+            }
+            for (node, message) in r.camera_notes(&doc) {
+                issues.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
             }
             let errors = issues.iter().filter(|i| i["severity"] == "error").count();
             println!(
@@ -371,6 +388,7 @@ fn main() -> Result<()> {
         "render" => {
             let path = doc_path()?;
             let doc = load(&path)?;
+            warn_params(&doc);
             // `--at` like every other command; `--t` still works.
             let t: f64 = flag("--at")
                 .or_else(|| flag("--t"))
@@ -403,6 +421,7 @@ fn main() -> Result<()> {
         "sheet" => {
             let path = doc_path()?;
             let mut session = ultrafast_live::Session::load(&path).map_err(anyhow::Error::msg)?;
+            warn_params(&session.doc);
             let times: Vec<f64> = match flag("--at") {
                 Some(at) => parse_times(&at)?,
                 None => {
@@ -568,6 +587,7 @@ fn main() -> Result<()> {
         "frames" => {
             let path = doc_path()?;
             let doc = load(&path)?;
+            warn_params(&doc);
             let dir = PathBuf::from(flag("--out-dir").context("missing --out-dir")?);
             let every: u64 = flag("--every").map(|s| s.parse()).transpose()?.unwrap_or(1).max(1);
             std::fs::create_dir_all(&dir)?;
@@ -676,6 +696,7 @@ fn main() -> Result<()> {
         "export" => {
             let path = doc_path()?;
             let doc = load(&path)?;
+            warn_params(&doc);
             let out = PathBuf::from(
                 flag("--out")
                     .or_else(|| pos.get(2).cloned())
@@ -1480,6 +1501,27 @@ fn report_diagnostics(r: &Renderer) {
 fn load(path: &Path) -> Result<Document> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Document::from_json(&s)?)
+}
+
+/// Says on stderr which params will not do what they say (a wrong type, an
+/// unknown choice or name), for renders without a `check`.
+fn warn_params(doc: &Document) {
+    const SHOWN: usize = 8;
+    let wrong: Vec<_> = ultrafast_render::schema::check(doc)
+        .into_iter()
+        .filter(|i| {
+            i.severity == "warning" && (i.message.starts_with("param `") || i.message.ends_with("it is ignored"))
+        })
+        .collect();
+    for i in wrong.iter().take(SHOWN) {
+        eprintln!("warning: node `{}`: {}", i.node, i.message);
+    }
+    if wrong.len() > SHOWN {
+        eprintln!(
+            "warning: and {} more (see them all with `uf check`)",
+            wrong.len() - SHOWN
+        );
+    }
 }
 
 fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {

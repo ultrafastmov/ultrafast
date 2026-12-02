@@ -1586,6 +1586,15 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     for (prefix, nodes) in graphs {
         for (id, node) in nodes {
             let path = format!("{prefix}{id}");
+            if let Some((a, b)) = node.timing.and_then(|t| t.in_point.zip(t.out_point))
+                && a >= b
+            {
+                issue(
+                    &path,
+                    "warning",
+                    format!("its window closes ({b} s) before it opens ({a} s): it never shows"),
+                );
+            }
             if let Some(c) = component(doc, &node.op) {
                 for k in node.params.keys() {
                     if let Some(why) = unknown_param(doc, &node.op, k) {
@@ -2123,6 +2132,23 @@ mod tests {
         );
         let msgs: Vec<String> = check(&doc).into_iter().map(|i| i.message).collect();
         assert_eq!(msgs, ["component `card` has no param `sise` (did you mean `size`?)"]);
+    }
+
+    #[test]
+    fn check_flags_a_window_that_never_opens() {
+        let found = |timing: &str| {
+            let doc = Document::from_json(&format!(
+                r##"{{"version":1,"format":{{"width":64,"height":64,"fps":30,"duration":9}},"output":"o","nodes":{{
+                "bg":{{"op":"solid"}},"hi":{{"op":"text","params":{{"text":"hi"}},"timing":{timing}}},
+                "o":{{"op":"over","inputs":{{"fg":"hi","bg":"bg"}}}}}}}}"##
+            ))
+            .unwrap();
+            check(&doc)
+                .iter()
+                .any(|i| i.node == "hi" && i.severity == "warning" && i.message.contains("never shows"))
+        };
+        assert!(found(r##"{"in":4.5,"out":2.0}"##) && found(r##"{"in":2,"out":2}"##));
+        assert!(!found(r##"{"in":2.0,"out":4.5}"##) && !found(r##"{"in":2.0}"##));
     }
 
     #[test]
