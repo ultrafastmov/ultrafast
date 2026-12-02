@@ -70,8 +70,13 @@ A param is a constant or animated:
   `linear`, `hold`, `in_quad`, `out_quad`, `in_out_quad`, `in_cubic`,
   `out_cubic`, `in_out_cubic`, `in_sine`, `out_sine`, `in_out_sine`,
   `in_expo`, `out_expo`, `in_out_expo`, `in_back`, `out_back`,
-  `in_out_back`, `out_elastic`, `out_bounce`, `spring`,
-  `{"bezier": [x1, y1, x2, y2]}` or `{"spring": [damping, oscillations]}`. `repeat`: `cycle` or `pingpong`.
+  `in_out_back`, `out_elastic`, `out_bounce`, `strike`
+  (pulls back, hits, recovers), `spring`,
+  `{"bezier": [x1, y1, x2, y2]}` or `{"spring": [damping, oscillations]}`.
+  `ease_in` on a key shapes the arrival at it. `repeat`: `cycle` or `pingpong`.
+  `"interp": "smooth"` beside `keys`: one curve through every key that doesn't
+  stop at each (`"flow"`: also moving at both ends); use it for cameras with
+  three keys or more. `"space": "log"`: a zoom that feels even.
 - **Drivers**: `wiggle` (smooth noise: `frequency`, `amplitude`, `base`,
   `seed`, `octaves`), `oscillate` (`frequency`, `amplitude`, `base`,
   `phase`, `wave`), `audio` (follows a soundtrack band: `src`, `band`

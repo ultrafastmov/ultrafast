@@ -39,7 +39,7 @@ class EaseSpring(TypedDict, total=False):
     spring: Numbers  # damping ratio, oscillations
 
 
-Ease = Union[Literal['linear', 'hold', 'in_quad', 'out_quad', 'in_out_quad', 'in_cubic', 'out_cubic', 'in_out_cubic', 'in_sine', 'out_sine', 'in_out_sine', 'in_expo', 'out_expo', 'in_out_expo', 'out_back', 'in_back', 'in_out_back', 'out_elastic', 'out_bounce', 'spring'], "EaseBezier", "EaseSpring"]
+Ease = Union[Literal['linear', 'hold', 'in_quad', 'out_quad', 'in_out_quad', 'in_cubic', 'out_cubic', 'in_out_cubic', 'in_sine', 'out_sine', 'in_out_sine', 'in_expo', 'out_expo', 'in_out_expo', 'out_back', 'in_back', 'in_out_back', 'out_elastic', 'out_bounce', 'strike', 'spring'], "EaseBezier", "EaseSpring"]
 
 
 #: a word cue: @s02 (a section's start), @s02/fire#2+0.1 (the second fire in it, 0.1 s later), @s02.end, or a name from the document's cues
@@ -52,17 +52,20 @@ Time = Union[float, "Cue"]
 
 class Key(TypedDict, total=False):
     ease: Ease  # the ease into the next key. Default: linear.
+    ease_in: Ease  # shapes the arrival at this key. Default: linear.
     t: Time
     v: Union[float, Numbers, str]  # a number, a list or a #hex colour
 
 
-#: a key written short: [t, v] or [t, v, ease]
+#: a key written short: [t, v], [t, v, ease] or [t, v, ease, ease_in]
 KeyTuple = List[Any]
 
 
 class AnimatedKeys(TypedDict, total=False):
+    interp: Literal['smooth', 'flow']  # one curve through every key, without stops and without overshoot (eases but `hold` don't apply): smooth starts and ends at rest, flow is moving at both ends
     keys: List[Union[Key, KeyTuple]]
     repeat: Literal['cycle', 'pingpong']  # after the last key
+    space: Literal['log']  # by ratio, for zooms: equal steps look equal
 
 
 class AnimatedExpr(TypedDict, total=False):

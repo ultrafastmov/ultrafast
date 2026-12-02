@@ -58,14 +58,24 @@ fn stroke_width(w: Param) -> Option<Param> {
     const HAIRLINE: f64 = 1e-3;
     match w {
         Param::Number(v) if v <= 0.0 => None,
-        Param::Animated { mut keys, repeat } => {
+        Param::Animated {
+            mut keys,
+            repeat,
+            interp,
+            space,
+        } => {
             if keys.iter().all(|k| k.v.iter().all(|x| *x <= 0.0)) {
                 return None;
             }
             for x in keys.iter_mut().flat_map(|k| k.v.iter_mut()) {
                 *x = x.max(HAIRLINE);
             }
-            Some(Param::Animated { keys, repeat })
+            Some(Param::Animated {
+                keys,
+                repeat,
+                interp,
+                space,
+            })
         }
         w => Some(w),
     }
@@ -614,7 +624,10 @@ impl Builder<'_> {
             )
         };
         if let Some(a) = args("loopOut") {
-            if let Param::Animated { keys, .. } = p {
+            if let Param::Animated {
+                keys, interp, space, ..
+            } = p
+            {
                 let repeat = match a.first().map(String::as_str) {
                     Some("pingpong") => Some(ultrafast_graph::driver::Repeat::Pingpong),
                     Some("cycle") | Some("") | None => Some(ultrafast_graph::driver::Repeat::Cycle),
@@ -623,7 +636,12 @@ impl Builder<'_> {
                         None
                     }
                 };
-                return Param::Animated { keys, repeat };
+                return Param::Animated {
+                    keys,
+                    repeat,
+                    interp,
+                    space,
+                };
             }
             return p;
         }

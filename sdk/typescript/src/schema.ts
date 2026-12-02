@@ -6,9 +6,13 @@ export type HexColor = `#${string}`;
 
 /** One form of `Animated`. */
 export interface AnimatedKeys {
+  /** one curve through every key, without stops and without overshoot (eases but `hold` don't apply): smooth starts and ends at rest, flow is moving at both ends */
+  interp?: "smooth" | "flow";
   keys: (Key | KeyTuple)[];
   /** after the last key */
   repeat?: "cycle" | "pingpong";
+  /** by ratio, for zooms: equal steps look equal */
+  space?: "log";
 }
 
 /** One form of `Animated`. */
@@ -128,6 +132,7 @@ export type Ease =
   | "in_out_back"
   | "out_elastic"
   | "out_bounce"
+  | "strike"
   | "spring"
   | EaseBezier
   | EaseSpring;
@@ -166,13 +171,15 @@ export interface Item {
 export interface Key {
   /** the ease into the next key. Default: linear. */
   ease?: Ease;
+  /** shapes the arrival at this key. Default: linear. */
+  ease_in?: Ease;
   t: Time;
   /** a number, a list or a #hex colour */
   v: number | number[] | HexColor;
 }
 
-/** a key written short: [t, v] or [t, v, ease] */
-export type KeyTuple = [Time, number | number[] | HexColor] | [Time, number | number[] | HexColor, Ease];
+/** a key written short: [t, v], [t, v, ease] or [t, v, ease, ease_in] */
+export type KeyTuple = [Time, number | number[] | HexColor] | [Time, number | number[] | HexColor, Ease] | [Time, number | number[] | HexColor, Ease, Ease];
 
 /** seconds, or a word cue */
 export type Time = number | Cue;

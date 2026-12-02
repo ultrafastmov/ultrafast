@@ -220,10 +220,7 @@ pub fn camera_rect(
     Ok(if rects.windows(2).all(|w| w[0] == w[1]) {
         Param::Vector(rects[0].clone())
     } else {
-        Param::Animated {
-            keys: keys(&rects, fmt.fps),
-            repeat: None,
-        }
+        Param::keyed(keys(&rects, fmt.fps))
     })
 }
 
@@ -261,6 +258,7 @@ fn keys(values: &[Vec<f64>], fps: f64) -> Vec<Key> {
                 t: k as f64 / fps,
                 v: values[k].clone(),
                 ease: if jump(k) { Ease::Hold } else { Ease::Linear },
+                ease_in: Ease::Linear,
             });
         }
     }
@@ -291,10 +289,7 @@ fn component(src: &str, start: f64, track: &[CameraFrame], fps: f64) -> Componen
     let rect = if rects.windows(2).all(|w| w[0] == w[1]) {
         Param::Vector(rects[0].clone())
     } else {
-        Param::Animated {
-            keys: keys(&rects, fps),
-            repeat: None,
-        }
+        Param::keyed(keys(&rects, fps))
     };
     nodes.insert("camera".into(), video(src, start, rect));
     // Protect shots: a blurred, dimmed cover of the same footage behind the
@@ -512,7 +507,7 @@ mod tests {
             v.push(vec![-1500.0, 0.0, 3413.0, 1920.0]);
         }
         let ks = keys(&v, fps);
-        let p = Param::Animated { keys: ks, repeat: None };
+        let p = Param::keyed(ks);
         for (k, want) in v.iter().enumerate() {
             let got = p.eval(k as f64 / fps).unwrap();
             assert!((got[0] - want[0]).abs() < 1e-9, "frame {k}: {got:?} vs {want:?}");

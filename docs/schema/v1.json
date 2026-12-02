@@ -5,6 +5,13 @@
       "oneOf": [
         {
           "properties": {
+            "interp": {
+              "description": "one curve through every key, without stops and without overshoot (eases but `hold` don't apply): smooth starts and ends at rest, flow is moving at both ends",
+              "enum": [
+                "smooth",
+                "flow"
+              ]
+            },
             "keys": {
               "items": {
                 "anyOf": [
@@ -24,6 +31,12 @@
               "enum": [
                 "cycle",
                 "pingpong"
+              ]
+            },
+            "space": {
+              "description": "by ratio, for zooms: equal steps look equal",
+              "enum": [
+                "log"
               ]
             }
           },
@@ -300,6 +313,7 @@
             "in_out_back",
             "out_elastic",
             "out_bounce",
+            "strike",
             "spring"
           ]
         },
@@ -425,6 +439,10 @@
           "$ref": "#/$defs/ease",
           "description": "the ease into the next key. Default: linear."
         },
+        "ease_in": {
+          "$ref": "#/$defs/ease",
+          "description": "shapes the arrival at this key. Default: linear."
+        },
         "t": {
           "$ref": "#/$defs/time"
         },
@@ -454,8 +472,8 @@
       "type": "object"
     },
     "key_tuple": {
-      "description": "a key written short: [t, v] or [t, v, ease]",
-      "maxItems": 3,
+      "description": "a key written short: [t, v], [t, v, ease] or [t, v, ease, ease_in]",
+      "maxItems": 4,
       "minItems": 2,
       "prefixItems": [
         {
@@ -483,6 +501,10 @@
         {
           "$ref": "#/$defs/ease",
           "description": "the ease into the next key. Default: linear."
+        },
+        {
+          "$ref": "#/$defs/ease",
+          "description": "shapes the arrival at this key. Default: linear."
         }
       ],
       "type": "array"

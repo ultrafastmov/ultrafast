@@ -36,6 +36,7 @@ pub const EASES: &[&str] = &[
     "in_out_back",
     "out_elastic",
     "out_bounce",
+    "strike",
     "spring",
 ];
 
@@ -139,14 +140,15 @@ pub fn json_schema() -> Value {
     });
     let key_tuple = json!({
         "type": "array",
-        "description": "a key written short: [t, v] or [t, v, ease]",
+        "description": "a key written short: [t, v], [t, v, ease] or [t, v, ease, ease_in]",
         "prefixItems": [
             { "$ref": "#/$defs/time", "description": "seconds, or a word cue" },
             key_value.clone(),
             { "$ref": "#/$defs/ease", "description": "the ease into the next key. Default: linear." },
+            { "$ref": "#/$defs/ease", "description": "shapes the arrival at this key. Default: linear." },
         ],
         "minItems": 2,
-        "maxItems": 3,
+        "maxItems": 4,
     });
     let node_inputs = json!({
         "description": "port name to the id of the node feeding it; a list is the ports in0, in1, ... in order (an `over`'s layers, bottom first)",
@@ -288,6 +290,7 @@ pub fn json_schema() -> Value {
                     "t": { "$ref": "#/$defs/time" },
                     "v": key_value,
                     "ease": { "$ref": "#/$defs/ease", "description": "the ease into the next key. Default: linear." },
+                    "ease_in": { "$ref": "#/$defs/ease", "description": "shapes the arrival at this key. Default: linear." },
                 },
             },
             "animated": {
@@ -299,6 +302,8 @@ pub fn json_schema() -> Value {
                         "properties": {
                             "keys": { "type": "array", "items": any_key, "minItems": 1 },
                             "repeat": { "enum": ["cycle", "pingpong"], "description": "after the last key" },
+                            "interp": { "enum": ["smooth", "flow"], "description": "one curve through every key, without stops and without overshoot (eases but `hold` don't apply): smooth starts and ends at rest, flow is moving at both ends" },
+                            "space": { "enum": ["log"], "description": "by ratio, for zooms: equal steps look equal" },
                         },
                     },
                     {

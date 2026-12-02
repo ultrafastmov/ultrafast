@@ -358,7 +358,12 @@ fn component(p: &Param, i: usize) -> Option<Param> {
     match p {
         Param::Number(v) => Some(Param::Number(*v)),
         Param::Vector(v) => v.get(i).map(|x| Param::Number(*x)),
-        Param::Animated { keys, repeat } => Some(Param::Animated {
+        Param::Animated {
+            keys,
+            repeat,
+            interp,
+            space,
+        } => Some(Param::Animated {
             keys: keys
                 .iter()
                 .map(|k| {
@@ -368,6 +373,8 @@ fn component(p: &Param, i: usize) -> Option<Param> {
                 })
                 .collect(),
             repeat: *repeat,
+            interp: *interp,
+            space: *space,
         }),
         _ => None,
     }

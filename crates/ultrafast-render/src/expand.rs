@@ -606,7 +606,7 @@ impl Renderer {
                         }
                     })
                     .collect();
-                baked.push((id.clone(), name.clone(), ultrafast_graph::Param::Animated { keys, repeat: None }));
+                baked.push((id.clone(), name.clone(), ultrafast_graph::Param::keyed(keys)));
             }
         }
         for (id, name, p) in baked {

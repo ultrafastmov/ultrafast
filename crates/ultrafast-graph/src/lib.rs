@@ -20,7 +20,7 @@ mod vals;
 pub use canonical::canonical_json;
 pub use computed::Computed;
 pub use cues::{Cues, Time};
-pub use curve::{Ease, Key};
+pub use curve::{Ease, Interp, Key, KeySpace};
 pub use edit::{Change, Edit, EditError, parse_edits};
 pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef};
@@ -110,6 +110,11 @@ pub enum Param {
         /// After the last key: start over, or play back and forth.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repeat: Option<driver::Repeat>,
+        /// How values move between the keys: straight and eased unless set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interp: Option<Interp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<KeySpace>,
     },
     Wiggle {
         wiggle: driver::Wiggle,
@@ -130,11 +135,29 @@ pub enum Param {
     Computed(Computed),
 }
 
+/// The time on the keys at `t`.
+fn repeated(keys: &[Key], repeat: Option<driver::Repeat>, t: f64) -> f64 {
+    match (repeat, keys.first(), keys.last()) {
+        (Some(r), Some(a), Some(b)) => driver::repeat_time(t, a.t, b.t, r),
+        _ => t,
+    }
+}
+
 fn write_computed<S: serde::Serializer>(c: &Computed, s: S) -> Result<S::Ok, S::Error> {
     s.collect_map([("computed", format!("{c:?}"))])
 }
 
 impl Param {
+    /// Keys, straight from one to the next.
+    pub fn keyed(keys: Vec<Key>) -> Param {
+        Param::Animated {
+            keys,
+            repeat: None,
+            interp: None,
+            space: None,
+        }
+    }
+
     /// Whether the value changes with time.
     pub fn is_animated(&self) -> bool {
         match self {
@@ -164,14 +187,24 @@ impl Param {
             return None;
         }
         Some(match self {
-            Param::Animated { keys, repeat } => {
+            Param::Animated {
+                keys,
+                repeat,
+                interp,
+                space,
+            } => {
                 let mut keys = keys.clone();
                 for k in &mut keys {
                     if let Some(c) = k.cue.take() {
                         k.t = time(&c);
                     }
                 }
-                Param::Animated { keys, repeat: *repeat }
+                Param::Animated {
+                    keys,
+                    repeat: *repeat,
+                    interp: *interp,
+                    space: *space,
+                }
             }
             Param::Text(s) => Param::Number(time(s)),
             Param::Expr { expr } => Param::Expr { expr: expr.bound(time) },
@@ -196,10 +229,12 @@ impl Param {
         match self {
             Param::Number(n) => Some(Vals::from_slice(&[*n])),
             Param::Vector(v) => Some(Vals::from_slice(v)),
-            Param::Animated { keys, repeat } => match (repeat, keys.first(), keys.last()) {
-                (Some(r), Some(a), Some(b)) => curve::sample_vals(keys, driver::repeat_time(t, a.t, b.t, *r)),
-                _ => curve::sample_vals(keys, t),
-            },
+            Param::Animated {
+                keys,
+                repeat,
+                interp,
+                space,
+            } => curve::sample_vals(keys, repeated(keys, *repeat, t), *interp, *space),
             Param::Text(_) | Param::Bool(_) => None,
             Param::Computed(c) => Some(c.eval(t)),
             other => other.eval(t).map(Vals::Heap),
@@ -210,10 +245,12 @@ impl Param {
         match self {
             Param::Number(n) => Some(vec![*n]),
             Param::Vector(v) => Some(v.clone()),
-            Param::Animated { keys, repeat } => match (repeat, keys.first(), keys.last()) {
-                (Some(r), Some(a), Some(b)) => curve::sample(keys, driver::repeat_time(t, a.t, b.t, *r)),
-                _ => curve::sample(keys, t),
-            },
+            Param::Animated {
+                keys,
+                repeat,
+                interp,
+                space,
+            } => curve::sample(keys, repeated(keys, *repeat, t), *interp, *space),
             Param::Wiggle { wiggle } => Some(wiggle.eval(t)),
             Param::Oscillate { oscillate } => Some(oscillate.eval(t)),
             Param::Audio { audio } => Some(vec![audio.range.first().copied().unwrap_or(0.0)]),
@@ -449,8 +486,9 @@ fn write_keys<S: serde::Serializer>(keys: &[Key], s: S) -> Result<S::Ok, S::Erro
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeSeq;
             let k = self.0;
-            let eased = k.ease != Ease::Linear;
-            let mut seq = s.serialize_seq(Some(2 + usize::from(eased)))?;
+            let into = k.ease_in != Ease::Linear;
+            let eased = into || k.ease != Ease::Linear;
+            let mut seq = s.serialize_seq(Some(2 + usize::from(eased) + usize::from(into)))?;
             seq.serialize_element(&k.time())?;
             match k.v.as_slice() {
                 [x] => seq.serialize_element(x)?,
@@ -459,13 +497,16 @@ fn write_keys<S: serde::Serializer>(keys: &[Key], s: S) -> Result<S::Ok, S::Erro
             if eased {
                 seq.serialize_element(&k.ease)?;
             }
+            if into {
+                seq.serialize_element(&k.ease_in)?;
+            }
             seq.end()
         }
     }
     s.collect_seq(keys.iter().map(Short))
 }
 
-/// Whether a document's JSON writes any key short (`[t, v, ease]`).
+/// Whether a document's JSON writes any key short (`[t, v, ease, ease_in]`).
 fn has_short_keys(doc: &serde_json::Value) -> bool {
     fn short(v: &serde_json::Value) -> bool {
         v.as_object().is_some_and(|p| {
