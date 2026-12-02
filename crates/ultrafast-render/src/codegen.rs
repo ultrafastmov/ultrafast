@@ -81,7 +81,9 @@ pub enum Slot {
     Value(f32),
     /// Zeros (padding a repeated layer to its stride).
     Pad(usize),
-    /// Two floats per texture binding: where each placed texture sits.
+    /// Three floats for the kernel's own picture: its first texel on the
+    /// frame's grid, and whether it is not the frame. Then three per texture
+    /// binding: where each placed texture sits and its texel size.
     Origins,
 }
 
@@ -194,7 +196,7 @@ impl Emitter<'_> {
                 let v = self.var();
                 let o = self.origin(&t);
                 if identity {
-                    self.code += &format!("    float4 {v} = load_t({t}, gid.xy, {o});\n");
+                    self.code += &format!("    float4 {v} = load_t({t}, pix, {o});\n");
                 } else {
                     self.code += &format!("    float4 {v} = sample_t({t}, {ctx}.pos, {o});\n");
                 }
@@ -380,7 +382,7 @@ impl Emitter<'_> {
                     let load = self.texture_picker(true);
                     format!(
                         "uint b = uint(P[{q}]); if (P[ORIGINS_BASE_ + 3 * b + 2] == P[1]) {{ \
-                         int2 p = int2(gid.xy) - int2(round(pf2(ORIGINS_BASE_ + 3 * b) / P[1])); \
+                         int2 p = pix - int2(round(pf2(ORIGINS_BASE_ + 3 * b) / P[1])); \
                          if (p.x >= 0 && p.y >= 0 && p.x < int(P[{q} + 1]) && p.y < int(P[{q} + 2])) {f} = {load}(b, p); }} \
                          else {{ {sampled} }}"
                     )
@@ -571,8 +573,11 @@ pub fn generate(spec: &[SpecNode], root: usize) -> Generated {
             }
         }
     }
-    // Texture origins and texel sizes (3 floats each) follow the node params.
-    let origins = e.next_offset;
+    // Where the kernel draws (3 floats), then its textures' origins and texel
+    // sizes (3 each), follow the node params. (How many textures there are
+    // must not show in the code: runs of any length share a kernel.)
+    let own = e.next_offset;
+    let origins = own + 3;
     for k in 0..e.bindings.len() {
         let off = origins + 3 * k;
         let ph = format!("ORIGIN_T{k}_");
@@ -585,7 +590,8 @@ pub fn generate(spec: &[SpecNode], root: usize) -> Generated {
     let param_len = origins + 3 * e.bindings.len() + runs.iter().map(|r| r.stride * r.layers.len()).sum::<usize>();
     let body = format!(
         "{}\n[shader(\"compute\")]\n[numthreads(16, 16, 1)]\nvoid {ENTRY}(uint3 gid: SV_DispatchThreadID) {{\n    \
-         if (outside_frame(gid.xy)) return;\n    Ctx c0 = root_ctx(gid.xy);\n{}    OUT.Store(gid.xy, {v});\n}}\n",
+         if (P[{own} + 2] > 0.5 ? outside_output(gid.xy) : outside_frame(gid.xy)) return;\n    \
+         int2 pix = int2(gid.xy) + int2(pf2({own}));\n    Ctx c0 = ctx_at(pix);\n{}    OUT.Store(gid.xy, {v});\n}}\n",
         e.decls, e.code
     );
     let key = blake3::hash(body.as_bytes()).to_hex()[..24].to_string();
@@ -690,11 +696,11 @@ mod tests {
         assert!(g.body.contains("if (in_rect(c0.pos, pf4(6)))"), "{}", g.body);
         assert!(g.body.contains("g_shape(c"), "{}", g.body);
         // Origin of T0 follows the 26 node param floats (over carries a 4-float guard).
-        assert!(g.body.contains("load_t(T0, gid.xy, 30)"), "{}", g.body);
+        assert!(g.body.contains("load_t(T0, pix, 33)"), "{}", g.body);
         assert_eq!(g.bindings, vec![7]);
         // transform(7) + shape(13) + over(2) after the header, plus one
-        // origin and texel size.
-        assert_eq!(g.param_len, 4 + 7 + 13 + 2 + 4 + 3);
+        // origin and texel size, and the output's own place.
+        assert_eq!(g.param_len, 4 + 7 + 13 + 2 + 4 + 3 + 3);
     }
 
     fn chain(n: usize, texture_every: usize) -> Vec<SpecNode> {

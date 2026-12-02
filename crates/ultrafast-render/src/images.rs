@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::SystemTime;
-use ultrafast_gpu::{Device, PixelFormat, Texture, TextureDesc};
+use ultrafast_gpu::{Device, GpuError, PixelFormat, Texture, TextureDesc};
 
 /// What a media file was when it was read (modified time and length): a
 /// different stamp later means it was rewritten.
@@ -145,7 +145,8 @@ fn decode_webp(path: &Path, device: Option<&Device>) -> Option<Decoded> {
         };
         let (rgba, staged) = match device {
             Some(device) => {
-                let buf = device.create_buffer(len, None);
+                // No room for it there: decoded to memory, uploaded later.
+                let buf = device.create_buffer(len, None).ok()?;
                 if !decode(&mut buf.mapped()[..len]) {
                     return None;
                 }
@@ -285,7 +286,7 @@ impl ImageCache {
     /// Advances loading images. Newly decoded images are uploaded (counted as
     /// uploads); the returned textures still need the working-space pass,
     /// which the caller encodes and then reports with `mark_ready`.
-    pub fn poll(&mut self, device: &Device, block: bool) -> Vec<(String, Texture)> {
+    pub fn poll(&mut self, device: &Device, block: bool) -> Result<Vec<(String, Texture)>, GpuError> {
         let mut uploaded = Vec::new();
         for (src, st) in self.entries.iter_mut() {
             if let ImageState::Loading(rx) = st {
@@ -306,7 +307,7 @@ impl ImageCache {
                         let tex = match &d.staged {
                             Some(buf) => device.upload_texture_from(desc, buf),
                             None => device.upload_texture(desc, &d.rgba),
-                        };
+                        }?;
                         if d.final_format.is_some() {
                             *st = ImageState::Ready(tex);
                         } else {
@@ -318,7 +319,7 @@ impl ImageCache {
                 }
             }
         }
-        uploaded
+        Ok(uploaded)
     }
 
     pub fn mark_ready(&mut self, src: &str, tex: Texture) {

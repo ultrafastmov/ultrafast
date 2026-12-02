@@ -68,6 +68,20 @@ Ctx root_ctx(uint2 gid) {
     return c;
 }
 
+// The same, of a pixel of the frame's grid (a kernel drawing somewhere else
+// than the frame: its pixels are offset).
+Ctx ctx_at(int2 pix) {
+    Ctx c;
+    c.pos = (float2(pix) + 0.5) * P[1];
+    c.px = P[1];
+    return c;
+}
+bool outside_output(uint2 gid) {
+    uint w, h;
+    OUT.GetDimensions(w, h);
+    return gid.x >= w || gid.y >= h;
+}
+
 bool outside_frame(uint2 gid) {
     return float(gid.x) * P[1] >= P[2] || float(gid.y) * P[1] >= P[3];
 }
@@ -95,12 +109,16 @@ float4 sample_o(Texture2D<float4> t, float2 pos, uint o) {
 // texel): the output's, or more for a blur kept at the resolution it was
 // computed at, which is sampled where a texel of the output's would be
 // loaded.
-float4 load_t(Texture2D<float4> t, uint2 gid, uint o) {
+float4 load_t(Texture2D<float4> t, int2 pix, uint o) {
     float s = P[o + 2];
-    if (s == P[1]) return load_o(t, gid, o);
     uint w, h;
     t.GetDimensions(w, h);
-    return t.SampleLevel(S, ((float2(gid) + 0.5) * P[1] - pf2(o)) / (float2(w, h) * s), 0);
+    if (s == P[1]) {
+        int2 p = pix - int2(round(pf2(o) / P[1]));
+        if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) return float4(0.0);
+        return t.Load(int3(p, 0));
+    }
+    return t.SampleLevel(S, ((float2(pix) + 0.5) * P[1] - pf2(o)) / (float2(w, h) * s), 0);
 }
 float4 sample_t(Texture2D<float4> t, float2 pos, uint o) {
     uint w, h;
@@ -356,13 +374,15 @@ float soft_light1(float b, float s) {
 }
 float dodge1(float b, float s) { return b <= 0.0 ? 0.0 : (s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s))); }
 float burn1(float b, float s) { return b >= 1.0 ? 1.0 : (s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - b) / s)); }
-float hard1(float b, float s) { return s <= 0.5 ? b * 2.0 * s : 1.0 - (1.0 - b) * (1.0 - (2.0 * s - 1.0)); }
+// (Two highlights past white would come out darker than either.)
+float screen1(float b, float s) { return max(b + s - b * s, max(b, s)); }
+float hard1(float b, float s) { return s <= 0.5 ? b * 2.0 * s : screen1(b, 2.0 * s - 1.0); }
 
 // W3C compositing blend functions B(cb, cs), straight color.
 float3 blend_fn(int m, float3 b, float3 s) {
     switch (m) {
     case 1: return b * s;
-    case 2: return b + s - b * s;
+    case 2: return float3(screen1(b.r, s.r), screen1(b.g, s.g), screen1(b.b, s.b));
     case 3: return float3(hard1(s.r, b.r), hard1(s.g, b.g), hard1(s.b, b.b));
     case 4: return min(b, s);
     case 5: return max(b, s);
@@ -410,7 +430,7 @@ float4 f_composite(Ctx c, float4 s, float4 d, uint o) {
 // mask [1]: mode (0 alpha, 1 inverted alpha, 2 luma, 3 inverted luma)
 float4 f_mask(Ctx c, float4 src, float4 m, uint o) {
     int mode = pi(o);
-    float k = mode >= 2 ? luma(unpremul(m)) * m.a : m.a;
+    float k = mode >= 2 ? saturate(luma(unpremul(m))) * m.a : m.a;
     if (mode == 1 || mode == 3) k = 1.0 - k;
     return src * k;
 }
@@ -418,12 +438,27 @@ float4 f_mask(Ctx c, float4 src, float4 m, uint o) {
 // mix [1]: t (0 = a, 1 = b)
 float4 f_mix(Ctx c, float4 a, float4 b, uint o) { return lerp(a, b, pf(o)); }
 
-// adjust [6]: exposure (stops, linear), contrast, saturation, hue (rad),
-// brightness, gamma. All but exposure act on sRGB-encoded straight color.
-float4 f_adjust(Ctx c, float4 v, uint o) {
-    if (v.a <= 0.0) return v;
-    float3 rgb = unpremul(v) * exp2(pf(o));
-    rgb = linear_to_srgb(rgb);
+// What a grade takes as the opacity of `v`: its alpha, unless its color is
+// far brighter than that covers. Such a pixel is light (a glow, which may
+// have no alpha at all) and is graded as if it shone on opaque black, less
+// what the grade makes of the black (`light_only`).
+float grade_alpha(float4 v) {
+    float a = saturate(v.a);
+    float m = max(v.r, max(v.g, v.b));
+    return a >= 1.0 ? v.a : lerp(v.a, 1.0, smoothstep(4.0, 8.0, m / max(a, 1e-6)));
+}
+
+// The brightest a pixel comes out of a grade (16-bit floats end at 65504).
+static const float GRADE_MAX = 1.0e4;
+
+// A graded straight color (`black`: what the grade makes of black) laid back
+// at the opacity `a` the grade took it at, in a pixel of alpha `alpha`.
+float4 light_only(float3 graded, float3 black, float a, float alpha) {
+    return float4(clamp(graded * a - black * (a - alpha), float3(0.0), float3(GRADE_MAX)), alpha);
+}
+
+float3 adjusted(float3 rgb, uint o) {
+    rgb = linear_to_srgb(rgb * exp2(pf(o)));
     rgb = (rgb - 0.5) * pf(o + 1) + 0.5 + pf(o + 4);
     float l = luma(rgb);
     rgb = lerp(float3(l), rgb, pf(o + 2));
@@ -434,18 +469,40 @@ float4 f_adjust(Ctx c, float4 v, uint o) {
         float ch = cos(h), sh = sin(h);
         rgb = rgb * ch + cross(k, rgb) * sh + k * dot(k, rgb) * (1.0 - ch);
     }
-    rgb = pow(max(rgb, float3(0.0)), float3(1.0 / max(pf(o + 5), 1e-3)));
-    return float4(srgb_to_linear(saturate(rgb)) * v.a, v.a);
+    rgb = max(rgb, float3(0.0));
+    // (Past white gamma changes nothing, as it does not at white.)
+    rgb = max(rgb, float3(1.0)) * pow(min(rgb, float3(1.0)), float3(1.0 / max(pf(o + 5), 1e-3)));
+    return srgb_to_linear(rgb);
 }
 
-// levels [5]: in black, in white, gamma, out black, out white (encoded)
-float4 f_levels(Ctx c, float4 v, uint o) {
-    if (v.a <= 0.0) return v;
-    float3 e = linear_to_srgb(unpremul(v));
+// adjust [6]: exposure (stops, linear), contrast, saturation, hue (rad),
+// brightness, gamma. All but exposure act on sRGB-encoded straight color,
+// and highlights past white stay past it.
+float4 f_adjust(Ctx c, float4 v, uint o) {
+    float a = grade_alpha(v);
+    if (a <= 0.0) return v;
+    float3 rgb = adjusted(max(v.rgb, float3(0.0)) / a, o);
+    return light_only(rgb, a > v.a ? adjusted(float3(0.0), o) : float3(0.0), a, v.a);
+}
+
+float3 leveled(float3 x, uint o) {
+    float white = max(pf(o + 1), 1.0);
+    float3 over = max(x / srgb_to_linear1(white), float3(1.0));
+    float3 e = min(linear_to_srgb(x), float3(white));
     e = saturate((e - pf(o)) / max(pf(o + 1) - pf(o), 1e-4));
     e = pow(e, float3(1.0 / max(pf(o + 2), 1e-3)));
     e = lerp(float3(pf(o + 3)), float3(pf(o + 4)), e);
-    return float4(srgb_to_linear(e) * v.a, v.a);
+    return srgb_to_linear(e) * over;
+}
+
+// levels [5]: in black, in white, gamma, out black, out white (encoded). A
+// highlight past white (and past in white) comes out as many times brighter
+// than one at white as it went in.
+float4 f_levels(Ctx c, float4 v, uint o) {
+    float a = grade_alpha(v);
+    if (a <= 0.0) return v;
+    float3 rgb = leveled(max(v.rgb, float3(0.0)) / a, o);
+    return light_only(rgb, a > v.a ? leveled(float3(0.0), o) : float3(0.0), a, v.a);
 }
 
 // color_matrix [20]: 4x5 row-major on straight linear RGBA
@@ -486,14 +543,14 @@ float4 f_lut(Ctx c, float4 v, uint o, Texture2D<float4> t) {
 float4 f_invert(Ctx c, float4 v, uint o) {
     if (v.a <= 0.0) return v;
     float3 e = linear_to_srgb(unpremul(v));
-    e = lerp(e, 1.0 - e, pf(o));
+    e = max(lerp(e, 1.0 - e, pf(o)), float3(0.0));
     return float4(srgb_to_linear(e) * v.a, v.a);
 }
 
 // tint [8]: color for shadows, color for highlights (premultiplied linear;
 // only their rgb is used), mapped by luminance
 float4 f_tint(Ctx c, float4 v, uint o) {
-    float l = luma(linear_to_srgb(unpremul(v)));
+    float l = saturate(luma(linear_to_srgb(unpremul(v))));
     float3 rgb = lerp(unpremul(pf4(o)), unpremul(pf4(o + 4)), l);
     return float4(rgb * v.a, v.a);
 }
@@ -778,26 +835,9 @@ void acc_add(int idx, float v) {
     InterlockedAdd(B1[idx], int(round(v * ACC_SCALE)), dummy);
 }
 
-// Params: [4] segment count, [5..7] region size, [7..9] region origin in
-// the frame. The accumulator covers the region, which may extend past the
-// frame (content placed off-screen and moved in by later transforms), once
-// per color group (one plane after another).
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
-    uint n = uint(P[4]);
-    if (tid.x >= n) return;
-    int w = int(P[5]);
-    int h = int(P[6]);
-    int stride = w + 2;
-    float4 seg = B2[tid.x * 2] - float4(P[7], P[8], P[7], P[8]);
-    float4 meta = B2[tid.x * 2 + 1];
-    float weight = meta.x;
-    int plane = int(meta.y + 0.5) * stride * h;
-    // Clamp x into the frame: area left of x = 0 lands in column 0, which
-    // the row prefix sum carries to every pixel on its right.
-    float2 p0 = float2(clamp(seg.x, 0.0, float(w)), seg.y);
-    float2 p1 = float2(clamp(seg.z, 0.0, float(w)), seg.w);
+// Deposits one piece of a segment lying within 0 <= x <= w (region px)
+// into the accumulator plane at `plane`.
+void raster_piece(float2 p0, float2 p1, float weight, int plane, int stride, int w, int h) {
     if (p0.y == p1.y) return;
     float dir = weight;
     if (p0.y > p1.y) {
@@ -805,15 +845,18 @@ void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
         dir = -weight;
     }
     if (p1.y <= 0.0 || p0.y >= float(h)) return;
+    float fw = float(w);
     float dxdy = (p1.x - p0.x) / (p1.y - p0.y);
     float x = p0.x;
     if (p0.y < 0.0) x -= p0.y * dxdy;
+    x = clamp(x, 0.0, fw);
     int y0 = max(int(floor(p0.y)), 0);
     int y1 = min(int(ceil(p1.y)), h);
     for (int y = y0; y < y1; y++) {
         int line = plane + y * stride;
         float dy = min(float(y + 1), p1.y) - max(float(y), p0.y);
-        float xnext = x + dxdy * dy;
+        // Stepping can stray a rounding error past the piece's ends.
+        float xnext = clamp(x + dxdy * dy, 0.0, fw);
         float d = dy * dir;
         float x0 = min(x, xnext);
         float x1 = max(x, xnext);
@@ -846,6 +889,55 @@ void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
             acc_add(line + x1i, d * am);
         }
         x = xnext;
+    }
+}
+
+// Params: [4] segment count, [5..7] region size, [7..9] region origin in
+// the frame. The accumulator covers the region, which may extend past the
+// frame (content placed off-screen and moved in by later transforms), once
+// per color group (one plane after another).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
+    uint n = uint(P[4]);
+    if (tid.x >= n) return;
+    int w = int(P[5]);
+    int h = int(P[6]);
+    int stride = w + 2;
+    float4 seg = B2[tid.x * 2] - float4(P[7], P[8], P[7], P[8]);
+    float4 meta = B2[tid.x * 2 + 1];
+    float weight = meta.x;
+    int plane = int(meta.y + 0.5) * stride * h;
+    float2 a = seg.xy;
+    float2 b = seg.zw;
+    if (a.y == b.y) return;
+    // Split where the segment crosses x = 0 and x = w, then move the pieces
+    // outside onto those lines: area left of the region lands in column 0,
+    // which the row prefix sum carries to every pixel on its right; area
+    // right of it lands past the last column, which nothing reads. Clamping
+    // the ends alone would bend the piece inside and paint a wedge.
+    float fw = float(w);
+    float s0 = 2.0;
+    float s1 = 2.0;
+    float dx = b.x - a.x;
+    if (dx != 0.0) {
+        float u = -a.x / dx;
+        float v = (fw - a.x) / dx;
+        if (u > 0.0 && u < 1.0) s0 = u;
+        if (v > 0.0 && v < 1.0) s1 = v;
+        if (s1 < s0) {
+            float t = s0; s0 = s1; s1 = t;
+        }
+    }
+    float2 lo = float2(0.0, -1e30);
+    float2 hi = float2(fw, 1e30);
+    float2 q0 = clamp(a, lo, hi);
+    float2 q1 = clamp(s0 < 1.0 ? lerp(a, b, s0) : b, lo, hi);
+    raster_piece(q0, q1, weight, plane, stride, w, h);
+    if (s0 < 1.0) {
+        float2 q2 = clamp(s1 < 1.0 ? lerp(a, b, s1) : b, lo, hi);
+        raster_piece(q1, q2, weight, plane, stride, w, h);
+        if (s1 < 1.0) raster_piece(q2, clamp(b, lo, hi), weight, plane, stride, w, h);
     }
 }
 

@@ -23,6 +23,7 @@ ultrafast-media.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 png.workspace = true
+blake3 = "1"
 winit = { version = "0.30", optional = true }
 
 # Preview audio needs a window, which macOS and Windows have; keeping cpal

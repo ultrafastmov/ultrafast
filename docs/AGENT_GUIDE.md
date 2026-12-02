@@ -40,7 +40,8 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
    format (`.mov`, `.webm`, `.gif`, `frames/` for PNGs, `.wav`), and
    `--quality draft|standard|high|master`, `--size 720p|1080p|4k`, `--fps`,
    `--codec h264|hevc|av1|vp9|prores` and `--alpha` cover the rest; a draft
-   is the quickest way to watch the motion.
+   is the quickest way to watch the motion. Long films: see
+   [Long exports](#long-exports).
 
 ## Making it look good
 
@@ -142,6 +143,8 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
   sample per 2 px its fastest layer moves over the shutter (at least
   `samples`, at most `max_samples`), so fast motion blurs smooth instead
   of in steps and slow frames stay cheap.
+- Cuts stay clean under motion blur: a timing window opens and closes
+  between frames, so the first frame of a shot holds only that shot.
 
 ## Gotchas
 
@@ -150,10 +153,22 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
 - Sequence shots with timing windows on composites: an inactive `over`
   passes its background through; an inactive effect passes its source.
   Layers outside their windows cost nothing.
+- `offset`, `speed` and `loop` move a node's own keys, not its inputs. Only a
+  component's clock reaches inside. To move or reuse a whole shot, make it a
+  component and time the node that uses it.
 - Colors are sRGB hex or 0..1 arrays with straight alpha; compositing is
   linear light (`"space": "srgb"` to match CSS/Figma blending).
-- Paths and text stay vector until rasterized: put `transform` nodes
-  directly on them (absorbed, sharp at any scale).
+- Paths and text stay vector until rasterized: a `transform` directly on
+  them, or a camera (`transform`) over a whole composition, keeps them sharp
+  at any scale, through `crop`, `wave`, `displace` and `blur` too. Shaders
+  that read nothing follow the camera exactly, so give them no camera of
+  their own. What a zoom still softens: whatever is under a shader that
+  reads it (`in0`), `twirl`, `tile`, `corner_pin`, 3D, particles and footage.
+  Lay those over the moved picture instead where you can.
+- One set can serve any number of shots, each with its own camera: every
+  camera draws the set's text and paths for itself, sharp, and only while
+  its shot is on screen. A layer more than 8 transforms show at the same
+  moment is drawn once and stretched for each.
 - In components, `"$name"` refers to a component param; elsewhere text
   starting with `$` is literal.
 
@@ -164,6 +179,30 @@ See [RECONSTRUCTION.md](RECONSTRUCTION.md): `ultrafast reconstruct video.mp4
 backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
 `compare`, `fit` and `fit-motion` refine it.
 
+## Long exports
+
+    ultrafast estimate film.json --size 4k --memory
+    ultrafast export film.json film.mp4 --size 4k --workers auto --resume --log film.log
+
+- `film.mp4` appears when it is whole. An export that fails or is stopped
+  (Ctrl-C, TERM) leaves the file that was there before, or none.
+- `--resume` keeps the finished parts of an export that stops, in
+  `film.parts`; the same command goes on from them. A part is used again only
+  if its frames would come out the same: editing one shot renders that shot's
+  parts again and keeps the rest. The sound is always mixed afresh.
+  `--keep-parts` keeps a finished export's parts too, so the next one renders
+  only what changed (it takes as much disk again as the film; delete
+  `film.parts` when you are done). An export with neither flag leaves those
+  parts alone.
+- `--log FILE` keeps what the export says. Without it, an export whose output
+  is closed (`| head -1`, a script that was killed) stops; one whose output
+  nobody reads goes on and never waits for a reader.
+- `--bitrate 40M` is an average, and busy pictures run over it. `--bitrate 40M
+  --max-bitrate 40M` holds the film to it: the average stays within 5%, and
+  one second can go up to a third over. `--max-bitrate` alone caps the quality
+  level's bits (on a Mac it only lowers the average). The export prints the
+  bitrate it came to.
+
 ## When something is slow
 
 `ultrafast bench film.json` reports GPU and CPU time per frame, kernels,
@@ -173,4 +212,32 @@ samples each runs; `ultrafast plan film.json` shows how the graph fused into
 kernels. Static parts are cached and settled type is not redrawn; what
 costs most is usually a large layer that moves under motion blur (every
 sample redraws the kernels holding moving layers; the layers around them
-render once a frame, on the moving layers' averages).
+render once a frame, on the moving layers' averages, unless 8 or more moving
+layers meet in one composite, as under a camera: that is sampled whole).
+
+GPU memory goes mostly to vector layers: each visible path or text keeps a
+texture of the part of it on screen (8 bytes a pixel, so 66 MB for one that
+fills a 4K frame). Layers read directly by a blur keep its radius more on
+each side; layers read directly by a shader node, `corner_pin`, `wave`,
+`twirl`, `tile` or a mesh keep up to nine frames, so lay them over a
+composite first when only the frame matters. A layer faded out entirely
+(opacity 0) is not drawn and takes nothing.
+
+Before a long export, `ultrafast estimate film.json --size 4k --memory` finds
+the heaviest frame (every shot is looked at), names the layers holding most on
+it, and says how many workers fit in what is free now; `--workers N` needs N
+times as much. `--workers auto` starts with one and adds workers while the GPU
+has memory and time for them. A worker that runs out frees what it holds and
+leaves its frames to the others; an export fails for lack of memory only when
+a frame doesn't fit with the GPU to itself, and the error names the frame, the
+layer and the bytes. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the
+first frame and every Nth after it, each frame's peak and largest layers
+included; `ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates.
+
+Several jobs on one GPU (other agents' renders, other programs): add `--wait`
+to a command that renders, or set `ULTRAFAST_GPU_LOCK=path` for all of them,
+and they run one at a time in the order they came; `flock path command` in
+your own scripts shares the same lock. `check` and `plan` need next to no GPU
+memory and never wait. Without the lock, a frame that other programs left no
+room for frees what its process holds and waits for them, up to
+`ULTRAFAST_GPU_WAIT` seconds (60; 0 fails at once).

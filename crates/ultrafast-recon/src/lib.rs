@@ -376,7 +376,11 @@ pub fn fit(
     let refs: Vec<Frame> = times.iter().map(|&t| r.frame(t)).collect::<Result<_, _>>()?;
     // Reference frames live on the GPU; each evaluation reduces the error
     // there and reads back one partial sum per tile instead of the frame.
-    let ref_tex: Vec<ultrafast_gpu::Texture> = refs.iter().map(|f| f.upload(device)).collect();
+    let ref_tex: Vec<ultrafast_gpu::Texture> = refs
+        .iter()
+        .map(|f| f.upload(device))
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
 
     // Flatten the params into one search vector.
     let mut layout = Vec::new();
@@ -506,7 +510,7 @@ pub fn fit_motion(
     let mut psnrs = Vec::new();
     for &t in times {
         let target = r.frame(t)?;
-        let target_tex = target.upload(device);
+        let target_tex = target.upload(device).map_err(|e| e.to_string())?;
         let mut objective = |v: &[f64]| -> Result<f64, String> {
             evals += 1;
             let value = if v.len() == 1 {

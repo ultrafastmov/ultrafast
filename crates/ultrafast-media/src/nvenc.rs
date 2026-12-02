@@ -379,11 +379,21 @@ impl Cuda {
     }
 }
 
+/// CUDA_ERROR_OUT_OF_MEMORY.
+const CUDA_OUT_OF_MEMORY: sys::CUresult = 2;
+
 pub(crate) fn cu(r: sys::CUresult, what: &str) -> Result<(), String> {
     if r == 0 {
         Ok(())
     } else {
-        Err(format!("{what}: CUDA error {r}"))
+        Err(format!(
+            "{what}: {}CUDA error {r}",
+            if r == CUDA_OUT_OF_MEMORY {
+                "out of GPU memory, "
+            } else {
+                ""
+            }
+        ))
     }
 }
 
@@ -714,6 +724,18 @@ impl Encoder {
                 cfg.rcParams.maxBitRate = bits(rate.bitrate * 2);
             }
         }
+        if let Some(cap) = rate.cap {
+            // Held over a quarter of a second, the first frames to half of
+            // that: a second then goes over the cap by a tenth, or by a
+            // third where the parts of two workers join.
+            cfg.rcParams.maxBitRate = bits(cap);
+            cfg.rcParams.vbvBufferSize = bits(cap / 4);
+            cfg.rcParams.vbvInitialDelay = bits(cap / 8);
+            // Asked to stay where the average already is: constant bitrate.
+            if rate.quality.is_none() && cap <= rate.bitrate {
+                cfg.rcParams.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
+            }
+        }
         if let Some(m) = multipass {
             cfg.rcParams.multiPass = m;
         }
@@ -1032,7 +1054,16 @@ impl Encoder {
                 }
             }
         };
-        Err(format!("{what}: NVENC error {r}{detail}"))
+        Err(format!("{what}: {}NVENC error {r}{detail}", no_memory(r)))
+    }
+}
+
+/// Says so of the status NVENC gives when the GPU is full.
+fn no_memory(r: sys::NVENCSTATUS) -> &'static str {
+    if r == sys::_NVENCSTATUS_NV_ENC_ERR_OUT_OF_MEMORY {
+        "out of GPU memory, "
+    } else {
+        ""
     }
 }
 
@@ -1040,7 +1071,7 @@ fn nv(r: sys::NVENCSTATUS, what: &str) -> Result<(), String> {
     if r == sys::_NVENCSTATUS_NV_ENC_SUCCESS {
         Ok(())
     } else {
-        Err(format!("{what}: NVENC error {r}"))
+        Err(format!("{what}: {}NVENC error {r}", no_memory(r)))
     }
 }
 

@@ -109,7 +109,7 @@ pub struct GpuTiming {
     pub gpu_ms: f64,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum GpuError {
     #[error("no GPU device available")]
     NoDevice,
@@ -121,4 +121,89 @@ pub enum GpuError {
     Pipeline(String, String),
     #[error("command buffer failed: {0}")]
     Execution(String),
+    /// The GPU has no room for an allocation, after finished frames were
+    /// let go of. Nothing is lost: free something (or wait for another
+    /// process to) and the same call can succeed.
+    #[error("out of GPU memory: {}", .0)]
+    OutOfMemory(MemoryShortage),
+}
+
+impl GpuError {
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, GpuError::OutOfMemory(_))
+    }
+}
+
+/// What did not fit in GPU memory, and how full it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryShortage {
+    /// What was asked for ("texture 3840x2160 Rgba16Float").
+    pub what: String,
+    /// Its size in bytes (0: not known).
+    pub bytes: u64,
+    pub memory: MemoryState,
+}
+
+impl std::fmt::Display for MemoryShortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.what)?;
+        if self.bytes > 0 {
+            write!(f, " needs {}", human_bytes(self.bytes))?;
+        }
+        let m = &self.memory;
+        if m.total > 0 {
+            write!(
+                f,
+                ", with {} free of {} (this process holds {}",
+                human_bytes(m.free()),
+                human_bytes(m.total),
+                human_bytes(m.used)
+            )?;
+            match m.others() {
+                0 => write!(f, ")")?,
+                o => write!(f, ", other programs {})", human_bytes(o))?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The GPU's memory as this process sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryState {
+    /// The GPU's memory, or the limit this process was given.
+    pub total: u64,
+    /// What this process holds.
+    pub used: u64,
+    /// What this process can hold now: `total` less what other programs
+    /// hold, where the driver reports it.
+    pub budget: u64,
+}
+
+impl MemoryState {
+    /// What this process can still allocate.
+    pub fn free(&self) -> u64 {
+        self.budget.saturating_sub(self.used)
+    }
+
+    /// What other programs hold (or is otherwise out of reach).
+    pub fn others(&self) -> u64 {
+        self.total.saturating_sub(self.budget.max(self.used))
+    }
+}
+
+/// "812 MB", "12.9 GB": bytes for people (1 GB = 1024 MB).
+pub fn human_bytes(b: u64) -> String {
+    let mb = b as f64 / (1u64 << 20) as f64;
+    if b < 1 << 10 {
+        format!("{b} bytes")
+    } else if b < 1 << 20 {
+        format!("{:.0} KB", b as f64 / 1024.0)
+    } else if mb < 10.0 {
+        format!("{mb:.1} MB")
+    } else if mb < 1000.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.1} GB", mb / 1024.0)
+    }
 }

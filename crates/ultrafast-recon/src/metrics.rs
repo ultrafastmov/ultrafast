@@ -11,7 +11,7 @@ pub struct Frame {
 
 impl Frame {
     /// Uploads the frame as an RGBA8 (sRGB-encoded) GPU texture.
-    pub fn upload(&self, device: &ultrafast_gpu::Device) -> ultrafast_gpu::Texture {
+    pub fn upload(&self, device: &ultrafast_gpu::Device) -> Result<ultrafast_gpu::Texture, ultrafast_gpu::GpuError> {
         device.upload_texture(
             ultrafast_gpu::TextureDesc {
                 width: self.width,

@@ -92,6 +92,12 @@ fn export_settings() -> Vec<(&'static str, Value, &'static str, &'static str)> {
             "Average bits per second (or \"8M\") instead of constant quality",
         ),
         (
+            "max_bitrate",
+            json!({ "type": ["number", "string"] }),
+            "Limit on the bits per second (h264, hevc)",
+            "A limit on the bits per second (h264, hevc): the average stays within 5% of it; the same as bitrate holds the file to it",
+        ),
+        (
             "prores_profile",
             json!({ "type": "string", "enum": ["proxy", "light", "standard", "hq", "4444", "4444-xq"] }),
             "ProRes flavor (default hq)",

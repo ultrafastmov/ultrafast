@@ -90,7 +90,9 @@ A document is a set of nodes keyed by stable string ids, plus an output node.
 - **Components** are reusable subgraphs with their own params and inputs; a
   node whose `op` names one is an instance.
 - **Timing**: any node can have a window (`in` / `out`) and a local clock
-  (`offset`, `speed`, `loop`). Outside its window a composite passes its
+  (`offset`, `speed`, `loop`). The clock is for the node's own params: a
+  plain node's inputs keep theirs, while a component's instance passes its
+  clock to every node inside. Outside its window a composite passes its
   destination through and an effect its source; a generator goes
   transparent, so a layer outside its window leaves what is under it alone.
 - Ids are stable and human-meaningful so an agent can address `disc.center`
@@ -151,8 +153,14 @@ result's structure changes):
 4. A `transform` over a composite is copied down onto the composite's layers
    (T(over(a, b)) = over(T(a), T(b)), and likewise for blends, masks and
    color ops), so a camera zooming over a scene keeps its type and vectors
-   sharp. Blurs, shaders, footage and other images stop the descent and keep
-   the transform over them.
+   sharp. It goes through `crop` (the moved layers, masked by the moved crop),
+   `wave` and `displace` (which read the moved layers through the inverse of
+   the transform) and a `blur` under 3 px or one that changes (of the moved
+   layers, its radius scaled). Wider blurs (which hide that they were
+   resampled), `twirl`, `tile`, `corner_pin`, shaders that read a layer, 3D,
+   footage and other images stop the descent and keep the transform over
+   them. What a camera or warp then reads outside the frame is drawn there:
+   such a group renders that region instead of the frame.
 
 ### Ops
 
@@ -195,7 +203,8 @@ restarting.
    and rasters (with the transforms they absorb); the images that blurs,
    custom shaders, meshes, particles and simulations read; and heavy static
    subtrees feeding animated consumers (so they are cached instead of
-   re-evaluated every frame). Under motion blur, so is the image every
+   re-evaluated every frame), except under a warp, which evaluates them where
+   it puts each pixel. Under motion blur, so is the image every
    moving layer reaches (below). A kernel binds at most 16 textures, so a
    subtree that would bring in more is split at its heaviest child.
 4. Every materialized node roots a **group**: itself plus all inlinable
@@ -218,8 +227,10 @@ renders spread over the shutter, centered on the frame time. Only what moves
 is sampled:
 
 - Each frame, the renderer finds the plan nodes whose image moves over the
-  shutter: params animating to other values, layers appearing or vanishing,
-  particles and simulations. Changes that move nothing on screen (colors,
+  shutter: params animating to other values, particles and simulations.
+  Timing windows are judged once, at the frame's own time, and every sample
+  shares them: a cut falls between two frames, so the first frame of a shot
+  never holds the shot before it. Changes that move nothing on screen (colors,
   opacities, grades; a transform or shape moving under 1.5 px) count as
   still, and time-driven content holds at the frame's time: footage and
   image-sequence frames (a camera already blurred them) and shader clocks,
@@ -227,7 +238,11 @@ is sampled:
 - Groups that read nothing moving run once, at the frame time. Groups
   holding a moving layer run once per sample, chained to the moving groups
   they read; a group that reads them and holds nothing moving runs once, on
-  their average, so each layer blurs on its own, as in a compositor. The
+  their average, so each layer blurs on its own, as in a compositor. A
+  composite reading many moving layers (8 or more: a camera move, which is
+  pushed down onto every vector layer) is sampled with them instead: an
+  average per layer would hold a texture per layer through the frame, and
+  the average of the whole picture is exact where layers cross. The
   finishing looks after the image every moving layer reaches (color, blurs
   and glows, shaders, overlays) run once on the blurred result, as on a
   camera's exposure. A frame where nothing moves renders once.
@@ -335,11 +350,29 @@ rasters). Two things use it:
   first time a live group needs it; slots and kept raster textures share a
   budget (a third of GPU memory, split between the renderers of a parallel
   export; `ULTRAFAST_SLOT_BUDGET_MB` overrides it), and the ones no frame
-  needed lately are given back first, dropping their groups' caches.
-  The pool's free lists are capped in bytes. Raster textures are reused
+  needed lately are given back first, dropping their groups' caches. The same
+  happens whenever less than a sixteenth of the GPU is free, whoever holds the
+  rest (VK_EXT_memory_budget counts other programs). Layers faded out
+  entirely are not drawn.
+  The pool's free lists are capped in bytes. A raster covers its layer's
+  bounds only as far past the frame as anything reading it looks, worked
+  out each frame from its readers: nothing for composites (they draw into
+  frame-sized slots), a blur's radius, the area a camera maps into the
+  frame, what a transition's kind moves (only while it runs). Agent
+  shaders, meshes, sprites, simulations and other warps may look anywhere,
+  so layers they read keep up to a frame on every side (nine frames of
+  texture). `ULTRAFAST_NO_FRAMED` draws every layer that far, to compare.
+  Raster textures are reused
   while geometry fits and grow with headroom, so zooming type does not
-  allocate per frame. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes every N
-  frames.
+  allocate per frame. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the first
+  frame and every Nth after it.
+- **Running out of GPU memory** is an error, never a panic: allocations return
+  `GpuError::OutOfMemory`. A frame that runs out lets go of everything kept
+  from earlier frames and is recorded again; if it still doesn't fit, the
+  error names the layer being drawn. What an abandoned command list had
+  recorded is submitted (and textures it would have set up are handed to the
+  next list), so caches stay truthful. Memory blocks start at 32 MB and an
+  allocation that finds no room for a block takes memory of its own size.
 - **Text and geometry caches**: see Vector paths and text. Outlines are
   rasterized at the size they are drawn, and the raster kept while its
   geometry and paint stay the same, rather than kept as atlas pages; only
@@ -370,6 +403,10 @@ and zero uploads beyond uniforms**.
   encoding they expect (`space`).
 - Colors in documents are **straight (unpremultiplied) sRGB-encoded** for
   ergonomics; the engine linearizes and premultiplies on ingest.
+- `adjust` and `levels` do not clip: light past white stays past white (a
+  bloom after a grade still finds its highlights). Color brighter than its
+  alpha is light, as a glow shader writes it, and is graded at the strength
+  it shines whatever its alpha, even 0.
 - Blend modes operate on premultiplied linear values. Porter-Duff ops are exact;
   separable/non-separable blend modes follow the W3C compositing formulas
   applied in linear space. `over` and `blend` take `space: srgb` to composite
@@ -488,13 +525,15 @@ and zero uploads beyond uniforms**.
    identical. `raymarch` adds signed-distance scenes marched per pixel.
 9. ✅ Time: components (precomps) with params and inputs, flattened before
    planning; per-node timing (in/out windows with layer pass-through, local
-   time offset/speed/loop) composed through nesting; video time remap;
+   time offset/speed/loop) composed through components; video time remap;
    motion blur that samples only moving layers, adaptive to their speed
    (see Motion blur).
 10. ✅ Vulkan backend on NVIDIA: renders on a Cloud Run L4 with
     zero-readback NVENC export and NVDEC decode; `export --workers N` runs
-    render threads with a GPU queue each (flagship: 23 fps on the L4, 20 on
-    an M3 Max; a 12 s talking-head short in about 1 s warm). The same
+    render threads with a GPU queue each, taking turns at the film's parts
+    (about 500 frames, ended at cuts) and halving what another has left when
+    they run out; parts are joined without re-encoding (flagship: 23 fps on the
+    L4, 20 on an M3 Max; a 12 s talking-head short in about 1 s warm). The same
     backend runs on Windows (NVENC, ffmpeg decode).
 11. ✅ Reconstruction loop: `probe` (format, shots, contact sheet),
     `extract`, `compare` (PSNR/SSIM, diff images), `fit` (Nelder-Mead over

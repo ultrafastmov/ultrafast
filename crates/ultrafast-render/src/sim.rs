@@ -10,7 +10,7 @@
 //! frames per displayed frame instead of stalling it.
 
 use crate::plan::{GroupKind, Plan};
-use crate::{Active, FrameReport, Mode, Placed, RenderError, Renderer, header, local_time};
+use crate::{Active, At, FrameReport, Mode, Placed, RenderError, Renderer, header, local_time};
 use ultrafast_gpu::{CommandList, PixelFormat, Texture, TextureDesc};
 use ultrafast_graph::{Document, Node};
 
@@ -135,14 +135,14 @@ impl Renderer {
         }
     }
 
-    fn copy_fields(&mut self, fields: &[Texture], list: &mut CommandList) -> Vec<Texture> {
+    fn copy_fields(&mut self, fields: &[Texture], list: &mut CommandList) -> Result<Vec<Texture>, RenderError> {
         let k = self.kernels.utility("k_copy");
         fields
             .iter()
             .map(|f| {
-                let c = self.pool.lease(&self.device, f.desc());
+                let c = self.pool.lease(&self.device, f.desc())?;
                 list.dispatch(&k, &c, &[f], &[0.0, 1.0, 0.0, 0.0]);
-                c
+                Ok(c)
             })
             .collect()
     }
@@ -198,7 +198,7 @@ impl Renderer {
                             let c = &st.checkpoints[i];
                             let (frame, steps, exact) = (c.frame, c.steps, c.exact);
                             let src = c.fields.clone();
-                            st.fields = self.copy_fields(&src, list);
+                            st.fields = self.copy_fields(&src, list)?;
                             st.frame = frame;
                             st.steps = steps;
                             st.exact = exact;
@@ -265,7 +265,7 @@ impl Renderer {
                 }
                 continue;
             }
-            let mask = crate::live_from(&active.plan, ts, &roots);
+            let mask = crate::live_from(&active.plan, At { t: ts, frame: tf }, &roots);
             self.frame_t = tf;
             self.encode_groups_masked(
                 active,
@@ -310,7 +310,7 @@ impl Renderer {
             st.key = key;
             st.exact = false;
         }
-        let (lt, on) = local_time(pn, t);
+        let (lt, on) = local_time(pn, self.at(t));
         if st.frame == frame - 1 {
             let start = num(node, "start", lt, 0.0);
             if !on || lt < start {
@@ -342,7 +342,7 @@ impl Renderer {
             // An export only moves forward: checkpoints (for seeking back)
             // would only hold memory.
             if frame % CHECK_EVERY == 0 && !st.fields.is_empty() && !self.sequential {
-                let fields = self.copy_fields(&st.fields.clone(), list);
+                let fields = self.copy_fields(&st.fields.clone(), list)?;
                 st.checkpoints.retain(|c| c.frame < frame);
                 st.checkpoints.push(Checkpoint {
                     frame,
@@ -382,15 +382,21 @@ impl Renderer {
     }
 
     /// Fresh zeroed fields when the simulation is blank or changed size.
-    fn ensure_fields(&mut self, st: &mut SimState, descs: &[TextureDesc], doc: &Document, list: &mut CommandList) {
+    fn ensure_fields(
+        &mut self,
+        st: &mut SimState,
+        descs: &[TextureDesc],
+        doc: &Document,
+        list: &mut CommandList,
+    ) -> Result<(), RenderError> {
         let ok = st.fields.len() == descs.len() && st.fields.iter().zip(descs).all(|(f, d)| f.desc() == *d);
         if ok {
-            return;
+            return Ok(());
         }
         self.release(std::mem::take(&mut st.fields));
         let clear = self.kernels.utility("k_clear");
         for d in descs {
-            let f = self.pool.lease(&self.device, *d);
+            let f = self.pool.lease(&self.device, *d)?;
             let s = texel(doc, d);
             list.dispatch(
                 &clear,
@@ -400,6 +406,7 @@ impl Renderer {
             );
             st.fields.push(f);
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -414,7 +421,7 @@ impl Renderer {
         list: &mut CommandList,
     ) -> Result<(), RenderError> {
         let descs = layout(doc, node, t);
-        self.ensure_fields(st, &descs, doc, list);
+        self.ensure_fields(st, &descs, doc, list)?;
         let (vd, dd) = (descs[0], descs[1]);
         let (sv, sd) = (texel(doc, &vd), texel(doc, &dd));
         let (w, h) = (doc.format.width as f32, doc.format.height as f32);
@@ -454,9 +461,9 @@ impl Renderer {
             let ts = t + s as f64 * dt as f64;
             let base = |texel: f32| vec![ts as f32, texel, w, h, dt, sv, sd];
             // Forces.
-            let curl = self.pool.lease(&self.device, vd);
+            let curl = self.pool.lease(&self.device, vd)?;
             list.dispatch(&k_curl, &curl, &[&st.fields[0]], &base(sv));
-            let v = self.pool.lease(&self.device, vd);
+            let v = self.pool.lease(&self.device, vd)?;
             let mut p = base(sv);
             p.extend([
                 vorticity,
@@ -476,10 +483,10 @@ impl Renderer {
             let old = std::mem::replace(&mut st.fields[0], v);
             self.pool.give_back(old);
             // Pressure projection.
-            let div = self.pool.lease(&self.device, vd);
+            let div = self.pool.lease(&self.device, vd)?;
             list.dispatch(&k_div, &div, &[&st.fields[0]], &base(sv));
             for i in 0..iters {
-                let pn = self.pool.lease(&self.device, vd);
+                let pn = self.pool.lease(&self.device, vd)?;
                 let mut p = base(sv);
                 p.push(if i == 0 { 0.8 } else { 1.0 });
                 list.dispatch(&k_jac, &pn, &[&st.fields[2], &div], &p);
@@ -487,18 +494,18 @@ impl Renderer {
                 self.pool.give_back(old);
             }
             self.pool.give_back(div);
-            let v = self.pool.lease(&self.device, vd);
+            let v = self.pool.lease(&self.device, vd)?;
             list.dispatch(&k_proj, &v, &[&st.fields[0], &st.fields[2]], &base(sv));
             let old = std::mem::replace(&mut st.fields[0], v);
             self.pool.give_back(old);
             // Advection: velocity through itself, then the dye, with the
             // source laid in.
-            let v = self.pool.lease(&self.device, vd);
+            let v = self.pool.lease(&self.device, vd)?;
             let mut p = base(sv);
             p.extend([sv, wind[0] as f32, wind[1] as f32, 0.0, 0.0]);
             p.extend([(-vdiss * dt as f64).exp() as f32, 0.0, 0.0, 1.0]);
             list.dispatch(&k_adv, &v, &[&st.fields[0], &st.fields[0], &none], &p);
-            let d = self.pool.lease(&self.device, dd);
+            let d = self.pool.lease(&self.device, dd)?;
             let mut p = base(sd);
             p.extend([sd, wind[0] as f32, wind[1] as f32, dye_origin[0], dye_origin[1]]);
             p.extend([
@@ -546,7 +553,7 @@ impl Renderer {
             }
         };
         let descs = layout(doc, node, t);
-        self.ensure_fields(st, &descs, doc, list);
+        self.ensure_fields(st, &descs, doc, list)?;
         let d = descs[0];
         let s = texel(doc, &d);
         let substeps = num(node, "substeps", t, 1.0).clamp(1.0, 64.0) as usize;
@@ -586,7 +593,7 @@ impl Renderer {
                 }
             }
             p.extend_from_slice(tables.unwrap_or_default());
-            let next = self.pool.lease(&self.device, d);
+            let next = self.pool.lease(&self.device, d)?;
             list.dispatch(
                 &kernel,
                 &next,

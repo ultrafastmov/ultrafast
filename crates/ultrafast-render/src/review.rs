@@ -209,8 +209,8 @@ impl Renderer {
                 height: d.height,
                 format: PixelFormat::Rgba8Unorm,
                 cpu_readable: true,
-            });
-            let mut list = self.device.begin();
+            })?;
+            let mut list = self.device.begin()?;
             list.dispatch(
                 &self.kernels.utility("k_encode_srgb8"),
                 &rgba,
@@ -218,7 +218,7 @@ impl Renderer {
                 &[0.0, 1.0, d.width as f32, d.height as f32, 0.0, 0.0, 0.0],
             );
             list.submit().wait()?;
-            let px = self.device.readback(&rgba);
+            let px = self.device.readback(&rgba)?;
             let (ox, oy) = (placed.origin[0] as i64, placed.origin[1] as i64);
             let (tw, th) = (d.width as usize, d.height as usize);
             // Frame px of the raster to screen px, and how much it scales the
@@ -627,6 +627,12 @@ pub(crate) fn reaches_screen(
                         ];
                     }
                 }
+                // A crop under a transform is a mask by the moved crop.
+                "mask" if port == 0 => {
+                    if let Some(w) = moved_crop(plan, doc, pn.inputs.get(1).copied(), t) {
+                        r = [r[0].max(w[0]), r[1].max(w[1]), r[2].min(w[2]), r[3].min(w[3])];
+                    }
+                }
                 "opacity" => a *= num("opacity", 1.0),
                 "over" | "blend" if port == 0 => a *= num("opacity", 1.0),
                 "transform" | "corner_pin" => {
@@ -643,6 +649,22 @@ pub(crate) fn reaches_screen(
         }
     }
     false
+}
+
+/// The window of the crop `at` (a mask's matte) holds under transforms.
+fn moved_crop(plan: &crate::plan::Plan, doc: &Document, at: Option<usize>, t: f64) -> Option<[f64; 4]> {
+    let mut m: Hom = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut pn = &plan.nodes[at?];
+    while pn.def.name == "transform" {
+        if let Some(step) = op_map(pn, doc, t) {
+            m = hom_mul(&m, &step);
+        }
+        pn = &plan.nodes[pn.inputs[0]];
+    }
+    let (lt, on) = local_time(pn, t);
+    let node = doc.nodes.get(&pn.id).filter(|_| on && pn.def.name == "crop")?;
+    let r = node.params.get("rect")?.eval(lt).filter(|r| r.len() >= 4)?;
+    map_rect(&m, [r[0], r[1], r[0] + r[2], r[1] + r[3]])
 }
 
 /// Where node `i`'s frame px land on screen: the transforms and corner pins

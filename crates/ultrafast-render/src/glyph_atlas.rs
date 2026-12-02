@@ -5,7 +5,7 @@
 
 use crate::geom::GlyphBitmap;
 use std::collections::HashMap;
-use ultrafast_gpu::{CommandList, Device, Kernel, PixelFormat, Texture, TextureDesc};
+use ultrafast_gpu::{CommandList, Device, GpuError, Kernel, PixelFormat, Texture, TextureDesc};
 
 /// Atlas side in texels: about 240 emoji at Noto's 136x128 strike.
 const SIZE: u32 = 2048;
@@ -24,20 +24,20 @@ pub struct GlyphAtlas {
 }
 
 impl GlyphAtlas {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &Device) -> Result<Self, GpuError> {
         let tex = device.create_texture(TextureDesc {
             width: SIZE,
             height: SIZE,
             format: PixelFormat::Rgba16Float,
             cpu_readable: false,
-        });
-        Self {
+        })?;
+        Ok(Self {
             tex,
             shelves: Vec::new(),
             next_top: 0,
             rects: HashMap::new(),
             generation: 0,
-        }
+        })
     }
 
     /// Room for a `w` x `h` bitmap, or None when the atlas is full.
@@ -80,9 +80,9 @@ impl GlyphAtlas {
         list: &mut CommandList,
         put: &Kernel,
         b: &GlyphBitmap,
-    ) -> Option<[u32; 4]> {
+    ) -> Result<Option<[u32; 4]>, GpuError> {
         if let Some(r) = self.rects.get(&b.key) {
-            return Some(*r);
+            return Ok(Some(*r));
         }
         let at = match self.allocate(b.width, b.height) {
             Some(at) => at,
@@ -93,7 +93,10 @@ impl GlyphAtlas {
                 self.next_top = 0;
                 self.rects.clear();
                 self.generation += 1;
-                self.allocate(b.width, b.height)?
+                match self.allocate(b.width, b.height) {
+                    Some(at) => at,
+                    None => return Ok(None),
+                }
             }
         };
         let bytes = unsafe { std::slice::from_raw_parts(b.rgba.as_ptr().cast::<u8>(), b.rgba.len() * 2) };
@@ -105,7 +108,7 @@ impl GlyphAtlas {
                 cpu_readable: false,
             },
             bytes,
-        );
+        )?;
         list.dispatch_ex(
             put,
             &self.tex,
@@ -119,6 +122,6 @@ impl GlyphAtlas {
         );
         let r = [at[0], at[1], b.width, b.height];
         self.rects.insert(b.key, r);
-        Some(r)
+        Ok(Some(r))
     }
 }

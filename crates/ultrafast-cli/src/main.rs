@@ -8,6 +8,8 @@ use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Node, Param};
 use ultrafast_render::{Mode, Renderer};
 
+mod export;
+mod gpulock;
 mod mcp;
 mod serve;
 
@@ -72,21 +74,31 @@ usage:
                                              --point, the topmost element there
   ultrafast profile <doc.json> [--frames N] [--from T] [--json]
                                              GPU time per render group (which nodes cost what)
-  ultrafast estimate <doc.json> [--from S] [--to S] [--samples N] [--json] [export flags: --size, --quality, --fps...]
+  ultrafast estimate <doc.json> [--from S] [--to S] [--samples N] [--memory] [--json] [export flags: --size, --quality, --fps...]
                                              what exporting it costs: rendered minutes (at the output
                                              size), GPU seconds (timed on sampled frames on this GPU,
                                              with the quality level's motion blur) and the time to the
-                                             first frame
+                                             first frame; --memory: the GPU memory a worker needs on the
+                                             heaviest frame found, and how many workers fit now
   ultrafast bench  <doc.json> [--frames N] [--live-edits]
                                              GPU throughput, no readback
   ultrafast export <doc.json> <out> [--quality draft|standard|high|master] [--size 720p|1080p|4k|WxH | --scale S]
                [--fps N] [--format F] [--codec h264|hevc|av1|vp9|prores] [--prores-profile P] [--alpha]
-               [--crf N | --bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
-               [--from S] [--to S] [--workers N]
+               [--crf N | --bitrate 8M] [--max-bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
+               [--from S] [--to S] [--workers N|auto] [--log FILE] [--resume | --keep-parts]
                                              encode the composition; the format follows <out>: .mp4 .mov .mkv
                                              .webm .gif, a folder/ or frames/{frame:05}.png|.exr for a
                                              sequence, .wav .mp3 .m4a .flac .opus for sound alone. H.264 and
-                                             HEVC hardware-encode with zero readback
+                                             HEVC hardware-encode with zero readback. --workers auto adds
+                                             workers while GPU memory has room and they make it faster.
+                                             --bitrate is an average; --max-bitrate holds the film to
+                                             it. <out> appears when it is whole: a failed, interrupted or
+                                             unread export (its output closed) leaves nothing. --log
+                                             appends what it says to FILE, and lets its output close.
+                                             --resume keeps the finished parts of an export that stops
+                                             (in <out>'s .parts folder) and goes on from them the next
+                                             time, rendering only what is missing or has changed since;
+                                             --keep-parts keeps a finished export's too
   ultrafast serve  [--port 8080] [--host ::]
                                              the self-hosted render service on this machine: the
                                              v1 HTTP API (render, uploads, frames, sheets, check,
@@ -137,7 +149,11 @@ usage:
                                              shows a reference video split against it
   ultrafast send   '<json request>' [--port 7878]
                                              send one request to a live session
-                                             (reads requests from stdin if none given)";
+                                             (reads requests from stdin if none given)
+
+Several jobs on one GPU: --wait on a rendering command (or ULTRAFAST_GPU_LOCK=path, for every one)
+runs them one at a time, in the order they came, sharing the lock with scripts that use `flock path`.
+A frame that other programs left no memory for waits for them, ULTRAFAST_GPU_WAIT seconds (60).";
 
 /// The usage of `cmd` (each of its forms, with their notes), or all of it
 /// when `cmd` is not a command.
@@ -152,6 +168,8 @@ fn usage_for(cmd: &str) -> String {
                 .strip_prefix(&head)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
         }
+        // What follows the commands is about all of them.
+        keep &= !t.is_empty();
         if keep {
             lines.push(line);
         }
@@ -204,6 +222,10 @@ fn main() -> Result<()> {
             "--cloud",
             "--markdown",
             "--index",
+            "--memory",
+            "--wait",
+            "--resume",
+            "--keep-parts",
         ];
         let mut v = Vec::new();
         let mut i = 0;
@@ -218,6 +240,38 @@ fn main() -> Result<()> {
         v
     };
     let doc_path = || pos.get(1).map(PathBuf::from).context("missing <doc.json>");
+
+    // Jobs that fill the GPU take turns, when asked to; those that use next
+    // to none of it (check, plan) and those that stay (live, serve, mcp)
+    // don't.
+    const JOBS: &[&str] = &[
+        "render",
+        "sheet",
+        "frames",
+        "review",
+        "inspect",
+        "profile",
+        "estimate",
+        "bench",
+        "export",
+        "batch",
+        "warm",
+        "extract",
+        "compare",
+        "fit",
+        "fit-motion",
+        "match-font",
+        "plate",
+        "reconstruct",
+        "layers",
+    ];
+    let _gpu = match gpulock::path(has("--wait")) {
+        Some(path) if JOBS.contains(&cmd.as_str()) => Some(
+            gpulock::take(&path, |text| say(&format!("ultrafast: {text}")))
+                .with_context(|| format!("the GPU lock {}", path.display()))?,
+        ),
+        _ => None,
+    };
 
     match cmd.as_str() {
         "mcp" => mcp::serve()?,
@@ -313,13 +367,27 @@ fn main() -> Result<()> {
         }
         "check" => {
             let path = doc_path()?;
-            let doc = load(&path)?;
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let doc = match Document::from_json(&text) {
+                Ok(d) => d,
+                // A document that cannot be read is the problem to report.
+                Err(e) => {
+                    let issue = serde_json::json!({
+                        "node": e.node().unwrap_or(""), "severity": "error", "message": e.to_string(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "issues": [issue] }))?
+                    );
+                    std::process::exit(1);
+                }
+            };
             let mut issues: Vec<serde_json::Value> = ultrafast_render::schema::check(&doc)
                 .into_iter()
                 .map(|i| serde_json::json!({ "node": i.node, "severity": i.severity, "message": i.message }))
                 .collect();
             // A key written twice parses as its last value, the first lost.
-            for p in ultrafast_graph::duplicate_keys(&std::fs::read_to_string(&path)?) {
+            for p in ultrafast_graph::duplicate_keys(&text) {
                 let (node, what) = match p.strip_prefix("nodes.").and_then(|r| r.split_once('.')) {
                     Some((id, rest)) => (
                         id.to_string(),
@@ -336,15 +404,18 @@ fn main() -> Result<()> {
                     "message": format!("{what} is given twice: only the last one counts"),
                 }));
             }
-            // Render one frame to surface plan errors, shader compile errors
-            // and missing files as well.
+            // Render one small frame to surface plan errors, shader compile
+            // errors and missing files as well.
             let mut r = renderer(&path)?;
-            match r.render_rgba8(&doc, 0.0) {
-                Ok(_) => {}
+            match r.try_small(&doc) {
+                Ok(()) => {}
                 Err(e) => issues.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() })),
             }
             for d in r.diagnostics() {
                 issues.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+            }
+            for (node, message) in r.camera_notes(&doc) {
+                issues.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
             }
             let errors = issues.iter().filter(|i| i["severity"] == "error").count();
             println!(
@@ -380,13 +451,14 @@ fn main() -> Result<()> {
             let path = doc_path()?;
             let doc = load(&path)?;
             let mut r = renderer(&path)?;
-            r.submit_frame(&doc, 0.0, false)?.0.wait()?;
+            r.prepare(&doc)?;
             print!("{}", r.plan().unwrap().describe());
             report_diagnostics(&r);
         }
         "render" => {
             let path = doc_path()?;
             let doc = load(&path)?;
+            warn_params(&doc);
             // `--at` like every other command; `--t` still works.
             let t: f64 = flag("--at")
                 .or_else(|| flag("--t"))
@@ -419,6 +491,7 @@ fn main() -> Result<()> {
         "sheet" => {
             let path = doc_path()?;
             let mut session = ultrafast_live::Session::load(&path).map_err(anyhow::Error::msg)?;
+            warn_params(&session.doc);
             let times: Vec<f64> = match flag("--at") {
                 Some(at) => parse_times(&at)?,
                 None => {
@@ -584,6 +657,7 @@ fn main() -> Result<()> {
         "frames" => {
             let path = doc_path()?;
             let doc = load(&path)?;
+            warn_params(&doc);
             let dir = PathBuf::from(flag("--out-dir").context("missing --out-dir")?);
             let every: u64 = flag("--every").map(|s| s.parse()).transpose()?.unwrap_or(1).max(1);
             std::fs::create_dir_all(&dir)?;
@@ -663,6 +737,7 @@ fn main() -> Result<()> {
                 from: flag("--from").map(|s| s.parse()).transpose()?,
                 to: flag("--to").map(|s| s.parse()).transpose()?,
                 samples: flag("--samples").map(|s| s.parse()).transpose()?.unwrap_or(64),
+                memory: has("--memory"),
                 // Priced and timed as `export` with the same flags renders.
                 target: Some(
                     export_settings(&flag, &has)?
@@ -693,65 +768,12 @@ fn main() -> Result<()> {
         }
         "export" => {
             let path = doc_path()?;
-            let doc = load(&path)?;
             let out = PathBuf::from(
                 flag("--out")
                     .or_else(|| pos.get(2).cloned())
                     .context("missing output path")?,
             );
-            let opts = ultrafast_live::export::ExportOptions {
-                settings: export_settings(&flag, &has)?,
-                start: flag("--from").map(|s| s.parse()).transpose()?.unwrap_or(0.0),
-                end: flag("--to").map(|s| s.parse()).transpose()?,
-                deadline: None,
-            };
-            // Every combination is checked before anything renders.
-            let target = opts
-                .settings
-                .resolve(Some(&out), &doc.format)
-                .map_err(anyhow::Error::msg)?;
-            // The encoder's driver starts while the GPU does.
-            ultrafast_live::export::prewarm(&target);
-            if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            let workers: usize = flag("--workers").map(|s| s.parse()).transpose()?.unwrap_or(1);
-            let mut last = Instant::now();
-            let mut tick = |done: u64, total: u64| {
-                if last.elapsed().as_secs_f64() > 1.0 || done == total {
-                    last = Instant::now();
-                    eprintln!("  {done}/{total} frames");
-                }
-            };
-            if workers > 1 {
-                // A queue for each worker's fork, besides this handle's own.
-                let device = Device::with_lanes(workers + 1)?;
-                let rep = ultrafast_live::export::export_parallel(&device, &path, &doc, &out, opts, workers, tick)
-                    .map_err(anyhow::Error::msg)?;
-                println!(
-                    "exported {} with {workers} workers, {} readbacks -> {}",
-                    export_summary(&rep),
-                    rep.readbacks,
-                    out.display()
-                );
-                println!("  {} (summed over workers)", rep.timing.summary(rep.frames));
-                print_pipelines(&device);
-                return Ok(());
-            }
-            let mut r = renderer(&path)?;
-            let rep = ultrafast_live::export::export_target(&mut r, &doc, &out, target, opts, &mut tick)
-                .map_err(anyhow::Error::msg)?;
-            println!(
-                "exported {}, {} readbacks -> {}",
-                export_summary(&rep),
-                rep.readbacks,
-                out.display()
-            );
-            if rep.frames > 0 {
-                println!("  {}", rep.timing.summary(rep.frames));
-            }
-            report_diagnostics(&r);
-            print_pipelines(r.device());
+            export::run(&path, &out, &flag, &has)?;
         }
         "serve" if pos.get(1).is_some_and(|p| p == "key") => serve::new_key(),
         "serve" => {
@@ -925,7 +947,7 @@ fn main() -> Result<()> {
                 }
                 r.release_document();
             }
-            print_pipelines(r.device());
+            pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             eprintln!("served for {:.1} s", ready.elapsed().as_secs_f64());
         }
         "warm" => {
@@ -958,7 +980,7 @@ fn main() -> Result<()> {
                 }
                 r.release_document();
             }
-            print_pipelines(r.device());
+            pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             println!("warmed in {:.1} s", t0.elapsed().as_secs_f64());
         }
         "faces" => {
@@ -1372,7 +1394,22 @@ fn parse_times(s: &str) -> Result<Vec<f64>> {
 /// A renderer for a command that renders and exits: kernels compile as
 /// its frames need them (see `Renderer::new_on_demand`).
 fn renderer(doc_path: &Path) -> Result<Renderer> {
-    renderer_with(doc_path, Renderer::new_on_demand(Device::new()?)?)
+    let mut r = renderer_with(doc_path, Renderer::new_on_demand(Device::new()?)?)?;
+    r.set_memory_wait(memory_wait());
+    Ok(r)
+}
+
+/// How long a frame waits for other programs to free GPU memory:
+/// ULTRAFAST_GPU_WAIT seconds (default 60; 0: not at all).
+fn memory_wait() -> std::time::Duration {
+    let seconds = std::env::var("ULTRAFAST_GPU_WAIT").ok().and_then(|v| v.parse().ok());
+    std::time::Duration::try_from_secs_f64(seconds.unwrap_or(60.0)).unwrap_or_default()
+}
+
+/// A line on stderr, closed or not.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 fn renderer_with(doc_path: &Path, mut r: Renderer) -> Result<Renderer> {
@@ -1416,11 +1453,9 @@ fn renderer_with(doc_path: &Path, mut r: Renderer) -> Result<Renderer> {
 
 /// How many pipelines came from stored driver binaries and how many the
 /// driver compiled (Vulkan; a cold start's main cost).
-fn print_pipelines(device: &Device) {
+fn pipelines(device: &Device) -> Option<String> {
     let (loaded, compiled, secs) = device.pipeline_stats();
-    if loaded + compiled > 0 {
-        println!("  pipelines: {loaded} from cache, {compiled} compiled ({secs:.1} s)");
-    }
+    (loaded + compiled > 0).then(|| format!("  pipelines: {loaded} from cache, {compiled} compiled ({secs:.1} s)"))
 }
 
 /// The size `--size` or `--scale` asks a still to render at (None: the
@@ -1474,25 +1509,6 @@ fn export_settings(
     ultrafast_live::output::Settings::from_flags(flag, has).map_err(anyhow::Error::msg)
 }
 
-/// What an export wrote, in one phrase: `348 frames (1080x1920 @ 30 fps,
-/// mp4 h264, standard) in 2.10 s = 166 fps`.
-fn export_summary(rep: &ultrafast_live::export::ExportReport) -> String {
-    let t = &rep.target;
-    if t.video.is_none() {
-        return format!("{} sound in {:.2} s", t.label(), rep.seconds);
-    }
-    format!(
-        "{} frames ({}x{} @ {} fps, {}) in {:.2} s = {:.0} fps",
-        rep.frames,
-        t.width,
-        t.height,
-        (t.fps * 1000.0).round() / 1000.0,
-        t.label(),
-        rep.seconds,
-        rep.fps
-    )
-}
-
 fn report_diagnostics(r: &Renderer) {
     for d in r.diagnostics() {
         eprintln!("warning: node `{}`: {}", d.node, d.message);
@@ -1502,6 +1518,25 @@ fn report_diagnostics(r: &Renderer) {
 fn load(path: &Path) -> Result<Document> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Document::from_json(&s)?)
+}
+
+/// Says on stderr which params will not do what they say (a wrong type, an
+/// unknown choice or name), for renders without a `check`.
+fn warn_params(doc: &Document) {
+    const SHOWN: usize = 8;
+    let wrong: Vec<_> = ultrafast_render::schema::check(doc)
+        .into_iter()
+        .filter(|i| i.message.starts_with("param `") || i.message.ends_with("it is ignored"))
+        .collect();
+    for i in wrong.iter().take(SHOWN) {
+        eprintln!("warning: node `{}`: {}", i.node, i.message);
+    }
+    if wrong.len() > SHOWN {
+        eprintln!(
+            "warning: and {} more (see them all with `uf check`)",
+            wrong.len() - SHOWN
+        );
+    }
 }
 
 fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {

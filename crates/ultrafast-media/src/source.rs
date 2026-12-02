@@ -368,11 +368,13 @@ impl Decoder {
             Decoder::Ffmpeg { reader, pool } => {
                 // Whole 32-bit words: kernels read the bytes as uints.
                 let bytes = reader.format.frame_bytes();
-                let buf = pool
-                    .lock()
-                    .unwrap()
-                    .pop()
-                    .unwrap_or_else(|| device.create_buffer(bytes.div_ceil(4) * 4, None));
+                let spare = pool.lock().unwrap().pop();
+                let buf = match spare {
+                    Some(buf) => buf,
+                    None => device
+                        .create_buffer(bytes.div_ceil(4) * 4, None)
+                        .map_err(|e| MediaError::Platform(e.to_string()))?,
+                };
                 // SAFETY: the buffer is new or back from a dropped frame, which
                 // nothing (the GPU included) reads any more.
                 let read = reader.next_into(unsafe { buf.mapped() })?;

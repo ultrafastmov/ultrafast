@@ -19,13 +19,14 @@
 //! frame) overlap on the GPU instead of draining it after every one.
 
 use crate::stats::Counters;
-use crate::{GpuError, GpuTiming, PixelFormat, TextureDesc, TransferStats};
+use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, PixelFormat, TextureDesc, TransferStats};
 use ash::vk;
 use ash::vk::Handle;
-use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
+use gpu_allocator::{AllocationError, MemoryLocation};
 use std::ffi::{CStr, CString};
 use std::mem::ManuallyDrop;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
@@ -59,6 +60,14 @@ const EXTRA_BUFFERS: u32 = 2;
 
 fn err(e: impl std::fmt::Display) -> GpuError {
     GpuError::Execution(e.to_string())
+}
+
+/// A failed Vulkan call as an error: out of memory as that, else by name.
+fn vk_err(inner: &Inner, what: &str, e: vk::Result) -> GpuError {
+    match e {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => inner.shortage(what, 0),
+        e => GpuError::Execution(format!("{what}: {e}")),
+    }
 }
 
 /// A Vulkan list (extensions, devices), asked again while the driver says
@@ -149,7 +158,6 @@ fn cached_pipeline(
     key: u128,
     create: impl FnOnce(vk::PipelineCache) -> Result<vk::Pipeline, vk::Result>,
 ) -> Result<vk::Pipeline, vk::Result> {
-    use std::sync::atomic::Ordering;
     let path = inner.cache_dir.as_ref().map(|d| d.join(format!("{key:032x}.bin")));
     let shared = inner.shared_dir.as_ref().map(|d| d.join(format!("{key:032x}.bin")));
     let stored = path.as_ref().and_then(|p| std::fs::read(p).ok()).or_else(|| {
@@ -204,6 +212,7 @@ struct RawBuffer {
     buffer: vk::Buffer,
     alloc: Option<Allocation>,
     own: vk::DeviceMemory,
+    own_bytes: u64,
     ptr: *mut u8,
     len: usize,
 }
@@ -229,6 +238,7 @@ enum Retained {
     Texture(Arc<TexInner>),
     Buffer(Arc<BufInner>),
     Kernel(Arc<KernelInner>),
+    Setup(Pending),
 }
 
 struct Inner {
@@ -265,6 +275,17 @@ struct Inner {
     /// the number of live allocations (4096 on NVIDIA) and each costs a
     /// kernel call.
     allocator: Mutex<ManuallyDrop<Allocator>>,
+    /// Device-local bytes in live allocations, and the most there have been
+    /// since [`Device::reset_peak`].
+    live_bytes: std::sync::atomic::AtomicU64,
+    peak_bytes: std::sync::atomic::AtomicU64,
+    /// The same since [`Device::take_frame_peak`].
+    frame_peak: std::sync::atomic::AtomicU64,
+    /// The most device-local memory this process may allocate (0: whatever
+    /// the GPU has).
+    limit: std::sync::atomic::AtomicU64,
+    /// Device memory to count as other programs' ([`Device::pretend_others`]).
+    others: std::sync::atomic::AtomicU64,
     timestamp_period: f64,
     queue_family: u32,
     name: String,
@@ -335,16 +356,24 @@ enum Pending {
     Upload(Arc<TexInner>, Arc<BufInner>),
 }
 
+impl Pending {
+    fn texture(&self) -> &Arc<TexInner> {
+        match self {
+            Pending::Init(t) | Pending::Upload(t, _) => t,
+        }
+    }
+}
+
 impl Lane {
     /// Records pending setup and uploads into `cb`, followed by a barrier;
-    /// returns what the command buffer must keep alive. Nothing if none.
-    fn flush(&self, cb: vk::CommandBuffer) -> Vec<Retained> {
+    /// returns them: the command buffer must keep their resources alive,
+    /// and hand them back ([`Lane::restore`]) if it never executes.
+    fn flush(&self, cb: vk::CommandBuffer) -> Vec<Pending> {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         if pending.is_empty() {
             return Vec::new();
         }
         let d = &self.inner.device;
-        let mut keep = Vec::with_capacity(pending.len());
         let inits: Vec<vk::ImageMemoryBarrier> = pending
             .iter()
             .filter_map(|p| match p {
@@ -373,20 +402,24 @@ impl Lane {
                     &inits,
                 );
             }
-            for p in pending {
-                match p {
-                    Pending::Init(t) => keep.push(Retained::Texture(t)),
-                    Pending::Upload(t, b) => {
-                        let region = [buffer_image_region(t.desc.width, t.desc.height)];
-                        d.cmd_copy_buffer_to_image(cb, b.raw.buffer, t.image, vk::ImageLayout::GENERAL, &region);
-                        keep.push(Retained::Texture(t));
-                        keep.push(Retained::Buffer(b));
-                    }
+            for p in &pending {
+                if let Pending::Upload(t, b) = p {
+                    let region = [buffer_image_region(t.desc.width, t.desc.height)];
+                    d.cmd_copy_buffer_to_image(cb, b.raw.buffer, t.image, vk::ImageLayout::GENERAL, &region);
                 }
             }
         }
         self.inner.full_barrier(cb);
-        keep
+        pending
+    }
+
+    /// Takes back setup whose command buffer never executed: the next
+    /// list does it, before anything newer.
+    fn restore(&self, setup: Vec<Pending>) {
+        if !setup.is_empty() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.splice(0..0, setup);
+        }
     }
 }
 
@@ -681,6 +714,7 @@ impl Inner {
                 buffer,
                 alloc: Some(alloc),
                 own: vk::DeviceMemory::null(),
+                own_bytes: 0,
                 ptr,
                 len,
             })
@@ -704,21 +738,104 @@ impl Inner {
             Dedicated::Buffer(b) if big => (true, AllocationScheme::DedicatedBuffer(b)),
             Dedicated::Buffer(_) => (true, AllocationScheme::GpuAllocatorManaged),
         };
-        self.allocator
-            .lock()
-            .unwrap()
-            .allocate(&AllocationCreateDesc {
+        let device = location == MemoryLocation::GpuOnly;
+        let limit = self.limit.load(Ordering::Relaxed);
+        let others = self.others.load(Ordering::Relaxed);
+        if device && limit > 0 && self.live_bytes.load(Ordering::Relaxed) + requirements.size + others > limit {
+            return Err(self.shortage(name, requirements.size));
+        }
+        let allocate = |scheme| {
+            self.allocator.lock().unwrap().allocate(&AllocationCreateDesc {
                 name,
                 requirements,
                 location,
                 linear,
-                allocation_scheme,
+                allocation_scheme: scheme,
             })
-            .map_err(|e| GpuError::Execution(format!("{name} ({} bytes): {e}", requirements.size)))
+        };
+        let made = match allocate(allocation_scheme) {
+            // No room for another block to sub-allocate from: memory of
+            // exactly its own size may still fit.
+            Err(AllocationError::OutOfMemory) if !big => allocate(match dedicated {
+                Dedicated::Image(i) => AllocationScheme::DedicatedImage(i),
+                Dedicated::Buffer(b) => AllocationScheme::DedicatedBuffer(b),
+            }),
+            made => made,
+        };
+        match made {
+            Ok(a) => {
+                if a.memory_properties().contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                    self.count_live(a.size());
+                }
+                Ok(a)
+            }
+            Err(AllocationError::OutOfMemory) => Err(self.shortage(name, requirements.size)),
+            Err(e) => Err(GpuError::Execution(format!(
+                "{name} ({} bytes): {e}",
+                requirements.size
+            ))),
+        }
+    }
+
+    fn count_live(&self, bytes: u64) {
+        let live = self.live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak_bytes.fetch_max(live, Ordering::Relaxed);
+        self.frame_peak.fetch_max(live, Ordering::Relaxed);
     }
 
     fn free(&self, a: Allocation) {
+        if a.memory_properties().contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            self.live_bytes.fetch_sub(a.size(), Ordering::Relaxed);
+        }
         let _ = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).free(a);
+    }
+
+    /// The GPU's memory now (see [`MemoryState`]).
+    fn memory_state(&self) -> MemoryState {
+        let limit = self.limit.load(Ordering::Relaxed);
+        let m = &self.mem_props;
+        let device_heaps = || {
+            (0..m.memory_heap_count as usize)
+                .filter(|&i| m.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        };
+        // The largest device-local heap: the one textures live in.
+        let heap = device_heaps().max_by_key(|&i| m.memory_heaps[i].size);
+        let size = heap.map_or(0, |i| m.memory_heaps[i].size);
+        let live = self.live_bytes.load(Ordering::Relaxed);
+        if limit > 0 {
+            return MemoryState {
+                total: limit,
+                used: live,
+                budget: limit.saturating_sub(self.others.load(Ordering::Relaxed)),
+            };
+        }
+        if !self.memory_budget {
+            return MemoryState {
+                total: size,
+                used: live,
+                budget: size,
+            };
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.pdev, &mut props)
+        };
+        MemoryState {
+            total: size,
+            used: device_heaps().map(|i| budget.heap_usage[i]).sum(),
+            budget: heap.map_or(size, |i| budget.heap_budget[i]).min(size),
+        }
+    }
+
+    /// The error for `what` (of `bytes`) not fitting.
+    fn shortage(&self, what: &str, bytes: u64) -> GpuError {
+        GpuError::OutOfMemory(MemoryShortage {
+            what: what.to_string(),
+            bytes,
+            memory: self.memory_state(),
+        })
     }
 
     fn destroy_buffer(&self, raw: &mut RawBuffer) {
@@ -729,6 +846,7 @@ impl Inner {
         if raw.own != vk::DeviceMemory::null() {
             unsafe { self.device.free_memory(raw.own, None) };
             raw.own = vk::DeviceMemory::null();
+            self.live_bytes.fetch_sub(raw.own_bytes, Ordering::Relaxed);
         }
     }
 
@@ -739,23 +857,31 @@ impl Inner {
         unsafe {
             self.device
                 .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
-                .map_err(err)?;
+                .map_err(|e| vk_err(self, "one-off commands", e))?;
             self.device
                 .begin_command_buffer(
                     cb,
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-                .map_err(err)?;
+                .map_err(|e| vk_err(self, "one-off commands", e))?;
             record(cb);
-            self.device.end_command_buffer(cb).map_err(err)?;
-            self.device.reset_fences(&[fence]).map_err(err)?;
+            self.device
+                .end_command_buffer(cb)
+                .map_err(|e| vk_err(self, "one-off commands", e))?;
+            self.device
+                .reset_fences(&[fence])
+                .map_err(|e| vk_err(self, "one-off commands", e))?;
             let cbs = [cb];
             let submit = vk::SubmitInfo::default().command_buffers(&cbs);
             {
                 let q = self.queues[0].lock().unwrap();
-                self.device.queue_submit(*q, &[submit], fence).map_err(err)?;
+                self.device
+                    .queue_submit(*q, &[submit], fence)
+                    .map_err(|e| vk_err(self, "one-off commands", e))?;
             }
-            self.device.wait_for_fences(&[fence], true, u64::MAX).map_err(err)?;
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| vk_err(self, "one-off commands", e))?;
         }
         Ok(())
     }
@@ -1043,7 +1169,12 @@ impl Device {
             physical_device: pdev,
             debug_settings: Default::default(),
             buffer_device_address: false,
-            allocation_sizes: Default::default(),
+            // Blocks start small and grow: with the crate's fixed 256 MB, a
+            // process asking a nearly full GPU for a tiny texture needed
+            // 256 MB of it.
+            allocation_sizes: gpu_allocator::AllocationSizes::new(32 << 20, 32 << 20)
+                .with_max_device_memblock_size(256 << 20)
+                .with_max_host_memblock_size(64 << 20),
         })
         .map_err(err)?;
         if std::env::var_os("ULTRAFAST_GPU_INFO").is_some() {
@@ -1089,6 +1220,16 @@ impl Device {
             oneshot: Mutex::new(new_pool(&device, queue_family)?),
             counters: Counters::default(),
             allocator: Mutex::new(ManuallyDrop::new(allocator)),
+            live_bytes: Default::default(),
+            peak_bytes: Default::default(),
+            frame_peak: Default::default(),
+            limit: std::sync::atomic::AtomicU64::new(
+                std::env::var("ULTRAFAST_GPU_MEMORY_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map_or(0, |mb| mb << 20),
+            ),
+            others: Default::default(),
             timestamp_period: props.limits.timestamp_period as f64,
             queue_family,
             name,
@@ -1129,23 +1270,50 @@ impl Device {
     }
 
     /// Device-local memory this process uses (driver-reported with
-    /// VK_EXT_memory_budget; otherwise the allocator's blocks).
+    /// VK_EXT_memory_budget; otherwise what it allocated).
     pub fn memory_in_use(&self) -> u64 {
-        if self.inner.memory_budget {
-            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-            unsafe {
-                self.inner
-                    .instance
-                    .get_physical_device_memory_properties2(self.inner.pdev, &mut props)
-            };
-            let m = &self.inner.mem_props;
-            return (0..m.memory_heap_count as usize)
-                .filter(|&i| m.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .map(|i| budget.heap_usage[i])
-                .sum();
-        }
-        self.memory_allocated().1
+        self.inner.memory_state().used
+    }
+
+    /// The GPU's memory as this process sees it: its size, what this
+    /// process holds and what other programs leave it.
+    pub fn memory_state(&self) -> MemoryState {
+        self.inner.memory_state()
+    }
+
+    /// Limits the device memory this process allocates to `bytes` (0: no
+    /// limit of its own); past it allocations fail as they do on a full
+    /// GPU. ULTRAFAST_GPU_MEMORY_MB sets it from the start.
+    pub fn set_memory_limit(&self, bytes: u64) {
+        self.inner.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` of the memory limit as held by other programs: what a
+    /// shared GPU looks like, for tests.
+    pub fn pretend_others(&self, bytes: u64) {
+        self.inner.others.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The most device memory live at once since [`Device::reset_peak`]
+    /// (textures and buffers; the driver's own share is not in it).
+    pub fn memory_peak(&self) -> u64 {
+        self.inner.peak_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Device memory live now, counted as [`Device::memory_peak`] counts it.
+    pub fn memory_live(&self) -> u64 {
+        self.inner.live_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_peak(&self) {
+        let live = self.inner.live_bytes.load(Ordering::Relaxed);
+        self.inner.peak_bytes.store(live, Ordering::Relaxed);
+    }
+
+    /// The most device memory live at once since the last call.
+    pub fn take_frame_peak(&self) -> u64 {
+        let live = self.inner.live_bytes.load(Ordering::Relaxed);
+        self.inner.frame_peak.swap(live, Ordering::Relaxed).max(live)
     }
 
     /// The largest groups of live allocations by label, for debugging.
@@ -1177,22 +1345,9 @@ impl Device {
         (r.total_allocated_bytes, r.total_capacity_bytes)
     }
 
-    /// Size of the largest device-local heap.
+    /// Size of the largest device-local heap, or the memory limit.
     pub fn memory_bytes(&self) -> u64 {
-        if let Some(mb) = std::env::var("ULTRAFAST_GPU_MEMORY_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            // Pretend the GPU is this size (budget testing).
-            return mb << 20;
-        }
-        let m = &self.inner.mem_props;
-        (0..m.memory_heap_count as usize)
-            .map(|i| m.memory_heaps[i])
-            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|h| h.size)
-            .max()
-            .unwrap_or(0)
+        self.inner.memory_state().total
     }
 
     pub fn stats(&self) -> TransferStats {
@@ -1231,16 +1386,21 @@ impl Device {
         })
     }
 
-    pub fn create_texture(&self, desc: TextureDesc) -> Texture {
-        self.try_create_texture(desc)
-            .or_else(|_| {
-                // Out of device memory: finished frames may still hold what
-                // they used (until their ring slots come round again). Let
-                // that go and try once more.
+    pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture, GpuError> {
+        self.or_reclaim(|| self.try_create_texture(desc))
+    }
+
+    /// `make`, and once more if it ran out of memory: finished frames may
+    /// still hold what they used (until their ring slots come round again),
+    /// and it is let go first.
+    fn or_reclaim<T>(&self, make: impl Fn() -> Result<T, GpuError>) -> Result<T, GpuError> {
+        match make() {
+            Err(e) if e.is_out_of_memory() => {
                 self.reclaim();
-                self.try_create_texture(desc)
-            })
-            .expect("texture allocation")
+                make()
+            }
+            made => made,
+        }
     }
 
     /// Waits for this handle's frames in flight and lets go of the
@@ -1248,6 +1408,16 @@ impl Device {
     /// their ring slot is reused; under memory pressure that delay is
     /// several frames' worth of replaced textures.
     pub fn reclaim(&self) {
+        // Textures let go of before any list used them: only their own
+        // setup holds them.
+        {
+            let mut pending = self.lane.pending.lock().unwrap();
+            let mut held: std::collections::HashMap<*const TexInner, usize> = Default::default();
+            for p in pending.iter() {
+                *held.entry(Arc::as_ptr(p.texture())).or_default() += 1;
+            }
+            pending.retain(|p| Arc::strong_count(p.texture()) > held[&Arc::as_ptr(p.texture())]);
+        }
         let mut ring = self.lane.ring.lock().unwrap();
         let d = &self.inner.device;
         for s in ring.1.iter_mut().filter(|s| !s.recording) {
@@ -1285,7 +1455,7 @@ impl Device {
                         .initial_layout(vk::ImageLayout::UNDEFINED),
                     None,
                 )
-                .map_err(err)?;
+                .map_err(|e| vk_err(&self.inner, "texture", e))?;
             let req = d.get_image_memory_requirements(image);
             let label = format!("texture {}x{} {:?}", desc.width, desc.height, desc.format);
             let alloc = match self
@@ -1334,8 +1504,8 @@ impl Device {
     /// a host-visible buffer (filled through [`Buffer::mapped`] by a decoder
     /// thread): no copy on this thread, the GPU reads the buffer. The
     /// buffer must hold the texture's rows tightly packed.
-    pub fn upload_texture_from(&self, desc: TextureDesc, buffer: &Buffer) -> Texture {
-        let tex = self.create_texture(desc);
+    pub fn upload_texture_from(&self, desc: TextureDesc, buffer: &Buffer) -> Result<Texture, GpuError> {
+        let tex = self.create_texture(desc)?;
         self.lane
             .pending
             .lock()
@@ -1344,15 +1514,12 @@ impl Device {
         let bytes = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel() as u64;
         Counters::add(&self.inner.counters.uploads, 1);
         Counters::add(&self.inner.counters.upload_bytes, bytes);
-        tex
+        Ok(tex)
     }
 
-    pub fn upload_texture(&self, desc: TextureDesc, bytes: &[u8]) -> Texture {
-        let tex = self.create_texture(desc);
-        let staging = self
-            .inner
-            .host_buffer(bytes.len(), vk::BufferUsageFlags::TRANSFER_SRC)
-            .expect("staging buffer");
+    pub fn upload_texture(&self, desc: TextureDesc, bytes: &[u8]) -> Result<Texture, GpuError> {
+        let tex = self.create_texture(desc)?;
+        let staging = self.or_reclaim(|| self.inner.host_buffer(bytes.len(), vk::BufferUsageFlags::TRANSFER_SRC))?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len()) };
         let staging = Arc::new(BufInner {
             raw: staging,
@@ -1365,36 +1532,34 @@ impl Device {
             .push(Pending::Upload(tex.inner.clone(), staging));
         Counters::add(&self.inner.counters.uploads, 1);
         Counters::add(&self.inner.counters.upload_bytes, bytes.len() as u64);
-        tex
+        Ok(tex)
     }
 
-    pub fn create_buffer(&self, len: usize, init: Option<&[u8]>) -> Buffer {
-        let raw = self
-            .inner
-            .host_buffer(
+    pub fn create_buffer(&self, len: usize, init: Option<&[u8]>) -> Result<Buffer, GpuError> {
+        let raw = self.or_reclaim(|| {
+            self.inner.host_buffer(
                 len,
                 vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_DST
                     | vk::BufferUsageFlags::INDEX_BUFFER,
             )
-            .expect("buffer allocation");
+        })?;
         if let Some(data) = init {
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), raw.ptr, data.len().min(raw.len)) };
             Counters::add(&self.inner.counters.uploads, 1);
             Counters::add(&self.inner.counters.upload_bytes, data.len() as u64);
         }
-        Buffer {
+        Ok(Buffer {
             inner: Arc::new(BufInner {
                 raw,
                 device: self.inner.clone(),
             }),
-        }
+        })
     }
 
     /// Pipelines created so far: (loaded from stored binaries, compiled by
     /// the driver, seconds spent compiling).
     pub fn pipeline_stats(&self) -> (u64, u64, f64) {
-        use std::sync::atomic::Ordering;
         let i = &self.inner;
         (
             i.cache_hits.load(Ordering::Relaxed),
@@ -1468,9 +1633,10 @@ impl Device {
                 Ok(m) => m,
                 Err(e) => {
                     d.destroy_buffer(buffer, None);
-                    return Err(err(e));
+                    return Err(vk_err(&self.inner, "encoder buffer", e));
                 }
             };
+            self.inner.count_live(req.size);
             d.bind_buffer_memory(buffer, memory, 0).map_err(err)?;
             #[cfg(not(windows))]
             let fd = ext
@@ -1490,6 +1656,7 @@ impl Device {
                         buffer,
                         alloc: None,
                         own: memory,
+                        own_bytes: req.size,
                         ptr: std::ptr::null_mut(),
                         len,
                     },
@@ -1503,22 +1670,21 @@ impl Device {
     /// A buffer only the GPU reads and writes (accumulators, simulation
     /// state): device-local, never mapped. `read_buffer` / `write_buffer`
     /// must not be used on it.
-    pub fn create_private_buffer(&self, len: usize) -> Buffer {
-        let raw = self
-            .inner
-            .buffer_at(
+    pub fn create_private_buffer(&self, len: usize) -> Result<Buffer, GpuError> {
+        let raw = self.or_reclaim(|| {
+            self.inner.buffer_at(
                 len,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
                 "private buffer",
             )
-            .expect("buffer allocation");
-        Buffer {
+        })?;
+        Ok(Buffer {
             inner: Arc::new(BufInner {
                 raw,
                 device: self.inner.clone(),
             }),
-        }
+        })
     }
 
     /// Copies the first `len` bytes of a buffer to the CPU (the GPU must be
@@ -1542,7 +1708,7 @@ impl Device {
     /// Starts recording a frame. Blocks only if the frame that last used this
     /// ring slot is still executing. Threads recording at once each get a
     /// slot of their own (the ring grows when more record than it has).
-    pub fn begin(&self) -> CommandList {
+    pub fn begin(&self) -> Result<CommandList, GpuError> {
         let (slot, cb, arena_ptr, arena_buf, queries) = {
             let mut ring = self.lane.ring.lock().unwrap();
             let n = ring.1.len();
@@ -1550,38 +1716,40 @@ impl Device {
             let idx = match free {
                 Some(i) => i,
                 None => {
-                    let slot = self.inner.new_slot().expect("ring slot");
-                    ring.1.push(slot);
+                    ring.1.push(self.inner.new_slot()?);
                     n
                 }
             };
             ring.0 = (idx + 1) % ring.1.len();
             let s = &mut ring.1[idx];
-            s.recording = true;
             let d = &self.inner.device;
             unsafe {
-                d.wait_for_fences(&[s.fence], true, u64::MAX).expect("fence");
+                d.wait_for_fences(&[s.fence], true, u64::MAX)
+                    .map_err(|e| vk_err(&self.inner, "waiting for a frame", e))?;
                 s.retained.clear();
                 d.reset_command_pool(s.pool, vk::CommandPoolResetFlags::empty())
-                    .expect("reset pool");
+                    .map_err(|e| vk_err(&self.inner, "command pool", e))?;
                 d.begin_command_buffer(
                     s.cb,
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-                .expect("begin");
+                .map_err(|e| vk_err(&self.inner, "command buffer", e))?;
                 d.cmd_reset_query_pool(s.cb, s.queries, 0, 2);
                 d.cmd_write_timestamp(s.cb, vk::PipelineStageFlags::TOP_OF_PIPE, s.queries, 0);
                 // Orders this frame after everything submitted before it
                 // (barriers inside a list only track that list's commands).
                 self.inner.full_barrier(s.cb);
             }
+            s.recording = true;
             s.generation += 1;
             s.pending = false;
             (idx, s.cb, s.arena.ptr, s.arena.buffer, s.queries)
         };
-        CommandList {
+        Ok(CommandList {
             device: self.clone(),
             slot,
+            failed: None,
+            setup: Vec::new(),
             cb,
             arena_ptr,
             arena_buf,
@@ -1596,42 +1764,43 @@ impl Device {
             presents: Vec::new(),
             #[cfg(windows)]
             ready: Default::default(),
-        }
+        })
     }
 
     /// Copies a CPU-readable texture to CPU memory, tightly packed. Counted
     /// as a readback.
-    pub fn readback(&self, tex: &Texture) -> Vec<u8> {
+    pub fn readback(&self, tex: &Texture) -> Result<Vec<u8>, GpuError> {
         let desc = tex.inner.desc;
         let len = desc.width as usize * desc.height as usize * desc.format.bytes_per_pixel();
-        let mut staging = self
-            .inner
-            .buffer_at(
+        let mut staging = self.or_reclaim(|| {
+            self.inner.buffer_at(
                 len,
                 vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuToCpu,
                 "readback",
             )
-            .expect("staging buffer");
+        })?;
         let d = &self.inner.device;
         let mut keep = Vec::new();
-        self.inner
-            .oneshot(|cb| unsafe {
-                keep = self.lane.flush(cb);
-                self.inner.full_barrier(cb);
-                let region = [buffer_image_region(desc.width, desc.height)];
-                d.cmd_copy_image_to_buffer(cb, tex.inner.image, vk::ImageLayout::GENERAL, staging.buffer, &region);
-                self.inner.full_barrier(cb);
-            })
-            .expect("readback");
+        let copied = self.inner.oneshot(|cb| unsafe {
+            keep = self.lane.flush(cb);
+            self.inner.full_barrier(cb);
+            let region = [buffer_image_region(desc.width, desc.height)];
+            d.cmd_copy_image_to_buffer(cb, tex.inner.image, vk::ImageLayout::GENERAL, staging.buffer, &region);
+            self.inner.full_barrier(cb);
+        });
         let mut out = vec![0u8; len];
-        unsafe {
-            std::ptr::copy_nonoverlapping(staging.ptr, out.as_mut_ptr(), len);
+        if copied.is_ok() {
+            unsafe { std::ptr::copy_nonoverlapping(staging.ptr, out.as_mut_ptr(), len) };
         }
         self.inner.destroy_buffer(&mut staging);
+        if let Err(e) = copied {
+            self.lane.restore(keep);
+            return Err(e);
+        }
         Counters::add(&self.inner.counters.readbacks, 1);
         Counters::add(&self.inner.counters.readback_bytes, len as u64);
-        out
+        Ok(out)
     }
 }
 
@@ -1820,7 +1989,23 @@ impl Device {
     }
 
     /// A render attachment: multisampled color, or depth.
-    pub fn create_attachment(&self, width: u32, height: u32, format: PixelFormat, samples: u32) -> Texture {
+    pub fn create_attachment(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        samples: u32,
+    ) -> Result<Texture, GpuError> {
+        self.or_reclaim(|| self.try_create_attachment(width, height, format, samples))
+    }
+
+    fn try_create_attachment(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        samples: u32,
+    ) -> Result<Texture, GpuError> {
         let depth = format == PixelFormat::Depth32Float;
         let aspect = if depth {
             vk::ImageAspectFlags::DEPTH
@@ -1856,14 +2041,21 @@ impl Device {
                         .initial_layout(vk::ImageLayout::UNDEFINED),
                     None,
                 )
-                .expect("attachment");
+                .map_err(|e| vk_err(&self.inner, "attachment", e))?;
             let req = d.get_image_memory_requirements(image);
-            let alloc = self
+            let label = format!("attachment {width}x{height} {format:?} x{samples}");
+            let alloc = match self
                 .inner
-                .alloc("attachment", req, MemoryLocation::GpuOnly, Dedicated::Image(image))
-                .expect("attachment memory");
+                .alloc(&label, req, MemoryLocation::GpuOnly, Dedicated::Image(image))
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    d.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
             d.bind_image_memory(image, alloc.memory(), alloc.offset())
-                .expect("bind");
+                .map_err(err)?;
             let view = d
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -1873,28 +2065,26 @@ impl Device {
                         .subresource_range(range),
                     None,
                 )
-                .expect("attachment view");
-            self.inner
-                .oneshot(|cb| {
-                    let barrier = [vk::ImageMemoryBarrier::default()
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::GENERAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(range)
-                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-                    d.cmd_pipeline_barrier(
-                        cb,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &barrier,
-                    );
-                })
-                .expect("attachment layout");
+                .map_err(err)?;
+            self.inner.oneshot(|cb| {
+                let barrier = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barrier,
+                );
+            })?;
             Counters::add(&self.inner.counters.textures_created, 1);
             let desc = TextureDesc {
                 width,
@@ -1902,7 +2092,7 @@ impl Device {
                 format,
                 cpu_readable: false,
             };
-            Texture {
+            Ok(Texture {
                 inner: Arc::new(TexInner {
                     image,
                     view,
@@ -1911,7 +2101,7 @@ impl Device {
                     device: self.inner.clone(),
                     swapchain: false,
                 }),
-            }
+            })
         }
     }
 }
@@ -2041,6 +2231,11 @@ pub struct CommandList {
     read: std::collections::HashSet<u64>,
     queries: vk::QueryPool,
     submitted: bool,
+    /// What recording ran into (no room for a frame's data): the list is
+    /// not executed, and waiting for it gives this.
+    failed: Option<GpuError>,
+    /// Texture setup this list does (layouts, uploads).
+    setup: Vec<Pending>,
     retained: Vec<Retained>,
     /// Window images to show once this list is submitted.
     #[cfg(windows)]
@@ -2070,9 +2265,9 @@ impl CommandList {
     /// Records setup and uploads of textures created since the last
     /// command (they precede their first use).
     fn flush_pending(&mut self) {
-        let keep = self.device.lane.flush(self.cb);
-        if !keep.is_empty() {
-            self.retained.extend(keep);
+        let setup = self.device.lane.flush(self.cb);
+        if !setup.is_empty() {
+            self.setup.extend(setup);
             self.written.clear();
             self.read.clear();
         }
@@ -2100,9 +2295,15 @@ impl CommandList {
         let fits = self.overflow.as_ref().is_some_and(|(b, used)| used + len <= b.raw.len);
         if !fits {
             let inner = self.device.inner.clone();
-            let raw = inner
-                .host_buffer(len.max(ARENA_BYTES), vk::BufferUsageFlags::STORAGE_BUFFER)
-                .expect("overflow arena");
+            let raw = match inner.host_buffer(len.max(ARENA_BYTES), vk::BufferUsageFlags::STORAGE_BUFFER) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    // Recording goes on into a stand-in of the right size;
+                    // the list is not executed (see `failed`).
+                    self.failed.get_or_insert(e);
+                    return (self.arena_buf, 0, len.min(ARENA_BYTES) as u64);
+                }
+            };
             let buf = Arc::new(BufInner { raw, device: inner });
             self.retained.push(Retained::Buffer(buf.clone()));
             self.overflow = Some((buf, 0));
@@ -2438,7 +2639,18 @@ impl CommandList {
         }
     }
 
+    /// What recording ran into, if it did.
+    pub fn failed(&self) -> Option<&GpuError> {
+        self.failed.as_ref()
+    }
+
+    /// Hands the list to the GPU. What keeps it from executing (recording
+    /// ran out of memory, the driver refused it) is the error of waiting
+    /// for it.
     pub fn submit(mut self) -> Submitted {
+        if self.failed.is_some() {
+            return self.abandon();
+        }
         self.flush_pending();
         // What the CPU reads after the fence (readbacks, diff counts) is
         // complete and visible.
@@ -2447,11 +2659,9 @@ impl CommandList {
         let lane = self.device.lane.clone();
         let mut ring = lane.ring.lock().unwrap();
         let s = &mut ring.1[self.slot];
-        unsafe {
+        let submitted = unsafe {
             let d = &inner.device;
             d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 1);
-            d.end_command_buffer(self.cb).expect("end command buffer");
-            d.reset_fences(&[s.fence]).expect("reset fence");
             let cbs = [self.cb];
             #[cfg(windows)]
             let signals = surface::signals(&self.presents);
@@ -2460,14 +2670,26 @@ impl CommandList {
             let submit = vk::SubmitInfo::default()
                 .command_buffers(&cbs)
                 .signal_semaphores(&signals);
-            let q = inner.queues[lane.queue].lock().unwrap();
-            d.queue_submit(*q, &[submit], s.fence).expect("queue submit");
-            #[cfg(windows)]
-            surface::present(&inner, *q, &self.presents);
+            d.end_command_buffer(self.cb)
+                .and_then(|()| d.reset_fences(&[s.fence]))
+                .and_then(|()| {
+                    let q = inner.queues[lane.queue].lock().unwrap();
+                    d.queue_submit(*q, &[submit], s.fence)?;
+                    #[cfg(windows)]
+                    surface::present(&inner, *q, &self.presents);
+                    Ok(())
+                })
+        };
+        if let Err(e) = submitted {
+            drop(ring);
+            self.failed = Some(vk_err(&inner, "submitting a frame", e));
+            return self.abandon();
         }
         s.pending = true;
         s.recording = false;
         s.retained = std::mem::take(&mut self.retained);
+        s.retained
+            .extend(std::mem::take(&mut self.setup).into_iter().map(Retained::Setup));
         self.submitted = true;
         Submitted {
             device: inner.clone(),
@@ -2476,7 +2698,26 @@ impl CommandList {
             generation: s.generation,
             fence: s.fence,
             queries: s.queries,
+            failed: None,
         }
+    }
+
+    /// A list that will not execute, as something to wait for that fails.
+    fn abandon(mut self) -> Submitted {
+        let (generation, fence) = {
+            let ring = self.device.lane.ring.lock().unwrap();
+            (ring.1[self.slot].generation, ring.1[self.slot].fence)
+        };
+        Submitted {
+            device: self.device.inner.clone(),
+            lane: self.device.lane.clone(),
+            slot: self.slot,
+            generation,
+            fence,
+            queries: self.queries,
+            failed: self.failed.take(),
+        }
+        // Dropped here: its slot's fence is signaled again.
     }
 }
 
@@ -2491,7 +2732,9 @@ impl Drop for CommandList {
         surface::abandon(&self.presents);
         let inner = self.device.inner.clone();
         let lane = self.device.lane.clone();
-        let mut ring = lane.ring.lock().unwrap();
+        // Textures it would have set up still need it.
+        lane.restore(std::mem::take(&mut self.setup));
+        let mut ring = lane.ring.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut ring.1[self.slot];
         s.recording = false;
         unsafe {
@@ -2511,6 +2754,8 @@ pub struct Submitted {
     generation: u64,
     fence: vk::Fence,
     queries: vk::QueryPool,
+    /// It never executed, and why.
+    failed: Option<GpuError>,
 }
 
 impl Submitted {
@@ -2534,14 +2779,20 @@ impl Submitted {
     }
 
     pub fn try_timing(&self) -> Option<Result<GpuTiming, GpuError>> {
+        if let Some(e) = &self.failed {
+            return Some(Err(e.clone()));
+        }
         match unsafe { self.device.device.get_fence_status(self.fence) } {
             Ok(true) => Some(Ok(self.timing())),
             Ok(false) => None,
-            Err(e) => Some(Err(err(e))),
+            Err(e) => Some(Err(vk_err(&self.device, "a frame", e))),
         }
     }
 
     pub fn wait(self) -> Result<GpuTiming, GpuError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
         {
             let ring = self.lane.ring.lock().unwrap();
             if ring.1[self.slot].generation != self.generation {
@@ -2549,7 +2800,8 @@ impl Submitted {
                 return Ok(GpuTiming::default());
             }
         }
-        unsafe { self.device.device.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(err)?;
+        unsafe { self.device.device.wait_for_fences(&[self.fence], true, u64::MAX) }
+            .map_err(|e| vk_err(&self.device, "waiting for a frame", e))?;
         Ok(self.timing())
     }
 }

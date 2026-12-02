@@ -88,11 +88,17 @@ A param is a constant or animated:
 - `in`, `out`: when the node is on screen. Outside its window a composite
   passes its background through and an effect passes its source; neither
   costs anything.
-- `offset`: where the node's local time zero sits in its parent's time
-  (keys and block entrances are in local time). `speed`: local seconds per
-  parent second (negative plays backwards). `loop`: local time wraps.
-- Windows compose through nesting. For cuts between shots, use `transition`
-  nodes: each shot renders only while it is on screen.
+- `offset`: when the node's own clock starts (its keys, expressions, footage
+  and block entrances). `speed`: how fast it runs (negative plays backwards).
+  `loop`: how long until it starts over.
+- A clock stops at its node. On a plain node (`over`, `transform`,
+  `opacity`) it moves that node's own keys; its inputs keep their own clocks.
+  On a node that uses a component it moves everything inside. So to move,
+  slow down or reuse a whole shot, make the shot a component and put the
+  timing on the node that uses it.
+- Windows inside a component are in the component's time, and move with it.
+  For cuts between shots, use `transition` nodes or `over` with a window:
+  each shot renders only while it is on screen.
 
 ## components
 

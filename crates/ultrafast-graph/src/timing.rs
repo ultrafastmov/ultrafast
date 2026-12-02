@@ -75,12 +75,20 @@ impl Timing {
 /// Evaluates a timing chain (outermost first) at parent time `t`. Returns
 /// the node's local time, or None if any level's window excludes it.
 pub fn resolve_chain(chain: &[Timing], t: f64) -> Option<f64> {
-    let mut tau = t;
+    resolve_chain_at(chain, t, t)
+}
+
+/// Like [`resolve_chain`], with the windows judged at another time,
+/// `frame`: the samples of a motion-blurred frame read params at their own
+/// times and share the frame's windows, so a cut never blends two shots.
+pub fn resolve_chain_at(chain: &[Timing], t: f64, frame: f64) -> Option<f64> {
+    let (mut tau, mut shown) = (t, frame);
     for timing in chain {
-        if !timing.contains(tau) {
+        if !timing.contains(shown) {
             return None;
         }
         tau = timing.local(tau);
+        shown = timing.local(shown);
     }
     Some(tau)
 }
@@ -106,6 +114,28 @@ mod tests {
         assert_eq!(resolve_chain(&[outer, inner], 2.5), None); // outer local 0.5 < inner in
         assert_eq!(resolve_chain(&[outer, inner], 4.0), Some(4.0)); // local 2.0 * 2
         assert_eq!(resolve_chain(&[outer, inner], 6.0), None); // outer out
+    }
+
+    #[test]
+    fn windows_are_judged_at_the_frame() {
+        let outer = Timing {
+            in_point: Some(2.0),
+            offset: 2.0,
+            ..Default::default()
+        };
+        let inner = Timing {
+            out_point: Some(1.0),
+            speed: 2.0,
+            ..Default::default()
+        };
+        let chain = [outer, inner];
+        // A sample before the window opens, in a frame that shows it.
+        assert_eq!(resolve_chain_at(&chain, 1.75, 2.0), Some(-0.5));
+        // A sample after the window opens, in a frame that does not.
+        assert_eq!(resolve_chain_at(&chain, 2.25, 1.99), None);
+        // The inner window, in the outer's local time.
+        assert_eq!(resolve_chain_at(&chain, 3.25, 2.75), Some(2.5));
+        assert_eq!(resolve_chain_at(&chain, 2.75, 3.0), None);
     }
 
     #[test]

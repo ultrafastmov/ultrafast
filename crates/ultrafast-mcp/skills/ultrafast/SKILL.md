@@ -49,7 +49,7 @@ looked at.
 | find | `ultrafast_inspect` (what is on screen at `t`, and which node) | `uf inspect film.json --at 2.5` |
 | change | `ultrafast_edit` (atomic edit batch) | edit the file, or `uf edit film.json edits.json` |
 | review | `ultrafast_review` (`safe: "social"` for vertical video) | `uf review film.json --safe social` |
-| cost | `ultrafast_estimate` with the export settings (rendered minutes, GPU seconds) | `uf estimate film.json --size 4k` |
+| cost | `ultrafast_estimate` with the export settings (rendered minutes, GPU seconds) | `uf estimate film.json --size 4k` (`--memory`: GPU memory and the workers that fit) |
 | export | `ultrafast_export` (settings below) | `uf export film.json film.mp4 --quality high` |
 | many versions | `ultrafast_batch` (one video per row of data) | `uf batch film.json --data rows.csv --out 'out/{name}.mp4'` |
 
@@ -142,8 +142,9 @@ The format follows the output's extension; the settings are the same in
   `{"keys": [[0, 0, "out_expo"], [0.8, 1]]}`,
   `{"wiggle": ...}`, `{"oscillate": ...}`, `{"audio": ...}` or
   `{"expr": "0.5 + 0.5 * sin(t * 3)"}`.
-- `timing`: `in`/`out` (when it shows), `offset` (where its time zero sits),
-  `speed`, `loop`. Outside its window a node costs nothing.
+- `timing`: `in`/`out` (when it shows), `offset` (when its own keys start),
+  `speed`, `loop`. Outside its window a node costs nothing. A clock reaches
+  inside a component, but not into a plain node's inputs.
 - Times are seconds; positions and sizes are pixels in the frame; colours
   are hex (`#rrggbb` or `#rrggbbaa`).
 - Files (footage, images, fonts, audio, SVG) are relative to the document.

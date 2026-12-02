@@ -103,6 +103,7 @@ pub const EXPORT_KEYS: &[&str] = &[
     "quality",
     "crf",
     "bitrate",
+    "max_bitrate",
     "prores_profile",
     "alpha",
     "size",
@@ -134,6 +135,10 @@ pub fn export_options(args: &Value) -> Result<ultrafast_live::export::ExportOpti
         start: args.get("from").and_then(Value::as_f64).unwrap_or(0.0),
         end: args.get("to").and_then(Value::as_f64),
         deadline: None,
+        cancel: None,
+        memory_wait: Default::default(),
+        keep: Default::default(),
+        tell: None,
     })
 }
 
@@ -278,11 +283,17 @@ pub fn render_exact(r: &mut Renderer, doc: &Document, t: f64) -> Result<Vec<u8>,
 /// reports (shader compiles, missing files and fonts).
 pub fn check(r: &mut Renderer, doc: &Document) -> Value {
     let mut issues = issues_json(doc);
-    if let Err(e) = render_exact(r, doc, 0.0) {
-        issues.push(json!({ "node": "", "severity": "error", "message": e }));
+    let mode = r.mode();
+    r.set_mode(Mode::Exact);
+    if let Err(e) = r.try_small(doc) {
+        issues.push(json!({ "node": "", "severity": "error", "message": e.to_string() }));
     }
+    r.set_mode(mode);
     for d in r.diagnostics() {
         issues.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+    }
+    for (node, message) in r.camera_notes(doc) {
+        issues.push(json!({ "node": node, "severity": "warning", "message": message }));
     }
     json_text(&json!({ "issues": issues }))
 }
