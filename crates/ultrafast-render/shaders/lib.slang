@@ -778,26 +778,9 @@ void acc_add(int idx, float v) {
     InterlockedAdd(B1[idx], int(round(v * ACC_SCALE)), dummy);
 }
 
-// Params: [4] segment count, [5..7] region size, [7..9] region origin in
-// the frame. The accumulator covers the region, which may extend past the
-// frame (content placed off-screen and moved in by later transforms), once
-// per color group (one plane after another).
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
-    uint n = uint(P[4]);
-    if (tid.x >= n) return;
-    int w = int(P[5]);
-    int h = int(P[6]);
-    int stride = w + 2;
-    float4 seg = B2[tid.x * 2] - float4(P[7], P[8], P[7], P[8]);
-    float4 meta = B2[tid.x * 2 + 1];
-    float weight = meta.x;
-    int plane = int(meta.y + 0.5) * stride * h;
-    // Clamp x into the frame: area left of x = 0 lands in column 0, which
-    // the row prefix sum carries to every pixel on its right.
-    float2 p0 = float2(clamp(seg.x, 0.0, float(w)), seg.y);
-    float2 p1 = float2(clamp(seg.z, 0.0, float(w)), seg.w);
+// Deposits one piece of a segment lying within 0 <= x <= w (region px)
+// into the accumulator plane at `plane`.
+void raster_piece(float2 p0, float2 p1, float weight, int plane, int stride, int w, int h) {
     if (p0.y == p1.y) return;
     float dir = weight;
     if (p0.y > p1.y) {
@@ -805,15 +788,18 @@ void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
         dir = -weight;
     }
     if (p1.y <= 0.0 || p0.y >= float(h)) return;
+    float fw = float(w);
     float dxdy = (p1.x - p0.x) / (p1.y - p0.y);
     float x = p0.x;
     if (p0.y < 0.0) x -= p0.y * dxdy;
+    x = clamp(x, 0.0, fw);
     int y0 = max(int(floor(p0.y)), 0);
     int y1 = min(int(ceil(p1.y)), h);
     for (int y = y0; y < y1; y++) {
         int line = plane + y * stride;
         float dy = min(float(y + 1), p1.y) - max(float(y), p0.y);
-        float xnext = x + dxdy * dy;
+        // Stepping can stray a rounding error past the piece's ends.
+        float xnext = clamp(x + dxdy * dy, 0.0, fw);
         float d = dy * dir;
         float x0 = min(x, xnext);
         float x1 = max(x, xnext);
@@ -846,6 +832,55 @@ void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
             acc_add(line + x1i, d * am);
         }
         x = xnext;
+    }
+}
+
+// Params: [4] segment count, [5..7] region size, [7..9] region origin in
+// the frame. The accumulator covers the region, which may extend past the
+// frame (content placed off-screen and moved in by later transforms), once
+// per color group (one plane after another).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_raster_lines(uint3 tid: SV_DispatchThreadID) {
+    uint n = uint(P[4]);
+    if (tid.x >= n) return;
+    int w = int(P[5]);
+    int h = int(P[6]);
+    int stride = w + 2;
+    float4 seg = B2[tid.x * 2] - float4(P[7], P[8], P[7], P[8]);
+    float4 meta = B2[tid.x * 2 + 1];
+    float weight = meta.x;
+    int plane = int(meta.y + 0.5) * stride * h;
+    float2 a = seg.xy;
+    float2 b = seg.zw;
+    if (a.y == b.y) return;
+    // Split where the segment crosses x = 0 and x = w, then move the pieces
+    // outside onto those lines: area left of the region lands in column 0,
+    // which the row prefix sum carries to every pixel on its right; area
+    // right of it lands past the last column, which nothing reads. Clamping
+    // the ends alone would bend the piece inside and paint a wedge.
+    float fw = float(w);
+    float s0 = 2.0;
+    float s1 = 2.0;
+    float dx = b.x - a.x;
+    if (dx != 0.0) {
+        float u = -a.x / dx;
+        float v = (fw - a.x) / dx;
+        if (u > 0.0 && u < 1.0) s0 = u;
+        if (v > 0.0 && v < 1.0) s1 = v;
+        if (s1 < s0) {
+            float t = s0; s0 = s1; s1 = t;
+        }
+    }
+    float2 lo = float2(0.0, -1e30);
+    float2 hi = float2(fw, 1e30);
+    float2 q0 = clamp(a, lo, hi);
+    float2 q1 = clamp(s0 < 1.0 ? lerp(a, b, s0) : b, lo, hi);
+    raster_piece(q0, q1, weight, plane, stride, w, h);
+    if (s0 < 1.0) {
+        float2 q2 = clamp(s1 < 1.0 ? lerp(a, b, s1) : b, lo, hi);
+        raster_piece(q1, q2, weight, plane, stride, w, h);
+        if (s1 < 1.0) raster_piece(q2, clamp(b, lo, hi), weight, plane, stride, w, h);
     }
 }
 
