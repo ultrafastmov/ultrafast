@@ -1,0 +1,248 @@
+//! A camera over a composition draws what is under it moved, rather than
+//! moving a picture of it: sharp through crops, warps and blurs, and whole
+//! wherever its layers sit.
+
+use serde_json::{Value, json};
+use ultrafast_gpu::Device;
+use ultrafast_graph::Document;
+use ultrafast_render::Renderer;
+
+const W: usize = 320;
+const H: usize = 180;
+
+fn doc_with(nodes: Value, output: &str, motion_blur: Option<u32>) -> Document {
+    let mut format = json!({"width": W, "height": H, "fps": 30, "duration": 4});
+    if let Some(samples) = motion_blur {
+        format["motion_blur"] = json!({"samples": samples, "shutter": 0.5});
+    }
+    Document::from_json(&json!({"version": 1, "format": format, "output": output, "nodes": nodes}).to_string()).unwrap()
+}
+
+fn frame(nodes: Value, output: &str, t: f64) -> Vec<u8> {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.render_rgba8(&doc_with(nodes, output, None), t).unwrap().0
+}
+
+fn worst(a: &[u8], b: &[u8]) -> u8 {
+    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap()
+}
+
+/// How sharp a frame is: its mean second difference.
+fn sharpness(px: &[u8]) -> f64 {
+    let v = |x: usize, y: usize| px[(y * W + x) * 4] as f64;
+    let mut sum = 0.0;
+    for y in 1..H - 1 {
+        for x in 1..W - 1 {
+            sum += (4.0 * v(x, y) - v(x - 1, y) - v(x + 1, y) - v(x, y - 1) - v(x, y + 1)).abs();
+        }
+    }
+    sum / ((W - 2) * (H - 2)) as f64
+}
+
+fn over(fg: &str, bg: &str) -> Value {
+    json!({"op": "over", "inputs": {"fg": fg, "bg": bg}})
+}
+
+/// A small word, `look` applied to it, and a camera close in on that.
+fn zoomed(look: Value) -> Value {
+    let mut nodes = json!({
+        "bg": {"op": "solid", "params": {"color": "#000000"}},
+        "word": {"op": "text", "params": {"text": "Aa", "size": 24, "color": "#ffffff", "font": "ultrafast:sans", "position": [140, 80]}},
+        "cam": {"op": "transform", "inputs": {"source": "word"}, "params": {"position": [160, 90], "anchor": [160, 90], "scale": 6}},
+        "out": over("cam", "bg"),
+    });
+    if !look.is_null() {
+        nodes["look"] = look;
+        nodes["cam"]["inputs"]["source"] = json!("look");
+    }
+    nodes
+}
+
+#[test]
+fn a_zoom_through_a_crop_or_a_warp_stays_sharp() {
+    let plain = frame(zoomed(Value::Null), "out", 0.5);
+    let crop = json!({"op": "crop", "inputs": {"source": "word"}, "params": {"rect": [100, 40, 120, 100]}});
+    assert!(
+        worst(&plain, &frame(zoomed(crop), "out", 0.5)) <= 1,
+        "a crop around all of it changes nothing"
+    );
+    let wave = json!({"op": "wave", "inputs": {"source": "word"}, "params": {"amplitude": 0.5, "wavelength": 200}});
+    let displace = json!({"op": "displace", "inputs": {"source": "word", "map": "grey"}, "params": {"amount": [3, 3]}});
+    for (name, look) in [("wave", wave), ("displace", displace)] {
+        let mut nodes = zoomed(look);
+        nodes["grey"] = json!({"op": "solid", "params": {"color": "#bcbcbc"}});
+        let (got, want) = (sharpness(&frame(nodes, "out", 0.5)), sharpness(&plain));
+        // (Resampled once, off the pixel grid.)
+        assert!(got > 0.8 * want, "{name}: {got:.2}, {want:.2} without it");
+    }
+}
+
+/// A crop cuts where it did, turned and zoomed with what it crops, while
+/// its window is open and as its rect moves.
+#[test]
+fn a_crop_cuts_where_it_did_under_a_camera() {
+    let rect = json!({"keys": [{"t": 0, "v": [120, 60, 60, 50], "ease": "linear"}, {"t": 2, "v": [140, 80, 20, 20]}]});
+    let camera = json!({"op": "transform", "inputs": {"source": "cut"}, "params": {
+        "anchor": [150, 85], "position": [160, 90], "scale": [2.0, 1.5],
+        "rotation": {"keys": [{"t": 0, "v": [-20], "ease": "linear"}, {"t": 2, "v": [60]}]}}});
+    let nodes = |plain: bool| {
+        let mut n = json!({
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "ink": {"op": "solid", "params": {"color": "#f0a020"}},
+            "sheet": {"op": "path", "params": {"d": "M -400 -400 L 800 -400 L 800 800 L -400 800 Z", "color": "#f0a020"}},
+            "spot": {"op": "path", "params": {"d": "M 145 80 l 8 0 l 0 8 l -8 0 Z", "color": "#f0a020"}},
+            "pair": over("spot", "sheet"),
+            "cut": {"op": "crop", "inputs": {"source": "pair"}, "params": {"rect": rect}, "timing": {"in": 0.25, "out": 1.75}},
+            "cam": camera,
+            "out": over("cam", "bg"),
+        });
+        if plain {
+            // Evaluated in the kernel, with nothing to push through.
+            n["cut"]["inputs"]["source"] = json!("ink");
+        }
+        n
+    };
+    for t in [0.0, 0.25, 0.9, 1.6, 1.75] {
+        let (a, b) = (frame(nodes(false), "out", t), frame(nodes(true), "out", t));
+        assert!(worst(&a, &b) <= 2, "t={t}: differs by {}", worst(&a, &b));
+    }
+}
+
+/// Blurred, then moved: the same as moved, then blurred by as much as it
+/// was scaled; and where it is stretched, as blurred and then stretched.
+#[test]
+fn a_blur_under_a_camera_is_scaled_and_stretched_with_it() {
+    let blur = |r: f64| json!({"op": "blur", "inputs": {"source": "word"}, "params": {"radius": r}});
+    let got = frame(zoomed(blur(0.3)), "out", 0.5);
+    let mut after = zoomed(Value::Null);
+    after["soft"] = json!({"op": "blur", "inputs": {"source": "cam"}, "params": {"radius": 1.8}});
+    after["out"]["inputs"]["fg"] = json!("soft");
+    let want = frame(after, "out", 0.5);
+    assert!(worst(&got, &want) <= 1, "differs by {}", worst(&got, &want));
+
+    // (A `twirl` by nothing keeps the blur apart from the camera.)
+    let nodes = |apart: bool| {
+        let mut n = json!({
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "mark": {"op": "path", "params": {"d": "M 130 70 l 60 0 l 0 12 l -24 0 l 0 30 l -36 0 Z", "color": "#ffffff"}},
+            "dot": {"op": "path", "params": {"d": "M 180 100 l 10 0 l 0 10 l -10 0 Z", "color": "#40c0ff"}},
+            "both": over("dot", "mark"),
+            "soft": {"op": "blur", "inputs": {"source": "both"}, "params": {"radius": 5}},
+            "same": {"op": "twirl", "inputs": {"source": "soft"}, "params": {"angle": 0}},
+            "cam": {"op": "transform", "inputs": {"source": "soft"}, "params": {
+                "anchor": [160, 90], "position": [150, 96], "scale": [2.0, 0.6], "rotation": 35, "skew": 20}},
+            "out": over("cam", "bg"),
+        });
+        if apart {
+            n["cam"]["inputs"]["source"] = json!("same");
+        }
+        n
+    };
+    let (a, b) = (frame(nodes(false), "out", 0.5), frame(nodes(true), "out", 0.5));
+    assert!(worst(&a, &b) <= 4, "differs by {}", worst(&a, &b));
+}
+
+/// Still generators under a moving camera are evaluated where it puts each
+/// pixel: not drawn once and stretched, nor cut off at the frame's edge.
+#[test]
+fn a_camera_moving_over_still_shaders_keeps_them_sharp_and_whole() {
+    let code = "float4 shade(float2 pos, float px) { float2 g = floor(pos / 2.0); \
+                float k = frac((g.x + g.y) * 0.5) * 2.0; return float4(k, k, k, 1.0); }";
+    let scale = |moving: bool| match moving {
+        true => json!({"keys": [{"t": 0, "v": [3], "ease": "linear"}, {"t": 4, "v": [5]}]}),
+        false => json!(4),
+    };
+    let nodes = |moving: bool, shader: &Value, look: Value| {
+        let mut n = json!({
+            "checks": shader,
+            "cam": {"op": "transform", "inputs": {"source": "checks"}, "params": {
+                "anchor": [-40, -30], "position": [160, 90], "scale": scale(moving)}},
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "out": over("cam", "bg"),
+        });
+        if !look.is_null() {
+            n["look"] = look;
+            n["cam"]["inputs"]["source"] = json!("look");
+        }
+        n
+    };
+    let shader = json!({"op": "shader", "params": {"code": code}});
+    let want = frame(nodes(false, &shader, Value::Null), "out", 2.0);
+    assert!(sharpness(&want) > 50.0);
+    let mut timed = shader.clone();
+    timed["timing"] = json!({"in": 0.5, "out": 3.0});
+    let faded = json!({"op": "opacity", "inputs": {"source": "checks"}, "params": {"opacity":
+        {"keys": [{"t": 0, "v": [0]}, {"t": 1, "v": [1]}]}}});
+    for (name, shader, look) in [
+        ("still", &shader, Value::Null),
+        ("with a window", &timed, Value::Null),
+        ("under a fade", &shader, faded.clone()),
+        ("with a window, under a fade", &timed, faded),
+    ] {
+        let got = frame(nodes(true, shader, look), "out", 2.0);
+        assert!(worst(&got, &want) <= 1, "{name}: differs by {}", worst(&got, &want));
+    }
+    // At half resolution it is upscaled, but of what the camera shows.
+    let mut half = shader.clone();
+    half["params"]["resolution"] = json!(0.5);
+    half["params"]["code"] = json!(code.replace("/ 2.0", "/ 16.0"));
+    let mut full = half.clone();
+    full["params"]["resolution"] = json!(1.0);
+    let a = frame(nodes(true, &half, Value::Null), "out", 2.0);
+    let b = frame(nodes(true, &full, Value::Null), "out", 2.0);
+    let off = a.iter().zip(&b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
+    assert!(off * 10 < a.len(), "{off} of {} channels differ", a.len());
+}
+
+/// With motion blur, what a moving camera shows through a crop, a warp and
+/// a blur matches sampling every layer.
+#[test]
+fn pushed_looks_match_full_sampling_under_motion_blur() {
+    let nodes = json!({
+        "bg": {"op": "solid", "params": {"color": "#102030"}},
+        "a": {"op": "path", "params": {"d": "M 100 60 l 90 10 l -10 60 l -70 -5 Z", "color": "#f0c040"}},
+        "b": {"op": "path", "params": {"d": "M 150 40 l 40 0 l 0 80 l -40 0 Z", "color": "#4080f0"}},
+        "pair": over("a", "b"),
+        "cut": {"op": "crop", "inputs": {"source": "pair"}, "params": {"rect": [110, 50, 90, 60]}},
+        "wavy": {"op": "wave", "inputs": {"source": "cut"}, "params": {"amplitude": 3, "wavelength": 40}},
+        "soft": {"op": "blur", "inputs": {"source": "pair"}, "params": {"radius": 2}},
+        "lit": {"op": "blend", "inputs": {"fg": "soft", "bg": "wavy"}, "params": {"mode": "add", "opacity": 0.4}},
+        "cam": {"op": "transform", "inputs": {"source": "lit"}, "params": {"anchor": [150, 80],
+            "position": {"keys": [{"t": 0, "v": [100, 60], "ease": "linear"}, {"t": 0.5, "v": [220, 120]}]},
+            "scale": {"keys": [{"t": 0, "v": [1], "ease": "linear"}, {"t": 0.5, "v": [1.8]}]}}},
+        "out": over("cam", "bg"),
+    });
+    let d = doc_with(nodes, "out", Some(6));
+    let mut fast = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut full = Renderer::new(Device::new().unwrap()).unwrap();
+    full.set_full_motion_blur(true);
+    for t in [0.1, 0.25, 0.4] {
+        let (a, _) = fast.render_rgba8(&d, t).unwrap();
+        let (b, _) = full.render_rgba8(&d, t).unwrap();
+        // Only where layers cross may an average of each differ.
+        let off = a.iter().zip(&b).filter(|(x, y)| x.abs_diff(**y) > 6).count();
+        assert!(off * 100 < a.len(), "t={t}: {off} of {} channels differ", a.len());
+    }
+}
+
+/// What is on screen is still told from what a camera's crop cuts away.
+#[test]
+fn a_word_a_moved_crop_cuts_away_is_not_on_screen() {
+    let nodes = |rect: [i32; 4]| {
+        json!({
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "word": {"op": "text", "params": {"text": "Aa", "size": 24, "font": "ultrafast:sans", "position": [140, 80]}},
+            "cut": {"op": "crop", "inputs": {"source": "word"}, "params": {"rect": rect}},
+            "cam": {"op": "transform", "inputs": {"source": "cut"}, "params": {"anchor": [160, 90], "position": [160, 90], "scale": 2}},
+            "out": over("cam", "bg"),
+        })
+    };
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut seen = |rect| {
+        let d = doc_with(nodes(rect), "out", None);
+        r.render_rgba8(&d, 0.0).unwrap();
+        r.visible(&d, 0.0).iter().any(|v| v.element.node == "word")
+    };
+    assert!(seen([100, 60, 100, 60]));
+    assert!(!seen([0, 0, 60, 40]));
+}

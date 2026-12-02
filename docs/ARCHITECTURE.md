@@ -144,8 +144,11 @@ result's structure changes):
 4. A `transform` over a composite is copied down onto the composite's layers
    (T(over(a, b)) = over(T(a), T(b)), and likewise for blends, masks and
    color ops), so a camera zooming over a scene keeps its type and vectors
-   sharp. Blurs, shaders, footage and other images stop the descent and keep
-   the transform over them.
+   sharp. It goes through `crop` (the moved layers, masked by the moved crop),
+   `wave` and `displace` (which read the moved layers through the inverse of
+   the transform) and `blur` (of the moved layers, its radius scaled). `twirl`,
+   `tile`, `corner_pin`, shaders that read a layer, 3D, footage and other
+   images stop the descent and keep the transform over them.
 
 ### Ops
 
@@ -188,7 +191,8 @@ restarting.
    and rasters (with the transforms they absorb); the images that blurs,
    custom shaders, meshes, particles and simulations read; and heavy static
    subtrees feeding animated consumers (so they are cached instead of
-   re-evaluated every frame). Under motion blur, so is the image every
+   re-evaluated every frame), except under a warp, which evaluates them where
+   it puts each pixel. Under motion blur, so is the image every
    moving layer reaches (below). A kernel binds at most 16 textures, so a
    subtree that would bring in more is split at its heaviest child.
 4. Every materialized node roots a **group**: itself plus all inlinable

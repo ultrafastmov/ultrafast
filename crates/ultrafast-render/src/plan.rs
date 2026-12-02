@@ -15,6 +15,7 @@
 use crate::RenderError;
 use crate::codegen::{self, Child, SpecNode};
 use crate::ops::{self, Form, OpDef};
+use crate::pushdown;
 use std::collections::HashMap;
 use std::sync::Arc;
 use ultrafast_graph::{Document, NodeId, Timing};
@@ -40,6 +41,20 @@ pub struct PlanNode {
     /// Agent code's big constant tables, packed after the node's params
     /// (its `variant` reads them there; see [`crate::tables`]).
     pub tables: Option<Arc<[f32]>>,
+    /// The transforms a blur was pushed through, innermost first, with their
+    /// timing chains: how much more (or less) it blurs than its radius says.
+    pub under: Vec<(NodeId, Vec<Timing>)>,
+}
+
+impl PlanNode {
+    /// Takes the timing chains of a document whose plan is the same.
+    pub fn retime(&mut self, chains: Option<&Chains>) {
+        let of = |id: &str| chains.and_then(|c| c.get(id)).cloned().unwrap_or_default();
+        self.chain = of(&self.id);
+        for (id, chain) in &mut self.under {
+            *chain = of(id);
+        }
+    }
 }
 
 /// Where a kernel texture binding comes from.
@@ -126,6 +141,9 @@ pub struct Group {
     /// Generated Slang for the kernel body (entry named by `codegen::ENTRY`).
     pub body: String,
     pub raster: Option<RasterChain>,
+    /// A shader here that renders at a reduced resolution: the whole group
+    /// (it and the transforms over it) does.
+    pub coarse: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -226,16 +244,19 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         } else {
             None
         };
-        nodes.push(PlanNode {
+        let mut pn = PlanNode {
             id: id.clone(),
             def,
-            chain: chains.and_then(|c| c.get(id)).cloned().unwrap_or_default(),
+            chain: Vec::new(),
             gated,
             inputs,
             is_static,
             variant,
             tables,
-        });
+            under: pushdown::under(node).map(|id| (id.to_string(), Vec::new())).collect(),
+        };
+        pn.retime(chains);
+        nodes.push(pn);
     }
     let n = nodes.len();
 
@@ -266,7 +287,12 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             continue;
         }
         let mut head = i;
-        while consumers[head].len() == 1 && nodes[consumers[head][0]].def.func == "transform" {
+        // (A transform that undoes another reads the layer where that one
+        // put it: it is absorbed by neither.)
+        while consumers[head].len() == 1
+            && nodes[consumers[head][0]].def.func == "transform"
+            && !ops::undoes(&doc.nodes[&nodes[consumers[head][0]].id])
+        {
             in_chain[head] = true;
             head = consumers[head][0];
         }
@@ -285,44 +311,60 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             ),
         });
     }
-    let mut materialize: Vec<bool> = (0..n)
-        .map(|i| {
-            // Scene objects are data, never textures; 3D passes always are.
-            match nodes[i].def.form {
-                Form::Object => return false,
-                Form::Render3D | Form::Particles | Form::Sim => return true,
-                _ => {}
-            }
-            if ops::render_scale(&doc.nodes[&nodes[i].id]).is_some() {
-                return true;
-            }
-            // An agent shader with a timing window is its own pass: fused into
-            // a composite, it would run whenever anything else in that kernel
-            // shows (its window only switches its result off), and a raymarch
-            // or a simulation-sized shader is far costlier than the texture
-            // it takes to keep it apart.
-            if nodes[i].def.name == "shader" && nodes[i].gated {
-                return true;
-            }
-            if chain_head[i] != usize::MAX {
-                return true;
-            }
-            if in_chain[i] {
-                return false;
-            }
-            if i == n - 1 || consumers[i].len() != 1 || nodes[i].def.form == Form::Blur {
-                return true;
-            }
-            let c = &nodes[consumers[i][0]];
-            if matches!(
-                c.def.form,
-                Form::Blur | Form::Custom | Form::Object | Form::Render3D | Form::Particles | Form::Sim
-            ) {
-                return true;
-            }
-            nodes[i].is_static && !c.is_static && weight[i] >= HEAVY_STATIC
-        })
-        .collect();
+    let mut materialize = vec![false; n];
+    // Evaluated where a warp after it, in the same kernel, reads it: drawn
+    // into a texture of its own instead, what the frame cuts off there
+    // could not be moved in, and what it keeps would be resampled.
+    let mut warped = vec![false; n];
+    for i in (0..n).rev() {
+        if let [c] = consumers[i][..] {
+            warped[i] = matches!(nodes[c].def.form, Form::Warp | Form::Displace) || (!materialize[c] && warped[c]);
+        }
+        materialize[i] = materialize[i]
+            || 'own: {
+                // Scene objects are data, never textures; 3D passes always are.
+                match nodes[i].def.form {
+                    Form::Object => break 'own false,
+                    Form::Render3D | Form::Particles | Form::Sim => break 'own true,
+                    _ => {}
+                }
+                if chain_head[i] != usize::MAX {
+                    break 'own true;
+                }
+                if in_chain[i] {
+                    break 'own false;
+                }
+                if i == n - 1 || consumers[i].len() != 1 || nodes[i].def.form == Form::Blur {
+                    break 'own true;
+                }
+                // An agent shader with a timing window is its own pass: fused into
+                // a composite, it would run whenever anything else in that kernel
+                // shows (its window only switches its result off), and a raymarch
+                // or a simulation-sized shader is far costlier than the texture
+                // it takes to keep it apart. So is one at a reduced resolution.
+                // The pass draws it moved, by the transforms directly over it.
+                let shader = nodes[i].def.name == "shader";
+                if (shader && nodes[i].gated) || ops::render_scale(&doc.nodes[&nodes[i].id]).is_some() {
+                    let mut head = i;
+                    while let [c] = consumers[head][..]
+                        && nodes[c].def.name == "transform"
+                        && !ops::undoes(&doc.nodes[&nodes[c].id])
+                    {
+                        head = c;
+                    }
+                    materialize[head] = true;
+                    break 'own head == i;
+                }
+                let c = &nodes[consumers[i][0]];
+                if matches!(
+                    c.def.form,
+                    Form::Blur | Form::Custom | Form::Object | Form::Render3D | Form::Particles | Form::Sim
+                ) {
+                    break 'own true;
+                }
+                nodes[i].is_static && !c.is_static && weight[i] >= HEAVY_STATIC && !warped[i]
+            };
+    }
 
     // Motion blur: materialize the image every moving layer reaches, so the
     // finishing looks after it can run once on the blurred result.
@@ -393,6 +435,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: None,
+                coarse: None,
             }
         } else if nodes[root].def.form == Form::Sim {
             // Feedback steps run agent code: one generated kernel.
@@ -419,6 +462,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key,
                 body,
                 raster: None,
+                coarse: None,
             }
         } else if nodes[root].def.form == Form::Render3D {
             // Objects connected to the pass, and the images their materials use.
@@ -457,6 +501,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: None,
+                coarse: None,
             }
         } else if chain_head[root] != usize::MAX {
             let r = chain_head[root];
@@ -482,6 +527,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: Some(RasterChain { node: r, transforms }),
+                coarse: None,
             }
         } else if nodes[root].def.form == Form::Blur {
             let src = nodes[root].inputs[0];
@@ -499,9 +545,13 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: None,
+                coarse: None,
             }
         } else {
-            build_fused(&nodes, &materialize, &group_of, root)?
+            let mut g = build_fused(&nodes, &materialize, &group_of, root)?;
+            let reduced = |&m: &usize| ops::render_scale(&doc.nodes[&nodes[m].id]).is_some();
+            g.coarse = g.nodes.iter().copied().find(reduced);
+            g
         };
         group_of[root] = g;
         groups.push(group);
@@ -820,6 +870,7 @@ fn build_fused(
         key: k.key,
         body: k.body,
         raster: None,
+        coarse: None,
     })
 }
 

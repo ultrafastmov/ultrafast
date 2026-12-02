@@ -8,14 +8,25 @@
 //! color ops), and a transform directly on a text, path or shape node is
 //! absorbed into its geometry and drawn at full resolution. So before
 //! planning, each such transform is copied down onto the layers of the
-//! composite it moves. Blurs, shaders, footage and other images stop the
-//! descent: those keep the transform over them, which resamples them as
-//! before.
+//! composite it moves. It goes through three more ops, each in its own way:
 //!
-//! A composite holding more footage (images, video) than one kernel can
-//! bind is pushed through too, even without vector layers: the planner
-//! has to split it into several passes, and a pass rendered below the
-//! transform would be drawn where the layers sit before it moves them,
+//! - `crop`: T(crop(x)) is T(x) masked by the moved crop window.
+//! - `wave` and `displace`: T(W(x)) = T(W(T^-1(T(x)))). The kernel works out
+//!   where the displaced pixel reads in the layer's own space, as before,
+//!   and reads the moved layer there.
+//! - `blur`: the moved layers blurred by as much as the transform scales
+//!   (the transforms it went through are named in [`UNDER`]). A wide blur of
+//!   one text or path alone stays as it is (see [`FINE_BLUR`]).
+//!
+//! Other warps, shaders that read a layer, footage and other images stop the
+//! descent: those keep the transform over them, which resamples them as
+//! before. (Shaders and other generators that read nothing are evaluated
+//! where the transform puts each pixel, so they stay sharp.)
+//!
+//! A composite that binds more textures (images, video, vector layers) than
+//! one kernel can is pushed through too, even without vector layers: the
+//! planner has to split it into several passes, and a pass rendered below
+//! the transform would be drawn where the layers sit before it moves them,
 //! mostly outside the frame (a camera flying over many plates showed
 //! nothing). With the transform on each layer every pass is drawn moved.
 //!
@@ -26,7 +37,7 @@
 //! `layer/transform` (it reports as `layer`).
 
 use std::collections::{BTreeMap, HashMap};
-use ultrafast_graph::{Document, Flat, Node, NodeId, Timing};
+use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
 /// Pixelwise ops: transforming their inputs is the same as transforming
 /// their output.
@@ -43,72 +54,40 @@ fn distributes(op: &str) -> bool {
             | "levels"
             | "tint"
             | "color_matrix"
+            | "lut"
             | "invert"
             | "threshold"
     )
 }
 
-/// Vector layers that draw a transform into their geometry.
-fn vector(op: &str) -> bool {
-    matches!(op, "text" | "path" | "shape")
-}
+/// A blur this wide (px) hides that what it blurs was resampled. Of one text
+/// or path it is then cheaper kept as it is while a camera moves over it
+/// (those are drawn wherever they are read, inside the frame or not).
+const FINE_BLUR: f64 = 3.0;
 
-fn has_vector(nodes: &BTreeMap<NodeId, Node>, id: &str, seen: &mut HashMap<String, bool>) -> bool {
-    if let Some(&v) = seen.get(id) {
-        return v;
+/// The hidden param of a `blur` that transforms were pushed through: their
+/// nodes' ids, innermost first, separated by line breaks.
+pub const UNDER: &str = "_under";
+/// The hidden param of a `transform` that undoes the move its params say.
+pub use ultrafast_ops::ops::INVERSE;
+
+/// Whether a transform over `n` can move its inputs instead.
+fn passes(nodes: &BTreeMap<NodeId, Node>, n: &Node) -> bool {
+    match n.op.as_str() {
+        "crop" | "wave" | "displace" => true,
+        "blur" => {
+            let fine =
+                |p: &Param| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|r| *r < FINE_BLUR));
+            n.params.get("radius").is_some_and(fine) || !n.inputs.get("source").is_some_and(|s| drawn(nodes, s))
+        }
+        op => distributes(op),
     }
-    seen.insert(id.to_string(), false);
-    let Some(n) = nodes.get(id) else { return false };
-    let v = vector(&n.op)
-        || (distributes(&n.op) && n.inputs.values().any(|s| has_vector(nodes, s, seen)))
-        || (n.op == "transform" && n.inputs.values().any(|s| has_vector(nodes, s, seen)));
-    seen.insert(id.to_string(), v);
-    v
 }
 
-/// Footage a kernel cannot hold under one transform: more images and
-/// videos than its texture budget (one slot stays for its output).
-const FOOTAGE_BUDGET: usize = crate::plan::MAX_TEXTURES - 1;
-
-/// Images and videos reached from `id` through composites and transforms.
-fn footage(nodes: &BTreeMap<NodeId, Node>, id: &str, memo: &mut HashMap<String, usize>) -> usize {
-    if let Some(&v) = memo.get(id) {
-        return v;
-    }
-    memo.insert(id.to_string(), 0);
-    let Some(n) = nodes.get(id) else { return 0 };
-    let v = if matches!(n.op.as_str(), "image" | "video") {
-        1
-    } else if distributes(&n.op) || n.op == "transform" {
-        n.inputs.values().map(|s| footage(nodes, s, memo)).sum()
-    } else {
-        0
-    };
-    memo.insert(id.to_string(), v);
-    v
-}
-
-/// Whether a transform over the composite `id` should move its layers:
-/// it holds vector layers (drawn sharp when moved), or more footage than
-/// one pass can bind.
-fn worth_moving(
-    nodes: &BTreeMap<NodeId, Node>,
-    id: &str,
-    seen: &mut HashMap<String, bool>,
-    counts: &mut HashMap<String, usize>,
-) -> bool {
-    has_vector(nodes, id, seen) || footage(nodes, id, counts) > FOOTAGE_BUDGET
-}
-
-/// More readers than this keep one shared drawing of a layer: a mark
-/// stamped all over the frame is cheaper stretched than drawn each time.
-const MAX_COPIES: usize = 8;
-
-/// Whether `id` is a vector layer, or transforms stacked on one.
-fn movable(nodes: &BTreeMap<NodeId, Node>, id: &str) -> bool {
+/// Whether `id` is a text or path, or transforms stacked on one.
+fn drawn(nodes: &BTreeMap<NodeId, Node>, id: &str) -> bool {
     let mut at = id;
-    // (No further than a chain can be: a document may hold a loop, which
-    // is reported later.)
+    // (No further than a chain can be: a document may hold a loop.)
     for _ in 0..=nodes.len() {
         match nodes.get(at) {
             Some(n) if matches!(n.op.as_str(), "text" | "path") => return true,
@@ -122,6 +101,109 @@ fn movable(nodes: &BTreeMap<NodeId, Node>, id: &str) -> bool {
     false
 }
 
+/// The hidden transforms a blur was pushed through.
+pub fn under(n: &Node) -> impl Iterator<Item = &str> {
+    match n.params.get(UNDER) {
+        Some(Param::Text(s)) => s.as_str(),
+        _ => "",
+    }
+    .lines()
+}
+
+/// What is known of the picture a node makes, by the layers under it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Below {
+    /// Text, paths or shapes, through composites and transforms.
+    vector: bool,
+    /// Text or paths (drawn into textures), through anything a transform
+    /// passes.
+    raster: bool,
+    /// Textures a kernel evaluating it binds.
+    textures: usize,
+    /// Evaluated whole inside a kernel: no pass of its own anywhere.
+    inline: bool,
+    /// It holds a generator worth caching (a shader, noise).
+    heavy: bool,
+    /// Nodes, those under it included.
+    size: usize,
+}
+
+type Known = HashMap<NodeId, Below>;
+
+/// A picture a transform reads whole: small, and evaluated in the kernel
+/// that reads it.
+const LEAF: usize = 8;
+
+/// Whether `n` makes its picture from nothing (and is cheap to evaluate
+/// twice): footage has a decoder each, and a shader may read layers.
+fn generates(n: &Node) -> bool {
+    match n.op.as_str() {
+        "solid" | "gradient" | "shape" | "checker" | "noise" => true,
+        "shader" => n.inputs.is_empty(),
+        "image" => !matches!(n.params.get("src"), Some(Param::Text(s)) if s.contains("{frame")),
+        _ => false,
+    }
+}
+
+fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
+    if let Some(&b) = known.get(id) {
+        return b;
+    }
+    // (Documents may hold loops, which are reported later.)
+    known.insert(id.to_string(), Below::default());
+    let Some(n) = nodes.get(id) else {
+        return Below::default();
+    };
+    let ins: Vec<Below> = n.inputs.values().map(|s| below(nodes, s, known)).collect();
+    let move_or_mix = distributes(&n.op) || n.op == "transform";
+    let raster = matches!(n.op.as_str(), "text" | "path");
+    let reads_texture = matches!(n.op.as_str(), "image" | "lut");
+    let in_kernel = move_or_mix
+        || matches!(
+            n.op.as_str(),
+            "crop" | "wave" | "displace" | "twirl" | "tile" | "corner_pin"
+        );
+    let b = Below {
+        vector: raster || n.op == "shape" || (move_or_mix && ins.iter().any(|b| b.vector)),
+        raster: raster || ((move_or_mix || passes(nodes, n)) && ins.iter().any(|b| b.raster)),
+        textures: if in_kernel {
+            ins.iter().map(|b| b.textures).sum::<usize>() + reads_texture as usize
+        } else {
+            (reads_texture || !generates(n)) as usize
+        },
+        inline: generates(n) || (in_kernel && ins.iter().all(|b| b.inline)),
+        heavy: matches!(n.op.as_str(), "shader" | "noise") || ins.iter().any(|b| b.heavy),
+        size: 1 + ins.iter().map(|b| b.size).sum::<usize>(),
+    };
+    known.insert(id.to_string(), b);
+    b
+}
+
+/// Whether a transform over `id` should move what is under it: anything it
+/// passes but a small picture the kernel evaluates where the transform puts
+/// each pixel anyway.
+fn worth_moving(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> bool {
+    let Some(n) = nodes.get(id) else { return false };
+    if !passes(nodes, n) {
+        return false;
+    }
+    let b = below(nodes, id, known);
+    if distributes(&n.op) {
+        // (A shader may get a pass of its own, which must draw it moved.)
+        return b.vector || !b.inline || b.heavy || b.size > LEAF;
+    }
+    // A crop or a warp is evaluated in the kernel whatever it is of; it
+    // matters that layers under it are drawn into textures, or are so many.
+    n.op == "blur"
+        || b.raster
+        || b.textures > crate::plan::MAX_TEXTURES - 1
+        || (n.op == "crop" && (!b.inline || b.size > LEAF))
+}
+
+/// More readers than this keep one shared drawing of a layer: a mark
+/// stamped all over the frame is cheaper stretched than drawn each time.
+const MAX_COPIES: usize = 8;
+
 /// Transforms over a vector layer (or over the transforms stacked on one)
 /// that something else reads too, with what they move, and how many inputs
 /// read that.
@@ -131,7 +213,7 @@ fn shared(doc: &Document) -> (Vec<(NodeId, NodeId)>, HashMap<NodeId, usize>) {
         .iter()
         .filter(|(_, n)| n.op == "transform")
         .filter_map(|(id, n)| Some((id, n.inputs.get("source")?)))
-        .filter(|(_, s)| movable(&doc.nodes, s))
+        .filter(|(_, s)| drawn(&doc.nodes, s))
         .collect();
     let mut reads: HashMap<NodeId, usize> = over.iter().map(|(_, s)| ((*s).clone(), 0)).collect();
     if reads.is_empty() {
@@ -178,90 +260,140 @@ fn unshare(flat: &mut Flat) {
     }
 }
 
-/// Whether any transform in `doc` moves a composite worth pushing through,
-/// or a vector layer something else reads too.
+/// Whether any transform in `doc` may move what is under it, or a vector
+/// layer something else reads too.
 pub fn wanted(doc: &Document) -> bool {
-    if !shared(doc).0.is_empty() {
-        return true;
-    }
-    let mut seen = HashMap::new();
-    let mut counts = HashMap::new();
     doc.nodes.values().any(|n| {
         n.op == "transform"
-            && n.inputs.get("source").is_some_and(|s| {
-                doc.nodes.get(s).is_some_and(|m| distributes(&m.op))
-                    && worth_moving(&doc.nodes, s, &mut seen, &mut counts)
-            })
-    })
+            && n.inputs
+                .get("source")
+                .and_then(|s| doc.nodes.get(s))
+                .is_some_and(|n| passes(&doc.nodes, n))
+    }) || !shared(doc).0.is_empty()
+}
+
+fn node<const P: usize, const I: usize>(op: &str, params: [(&str, Param); P], inputs: [(&str, NodeId); I]) -> Node {
+    Node {
+        op: op.to_string(),
+        params: params.map(|(k, v)| (k.to_string(), v)).into(),
+        inputs: inputs.map(|(k, v)| (k.to_string(), v)).into(),
+        timing: None,
+    }
 }
 
 struct Push<'a> {
     nodes: &'a mut BTreeMap<NodeId, Node>,
     chains: &'a mut HashMap<NodeId, Vec<Timing>>,
-    seen: HashMap<String, bool>,
-    counts: HashMap<String, usize>,
+    known: Known,
 }
 
 impl Push<'_> {
-    /// The id of a node that shows `n` moved by the transform `t` (a copy of
-    /// `t` over `n`, or a copy of the composite `n` over moved inputs).
+    /// Adds a node, on the clock of `like`.
+    fn add(&mut self, id: String, node: Node, like: &str) -> String {
+        if let Some(c) = self.chains.get(like).cloned() {
+            self.chains.insert(id.clone(), c);
+        }
+        self.nodes.insert(id.clone(), node);
+        id
+    }
+
+    /// A copy of the transform `t` over `source`, named `id`.
+    fn moved(&mut self, t: &str, tnode: &Node, id: String, source: String) -> String {
+        let mut copy = tnode.clone();
+        copy.inputs.insert("source".into(), source);
+        self.add(id, copy, t)
+    }
+
+    /// A copy of the transform `t` that undoes it.
+    fn unmoved(&mut self, t: &str, tnode: &Node, id: String, source: String) -> String {
+        let mut copy = tnode.clone();
+        copy.params.insert(INVERSE.into(), Param::Bool(true));
+        copy.inputs.insert("source".into(), source);
+        self.add(id, copy, t)
+    }
+
+    /// The id of a node that shows `n` moved by the transform `t`: a copy of
+    /// `n` over moved inputs, or a copy of `t` over `n`.
     fn push(&mut self, t: &str, tnode: &Node, n: &str, memo: &mut HashMap<String, String>) -> String {
         if let Some(id) = memo.get(n) {
             return id.clone();
         }
-        let node = self.nodes[n].clone();
-        let worth = distributes(&node.op) && worth_moving(self.nodes, n, &mut self.seen, &mut self.counts);
         let id = format!("{t}~{n}");
-        if worth {
-            let mut copy = node.clone();
-            for (port, src) in node.inputs.iter() {
-                let moved = self.push(t, tnode, src, memo);
-                copy.inputs.insert(port.clone(), moved);
+        if worth_moving(self.nodes, n, &mut self.known) {
+            let mut copy = self.nodes[n].clone();
+            let inputs: Vec<(String, String)> = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
+            for (port, src) in inputs {
+                let moved = self.push(t, tnode, &src, memo);
+                copy.inputs.insert(port, moved);
             }
-            if let Some(c) = self.chains.get(n).cloned() {
-                self.chains.insert(id.clone(), c);
-            }
-            self.nodes.insert(id.clone(), copy);
+            match copy.op.as_str() {
+                "crop" => self.crop(t, tnode, n, copy, id.clone()),
+                "wave" | "displace" => {
+                    for (port, src) in copy.inputs.iter_mut() {
+                        *src = self.unmoved(t, tnode, format!("{id}#{port}"), src.clone());
+                    }
+                    let warp = self.add(format!("{id}#warp"), copy, n);
+                    self.moved(t, tnode, id.clone(), warp)
+                }
+                "blur" => {
+                    // (The transform itself gives way to what it moves, so
+                    // the blur names a copy kept for its params.)
+                    let kept = format!("{t}~");
+                    if !self.nodes.contains_key(&kept) {
+                        self.add(kept.clone(), tnode.clone(), t);
+                    }
+                    let ids = under(&copy).chain([kept.as_str()]).collect::<Vec<_>>().join("\n");
+                    copy.params.insert(UNDER.into(), Param::Text(ids));
+                    self.add(id.clone(), copy, n)
+                }
+                _ => self.add(id.clone(), copy, n),
+            };
         } else {
-            let mut copy = tnode.clone();
-            copy.inputs.insert("source".into(), n.to_string());
-            if let Some(c) = self.chains.get(t).cloned() {
-                self.chains.insert(id.clone(), c);
-            }
-            self.nodes.insert(id.clone(), copy);
+            self.moved(t, tnode, id.clone(), n.to_string());
         }
         memo.insert(n.to_string(), id.clone());
         id
     }
+
+    /// A crop (`copy`, of moved layers) as a mask by its moved window.
+    fn crop(&mut self, t: &str, tnode: &Node, n: &str, mut copy: Node, id: String) -> String {
+        let source = copy.inputs.remove("source").unwrap_or_default();
+        let white = node("solid", [("color", Param::Text("#ffffff".into()))], []);
+        let white = self.add(format!("{id}#white"), white, "");
+        copy.inputs.insert("source".into(), white);
+        let window = self.add(format!("{id}#window"), copy, n);
+        let matte = self.moved(t, tnode, format!("{id}#matte"), window);
+        self.add(id, node("mask", [], [("source", source), ("matte", matte)]), n)
+    }
 }
 
-/// Pushes every transform that moves a composite with vector layers (or
-/// more footage than one pass binds) down onto that composite's layers. The transform's own id then holds the
-/// moved composite, so its consumers are unchanged.
+/// Pushes every transform that moves more than a small picture down onto
+/// the layers under it. The transform's own id then holds the moved
+/// composite, so its consumers are unchanged.
 pub fn distribute(flat: &mut Flat) {
     let doc = &flat.doc;
-    let mut seen = HashMap::new();
-    let mut counts = HashMap::new();
     // Inner transforms first (sources before consumers), so an outer one
     // reaches layers an inner one has already moved.
     let order = doc
         .reachable_topo_order()
         .unwrap_or_else(|_| doc.nodes.keys().cloned().collect());
+    let mut known = Known::new();
+    for id in &order {
+        // (Inputs first, so this never goes deep.)
+        below(&doc.nodes, id, &mut known);
+    }
     let targets: Vec<(String, String)> = order
         .iter()
         .filter_map(|id| {
-            let n = &doc.nodes[id];
+            let n = doc.nodes.get(id)?;
             let s = n.inputs.get("source").filter(|_| n.op == "transform")?;
-            (doc.nodes.get(s).is_some_and(|m| distributes(&m.op))
-                && worth_moving(&doc.nodes, s, &mut seen, &mut counts))
-            .then(|| (id.clone(), s.clone()))
+            worth_moving(&doc.nodes, s, &mut known).then(|| (id.clone(), s.clone()))
         })
         .collect();
     let mut p = Push {
         nodes: &mut flat.doc.nodes,
         chains: &mut flat.chains,
-        seen: HashMap::new(),
-        counts: HashMap::new(),
+        known,
     };
     for (t, s) in targets {
         let tnode = p.nodes[&t].clone();

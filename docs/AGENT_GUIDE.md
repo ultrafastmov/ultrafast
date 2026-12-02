@@ -154,8 +154,13 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
   Layers outside their windows cost nothing.
 - Colors are sRGB hex or 0..1 arrays with straight alpha; compositing is
   linear light (`"space": "srgb"` to match CSS/Figma blending).
-- Paths and text stay vector until rasterized: put `transform` nodes
-  directly on them (absorbed, sharp at any scale).
+- Paths and text stay vector until rasterized: a `transform` directly on
+  them, or a camera (`transform`) over a whole composition, keeps them sharp
+  at any scale, through `crop`, `wave`, `displace` and `blur` too. Shaders
+  that read nothing follow the camera exactly, so give them no camera of
+  their own. What a zoom still softens: whatever is under a shader that
+  reads it (`in0`), `twirl`, `tile`, `corner_pin`, 3D, particles and footage.
+  Lay those over the moved picture instead where you can.
 - In components, `"$name"` refers to a component param; elsewhere text
   starting with `$` is literal.
 

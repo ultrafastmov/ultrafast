@@ -510,6 +510,10 @@ fn fade(out: &mut [f32], opacity: f64) {
     }
 }
 
+/// The hidden param of a `transform` that undoes the move its params say
+/// (the renderer adds these where it moves a layer under a warp).
+pub const INVERSE: &str = "_inverse";
+
 /// Forward matrix of a `transform` node:
 /// p' = T(position) * R(rotation) * K(skew) * S(scale) * T(-anchor) * p.
 pub fn transform_affine(node: &Node, fmt: &Format, t: f64) -> Affine {
@@ -520,11 +524,21 @@ pub fn transform_affine(node: &Node, fmt: &Format, t: f64) -> Affine {
     let scale = p.vecn("scale", &[1.0, 1.0]);
     let rot = p.num("rotation", 0.0).to_radians();
     let skew = p.num("skew", 0.0).to_radians();
-    Affine::translate(pos[0], pos[1])
+    let m = Affine::translate(pos[0], pos[1])
         .mul(Affine::rotate(rot))
         .mul(Affine::skew_x(skew))
         .mul(Affine::scale(scale[0], scale[1]))
-        .mul(Affine::translate(-anchor[0], -anchor[1]))
+        .mul(Affine::translate(-anchor[0], -anchor[1]));
+    match undoes(node) {
+        // (At zero scale nothing shows, whatever this one does.)
+        true => m.inverse().unwrap_or(Affine::IDENTITY),
+        false => m,
+    }
+}
+
+/// Whether a `transform` undoes the move its params say ([`INVERSE`]).
+pub fn undoes(node: &Node) -> bool {
+    node.params.contains_key(INVERSE)
 }
 
 /// The placement params of a `shape` ([`shape_motion_px`] measures them).

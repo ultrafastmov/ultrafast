@@ -627,6 +627,12 @@ pub(crate) fn reaches_screen(
                         ];
                     }
                 }
+                // A crop under a transform is a mask by the moved crop.
+                "mask" if port == 0 => {
+                    if let Some(w) = moved_crop(plan, doc, pn.inputs.get(1).copied(), t) {
+                        r = [r[0].max(w[0]), r[1].max(w[1]), r[2].min(w[2]), r[3].min(w[3])];
+                    }
+                }
                 "opacity" => a *= num("opacity", 1.0),
                 "over" | "blend" if port == 0 => a *= num("opacity", 1.0),
                 "transform" | "corner_pin" => {
@@ -643,6 +649,22 @@ pub(crate) fn reaches_screen(
         }
     }
     false
+}
+
+/// The window of the crop `at` (a mask's matte) holds under transforms.
+fn moved_crop(plan: &crate::plan::Plan, doc: &Document, at: Option<usize>, t: f64) -> Option<[f64; 4]> {
+    let mut m: Hom = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut pn = &plan.nodes[at?];
+    while pn.def.name == "transform" {
+        if let Some(step) = op_map(pn, doc, t) {
+            m = hom_mul(&m, &step);
+        }
+        pn = &plan.nodes[pn.inputs[0]];
+    }
+    let (lt, on) = local_time(pn, t);
+    let node = doc.nodes.get(&pn.id).filter(|_| on && pn.def.name == "crop")?;
+    let r = node.params.get("rect")?.eval(lt).filter(|r| r.len() >= 4)?;
+    map_rect(&m, [r[0], r[1], r[0] + r[2], r[1] + r[3]])
 }
 
 /// Where node `i`'s frame px land on screen: the transforms and corner pins

@@ -10,7 +10,7 @@
 //! simulations, non-affine warps) may look anywhere.
 
 use crate::plan::{GroupKind, Plan};
-use crate::{At, local_time, transitions};
+use crate::{At, Spread, local_time, transitions};
 use ultrafast_graph::{Document, Format, Node};
 use ultrafast_ops::ops::{self, Form, Rect};
 
@@ -54,15 +54,15 @@ fn blur_reach(sigma: f64, px: f64) -> f64 {
     3.0 * sigma + 4.0 + 32.0 * px.max(1.0)
 }
 
-/// The output region of a blur of `sigma` (as the executor draws it).
-fn blur_pad(sigma: f64) -> f64 {
-    (3.0 * sigma).ceil() + 2.0
+/// The area of the frame's plane a blur that reaches `pad` px is drawn over:
+/// the frame and as far past it as it spreads.
+pub(crate) fn window(pad: f64, fmt: &Format) -> Rect {
+    grow([0.0, 0.0, fmt.width as f64, fmt.height as f64], pad, pad)
 }
 
 /// What `node` (evaluated over `at`, at local time `lt`) reads of the input
 /// on `port`.
-#[allow(clippy::too_many_arguments)]
-fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt: &Format, px: f64) -> Need {
+fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt: &Format) -> Need {
     match form {
         Form::Map => Need::Rect(at),
         // The map is read in place; the source displaced by up to `amount`.
@@ -93,9 +93,10 @@ fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt
             Some(r) => Need::Rect(r),
             None => Need::Any,
         },
-        Form::Blur => {
-            let r = blur_reach(num(node, "radius", lt, 8.0), px);
-            Need::Rect(grow(at, r, r))
+        // Moves each point at most its amplitude across its direction.
+        Form::Warp if name == "wave" => {
+            let a = num(node, "amplitude", lt, 10.0).abs() + 2.0;
+            Need::Rect(grow(at, a, a))
         }
         _ => Need::Any,
     }
@@ -125,6 +126,7 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 continue;
             };
             let (lt, on) = local_time(pn, t);
+            let spread = (pn.def.form == Form::Blur).then(|| Spread::of(pn, doc, t, num(node, "radius", lt, 8.0)));
             // Where the node is evaluated: a fused group fills its frame
             // slot; a blur draws at most its reach past the frame.
             let root = plan.group_of.get(i).copied().filter(|&g| g < plan.groups.len());
@@ -132,8 +134,7 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 Some(GroupKind::Fused) => Need::Rect(frame),
                 // (Out of its window it shows its source as it is.)
                 Some(GroupKind::Blur) if on => {
-                    let p = blur_pad(num(node, "radius", lt, 8.0));
-                    let limit = grow(frame, p, p);
+                    let limit = window(spread.expect("blur").reach(), &doc.format);
                     match ask {
                         Need::Rect(r) => Need::Rect([
                             r[0].max(limit[0]),
@@ -176,7 +177,13 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 }
                 let want = match (through, at) {
                     (Some(_), a) => a,
-                    (None, Need::Rect(r)) => asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format, px),
+                    (None, Need::Rect(r)) => match spread {
+                        Some(s) => {
+                            let far = blur_reach(s.reach() / 3.0, px);
+                            Need::Rect(grow(r, far, far))
+                        }
+                        None => asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format),
+                    },
                     (None, a) => a,
                 };
                 need[src].join(want);

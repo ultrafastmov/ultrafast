@@ -1795,7 +1795,7 @@ impl Renderer {
             // Timing is a value like any other: a new offset, speed or window
             // keeps the plan, and its nodes take their new timing chains.
             for pn in &mut active.plan.nodes {
-                pn.chain = chains.and_then(|c| c.get(&pn.id)).cloned().unwrap_or_default();
+                pn.retime(chains);
             }
             return Ok(false);
         }
@@ -3297,8 +3297,23 @@ impl Renderer {
             // The time/frame header is excluded: static means time-invariant.
             // (Only static groups own their output slot across frames, so
             // only they can be reused this way.)
+            let spread = (g.kind == GroupKind::Blur).then(|| {
+                let src = match g.textures[0] {
+                    TexSource::Group(s) => intersect(extent(&inputs[0]), content[s]),
+                    _ => extent(&inputs[0]),
+                };
+                let spread = Spread::of(&plan.nodes[g.root], doc, when, self.scratch[4] as f64);
+                let window = reach::window(spread.reach(), &doc.format);
+                (src, intersect(spread.grow(src), window), spread)
+            });
             if g.is_static {
                 let mut ids: Vec<usize> = inputs.iter().map(|p| p.tex.id()).collect();
+                if let Some((_, r, _)) = spread {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    r.map(f64::to_bits).hash(&mut h);
+                    ids.push(h.finish() as usize);
+                }
                 if let Some((_, _, key, _, _)) = raster_geo {
                     ids.push(key as usize);
                     // Read further past the frame than it was drawn.
@@ -3452,10 +3467,7 @@ impl Renderer {
                     // Blur only the region the source covers (plus the blur's
                     // reach), at reduced resolution for large radii.
                     let src = inputs[0].clone();
-                    let src_bounds = match g.textures[0] {
-                        TexSource::Group(s) => intersect(extent(&src), content[s]),
-                        _ => extent(&src),
-                    };
+                    let (src_bounds, region, spread) = spread.expect("blur group");
                     // A texture this group borrowed is not its own to reuse.
                     let prev = raster[gi]
                         .take()
@@ -3470,8 +3482,7 @@ impl Renderer {
                                     matches!(self.kernels.get(&plan.groups[c].key), Some(KernelState::Ready(_)))
                                 })
                             });
-                        let (placed, b) =
-                            self.encode_blur(&src, src_bounds, self.scratch[4], prev, keep_low, doc, t, list);
+                        let (placed, b) = self.encode_blur(&src, region, &spread, prev, keep_low, doc, t, list);
                         raster[gi] = Some(placed);
                         content[gi] = b;
                         report.kernels_run += 2;
@@ -3536,7 +3547,7 @@ impl Renderer {
                         Mode::Exact if self.wait_fused || !op_by_op() => self.kernels.wait(&g.key),
                         _ => self.kernels.get(&g.key).unwrap_or(KernelState::Pending),
                     };
-                    let scale = ops::render_scale(&doc.nodes[&plan.nodes[g.root].id]);
+                    let scale = g.coarse.and_then(|n| ops::render_scale(&doc.nodes[&plan.nodes[n].id]));
                     match state {
                         KernelState::Ready(k) if scale.is_some() => {
                             // Reduced resolution: render coarse texels, then
@@ -3860,9 +3871,10 @@ impl Renderer {
         let env_soft: Option<Placed> = match env {
             Some(i) if active => {
                 let frame_rect = [0.0, 0.0, fw as f64, fh as f64];
-                let sigma = (fw.max(fh) as f32) * 0.025;
+                let sigma = fw.max(fh) as f64 * 0.025;
+                let spread = Spread::even(sigma);
                 Some(
-                    self.encode_blur(&inputs[i], frame_rect, sigma, None, false, doc, t, list)
+                    self.encode_blur(&inputs[i], spread.grow(frame_rect), &spread, None, false, doc, t, list)
                         .0,
                 )
             }
@@ -4367,25 +4379,15 @@ impl Renderer {
     fn encode_blur(
         &mut self,
         src: &Placed,
-        src_bounds: ops::Rect,
-        sigma: f32,
+        region: ops::Rect,
+        spread: &Spread,
         prev: Option<Placed>,
         keep_low: bool,
         doc: &Document,
         t: f64,
         list: &mut CommandList,
     ) -> (Placed, ops::Rect) {
-        let (fw, fh) = (doc.format.width as f64, doc.format.height as f64);
-        let pad = (3.0 * sigma as f64).ceil() + 2.0;
-        let r = intersect(
-            [
-                src_bounds[0] - pad,
-                src_bounds[1] - pad,
-                src_bounds[2] + pad,
-                src_bounds[3] + pad,
-            ],
-            [-pad, -pad, fw + pad, fh + pad],
-        );
+        let r = region;
         // The region on the device grid: texels of the view's size (px
         // frame px each), so a blur at a larger size keeps its detail.
         let px = self.view.px;
@@ -4400,9 +4402,12 @@ impl Renderer {
             format: PixelFormat::Rgba16Float,
             cpu_readable: false,
         };
+        // Two passes, each along one direction (frame axes, unless what it
+        // blurs was turned or stretched by a transform).
+        let [(s1, d1), (s2, d2)] = spread.0.map(|(s, d)| (s as f32, d.map(|v| v as f32)));
         // Downscale so each pass needs about 3 sigma of taps at >= 3 texels.
         let mut f = 1.0f32;
-        while f < 8.0 && sigma / px / (f * 2.0) >= 3.0 {
+        while f < 8.0 && s1.min(s2) / px / (f * 2.0) >= 3.0 {
             f *= 2.0;
         }
         let out_desc = if f > 1.0 && keep_low {
@@ -4436,9 +4441,9 @@ impl Renderer {
                 &blur,
                 &tmp,
                 &[&src.tex],
-                &p(&[sigma, 1.0, 0.0, t1, ox, oy, src.origin[0], src.origin[1], si]),
+                &p(&[s1, d1[0], d1[1], t1, ox, oy, src.origin[0], src.origin[1], si]),
             );
-            list.dispatch(&blur, &out, &[&tmp], &p(&[sigma, 0.0, 1.0, t1, ox, oy, ox, oy, t1]));
+            list.dispatch(&blur, &out, &[&tmp], &p(&[s2, d2[0], d2[1], t1, ox, oy, ox, oy, t1]));
             self.pool.give_back(tmp);
             t1
         } else if keep_low {
@@ -4449,8 +4454,8 @@ impl Renderer {
                 &[&src.tex],
                 &p(&[tf, ox, oy, src.origin[0], src.origin[1], si, 2.0]),
             );
-            list.dispatch(&blur, &b, &[&out], &p(&[sigma, 1.0, 0.0, tf, ox, oy, ox, oy, tf]));
-            list.dispatch(&blur, &out, &[&b], &p(&[sigma, 0.0, 1.0, tf, ox, oy, ox, oy, tf]));
+            list.dispatch(&blur, &b, &[&out], &p(&[s1, d1[0], d1[1], tf, ox, oy, ox, oy, tf]));
+            list.dispatch(&blur, &out, &[&b], &p(&[s2, d2[0], d2[1], tf, ox, oy, ox, oy, tf]));
             self.pool.give_back(b);
             tf
         } else {
@@ -4463,8 +4468,8 @@ impl Renderer {
                 &[&src.tex],
                 &p(&[tf, ox, oy, src.origin[0], src.origin[1], si, 2.0]),
             );
-            list.dispatch(&blur, &b, &[&a], &p(&[sigma, 1.0, 0.0, tf, ox, oy, ox, oy, tf]));
-            list.dispatch(&blur, &a, &[&b], &p(&[sigma, 0.0, 1.0, tf, ox, oy, ox, oy, tf]));
+            list.dispatch(&blur, &b, &[&a], &p(&[s1, d1[0], d1[1], tf, ox, oy, ox, oy, tf]));
+            list.dispatch(&blur, &a, &[&b], &p(&[s2, d2[0], d2[1], tf, ox, oy, ox, oy, tf]));
             list.dispatch(&resample, &out, &[&a], &p(&[t1, ox, oy, ox, oy, tf, 1.0]));
             self.pool.give_back(a);
             self.pool.give_back(b);
@@ -5467,6 +5472,54 @@ fn transform_motion_px(node: &ultrafast_graph::Node, fmt: &ultrafast_graph::Form
             (u - x).hypot(v - y)
         })
         .fold(0.0, f64::max)
+}
+
+/// How far a blur spreads what it blurs: its two passes, each a direction
+/// (a unit vector in the frame) and a deviation (frame px) along it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Spread([(f64, [f64; 2]); 2]);
+
+impl Spread {
+    pub(crate) fn even(sigma: f64) -> Self {
+        Self([(sigma, [1.0, 0.0]), (sigma, [0.0, 1.0])])
+    }
+
+    /// Of the blur `pn` with this `radius`, as the transforms it was pushed
+    /// through scale, turn and stretch it: a round spot becomes an ellipse,
+    /// which blurs along the moved axes add up to.
+    pub(crate) fn of(pn: &plan::PlanNode, doc: &Document, at: At, radius: f64) -> Self {
+        let mut m = ops::Affine::IDENTITY;
+        for (id, chain) in &pn.under {
+            if let (Some(node), Some(lt)) = (
+                doc.nodes.get(id),
+                ultrafast_graph::resolve_chain_at(chain, at.t, at.frame),
+            ) {
+                m = ops::transform_affine(node, &doc.format, lt).mul(m);
+            }
+        }
+        let [a, b, c, d, ..] = m.0;
+        let (x, y) = (a.hypot(b), c.hypot(d));
+        // Turned and scaled the same both ways, a round spot stays round.
+        if (x - y).abs() <= 1e-6 * x.max(y) && (a * c + b * d).abs() <= 1e-6 * x * y {
+            return Self::even(radius * x);
+        }
+        let along = |u: f64, v: f64, len: f64, axis: [f64; 2]| {
+            let dir = if len > 1e-9 { [u / len, v / len] } else { axis };
+            (radius * len, dir)
+        };
+        Self([along(a, b, x, [1.0, 0.0]), along(c, d, y, [0.0, 1.0])])
+    }
+
+    /// The most it spreads anything, frame px.
+    pub(crate) fn reach(&self) -> f64 {
+        (3.0 * self.0[0].0.max(self.0[1].0)).ceil() + 2.0
+    }
+
+    /// Where what is in `r` spreads to.
+    fn grow(&self, r: ops::Rect) -> ops::Rect {
+        let p = self.reach();
+        [r[0] - p, r[1] - p, r[2] + p, r[3] + p]
+    }
 }
 
 /// The absorbed transforms of a raster chain as one affine at time `t`. A
