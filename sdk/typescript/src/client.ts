@@ -49,6 +49,8 @@ export interface ExportSettings {
   crf?: number;
   /** Bits per second, or text such as `"8M"`, instead of `crf`; null for the quality level's. */
   bitrate?: number | string | null;
+  /** A limit on the bits per second (H.264, HEVC), with `crf` or `bitrate`: the film's average stays within 5% of it. */
+  max_bitrate?: number | string | null;
   /** Default hq; 4444 with `alpha`. */
   prores_profile?: "proxy" | "light" | "standard" | "hq" | "4444" | "4444-xq";
   /** Keep transparency: ProRes 4444, VP9, GIF, PNG, EXR. */
@@ -72,6 +74,7 @@ const SETTINGS = [
   "fps",
   "crf",
   "bitrate",
+  "max_bitrate",
   "prores_profile",
   "alpha",
   "audio",

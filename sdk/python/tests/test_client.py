@@ -206,6 +206,9 @@ class ClientTest(unittest.TestCase):
                           "quality": "master", "prores_profile": "4444", "audio_codec": "pcm-24"})
         # a size as a pair, a bitrate as text
         self.uf.render(self.doc(), size=(1280, 720), bitrate="8M", format="webm")
+        # a limit on the bitrate, in a job too
+        self.uf.submit(self.doc(), bitrate="8M", max_bitrate="9M")
+        self.assertEqual(self.server.seen("/v1/jobs")[0].json["output"], {"bitrate": "8M", "max_bitrate": "9M"})
         self.assertEqual(self.server.seen("/v1/render")[1].json["output"],
                          {"size": [1280, 720], "bitrate": "8M", "format": "webm"})
         # saved under the format's name

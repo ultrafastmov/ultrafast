@@ -98,7 +98,7 @@ print(uf.estimate(doc, size="4k", quality="master"))        # counted at the out
 `m4a`, `flac`, `opus`), `codec` (`h264`, `hevc`, `av1`, `vp9`, `prores`),
 `quality` (`draft`, `standard`, `high`, `master`), `size` (`"720p"`,
 `"1080p"`, `"4k"`, `"WxH"` or `(w, h)`) or `scale`, `fps`, `crf` or
-`bitrate` (`"8M"`), `prores_profile`, `alpha`, `audio_codec`,
+`bitrate` (`"8M"`), `max_bitrate`, `prores_profile`, `alpha`, `audio_codec`,
 `audio_bitrate`, `loops`.
 
 Reads (`frame`, `sheet`, `check`, `review`, `estimate`, `GET`s, uploads) are

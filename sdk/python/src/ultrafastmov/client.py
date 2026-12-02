@@ -152,6 +152,7 @@ SETTINGS = (
     "quality",
     "crf",
     "bitrate",
+    "max_bitrate",
     "prores_profile",
     "alpha",
     "size",
@@ -495,6 +496,7 @@ class Ultrafast:
         scale: Optional[float] = ...,
         fps: Optional[float] = ...,
         crf: Optional[float] = ...,
+        max_bitrate: Optional[Union[int, str]] = ...,
         prores_profile: Optional[str] = ...,
         alpha: Optional[bool] = ...,
         audio_codec: Optional[str] = ...,
@@ -523,6 +525,7 @@ class Ultrafast:
         scale: Optional[float] = ...,
         fps: Optional[float] = ...,
         crf: Optional[float] = ...,
+        max_bitrate: Optional[Union[int, str]] = ...,
         prores_profile: Optional[str] = ...,
         alpha: Optional[bool] = ...,
         audio_codec: Optional[str] = ...,
@@ -550,6 +553,7 @@ class Ultrafast:
         scale: Optional[float] = None,
         fps: Optional[float] = None,
         crf: Optional[float] = None,
+        max_bitrate: Optional[Union[int, str]] = None,
         prores_profile: Optional[str] = None,
         alpha: Optional[bool] = None,
         audio_codec: Optional[str] = None,
@@ -577,7 +581,7 @@ class Ultrafast:
         ``vp9``, ``prores``), ``quality`` (``draft``, ``standard``, ``high``,
         ``master``), ``size`` (``"720p"``, ``"1080p"``, ``"4k"``, ``"WxH"`` or
         ``(w, h)``) or ``scale``, ``fps``, ``crf`` or ``bitrate`` (``"8M"``),
-        ``prores_profile``, ``alpha`` (keep transparency), ``audio_codec``,
+        ``max_bitrate`` (a limit, for H.264 and HEVC), ``prores_profile``, ``alpha`` (keep transparency), ``audio_codec``,
         ``audio_bitrate`` and ``loops`` (GIF). For example
         ``uf.render(doc, codec="prores", alpha=True, size="4k")``.
 
@@ -590,10 +594,10 @@ class Ultrafast:
             return self.submit(
                 doc, webhook=webhook, uri=uri, codec=codec, bitrate=bitrate, audio=audio,
                 range=range, name=name, attempt=attempt, deadline=deadline, inline=inline,
-                format=format, quality=quality, size=size, scale=scale, fps=fps, crf=crf, prores_profile=prores_profile, alpha=alpha, audio_codec=audio_codec, audio_bitrate=audio_bitrate, loops=loops,
+                format=format, quality=quality, size=size, scale=scale, fps=fps, crf=crf, max_bitrate=max_bitrate, prores_profile=prores_profile, alpha=alpha, audio_codec=audio_codec, audio_bitrate=audio_bitrate, loops=loops,
             )
         att = _attempt(attempt)
-        settings = dict(format=format, quality=quality, size=size, scale=scale, fps=fps, crf=crf, prores_profile=prores_profile, alpha=alpha, audio_codec=audio_codec, audio_bitrate=audio_bitrate, loops=loops)
+        settings = dict(format=format, quality=quality, size=size, scale=scale, fps=fps, crf=crf, max_bitrate=max_bitrate, prores_profile=prores_profile, alpha=alpha, audio_codec=audio_codec, audio_bitrate=audio_bitrate, loops=loops)
         body = self._render_body(
             doc, inline=inline, uri=uri, codec=codec, bitrate=bitrate, audio=audio,
             range=range, name=name, attempt=att, deadline=deadline, settings=settings,
@@ -632,6 +636,7 @@ class Ultrafast:
         scale: Optional[float] = None,
         fps: Optional[float] = None,
         crf: Optional[float] = None,
+        max_bitrate: Optional[Union[int, str]] = None,
         prores_profile: Optional[str] = None,
         alpha: Optional[bool] = None,
         audio_codec: Optional[str] = None,
@@ -646,7 +651,7 @@ class Ultrafast:
         if inline:
             raise ValueError("inline output is not allowed for jobs")
         att = _attempt(attempt)
-        settings = dict(format=format, quality=quality, size=size, scale=scale, fps=fps, crf=crf, prores_profile=prores_profile, alpha=alpha, audio_codec=audio_codec, audio_bitrate=audio_bitrate, loops=loops)
+        settings = dict(format=format, quality=quality, size=size, scale=scale, fps=fps, crf=crf, max_bitrate=max_bitrate, prores_profile=prores_profile, alpha=alpha, audio_codec=audio_codec, audio_bitrate=audio_bitrate, loops=loops)
         body = self._render_body(
             doc, inline=None, uri=uri, codec=codec, bitrate=bitrate, audio=audio,
             range=range, name=name, attempt=att, deadline=deadline, settings=settings,

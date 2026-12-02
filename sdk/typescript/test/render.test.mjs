@@ -78,6 +78,9 @@ test("export settings reach the output; estimates take them too", async () => {
   await uf.render(doc, { format: "webm", size: [1280, 720], bitrate: "8M" });
   sent = server.requestsTo("POST", "/v1/render").at(-1);
   assert.deepEqual(sent.json.output, { format: "webm", size: [1280, 720], bitrate: "8M" });
+  await uf.render(doc, { bitrate: "8M", max_bitrate: "9M" });
+  sent = server.requestsTo("POST", "/v1/render").at(-1);
+  assert.deepEqual(sent.json.output, { bitrate: "8M", max_bitrate: "9M" });
   await uf.estimate(doc, { size: "4k", quality: "high", range: [0, 1] });
   sent = server.requestsTo("POST", "/v1/estimate").at(-1);
   assert.deepEqual(sent.json.output, { size: "4k", quality: "high" });
