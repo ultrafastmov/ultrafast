@@ -1645,10 +1645,26 @@ pub fn check(doc: &Document) -> Vec<Issue> {
             }
         }
     }
+    let mut idle = idle_clocks(doc, &doc.nodes, "");
+    for (name, c) in &doc.components {
+        idle.extend(idle_clocks(doc, &c.nodes, &format!("{name}/")));
+    }
+    // (A film that stamps a clock on everything would say it thousands of
+    // times.)
+    let more = idle.len().saturating_sub(IDLE_LISTED);
+    for (i, (id, message)) in idle.into_iter().take(IDLE_LISTED).enumerate() {
+        let and = if i + 1 == IDLE_LISTED && more > 0 {
+            format!(" (and {more} more like it)")
+        } else {
+            String::new()
+        };
+        issue(&id, "warning", message + &and);
+    }
     if let Ok(order) = doc.reachable_topo_order() {
+        let reachable: std::collections::HashSet<&String> = order.iter().collect();
         for id in doc.nodes.keys() {
             let used_elsewhere = doc.nodes.get(id).is_some_and(|n| n.op == "audio");
-            if !order.contains(id) && !used_elsewhere {
+            if !reachable.contains(id) && !used_elsewhere {
                 issue(id, "info", "not reachable from the output (not rendered)".into());
             }
         }
@@ -1744,6 +1760,116 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 );
             }
         }
+    }
+    out
+}
+
+/// Clocks that change nothing are listed one by one up to this many.
+const IDLE_LISTED: usize = 12;
+
+/// Nodes of one graph whose clock (`offset`, `speed`, `loop`) changes
+/// nothing: it moves a plain node's own params, not what it is laid over or
+/// applied to, and it has none that change with time.
+fn idle_clocks(
+    doc: &Document,
+    nodes: &std::collections::BTreeMap<String, ultrafast_graph::Node>,
+    prefix: &str,
+) -> Vec<(String, String)> {
+    use std::collections::HashMap;
+    use ultrafast_graph::{Node, Timing};
+    let clock = |n: &Node| {
+        let t = n.timing.unwrap_or_default();
+        Timing {
+            in_point: None,
+            out_point: None,
+            ..t
+        }
+    };
+    if nodes.values().all(|n| clock(n) == Timing::default()) {
+        return Vec::new();
+    }
+    // Reads its clock: a param that changes (or may: `$name`), a component's
+    // inside, footage, sound, and whatever is built into nodes of its own.
+    let ticks = |id: &str, n: &Node| {
+        let moving =
+            |p: &Param| p.is_animated() || (!prefix.is_empty() && matches!(p, Param::Text(s) if s.starts_with('$')));
+        n.params.values().any(moving)
+            || match crate::ops::resolve(id, n) {
+                Ok(def) => n.op == "audio" || crate::ops::time_varying(def, n),
+                Err(_) => true,
+            }
+    };
+    // The clocks that what a node shows reads: none, one, or several.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shows {
+        Still,
+        One(Timing),
+        Several,
+    }
+    let mut shows: HashMap<&str, Shows> = HashMap::new();
+    let mut stack: Vec<(&str, bool)> = nodes.keys().map(|k| (k.as_str(), false)).collect();
+    while let Some((id, ready)) = stack.pop() {
+        let Some(n) = nodes.get(id) else { continue };
+        if !ready {
+            // (A loop is reported elsewhere; here it ends the walk.)
+            if !shows.contains_key(id) {
+                shows.insert(id, Shows::Still);
+                stack.push((id, true));
+                stack.extend(n.inputs.values().map(|s| (s.as_str(), false)));
+            }
+            continue;
+        }
+        let own = if ticks(id, n) {
+            Shows::One(clock(n))
+        } else {
+            Shows::Still
+        };
+        let all = n
+            .inputs
+            .values()
+            .filter_map(|s| shows.get(s.as_str()).copied())
+            .fold(own, |a, b| match (a, b) {
+                (Shows::Still, x) | (x, Shows::Still) => x,
+                (a, b) if a == b => a,
+                _ => Shows::Several,
+            });
+        shows.insert(id, all);
+    }
+    // Read by something on the same clock: a shot with its clock written on
+    // every node of it, still or not.
+    let mut stamped: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for n in nodes.values() {
+        for s in n.inputs.values() {
+            if nodes.get(s).is_some_and(|r| clock(r) == clock(n)) {
+                stamped.insert(s);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (id, n) in nodes {
+        let t = clock(n);
+        if t == Timing::default() || component(doc, &n.op).is_some() || ticks(id, n) {
+            continue;
+        }
+        let what = match () {
+            _ if t.offset != 0.0 => "offset",
+            _ if t.speed != 1.0 => "speed",
+            _ => "loop",
+        };
+        let reads = shows.get(id.as_str()).copied().unwrap_or(Shows::Still);
+        let window = n.timing.is_some_and(|t| t.has_window());
+        let message = match reads {
+            // What it shows has that clock too.
+            Shows::One(c) if c == t => continue,
+            Shows::One(_) | Shows::Several => format!(
+                "`{what}` changes nothing here: it moves only this node's own keys, and it has none (what it shows keeps its own clock). To move a whole shot in time, make the shot a component and put the timing on the node that uses it"
+            ),
+            Shows::Still if !window && n.inputs.is_empty() && !stamped.contains(id.as_str()) => format!(
+                "`{what}` changes nothing here: none of its params change with time. `in` and `out` say when it shows"
+            ),
+            Shows::Still => continue,
+        };
+        out.push((format!("{prefix}{id}"), message));
     }
     out
 }
@@ -1997,6 +2123,64 @@ mod tests {
         );
         let msgs: Vec<String> = check(&doc).into_iter().map(|i| i.message).collect();
         assert_eq!(msgs, ["component `card` has no param `sise` (did you mean `size`?)"]);
+    }
+
+    #[test]
+    fn check_flags_a_clock_that_changes_nothing() {
+        let found = |nodes: &str, extra: &str| -> Vec<(String, String)> {
+            let doc = Document::from_json(&format!(
+                r##"{{"version":1,"format":{{"width":64,"height":64,"fps":30,"duration":9}},"output":"o","nodes":{{{nodes}}}{extra}}}"##
+            ))
+            .unwrap();
+            check(&doc)
+                .into_iter()
+                .filter(|i| i.message.contains("changes nothing"))
+                .map(|i| (i.node, i.message))
+                .collect()
+        };
+        let moving = r##""dot":{"op":"shape","params":{"center":{"keys":[{"t":0,"v":[0,0]},{"t":1,"v":[9,9]}]}}}"##;
+        // Meant to start the shot at 5 s; the shape still moves from 0.
+        let shot = format!(
+            r##"{moving},"bg":{{"op":"solid"}},"shot":{{"op":"over","inputs":{{"fg":"dot","bg":"bg"}},"timing":{{"in":5,"offset":5}}}},"o":{{"op":"opacity","inputs":{{"source":"shot"}}}}"##
+        );
+        let f = found(&shot, "");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].0 == "shot" && f[0].1.contains("component"), "{f:?}");
+        // The same clock on what moves; keys of the node's own; a component.
+        assert!(found(&shot.replace("9,9]}]}}", r##"9,9]}]}},"timing":{"offset":5}"##), "").is_empty());
+        assert!(
+            found(
+                &shot.replace(
+                    r##""timing":{"in":5"##,
+                    r##""params":{"opacity":{"keys":[{"t":0,"v":[0]},{"t":1,"v":[1]}]}},"timing":{"in":5"##
+                ),
+                ""
+            )
+            .is_empty()
+        );
+        let component = format!(r##","components":{{"shot":{{"output":"dot","nodes":{{{moving}}}}}}}"##);
+        assert!(found(r##""o":{"op":"shot","timing":{"offset":5}}"##, &component).is_empty());
+        // Meant to appear at 2 s.
+        let f = found(
+            r##""o":{"op":"text","params":{"text":"hi"},"timing":{"offset":2}}"##,
+            "",
+        );
+        assert!(f.len() == 1 && f[0].1.contains("`in`"), "{f:?}");
+        // A clock written on every node of a shot.
+        let f = found(
+            r##""hi":{"op":"text","params":{"text":"hi"},"timing":{"offset":2}},"bg":{"op":"solid","timing":{"offset":2}},"o":{"op":"over","inputs":{"fg":"hi","bg":"bg"},"timing":{"offset":2}}"##,
+            "",
+        );
+        assert!(f.is_empty(), "{f:?}");
+        // Thousands are not listed one by one.
+        let many: Vec<String> = (0..500)
+            .map(|i| format!(r##""t{i}":{{"op":"text","params":{{"text":"hi"}},"timing":{{"speed":2}}}}"##))
+            .collect();
+        let f = found(&format!(r##"{},"o":{{"op":"solid"}}"##, many.join(",")), "");
+        assert!(
+            f.len() == IDLE_LISTED && f.last().unwrap().1.contains("488 more"),
+            "{f:?}"
+        );
     }
 
     #[test]

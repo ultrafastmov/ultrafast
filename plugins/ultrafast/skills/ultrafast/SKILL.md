@@ -134,8 +134,9 @@ The format follows the output's extension; the settings are the same in
   `{"keys": [{"t": 0, "v": 0, "ease": "out_expo"}, {"t": 0.8, "v": 1}]}`,
   `{"wiggle": ...}`, `{"oscillate": ...}`, `{"audio": ...}` or
   `{"expr": "0.5 + 0.5 * sin(t * 3)"}`.
-- `timing`: `in`/`out` (when it shows), `offset` (where its time zero sits),
-  `speed`, `loop`. Outside its window a node costs nothing.
+- `timing`: `in`/`out` (when it shows), `offset` (when its own keys start),
+  `speed`, `loop`. Outside its window a node costs nothing. A clock reaches
+  inside a component, but not into a plain node's inputs.
 - Times are seconds; positions and sizes are pixels in the frame; colours
   are hex (`#rrggbb` or `#rrggbbaa`).
 - Files (footage, images, fonts, audio, SVG) are relative to the document.

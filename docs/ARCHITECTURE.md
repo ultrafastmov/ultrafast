@@ -84,7 +84,9 @@ A document is a set of nodes keyed by stable string ids, plus an output node.
 - **Components** are reusable subgraphs with their own params and inputs; a
   node whose `op` names one is an instance.
 - **Timing**: any node can have a window (`in` / `out`) and a local clock
-  (`offset`, `speed`, `loop`). Outside its window a composite passes its
+  (`offset`, `speed`, `loop`). The clock is for the node's own params: a
+  plain node's inputs keep theirs, while a component's instance passes its
+  clock to every node inside. Outside its window a composite passes its
   destination through and an effect its source; a generator goes
   transparent, so a layer outside its window leaves what is under it alone.
 - Ids are stable and human-meaningful so an agent can address `disc.center`
@@ -503,7 +505,7 @@ and zero uploads beyond uniforms**.
    identical. `raymarch` adds signed-distance scenes marched per pixel.
 9. ✅ Time: components (precomps) with params and inputs, flattened before
    planning; per-node timing (in/out windows with layer pass-through, local
-   time offset/speed/loop) composed through nesting; video time remap;
+   time offset/speed/loop) composed through components; video time remap;
    motion blur that samples only moving layers, adaptive to their speed
    (see Motion blur).
 10. ✅ Vulkan backend on NVIDIA: renders on a Cloud Run L4 with

@@ -152,6 +152,9 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
 - Sequence shots with timing windows on composites: an inactive `over`
   passes its background through; an inactive effect passes its source.
   Layers outside their windows cost nothing.
+- `offset`, `speed` and `loop` move a node's own keys, not its inputs. Only a
+  component's clock reaches inside. To move or reuse a whole shot, make it a
+  component and time the node that uses it.
 - Colors are sRGB hex or 0..1 arrays with straight alpha; compositing is
   linear light (`"space": "srgb"` to match CSS/Figma blending).
 - Paths and text stay vector until rasterized: a `transform` directly on
