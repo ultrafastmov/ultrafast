@@ -42,9 +42,17 @@ class EaseSpring(TypedDict, total=False):
 Ease = Union[Literal['linear', 'hold', 'in_quad', 'out_quad', 'in_out_quad', 'in_cubic', 'out_cubic', 'in_out_cubic', 'in_sine', 'out_sine', 'in_out_sine', 'in_expo', 'out_expo', 'in_out_expo', 'out_back', 'in_back', 'in_out_back', 'out_elastic', 'out_bounce', 'spring'], "EaseBezier", "EaseSpring"]
 
 
+#: a word cue: @s02 (a section's start), @s02/fire#2+0.1 (the second fire in it, 0.1 s later), @s02.end, or a name from the document's cues
+Cue = str
+
+
+#: seconds, or a word cue
+Time = Union[float, "Cue"]
+
+
 class Key(TypedDict, total=False):
     ease: Ease  # the ease into the next key. Default: linear.
-    t: float  # seconds
+    t: Time
     v: Union[float, Numbers, str]  # a number, a list or a #hex colour
 
 
@@ -108,13 +116,17 @@ Animated = Union["AnimatedKeys", "AnimatedExpr", "AnimatedWiggle", "AnimatedOsci
 Color = Union[str, Numbers]
 
 
+#: one entry of a node's items; its other keys are params
+Item = Dict[str, Any]
+
+
 Timing = TypedDict(
     "Timing",
     {
-        'in': float,  # on screen from this time (parent seconds)
+        'in': "Time",  # on screen from this time (parent seconds)
         'loop': float,  # local time wraps at this duration
-        'offset': float,  # where local time zero sits in parent time. Default: 0.
-        'out': float,  # on screen until this time
+        'offset': "Time",  # where local time zero sits in parent time. Default: 0.
+        'out': "Time",  # on screen until this time
         'speed': float,  # local seconds per parent second; negative plays backwards. Default: 1.
     },
     total=False,
@@ -123,6 +135,7 @@ Timing = TypedDict(
 
 class Node(TypedDict, total=False):
     inputs: Union[Dict[str, str], List[str]]  # port name to the id of the node feeding it; a list is the ports in0, in1, ... in order (an `over`'s layers, bottom first)
+    items: List[Item]  # an ordered list, for the ops that take one
     op: str  # an op or the name of a component
     params: Dict[str, Any]
     timing: Timing
@@ -137,6 +150,12 @@ class Component(TypedDict, total=False):
 
 #: inside a component: the value of the component's param of this name
 ComponentParam = str
+
+
+class Cues(TypedDict, total=False):
+    """where word cues look"""
+    names: Dict[str, Time]  # moments by name: @name is one
+    src: str  # the spoken words' times (any file `captions` reads, or sections with words), relative to the document
 
 
 class MotionBlur(TypedDict, total=False):
@@ -157,6 +176,7 @@ class Format(TypedDict, total=False):
 class Document(TypedDict, total=False):
     """ultrafast document, version 1"""
     components: Dict[str, Component]  # reusable sub-graphs: a node whose op names one is an instance
+    cues: Cues
     format: Format
     meta: Dict[str, Any]  # free-form notes and tool data; not rendered
     nodes: Dict[str, Node]  # every node by id
@@ -234,7 +254,7 @@ class VideoParams(TypedDict, total=False):
     space: Union[Literal['linear', 'srgb'], Animated, ComponentParam]  # interpolation space when scaled; srgb filters the encoded values as browsers do. Default: linear.
     speed: Union[float, Animated, ComponentParam]  # playback rate. Default: 1.
     src: Union[str, Animated, ComponentParam]  # file path
-    start: Union[float, Animated, ComponentParam]  # source seconds at local time 0. Default: 0.
+    start: Union[float, Animated, ComponentParam, Cue]  # source seconds at local time 0. Default: 0.
     time: Union[float, Animated, ComponentParam]  # explicit source time (animate for time remapping)
 
 
@@ -597,7 +617,7 @@ class FluidParams(TypedDict, total=False):
     pressure_iterations: Union[float, Animated, ComponentParam]  # incompressibility solver iterations. Default: 24.
     resolution: Union[float, Animated, ComponentParam]  # velocity grid, fraction of the frame. Default: 0.25.
     seed: Union[float, Animated, ComponentParam]  # turbulence pattern. Default: 1.
-    start: Union[float, Animated, ComponentParam]  # local time the simulation starts (blank before). Default: 0.
+    start: Union[float, Animated, ComponentParam, Cue]  # local time the simulation starts (blank before). Default: 0.
     stir: Union[float, Animated, ComponentParam]  # push away from the edges of the `stir` image. Default: 2500.
     substeps: Union[float, Animated, ComponentParam]  # steps per frame (1..8). Default: 1.
     swirl: Union[float, Animated, ComponentParam]  # spin around the edges of the `stir` image. Default: 0.
@@ -612,7 +632,7 @@ class FeedbackParams(TypedDict, total=False):
     """Params of a `feedback` node."""
     code: Union[str, Animated, ComponentParam]  # Slang source defining update()
     resolution: Union[float, Animated, ComponentParam]  # state grid, fraction of the frame. Default: 1.
-    start: Union[float, Animated, ComponentParam]  # local time the simulation starts (blank before). Default: 0.
+    start: Union[float, Animated, ComponentParam, Cue]  # local time the simulation starts (blank before). Default: 0.
     substeps: Union[float, Animated, ComponentParam]  # updates per frame (1..64). Default: 1.
     u: Union[Numbers, Animated, ComponentParam]  # up to 16 values, param(i)
     u0: Union[float, Animated, ComponentParam]  # u0..u15 individually (animatable)
@@ -642,7 +662,7 @@ class RaymarchParams(TypedDict, total=False):
 
 class TransitionParams(TypedDict, total=False):
     """Params of a `transition` node."""
-    at: Union[float, Animated, ComponentParam]  # start, seconds. Default: 0.
+    at: Union[float, Animated, ComponentParam, Cue]  # start, seconds. Default: 0.
     center: Union[float, Vec2, Animated, ComponentParam]  # iris and zoom center px. Default: frame center.
     color: Union[Color, Animated, ComponentParam]  # dip color; wipe and dissolve edge glow color (dissolve: ember #ff9a4a). Default: #000000.
     direction: Union[float, Animated, ComponentParam]  # degrees: 0 moves rightward, 90 downward. Default: 0.
@@ -715,7 +735,7 @@ class LottieParams(TypedDict, total=False):
 
 class CodeParams(TypedDict, total=False):
     """Params of a `code` node."""
-    at: Union[float, Animated, ComponentParam]  # when typing starts. Default: 0.
+    at: Union[float, Animated, ComponentParam, Cue]  # when typing starts. Default: 0.
     background: Union[bool, Animated, ComponentParam]  # the panel and its shadow. Default: true.
     caret: Union[bool, Animated, ComponentParam]  # a blinking caret while and after typing. Default: true.
     code: Union[str, Animated, ComponentParam]  # the source (\n between lines; tabs become 4 spaces)
@@ -741,7 +761,7 @@ class StackParams(TypedDict, total=False):
     """Params of a `stack` node."""
     align: Union[Literal['start', 'center', 'end'], Animated, ComponentParam]  # children across the stack. Default: start.
     anchor: Union[Literal['top_left', 'top', 'top_right', 'left', 'center', 'right', 'bottom_left', 'bottom', 'bottom_right'], Animated, ComponentParam]  # which point of the block sits at position. Default: top_left.
-    at: Union[float, Animated, ComponentParam]  # seconds at which children are measured (when their entrances have landed). Default: 0.
+    at: Union[float, Animated, ComponentParam, Cue]  # seconds at which children are measured (when their entrances have landed). Default: 0.
     direction: Union[Literal['column', 'row'], Animated, ComponentParam]  # stack downward or rightward. Default: column.
     gap: Union[float, Animated, ComponentParam]  # px between children. Default: 24.
     position: Union[float, Vec2, Animated, ComponentParam]  # where the block's anchor goes. Default: [0,0].
@@ -753,7 +773,7 @@ class ClipCameraParams(TypedDict, total=False):
     faces: Union[str, Animated, ComponentParam]  # face tracks, inline as JSON text or a file: {sourceWidth, sourceHeight, fps, frames: [{frame, faces: [{id, x, y, w, h, talk, focus}]}], shots: [{startFrame, endFrame, protect, cinematicScope}]}; omit it and the clip's faces, who is talking and its cuts are tracked from the footage (`ultrafast faces` writes the same). Default: tracked from src.
     opacity: Union[float, Animated, ComponentParam]  # 0..1. Default: 1.
     src: Union[str, Animated, ComponentParam]  # source video
-    start: Union[float, Animated, ComponentParam]  # source seconds where the clip begins. Default: 0.
+    start: Union[float, Animated, ComponentParam, Cue]  # source seconds where the clip begins. Default: 0.
     tuning: Union[str, Animated, ComponentParam]  # camera tuning overrides as JSON
 
 
@@ -798,11 +818,11 @@ AudioParams = TypedDict(
     "AudioParams",
     {
         'duration': Union[float, "Animated", "ComponentParam"],  # seconds it plays from `from` (0: until the source ends). Default: 0.
-        'from': Union[float, "Animated", "ComponentParam"],  # local seconds the sound starts at (silent before). Default: 0.
+        'from': Union[float, "Animated", "ComponentParam", "Cue"],  # local seconds the sound starts at (silent before). Default: 0.
         'gain': Union[float, "Animated", "ComponentParam"],  # linear, animatable. Default: 1.
         'rate': Union[float, "Animated", "ComponentParam"],  # playback speed with the pitch kept (time stretched). Default: 1.
         'src': Union[str, "Animated", "ComponentParam"],  # any media file with audio
-        'start': Union[float, "Animated", "ComponentParam"],  # source seconds playing at local time `from`. Default: 0.
+        'start': Union[float, "Animated", "ComponentParam", "Cue"],  # source seconds playing at local time `from`. Default: 0.
     },
     total=False,
 )
@@ -1284,6 +1304,8 @@ __all__ = [
     'EaseBezier',
     'EaseSpring',
     'Ease',
+    'Cue',
+    'Time',
     'Key',
     'KeyTuple',
     'AnimatedKeys',
@@ -1297,10 +1319,12 @@ __all__ = [
     'AnimatedAudio',
     'Animated',
     'Color',
+    'Item',
     'Timing',
     'Node',
     'Component',
     'ComponentParam',
+    'Cues',
     'MotionBlur',
     'Format',
     'Document',

@@ -221,10 +221,13 @@ fn op_heading(op: &Value) -> String {
 /// One op: a heading, what it does, and one line per param.
 fn op_markdown(op: &Value) -> String {
     let mut md = format!("\n## {}\n{}\n", op_heading(op), op["summary"].as_str().unwrap_or(""));
-    for p in op["params"].as_array().into_iter().flatten() {
+    let params = op["params"].as_array().into_iter().flatten().map(|p| ("", p));
+    // (Its items' params, after its own.)
+    let items = op["items"].as_array().into_iter().flatten().map(|p| ("item ", p));
+    for (of, p) in params.chain(items) {
         let default = p["default"].as_str().unwrap_or("");
         md += &format!(
-            "- `{}`: {}{}{}\n",
+            "- {of}`{}`: {}{}{}\n",
             p["name"].as_str().unwrap_or(""),
             p["type"].as_str().unwrap_or(""),
             if default.is_empty() {

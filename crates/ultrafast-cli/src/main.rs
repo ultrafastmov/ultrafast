@@ -369,7 +369,10 @@ fn main() -> Result<()> {
             let path = doc_path()?;
             let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
             let doc = match Document::from_json(&text) {
-                Ok(d) => d,
+                Ok(mut d) => {
+                    let _ = d.load_cues(path.parent().unwrap_or(Path::new(".")));
+                    d
+                }
                 // A document that cannot be read is the problem to report.
                 Err(e) => {
                     let issue = serde_json::json!({
@@ -1517,7 +1520,10 @@ fn report_diagnostics(r: &Renderer) {
 
 fn load(path: &Path) -> Result<Document> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(Document::from_json(&s)?)
+    let mut doc = Document::from_json(&s)?;
+    // (What can't be read is reported where its cues are used.)
+    let _ = doc.load_cues(path.parent().unwrap_or(Path::new(".")));
+    Ok(doc)
 }
 
 /// Says on stderr which params will not do what they say (a wrong type, an

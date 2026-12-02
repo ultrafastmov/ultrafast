@@ -63,6 +63,11 @@ pub fn json_schema() -> Value {
                 _ => {}
             }
             let mut s = json!({ "anyOf": [param_type(ty), { "$ref": "#/$defs/animated" }, { "$ref": "#/$defs/component_param" }] });
+            if takes_cue(name, ty)
+                && let Some(forms) = s["anyOf"].as_array_mut()
+            {
+                forms.push(json!({ "$ref": "#/$defs/cue" }));
+            }
             if !desc.is_empty() {
                 s["description"] = json!(desc);
             }
@@ -105,6 +110,22 @@ pub fn json_schema() -> Value {
                 json!({ "type": "object", "properties": ports })
             };
         }
+        if let Some(items) = o["items"].as_array() {
+            let props: Map<String, Value> = items
+                .iter()
+                .filter(|p| !matches!(p["type"].as_str(), Some("node" | "nodes")))
+                .filter_map(|p| {
+                    let name = p["name"].as_str().filter(|n| !n.ends_with('*'))?;
+                    let ty = p["type"].as_str().unwrap_or("");
+                    let mut forms = vec![param_type(ty), json!({ "$ref": "#/$defs/animated" })];
+                    if takes_cue(name, ty) {
+                        forms.push(json!({ "$ref": "#/$defs/cue" }));
+                    }
+                    Some((name.to_string(), json!({ "anyOf": forms, "description": p["doc"] })))
+                })
+                .collect();
+            then["properties"]["items"] = json!({ "type": "array", "items": { "properties": props } });
+        }
         rules.push(json!({
             "if": { "properties": { "op": { "const": o["op"] } }, "required": ["op"] },
             "then": then,
@@ -120,7 +141,7 @@ pub fn json_schema() -> Value {
         "type": "array",
         "description": "a key written short: [t, v] or [t, v, ease]",
         "prefixItems": [
-            { "type": "number", "description": "seconds" },
+            { "$ref": "#/$defs/time", "description": "seconds, or a word cue" },
             key_value.clone(),
             { "$ref": "#/$defs/ease", "description": "the ease into the next key. Default: linear." },
         ],
@@ -133,6 +154,11 @@ pub fn json_schema() -> Value {
             { "type": "object", "additionalProperties": { "type": "string" } },
             { "type": "array", "items": { "type": "string" } },
         ],
+    });
+    let node_items = json!({
+        "type": "array",
+        "description": "an ordered list, for the ops that take one",
+        "items": { "$ref": "#/$defs/item" },
     });
     let any_key = json!({ "anyOf": [{ "$ref": "#/$defs/key" }, { "$ref": "#/$defs/key_tuple" }] });
     let mut schema = json!({
@@ -155,6 +181,7 @@ pub fn json_schema() -> Value {
                 "description": "reusable sub-graphs: a node whose op names one is an instance",
                 "additionalProperties": { "$ref": "#/$defs/component" },
             },
+            "cues": { "$ref": "#/$defs/cues" },
             "output": { "type": "string", "description": "id of the node to render" },
             "meta": { "type": "object", "description": "free-form notes and tool data; not rendered" },
         },
@@ -190,15 +217,16 @@ pub fn json_schema() -> Value {
                     "params": { "type": "object" },
                     "inputs": node_inputs,
                     "timing": { "$ref": "#/$defs/timing" },
+                    "items": node_items,
                 },
                 "allOf": rules,
             },
             "timing": {
                 "type": "object",
                 "properties": {
-                    "in": { "type": "number", "description": "on screen from this time (parent seconds)" },
-                    "out": { "type": "number", "description": "on screen until this time" },
-                    "offset": { "type": "number", "description": "where local time zero sits in parent time. Default: 0." },
+                    "in": { "$ref": "#/$defs/time", "description": "on screen from this time (parent seconds)" },
+                    "out": { "$ref": "#/$defs/time", "description": "on screen until this time" },
+                    "offset": { "$ref": "#/$defs/time", "description": "where local time zero sits in parent time. Default: 0." },
                     "speed": { "type": "number", "description": "local seconds per parent second; negative plays backwards. Default: 1." },
                     "loop": { "type": "number", "exclusiveMinimum": 0, "description": "local time wraps at this duration" },
                 },
@@ -257,7 +285,7 @@ pub fn json_schema() -> Value {
                 "type": "object",
                 "required": ["t", "v"],
                 "properties": {
-                    "t": { "type": "number", "description": "seconds" },
+                    "t": { "$ref": "#/$defs/time" },
                     "v": key_value,
                     "ease": { "$ref": "#/$defs/ease", "description": "the ease into the next key. Default: linear." },
                 },
@@ -334,7 +362,44 @@ pub fn json_schema() -> Value {
     });
     // Outside the literal above, which is at the macro's recursion limit.
     schema["$defs"]["key_tuple"] = key_tuple;
+    schema["$defs"]["cue"] = json!({
+        "type": "string",
+        "pattern": "^@[A-Za-z0-9_/]",
+        "description": "a word cue: @s02 (a section's start), @s02/fire#2+0.1 (the second fire in it, 0.1 s later), @s02.end, or a name from the document's cues",
+    });
+    schema["$defs"]["time"] = json!({
+        "description": "seconds, or a word cue",
+        "anyOf": [{ "type": "number" }, { "$ref": "#/$defs/cue" }],
+    });
+    schema["$defs"]["cues"] = json!({
+        "type": "object",
+        "description": "where word cues look",
+        "properties": {
+            "src": { "type": "string", "description": "the spoken words' times (any file `captions` reads, or sections with words), relative to the document" },
+            "names": {
+                "type": "object",
+                "description": "moments by name: @name is one",
+                "additionalProperties": { "$ref": "#/$defs/time" },
+            },
+        },
+    });
+    schema["$defs"]["item"] = json!({
+        "type": "object",
+        "description": "one entry of a node's items; its other keys are params",
+        "properties": {
+            "id": { "type": "string", "description": "its name within the node" },
+            "source": { "type": "string", "description": "id of the node it shows" },
+            "with": { "type": "string", "description": "id of another node it uses" },
+            "sounds": { "type": "array", "items": { "type": "string" }, "description": "ids of audio nodes that go with it" },
+        },
+        "additionalProperties": { "$ref": "#/$defs/value" },
+    });
     schema
+}
+
+/// Whether a param is a time a word cue can give.
+fn takes_cue(name: &str, ty: &str) -> bool {
+    ty == "number" && ultrafast_graph::cues::TIME_PARAMS.contains(&name)
 }
 
 /// The schema of one param type as the vocabulary spells it (`number`,

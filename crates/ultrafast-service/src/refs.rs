@@ -304,6 +304,9 @@ fn input_slots(doc: &mut Value, f: &mut dyn FnMut(&mut Value)) {
             }
         }
     }
+    if let Some(src) = doc.get_mut("cues").and_then(|c| c.get_mut("src")) {
+        f(src);
+    }
     if let Some(fonts) = doc
         .get_mut("meta")
         .and_then(|m| m.get_mut("fonts"))
@@ -523,6 +526,9 @@ pub fn rebase_paths(doc: &mut ultrafast_graph::Document, from: &std::path::Path,
             }
         }
     };
+    if let Some(src) = doc.cues.as_mut().and_then(|c| c.src.as_mut()) {
+        rebase(src, SlotKind::default());
+    }
     nodes(&mut doc.nodes, false);
     for (name, c) in doc.components.iter_mut() {
         nodes(&mut c.nodes, true);

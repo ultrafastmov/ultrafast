@@ -255,6 +255,28 @@
       "pattern": "^\\$[A-Za-z_][A-Za-z0-9_]*$",
       "type": "string"
     },
+    "cue": {
+      "description": "a word cue: @s02 (a section's start), @s02/fire#2+0.1 (the second fire in it, 0.1 s later), @s02.end, or a name from the document's cues",
+      "pattern": "^@[A-Za-z0-9_/]",
+      "type": "string"
+    },
+    "cues": {
+      "description": "where word cues look",
+      "properties": {
+        "names": {
+          "additionalProperties": {
+            "$ref": "#/$defs/time"
+          },
+          "description": "moments by name: @name is one",
+          "type": "object"
+        },
+        "src": {
+          "description": "the spoken words' times (any file `captions` reads, or sections with words), relative to the document",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "ease": {
       "anyOf": [
         {
@@ -369,6 +391,34 @@
       ],
       "type": "object"
     },
+    "item": {
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      },
+      "description": "one entry of a node's items; its other keys are params",
+      "properties": {
+        "id": {
+          "description": "its name within the node",
+          "type": "string"
+        },
+        "sounds": {
+          "description": "ids of audio nodes that go with it",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "description": "id of the node it shows",
+          "type": "string"
+        },
+        "with": {
+          "description": "id of another node it uses",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "key": {
       "properties": {
         "ease": {
@@ -376,8 +426,7 @@
           "description": "the ease into the next key. Default: linear."
         },
         "t": {
-          "description": "seconds",
-          "type": "number"
+          "$ref": "#/$defs/time"
         },
         "v": {
           "anyOf": [
@@ -410,8 +459,8 @@
       "minItems": 2,
       "prefixItems": [
         {
-          "description": "seconds",
-          "type": "number"
+          "$ref": "#/$defs/time",
+          "description": "seconds, or a word cue"
         },
         {
           "anyOf": [
@@ -1378,6 +1427,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "source seconds at local time 0. Default: 0."
@@ -6334,6 +6386,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "local time the simulation starts (blank before). Default: 0."
@@ -6542,6 +6597,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "local time the simulation starts (blank before). Default: 0."
@@ -6972,6 +7030,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "start, seconds. Default: 0."
@@ -8012,6 +8073,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "when typing starts. Default: 0."
@@ -8456,6 +8520,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "seconds at which children are measured (when their entrances have landed). Default: 0."
@@ -8604,6 +8671,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "source seconds where the clip begins. Default: 0."
@@ -9189,6 +9259,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "local seconds the sound starts at (silent before). Default: 0."
@@ -9245,6 +9318,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
                       }
                     ],
                     "description": "source seconds playing at local time `from`. Default: 0."
@@ -11158,6 +11234,13 @@
           ],
           "description": "port name to the id of the node feeding it; a list is the ports in0, in1, ... in order (an `over`'s layers, bottom first)"
         },
+        "items": {
+          "description": "an ordered list, for the ops that take one",
+          "items": {
+            "$ref": "#/$defs/item"
+          },
+          "type": "array"
+        },
         "op": {
           "anyOf": [
             {
@@ -11252,11 +11335,22 @@
       ],
       "type": "object"
     },
+    "time": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/cue"
+        }
+      ],
+      "description": "seconds, or a word cue"
+    },
     "timing": {
       "properties": {
         "in": {
-          "description": "on screen from this time (parent seconds)",
-          "type": "number"
+          "$ref": "#/$defs/time",
+          "description": "on screen from this time (parent seconds)"
         },
         "loop": {
           "description": "local time wraps at this duration",
@@ -11264,12 +11358,12 @@
           "type": "number"
         },
         "offset": {
-          "description": "where local time zero sits in parent time. Default: 0.",
-          "type": "number"
+          "$ref": "#/$defs/time",
+          "description": "where local time zero sits in parent time. Default: 0."
         },
         "out": {
-          "description": "on screen until this time",
-          "type": "number"
+          "$ref": "#/$defs/time",
+          "description": "on screen until this time"
         },
         "speed": {
           "description": "local seconds per parent second; negative plays backwards. Default: 1.",
@@ -11312,6 +11406,9 @@
       },
       "description": "reusable sub-graphs: a node whose op names one is an instance",
       "type": "object"
+    },
+    "cues": {
+      "$ref": "#/$defs/cues"
     },
     "format": {
       "$ref": "#/$defs/format"

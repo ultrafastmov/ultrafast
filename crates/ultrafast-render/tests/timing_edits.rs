@@ -21,11 +21,14 @@ fn a_timing_edit_renders_like_the_edited_file_loaded_fresh() {
     // From 0.75 s instead: at 1.25 s it is fully in, not half.
     doc.apply(&[Edit::SetTiming {
         node: "box".into(),
-        timing: Some(Timing {
-            in_point: Some(0.75),
-            offset: 0.75,
-            ..Default::default()
-        }),
+        timing: Some(
+            Timing {
+                in_point: Some(0.75),
+                offset: 0.75,
+                ..Default::default()
+            }
+            .into(),
+        ),
     }])
     .unwrap();
     let edited = r.render_rgba8(&doc, 1.25).unwrap().0;

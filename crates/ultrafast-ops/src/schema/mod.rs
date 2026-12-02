@@ -36,6 +36,9 @@ struct OpSchema {
     params: &'static [P],
     /// Shared param groups appended to `params`.
     extra: &'static [&'static [P]],
+    /// What its items take, besides `id` (none: it takes no items). A type
+    /// of `node` names a node (`source`, `with`), `nodes` several (`sounds`).
+    items: &'static [P],
 }
 
 const GRADIENT: &[P] = &[
@@ -103,6 +106,55 @@ fn op_param(s: &OpSchema, k: &str) -> Option<&'static P> {
     })
 }
 
+/// What is wrong with an item of an op that takes them: the key, why, and
+/// how bad it is.
+fn item_problems(s: &OpSchema, item: &ultrafast_graph::Item) -> Vec<(String, String, &'static str)> {
+    let mut out = Vec::new();
+    let takes = |k: &str| s.items.iter().find(|p| p.0 == k);
+    for (k, _) in item.sources() {
+        if takes(k).is_none() {
+            out.push((k.to_string(), format!("`{}` items take no `{k}`", s.name), "warning"));
+        }
+    }
+    for (k, v) in &item.params {
+        // (Names with a `*` stand for any: `turn_*`.)
+        let known = takes(k).or_else(|| {
+            s.items
+                .iter()
+                .find(|p| p.0.strip_suffix('*').is_some_and(|stem| k.starts_with(stem)))
+        });
+        match known {
+            None => {
+                let near = s
+                    .items
+                    .iter()
+                    .map(|p| p.0)
+                    .min_by_key(|n| edit_distance(n, k))
+                    .filter(|n| edit_distance(n, k) <= 3)
+                    .map(|n| format!(" (did you mean `{n}`?)"))
+                    .unwrap_or_default();
+                out.push((
+                    k.clone(),
+                    format!("`{}` items take no `{k}`{near}; it is ignored", s.name),
+                    "warning",
+                ));
+            }
+            Some(p) => {
+                if let Param::Expr { expr } = v {
+                    out.extend(expr.errors().into_iter().map(|e| (k.clone(), e, "error")));
+                }
+                if !matches!(v, Param::Text(t) if t.starts_with('$'))
+                    && !v.uses_cues(k)
+                    && let Some((severity, msg)) = type_mismatch(p, v)
+                {
+                    out.push((k.clone(), msg, severity));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The component `op` names: the document's own, else a builtin.
 fn component<'a>(doc: &'a Document, op: &str) -> Option<&'a ultrafast_graph::Component> {
     doc.components.get(op).or_else(|| {
@@ -149,12 +201,17 @@ pub fn unknown_param(doc: &Document, op: &str, k: &str) -> Option<String> {
 pub fn vocabulary() -> Value {
     let mut ops: Vec<Value> = schemas()
         .map(|s| {
-            json!({
+            let param = |(n, ty, d, desc): &P| json!({ "name": n, "type": ty, "default": d, "doc": desc });
+            let mut op = json!({
                 "op": s.name,
                 "summary": s.summary,
                 "ports": s.ports,
-                "params": all_params(s).map(|(n, ty, d, desc)| json!({ "name": n, "type": ty, "default": d, "doc": desc })).collect::<Vec<_>>(),
-            })
+                "params": all_params(s).map(param).collect::<Vec<_>>(),
+            });
+            if !s.items.is_empty() {
+                op["items"] = s.items.iter().map(param).collect();
+            }
+            op
         })
         .collect();
     for (name, c) in crate::builtins::components() {
@@ -248,7 +305,7 @@ pub fn unread_message(doc: &Document, u: &ultrafast_graph::UnreadKey) -> String 
     let hint = near(ultrafast_graph::NODE_KEYS, k)
         .map(|n| format!(" (did you mean `{n}`?)"))
         .unwrap_or_default();
-    format!("a node has no `{k}`{hint}; it is ignored. A node has `op`, `params`, `inputs` and `timing`")
+    format!("a node has no `{k}`{hint}; it is ignored. A node has `op`, `params`, `inputs`, `items` and `timing`")
 }
 
 /// Static checks agents can run before rendering: unknown ops, misspelled
@@ -256,6 +313,23 @@ pub fn unread_message(doc: &Document, u: &ultrafast_graph::UnreadKey) -> String 
 /// nodes, and keys of a node or its timing that reading it dropped.
 pub fn check(doc: &Document) -> Vec<Issue> {
     let mut out = Vec::new();
+    // Cues are checked as they are read, and everything else with them read.
+    let read;
+    let doc = if doc.uses_cues() {
+        // (Built-ins are only named; a document that can't flatten says why.)
+        let flat = crate::builtins::with_builtins(doc).flatten().ok();
+        for (node, p) in flat.into_iter().flat_map(|f| f.cue_problems) {
+            out.push(Issue {
+                node,
+                severity: if p.error { "error" } else { "warning" },
+                message: p.message,
+            });
+        }
+        read = doc.with_cues_read();
+        &read
+    } else {
+        doc
+    };
     for u in &doc.unread {
         out.push(Issue {
             node: u.node.clone(),
@@ -317,7 +391,25 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                                     issue(&path, "error", format!("param `{k}`: {e}"));
                                 }
                             }
-                            if let Some((severity, msg)) = type_mismatch(p, v) {
+                            // What expands before its instance's clock is known.
+                            if !prefix.is_empty()
+                                && matches!(v, Param::Text(_))
+                                && v.uses_cues(k)
+                                && matches!(node.op.as_str(), "transition" | "code" | "stack" | "clip_camera")
+                            {
+                                issue(
+                                    &path,
+                                    "error",
+                                    format!(
+                                        "param `{k}`: a cue can't give a `{}` its time inside a component",
+                                        node.op
+                                    ),
+                                );
+                            }
+                            // (A cue inside a component is a time of its instances.)
+                            if !v.uses_cues(k)
+                                && let Some((severity, msg)) = type_mismatch(p, v)
+                            {
                                 issue(&path, severity, format!("param `{k}`: {msg}"));
                             }
                             if k == "size"
@@ -328,6 +420,29 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                             }
                         }
                     }
+                }
+            }
+            for (place, item) in node.items.iter().enumerate() {
+                let path = format!("{path}#{}", item.name(place));
+                if schema.items.is_empty() {
+                    issue(
+                        &path,
+                        "warning",
+                        format!("`{}` takes no `items`; it is ignored", node.op),
+                    );
+                    break;
+                }
+                if let Some(id) = &item.id
+                    && node.items[..place].iter().any(|i| i.id.as_ref() == Some(id))
+                {
+                    issue(
+                        &path,
+                        "warning",
+                        format!("two items are named `{id}`: edits find the first"),
+                    );
+                }
+                for (k, why, severity) in item_problems(schema, item) {
+                    issue(&path, severity, format!("`{k}`: {why}"));
                 }
             }
             if let Some(layers) = node.layers() {
@@ -845,6 +960,37 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cues_and_items_are_checked() {
+        let mut doc = Document::from_json(
+            r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":9},"output":"o",
+            "cues":{"src":"vo.json","names":{"fire":2.0}},
+            "nodes":{
+              "a":{"op":"shape","timing":{"in":"@s1","out":"@s1.end"},
+                   "params":{"opacity":{"keys":[["@s1/ember",0],["@s1/nothing",1]]}}},
+              "late":{"op":"shape","timing":{"in":"@s1.end","out":"@fire"}},
+              "o":{"op":"over","inputs":["a","late"],"items":[{"id":"x"}]}}}"##,
+        )
+        .unwrap();
+        let words = r#"{"sections":[{"id":"s1","start":3,"end":6,"words":[
+            {"word":"ember","start":4,"end":4.4},{"word":"Ember","start":5,"end":5.4}]}]}"#;
+        let said = |doc: &Document, severity: &str, part: &str| {
+            check(doc)
+                .iter()
+                .any(|i| i.severity == severity && i.message.contains(part))
+        };
+        // Until the words are read, nothing is known of them.
+        assert!(said(&doc, "error", "has not been read"));
+        doc.cues.as_mut().unwrap().words =
+            Some(std::sync::Arc::new(ultrafast_graph::cues::Words::parse(words).unwrap()));
+        assert!(!said(&doc, "error", "has not been read"));
+        assert!(said(&doc, "error", "`nothing` is not said there"));
+        assert!(said(&doc, "warning", "`ember` is said 2 times"));
+        // The window is judged by the times the cues are.
+        assert!(said(&doc, "warning", "closes (2 s) before it opens (6 s)"));
+        assert!(said(&doc, "warning", "`over` takes no `items`"));
+    }
 
     #[test]
     fn every_op_has_a_schema() {

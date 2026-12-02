@@ -66,6 +66,12 @@ pub fn summary(edits: &[Edit]) -> String {
         Edit::SetOutput { node } => format!("output = {node}"),
         Edit::SetFormat { .. } => "format changed".into(),
         Edit::SetTiming { node, .. } => format!("{node} timing"),
+        Edit::SetItems { node, .. } => format!("{node} items"),
+        Edit::AddItem { node, item, .. } => format!("+ {node}#{}", item.id.as_deref().unwrap_or("item")),
+        Edit::SetItem { node, item, .. } => format!("{node}#{item} changed"),
+        Edit::RemoveItem { node, item } => format!("- {node}#{item}"),
+        Edit::MoveItem { node, item, to } => format!("{node}#{item} moved to {to}"),
+        Edit::SetCues { .. } => "cues changed".into(),
         Edit::SetComponent { name, .. } => format!("component {name}"),
     };
     let mut parts: Vec<String> = edits.iter().take(2).map(one).collect();
@@ -84,6 +90,11 @@ fn touched(edits: &[Edit]) -> Vec<String> {
             Edit::Connect { node, .. }
             | Edit::Disconnect { node, .. }
             | Edit::SetInputs { node, .. }
+            | Edit::SetItems { node, .. }
+            | Edit::AddItem { node, .. }
+            | Edit::SetItem { node, .. }
+            | Edit::RemoveItem { node, .. }
+            | Edit::MoveItem { node, .. }
             | Edit::SetTiming { node, .. } => Some(node.clone()),
             _ => None,
         })

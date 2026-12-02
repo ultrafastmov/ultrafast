@@ -95,6 +95,11 @@ A document is a set of nodes keyed by stable string ids, plus an output node.
   clock to every node inside. Outside its window a composite passes its
   destination through and an effect its source; a generator goes
   transparent, so a layer outside its window leaves what is under it alone.
+- **Cues**: a time (a key's, a window's, an `at`) may be a moment of the
+  narration, `"@s02/fire"`. Flattening turns it into seconds on the clock of
+  the node it is in.
+- **Items**: a node may hold an ordered list (`items`); each entry may name
+  nodes and has params of its own.
 - Ids are stable and human-meaningful so an agent can address `disc.center`
   directly.
 
@@ -105,7 +110,8 @@ All mutation goes through `Edit`, which is serializable and batchable:
 `set_param`, `remove_param`, `add_node`, `add_layer` (a node laid over the
 current output), `remove_node`, `connect`, `disconnect`, `set_inputs` (all of
 a node's inputs, an `over`'s layers as a list), `set_output`, `set_format`,
-`set_timing`, `set_component`.
+`set_timing`, `set_items`, `add_item`, `set_item`, `remove_item`,
+`move_item`, `set_cues`, `set_component`.
 
 Each applied batch bumps a document **revision** and produces a `Change` set
 classified as:

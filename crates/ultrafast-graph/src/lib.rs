@@ -6,18 +6,24 @@
 //! serializable and classifiable as param-only or structural.
 
 mod canonical;
+pub mod computed;
+pub mod cues;
 mod curve;
 pub mod driver;
 mod edit;
 pub mod expr;
 mod flatten;
+mod items;
 mod timing;
 mod vals;
 
 pub use canonical::canonical_json;
+pub use computed::Computed;
+pub use cues::{Cues, Time};
 pub use curve::{Ease, Key};
 pub use edit::{Change, Edit, EditError, parse_edits};
 pub use flatten::{Component, Flat};
+pub use items::{Item, ItemRef};
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
@@ -119,6 +125,13 @@ pub enum Param {
     Expr {
         expr: expr::Expr,
     },
+    /// Worked out by the engine (see [`computed`]); never read from JSON.
+    #[serde(skip_deserializing, serialize_with = "write_computed")]
+    Computed(Computed),
+}
+
+fn write_computed<S: serde::Serializer>(c: &Computed, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map([("computed", format!("{c:?}"))])
 }
 
 impl Param {
@@ -127,8 +140,53 @@ impl Param {
         match self {
             Param::Animated { keys, .. } => keys.len() > 1,
             Param::Wiggle { .. } | Param::Oscillate { .. } | Param::Audio { .. } | Param::Expr { .. } => true,
+            Param::Computed(_) => true,
             _ => false,
         }
+    }
+
+    /// Whether the param (named `name`) has a word cue in it.
+    pub fn uses_cues(&self, name: &str) -> bool {
+        match self {
+            Param::Animated { keys, .. } => keys.iter().any(|k| k.cue.is_some()),
+            Param::Text(s) => cues::TIME_PARAMS.contains(&name) && cues::is_cue(s),
+            Param::Expr { expr } => expr.cues().next().is_some(),
+            Param::Wiggle { wiggle } => wiggle.base.as_ref().is_some_and(|b| b.uses_cues("")),
+            Param::Oscillate { oscillate } => oscillate.base.as_ref().is_some_and(|b| b.uses_cues("")),
+            _ => false,
+        }
+    }
+
+    /// The param with its cues as seconds, by `time` (which is given each
+    /// cue). `None` when it has none.
+    pub fn with_cues(&self, name: &str, time: &mut dyn FnMut(&str) -> f64) -> Option<Param> {
+        if !self.uses_cues(name) {
+            return None;
+        }
+        Some(match self {
+            Param::Animated { keys, repeat } => {
+                let mut keys = keys.clone();
+                for k in &mut keys {
+                    if let Some(c) = k.cue.take() {
+                        k.t = time(&c);
+                    }
+                }
+                Param::Animated { keys, repeat: *repeat }
+            }
+            Param::Text(s) => Param::Number(time(s)),
+            Param::Expr { expr } => Param::Expr { expr: expr.bound(time) },
+            Param::Wiggle { wiggle } => {
+                let mut w = wiggle.clone();
+                w.base = w.base.map(|b| Box::new(b.with_cues("", time).unwrap_or(*b)));
+                Param::Wiggle { wiggle: w }
+            }
+            Param::Oscillate { oscillate } => {
+                let mut o = oscillate.clone();
+                o.base = o.base.map(|b| Box::new(b.with_cues("", time).unwrap_or(*b)));
+                Param::Oscillate { oscillate: o }
+            }
+            p => p.clone(),
+        })
     }
 
     /// Evaluates the param at time `t` (seconds) into a numeric vector.
@@ -143,6 +201,7 @@ impl Param {
                 _ => curve::sample_vals(keys, t),
             },
             Param::Text(_) | Param::Bool(_) => None,
+            Param::Computed(c) => Some(c.eval(t)),
             other => other.eval(t).map(Vals::Heap),
         }
     }
@@ -159,30 +218,90 @@ impl Param {
             Param::Oscillate { oscillate } => Some(oscillate.eval(t)),
             Param::Audio { audio } => Some(vec![audio.range.first().copied().unwrap_or(0.0)]),
             Param::Expr { expr } => Some(expr.eval(t)),
+            Param::Computed(c) => Some(c.eval(t).to_vec()),
             Param::Text(_) | Param::Bool(_) => None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Node {
     /// Operation name, for example `solid`, `shape`, `over`.
     pub op: String,
-    #[serde(default)]
     pub params: BTreeMap<String, Param>,
     /// Named image inputs, mapping port name to source node id. Written as
     /// a list, they are the ports `in0`, `in1`, ... in order: an `over`
     /// takes its layers that way, bottom first (see [`Node::layers`]).
-    #[serde(default, deserialize_with = "inputs_map_or_list")]
     pub inputs: BTreeMap<String, NodeId>,
     /// Visibility window and local time (see [`Timing`]).
-    #[serde(default)]
     pub timing: Option<Timing>,
+    /// The times of `timing` that are cues (there they are 0 until
+    /// flattening reads them).
+    pub timing_cues: Option<Box<cues::TimingCues>>,
+    /// An ordered list the node holds (see [`Item`]).
+    pub items: Vec<Item>,
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Node {
+            op: String,
+            #[serde(default)]
+            params: BTreeMap<String, Param>,
+            #[serde(default, deserialize_with = "inputs_map_or_list")]
+            inputs: BTreeMap<String, NodeId>,
+            #[serde(default)]
+            timing: Option<cues::WrittenTiming>,
+            #[serde(default)]
+            items: Vec<Item>,
+        }
+        let n = Node::deserialize(d)?;
+        let mut node = Self {
+            op: n.op,
+            params: n.params,
+            inputs: n.inputs,
+            items: n.items,
+            ..Default::default()
+        };
+        node.set_timing(n.timing);
+        Ok(node)
+    }
 }
 
 impl Node {
     pub fn is_animated(&self) -> bool {
         self.params.values().any(Param::is_animated)
+    }
+
+    /// Its `timing` as it is written, cues and all.
+    pub fn written_timing(&self) -> Option<cues::WrittenTiming> {
+        self.timing
+            .map(|t| cues::WrittenTiming::new(t, self.timing_cues.as_deref()))
+    }
+
+    pub fn set_timing(&mut self, timing: Option<cues::WrittenTiming>) {
+        (self.timing, self.timing_cues) = match timing {
+            Some(t) => {
+                let (t, cues) = t.parts();
+                (Some(t), cues)
+            }
+            None => (None, None),
+        };
+    }
+
+    /// The nodes it reads: its inputs, and what its items name.
+    pub fn sources(&self) -> impl Iterator<Item = &NodeId> {
+        self.inputs
+            .values()
+            .chain(self.items.iter().flat_map(|i| i.sources().map(|(_, s)| s)))
+    }
+
+    /// Whether any of its times is a word cue.
+    pub fn uses_cues(&self) -> bool {
+        self.timing_cues.is_some()
+            || self.params.iter().any(|(k, p)| p.uses_cues(k))
+            || self.items.iter().any(|i| i.params.iter().any(|(k, p)| p.uses_cues(k)))
     }
 
     /// An `over` whose inputs are a list of layers (ports `in0`, `in1`,
@@ -247,6 +366,7 @@ impl Serialize for Node {
         let fields = 1
             + usize::from(!self.params.is_empty())
             + usize::from(!self.inputs.is_empty())
+            + usize::from(!self.items.is_empty())
             + usize::from(self.timing.is_some());
         let mut st = s.serialize_struct("Node", fields)?;
         st.serialize_field("op", &self.op)?;
@@ -265,8 +385,13 @@ impl Serialize for Node {
         } else {
             st.serialize_field("inputs", &self.inputs)?;
         }
-        match &self.timing {
-            Some(t) => st.serialize_field("timing", t)?,
+        if self.items.is_empty() {
+            st.skip_field("items")?;
+        } else {
+            st.serialize_field("items", &self.items)?;
+        }
+        match self.written_timing() {
+            Some(t) => st.serialize_field("timing", &t)?,
             None => st.skip_field("timing")?,
         }
         st.end()
@@ -282,6 +407,9 @@ pub struct Document {
     /// Reusable sub-graphs; a node whose `op` names one is an instance.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, Component>,
+    /// Where its word cues look (see [`cues`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cues: Option<Cues>,
     /// Bumped on every applied edit batch. Not serialized.
     #[serde(skip)]
     pub revision: u64,
@@ -323,7 +451,7 @@ fn write_keys<S: serde::Serializer>(keys: &[Key], s: S) -> Result<S::Ok, S::Erro
             let k = self.0;
             let eased = k.ease != Ease::Linear;
             let mut seq = s.serialize_seq(Some(2 + usize::from(eased)))?;
-            seq.serialize_element(&k.t)?;
+            seq.serialize_element(&k.time())?;
             match k.v.as_slice() {
                 [x] => seq.serialize_element(x)?,
                 v => seq.serialize_element(v)?,
@@ -339,14 +467,18 @@ fn write_keys<S: serde::Serializer>(keys: &[Key], s: S) -> Result<S::Ok, S::Erro
 
 /// Whether a document's JSON writes any key short (`[t, v, ease]`).
 fn has_short_keys(doc: &serde_json::Value) -> bool {
-    fn params(v: &serde_json::Value) -> bool {
-        v.get("params").and_then(|p| p.as_object()).is_some_and(|p| {
+    fn short(v: &serde_json::Value) -> bool {
+        v.as_object().is_some_and(|p| {
             p.values().any(|x| {
                 x.get("keys")
                     .and_then(|k| k.as_array())
                     .is_some_and(|k| k.iter().any(|k| k.is_array()))
             })
         })
+    }
+    fn params(v: &serde_json::Value) -> bool {
+        let items = v.get("items").and_then(|i| i.as_array());
+        v.get("params").is_some_and(short) || items.is_some_and(|i| i.iter().any(short))
     }
     let nodes = |v: &serde_json::Value| {
         v.get("nodes")
@@ -370,7 +502,7 @@ pub struct UnreadKey {
 }
 
 /// The keys a node has.
-pub const NODE_KEYS: &[&str] = &["op", "params", "inputs", "timing"];
+pub const NODE_KEYS: &[&str] = &["op", "params", "inputs", "timing", "items"];
 /// The keys a node's `timing` has.
 pub const TIMING_KEYS: &[&str] = &["in", "out", "offset", "speed", "loop"];
 
@@ -438,6 +570,7 @@ impl PartialEq for Document {
             && self.output == o.output
             && self.nodes == o.nodes
             && self.components == o.components
+            && self.cues == o.cues
     }
 }
 
@@ -626,12 +759,33 @@ impl Document {
             output,
             nodes,
             components: BTreeMap::new(),
+            cues: None,
             revision: 0,
             structure_revision: 0,
             instance: 0,
             unread: Vec::new(),
             short_keys: false,
         }
+    }
+
+    /// Whether any of its times is a word cue.
+    pub fn uses_cues(&self) -> bool {
+        let any = |nodes: &BTreeMap<NodeId, Node>| nodes.values().any(Node::uses_cues);
+        any(&self.nodes) || self.components.values().any(|c| any(&c.nodes))
+    }
+
+    /// Reads the words its cues look in (a file under `base`), unless they
+    /// were read before.
+    pub fn load_cues(&mut self, base: &std::path::Path) -> Result<(), String> {
+        match &mut self.cues {
+            Some(c) if c.words.is_none() => c.load(base),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether its cues look in a file that was not read yet.
+    pub fn cues_unread(&self) -> bool {
+        self.cues.as_ref().is_some_and(|c| c.src.is_some() && c.words.is_none())
     }
 
     /// A copy that renderers treat as a document of its own. A plain clone
@@ -802,6 +956,15 @@ impl Document {
                     });
                 }
             }
+            for (i, item) in node.items.iter().enumerate() {
+                if let Some((key, target)) = item.sources().find(|(_, s)| !self.nodes.contains_key(*s)) {
+                    return Err(DocumentError::MissingInput {
+                        node: id.clone(),
+                        port: format!("items#{}.{key}", item.name(i)),
+                        target: target.clone(),
+                    });
+                }
+            }
         }
         self.reachable_topo_order().map(|_| ())
     }
@@ -839,7 +1002,7 @@ impl Document {
             let Some(node) = self.nodes.get(id) else {
                 return Err(DocumentError::MissingOutput(id.to_string()));
             };
-            for target in node.inputs.values() {
+            for target in node.sources() {
                 match marks.get(target.as_str()) {
                     Some(Mark::Done) => {}
                     Some(Mark::Visiting) => return Err(cycle(&stack, target)),

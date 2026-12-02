@@ -1,4 +1,5 @@
-use crate::{Component, Document, DocumentError, Format, Node, NodeId, Param, Timing};
+use crate::cues::WrittenTiming;
+use crate::{Component, Cues, Document, DocumentError, Format, Item, ItemRef, Node, NodeId, Param};
 use serde::{Deserialize, Serialize};
 
 /// A single serializable mutation of a [`Document`].
@@ -56,7 +57,39 @@ pub enum Edit {
     /// Sets (or with `null`, clears) a node's timing.
     SetTiming {
         node: NodeId,
-        timing: Option<Timing>,
+        timing: Option<WrittenTiming>,
+    },
+    /// Sets all of a node's items.
+    SetItems {
+        node: NodeId,
+        items: Vec<Item>,
+    },
+    /// Adds an item, at a place (from 0) or at the end.
+    AddItem {
+        node: NodeId,
+        item: Item,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<usize>,
+    },
+    /// Changes what `set` names on an item (`null` takes a key away).
+    SetItem {
+        node: NodeId,
+        item: ItemRef,
+        set: serde_json::Map<String, serde_json::Value>,
+    },
+    RemoveItem {
+        node: NodeId,
+        item: ItemRef,
+    },
+    /// Moves an item to a place (from 0) in the order.
+    MoveItem {
+        node: NodeId,
+        item: ItemRef,
+        to: usize,
+    },
+    /// Sets (or with `null`, clears) where word cues look.
+    SetCues {
+        cues: Option<Cues>,
     },
     /// Defines, replaces, or with `null` removes a component.
     SetComponent {
@@ -103,6 +136,12 @@ pub fn parse_edits(v: &serde_json::Value) -> Result<Vec<Edit>, String> {
                     "set_output" => "{node}",
                     "set_format" => "{format}",
                     "set_timing" => "{node, timing}",
+                    "set_items" => "{node, items}",
+                    "add_item" => "{node, item, at}",
+                    "set_item" => "{node, item, set}",
+                    "remove_item" => "{node, item}",
+                    "move_item" => "{node, item, to}",
+                    "set_cues" => "{cues}",
                     "set_component" => "{name, component}",
                     _ => "",
                 };
@@ -123,6 +162,10 @@ pub enum EditError {
     NoSuchNode(NodeId),
     #[error("node `{0}` already exists")]
     NodeExists(NodeId),
+    #[error("node `{0}` has no item `{1}`")]
+    NoSuchItem(NodeId, String),
+    #[error("node `{0}` item `{1}`: {2}")]
+    BadItem(NodeId, String, String),
     #[error("edit leaves document invalid: {0}")]
     Invalid(#[from] DocumentError),
 }
@@ -241,14 +284,34 @@ impl Document {
             }
             Edit::SetTiming { node, timing } => {
                 let n = self.node_mut(node)?;
+                let prev = n.written_timing();
                 let had_window = n.timing.is_some_and(|t| t.has_window());
-                let prev = std::mem::replace(&mut n.timing, *timing);
-                if prev == *timing {
+                n.set_timing(timing.clone());
+                let now = n.written_timing();
+                if prev == now {
                     Change::None
-                } else if had_window != timing.is_some_and(|t| t.has_window()) {
+                } else if had_window != n.timing.is_some_and(|t| t.has_window()) {
                     Change::Structure
                 } else {
                     Change::Params
+                }
+            }
+            Edit::SetItems { node, .. }
+            | Edit::AddItem { node, .. }
+            | Edit::SetItem { node, .. }
+            | Edit::RemoveItem { node, .. }
+            | Edit::MoveItem { node, .. } => match crate::items::apply(node, &mut self.node_mut(node)?.items, e)? {
+                true => Change::Structure,
+                false => Change::None,
+            },
+            Edit::SetCues { cues } => {
+                let prev = std::mem::replace(&mut self.cues, cues.clone());
+                if prev == *cues {
+                    // (The words read for it are still right.)
+                    self.cues = prev;
+                    Change::None
+                } else {
+                    Change::Structure
                 }
             }
             Edit::SetComponent { name, component } => {
@@ -283,6 +346,9 @@ impl Document {
         let mut out = Vec::new();
         if self.format != to.format {
             out.push(Edit::SetFormat { format: to.format });
+        }
+        if self.cues != to.cues {
+            out.push(Edit::SetCues { cues: to.cues.clone() });
         }
         for (name, c) in &to.components {
             if self.components.get(name) != Some(c) {
@@ -350,10 +416,16 @@ impl Document {
                     port: port.clone(),
                 });
             }
-            if o.timing != n.timing {
+            if o.written_timing() != n.written_timing() {
                 out.push(Edit::SetTiming {
                     node: id.clone(),
-                    timing: n.timing,
+                    timing: n.written_timing(),
+                });
+            }
+            if o.items != n.items {
+                out.push(Edit::SetItems {
+                    node: id.clone(),
+                    items: n.items.clone(),
                 });
             }
         }
@@ -413,6 +485,53 @@ mod tests {
         assert!(doc.nodes["o"].layers().is_none());
         let bad = parse_edits(&serde_json::json!([{"edit": "set_inputs", "node": "o", "inputs": 3}])).unwrap_err();
         assert!(bad.contains("set_inputs takes {node, inputs}"), "{bad}");
+    }
+
+    #[test]
+    fn items_are_edited_by_id_or_place() {
+        let mut doc = Document::from_json(
+            r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":1},"output":"l",
+            "nodes":{"a":{"op":"solid"},"b":{"op":"solid"},
+                     "l":{"op":"list","items":[{"id":"one","source":"a","x":1},{"source":"b"}]}}}"##,
+        )
+        .unwrap();
+        let before = doc.clone();
+        let edits = parse_edits(&serde_json::json!([
+            {"edit": "add_item", "node": "l", "item": {"id": "two", "source": "a"}, "at": 1},
+            {"edit": "set_item", "node": "l", "item": "one", "set": {"x": {"keys": [[0, 1], ["@cue", 2]]}, "source": "b"}},
+            {"edit": "move_item", "node": "l", "item": "one", "to": 2},
+            {"edit": "remove_item", "node": "l", "item": 1}
+        ]))
+        .unwrap();
+        assert_eq!(doc.apply(&edits).unwrap(), Change::Structure);
+        let ids: Vec<_> = doc.nodes["l"].items.iter().map(|i| i.id.as_deref()).collect();
+        assert_eq!(ids, [Some("two"), Some("one")]);
+        let one = &doc.nodes["l"].items[1];
+        assert_eq!(one.source.as_deref(), Some("b"));
+        assert!(one.params["x"].uses_cues("x"));
+        // The difference of two versions, as edits.
+        let mut again = before.clone();
+        again.apply(&before.diff(&doc)).unwrap();
+        assert_eq!(again, doc);
+        // An item's key taken away, and edits that can't be made.
+        let set = |v: serde_json::Value| parse_edits(&serde_json::json!([v])).unwrap();
+        doc.apply(&set(
+            serde_json::json!({"edit": "set_item", "node": "l", "item": 1, "set": {"x": null}}),
+        ))
+        .unwrap();
+        assert!(doc.nodes["l"].items[1].params.is_empty());
+        let e = doc
+            .apply(&set(
+                serde_json::json!({"edit": "remove_item", "node": "l", "item": "gone"}),
+            ))
+            .unwrap_err();
+        assert!(e.to_string().contains("no item `gone`"), "{e}");
+        let e = doc
+            .apply(&set(
+                serde_json::json!({"edit": "set_item", "node": "l", "item": 0, "set": {"source": "gone"}}),
+            ))
+            .unwrap_err();
+        assert!(e.to_string().contains("items#two.source"), "{e}");
     }
 
     #[test]

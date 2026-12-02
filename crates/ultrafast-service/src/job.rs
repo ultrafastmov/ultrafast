@@ -1004,6 +1004,11 @@ fn only_reads_from(doc: &Document, dir: &Path) -> Result<(), ApiError> {
     };
     let root = dir.to_string_lossy();
     let inside = |s: &str| s.starts_with(&*root) && !s[root.len()..].split('/').any(|seg| seg == "..");
+    if let Some(src) = doc.cues.as_ref().and_then(|c| c.src.as_deref())
+        && !inside(src)
+    {
+        return Err(bad(format!("cues: `src` must be a reference, not a path: {src}")));
+    }
     for (id, node) in nodes {
         for (k, v) in &node.params {
             // An audio driver reads its source, whatever param it drives.

@@ -257,6 +257,7 @@ fn keys(values: &[Vec<f64>], fps: f64) -> Vec<Key> {
                 .any(|((a, b), c)| (a - 2.0 * b + c).abs() > 1e-6);
         if keep {
             out.push(Key {
+                cue: None,
                 t: k as f64 / fps,
                 v: values[k].clone(),
                 ease: if jump(k) { Ease::Hold } else { Ease::Linear },

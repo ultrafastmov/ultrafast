@@ -68,6 +68,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("resolution", "number", "1", "render scale"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "transition",
@@ -101,6 +102,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "block",
@@ -202,6 +204,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "lottie",
@@ -218,6 +221,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "code",
@@ -266,6 +270,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "stack",
@@ -293,6 +298,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "clip_camera",
@@ -312,6 +318,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "captions",
@@ -366,6 +373,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "svg",
@@ -391,6 +399,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "audio",
@@ -420,5 +429,6 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
 ];

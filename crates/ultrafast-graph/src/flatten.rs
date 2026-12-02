@@ -11,6 +11,7 @@
 //! written as `"$port"` connects to whatever the instance's `port` input is
 //! wired to. The instance's `timing` applies to every node inside it.
 
+use crate::cues::{CueProblem, Cues, on_clock};
 use crate::timing::Timing;
 use crate::{Document, DocumentError, Node, NodeId, Param};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ pub struct Flat {
     pub doc: Document,
     /// Timing chain (outermost first) of every node that has one.
     pub chains: HashMap<NodeId, Vec<Timing>>,
+    /// Cues that could not be read, or may not mean what they say, by node.
+    pub cue_problems: Vec<(NodeId, CueProblem)>,
 }
 
 impl Document {
@@ -46,6 +49,7 @@ impl Document {
                 n.timing.is_some()
                     || n.params.values().any(|p| matches!(p, Param::Audio { .. }))
                     || n.layers().is_some()
+                    || n.uses_cues()
             })
     }
 
@@ -53,6 +57,10 @@ impl Document {
         let mut nodes = BTreeMap::new();
         let mut chains = HashMap::new();
         let mut stack = Vec::new();
+        let mut cues = Reader {
+            cues: self.cues.as_ref(),
+            problems: Vec::new(),
+        };
         let ids = self.expand(
             &self.nodes,
             "",
@@ -62,29 +70,79 @@ impl Document {
             &mut stack,
             &mut nodes,
             &mut chains,
+            &mut cues,
         )?;
         let output = ids
             .get(&self.output)
             .cloned()
             .ok_or_else(|| DocumentError::MissingOutput(self.output.clone()))?;
         let mut doc = Document {
-            version: self.version,
-            format: self.format,
-            output,
-            nodes,
-            components: BTreeMap::new(),
             revision: self.revision,
             structure_revision: self.structure_revision,
             instance: self.instance,
-            unread: Vec::new(),
             short_keys: self.short_keys,
+            cues: self.cues.clone(),
+            ..Document::of_graph(self.version, self.format, output, nodes)
         };
         // Flattened nodes carry no timing of their own: it lives in chains.
         for n in doc.nodes.values_mut() {
-            n.timing = None;
+            n.set_timing(None);
         }
         doc.validate()?;
-        Ok(Flat { doc, chains })
+        Ok(Flat {
+            doc,
+            chains,
+            cue_problems: cues.problems,
+        })
+    }
+
+    /// [`Document::flatten`], with the words its cues look in read from a
+    /// file under `base` (when they were not read before).
+    pub fn flatten_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
+        if !self.cues_unread() {
+            return self.flatten();
+        }
+        let mut read = self.clone();
+        let failed = read.load_cues(base).err();
+        let mut flat = read.flatten()?;
+        if let Some(message) = failed {
+            flat.cue_problems = vec![(String::new(), CueProblem { error: true, message })];
+        }
+        Ok(flat)
+    }
+
+    /// Turns the cues of its own nodes into seconds (those inside components
+    /// wait for [`Document::flatten`]: each instance has its own clock), for
+    /// what reads times before flattening. Returns what was wrong.
+    pub fn read_cues(&mut self) -> Vec<(NodeId, CueProblem)> {
+        let mut cues = Reader {
+            cues: self.cues.as_ref(),
+            problems: Vec::new(),
+        };
+        for (id, n) in self.nodes.iter_mut() {
+            n.timing = cues.timing(n, id, &[]);
+            n.timing_cues = None;
+            let chain: Vec<Timing> = n.timing.into_iter().collect();
+            cues.params(&mut n.params, id, &chain);
+            for item in &mut n.items {
+                cues.params(&mut item.params, id, &chain);
+            }
+        }
+        cues.problems
+    }
+
+    /// The document with its own nodes' cues read, for looking at without
+    /// expanding components (inside them, a window given by a cue is open).
+    pub fn with_cues_read(&self) -> Document {
+        let mut d = self.clone();
+        d.read_cues();
+        for n in d.components.values_mut().flat_map(|c| c.nodes.values_mut()) {
+            if let (Some(t), Some(c)) = (&mut n.timing, n.timing_cues.take()) {
+                t.in_point = t.in_point.filter(|_| c.in_point.is_none());
+                t.out_point = t.out_point.filter(|_| c.out_point.is_none());
+            }
+        }
+        d
     }
 
     /// Flat id of the node that produces `id`'s image, for a node in a graph
@@ -123,6 +181,7 @@ impl Document {
         stack: &mut Vec<String>,
         out: &mut BTreeMap<NodeId, Node>,
         chains: &mut HashMap<NodeId, Vec<Timing>>,
+        cues: &mut Reader,
     ) -> Result<HashMap<NodeId, NodeId>, DocumentError> {
         let mut ids = HashMap::new();
         for id in graph.keys() {
@@ -142,8 +201,9 @@ impl Document {
             }
         };
         for (id, node) in graph {
+            let timing = cues.timing(node, &format!("{prefix}{id}"), chain);
             let mut node_chain = chain.to_vec();
-            if let Some(t) = node.timing {
+            if let Some(t) = timing {
                 node_chain.push(t);
             }
             let substituted = substitute(&node.params, params, prefix)?;
@@ -154,7 +214,7 @@ impl Document {
                     // (an effect) or nothing (a generator). Its inner nodes run
                     // on its clock but are not gated one by one, which would
                     // pass each inner node's own input through instead.
-                    let windowed = node.timing.filter(|t| t.has_window());
+                    let windowed = timing.filter(|t| t.has_window());
                     if let Some(t) = windowed {
                         let mut clock = chain.to_vec();
                         clock.push(Timing {
@@ -188,6 +248,7 @@ impl Document {
                         stack,
                         out,
                         chains,
+                        cues,
                     )?;
                     stack.pop();
                     if let Some(t) = windowed {
@@ -232,12 +293,22 @@ impl Document {
                 None => {
                     let flat_id = format!("{prefix}{id}");
                     let mut n = node.clone();
+                    n.timing = timing;
+                    n.timing_cues = None;
                     n.params = substituted;
+                    cues.params(&mut n.params, &flat_id, &node_chain);
                     n.inputs = node
                         .inputs
                         .iter()
                         .map(|(port, src)| Ok((port.clone(), resolve_input(src)?)))
                         .collect::<Result<_, DocumentError>>()?;
+                    for item in &mut n.items {
+                        item.params = substitute(&item.params, params, prefix)?;
+                        cues.params(&mut item.params, &flat_id, &node_chain);
+                        for src in item.sources_mut() {
+                            *src = resolve_input(src)?;
+                        }
+                    }
                     if let Some(layers) = n.layers() {
                         let layers: Vec<NodeId> = layers.into_iter().cloned().collect();
                         lay_over(&flat_id, &layers, &n, &node_chain, out, chains);
@@ -251,6 +322,60 @@ impl Document {
             }
         }
         Ok(ids)
+    }
+}
+
+/// Reads cues as seconds on the clock of the node they are in.
+struct Reader<'a> {
+    cues: Option<&'a Cues>,
+    problems: Vec<(NodeId, CueProblem)>,
+}
+
+impl Reader<'_> {
+    /// A cue on the clock at the end of `chain` (0 when it can't be read).
+    fn time(&mut self, cue: &str, node: &str, chain: &[Timing]) -> f64 {
+        let read = match self.cues {
+            Some(c) => c.resolve(cue),
+            None => Err(format!(
+                "cue `{cue}`: the document has no `cues` (its `src` says where the words' times are)"
+            )),
+        };
+        let (t, problem) = match read {
+            Ok((t, warn)) => (on_clock(chain, t), warn.map(|m| (false, m))),
+            Err(m) => (0.0, Some((true, m))),
+        };
+        if let Some((error, message)) = problem {
+            let p = (node.to_string(), CueProblem { error, message });
+            if !self.problems.contains(&p) {
+                self.problems.push(p);
+            }
+        }
+        t
+    }
+
+    /// A node's timing, in the time of the graph it lives in (`chain`).
+    fn timing(&mut self, node: &Node, id: &str, chain: &[Timing]) -> Option<Timing> {
+        let mut t = node.timing?;
+        if let Some(c) = node.timing_cues.as_deref() {
+            if let Some(c) = &c.in_point {
+                t.in_point = Some(self.time(c, id, chain));
+            }
+            if let Some(c) = &c.out_point {
+                t.out_point = Some(self.time(c, id, chain));
+            }
+            if let Some(c) = &c.offset {
+                t.offset = self.time(c, id, chain);
+            }
+        }
+        Some(t)
+    }
+
+    fn params(&mut self, params: &mut BTreeMap<String, Param>, id: &str, chain: &[Timing]) {
+        for (k, p) in params.iter_mut() {
+            if let Some(read) = p.with_cues(k, &mut |c| self.time(c, id, chain)) {
+                *p = read;
+            }
+        }
     }
 }
 
@@ -292,6 +417,7 @@ fn lay_over(
             params: node.params.clone(),
             inputs: [("fg".to_string(), layer.clone()), ("bg".to_string(), under)].into(),
             timing: node.timing,
+            ..Default::default()
         };
         if !chain.is_empty() {
             chains.insert(link.clone(), chain.to_vec());
@@ -407,6 +533,89 @@ mod tests {
             assert_eq!(resolve_chain(&flat.chains[id], 0.2), None);
         }
         assert_eq!(link("one"), ("over", "a", "one/__clear"));
+    }
+
+    #[test]
+    fn cues_are_read_on_the_clock_they_are_in() {
+        let mut doc = Document::from_json(
+            r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":9},"output":"out",
+            "cues": {"src": "vo.json", "names": {"fire": 3.0, "late": "@s1/ember"}},
+            "components":{"shot":{"output":"dot","params":{"x":{"keys":[{"t":"@fire","v":0},["@late+0.5",1]]}},
+              "nodes":{"dot":{"op":"shape","params":{"opacity":"$x","radius":{"expr":"t - @fire"}},
+                              "timing":{"in":"@fire","speed":2}}}}},
+            "nodes":{
+              "a":{"op":"shot","timing":{"in":"@s1","out":"@s1.end","offset":"@s1"}},
+              "sound":{"op":"audio","params":{"src":"@not a cue","start":"@fire"}},
+              "out":{"op":"over","inputs":["a"]}}}"##,
+        )
+        .unwrap();
+        // It writes back as it was read.
+        let again = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(doc, again);
+        assert!(doc.uses_cues() && doc.cues_unread() && doc.needs_flatten());
+        let v: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        assert_eq!(v["nodes"]["a"]["timing"]["offset"], "@s1");
+        assert_eq!(
+            v["components"]["shot"]["params"]["x"]["keys"][1],
+            serde_json::json!(["@late+0.5", 1.0])
+        );
+        // Unread, the document still flattens, and says why its times are off.
+        let flat = doc.flatten().unwrap();
+        assert!(
+            flat.cue_problems
+                .iter()
+                .any(|(_, p)| p.error && p.message.contains("has not been read"))
+        );
+        let words =
+            r#"{"sections":[{"id":"s1","start":2.0,"end":6.0,"words":[{"word":"Ember.","start":4.0,"end":4.4}]}]}"#;
+        doc.cues.as_mut().unwrap().words = Some(std::sync::Arc::new(crate::cues::Words::parse(words).unwrap()));
+        let flat = doc.flatten().unwrap();
+        assert_eq!(flat.cue_problems, vec![]);
+        let gate = &flat.chains["a/__gate"];
+        assert_eq!(
+            (gate[0].in_point, gate[0].out_point, gate[0].offset),
+            (Some(2.0), Some(6.0), 2.0)
+        );
+        // The dot's window is on the shot's clock (fire is 1 s in); its params
+        // on its own, at twice the speed.
+        assert_eq!(flat.chains["a/dot"][1].in_point, Some(1.0));
+        let n = &flat.doc.nodes;
+        let Param::Animated { keys, .. } = &n["a/dot"].params["opacity"] else {
+            panic!("keys")
+        };
+        assert_eq!((keys[0].t, keys[1].t), (2.0, 5.0));
+        assert_eq!(n["a/dot"].params["radius"].eval(5.0).unwrap(), [3.0]);
+        assert_eq!(n["sound"].params["start"], Param::Number(3.0));
+        assert_eq!(n["sound"].params["src"], Param::Text("@not a cue".into()));
+    }
+
+    #[test]
+    fn items_are_read_like_inputs() {
+        let doc = Document::from_json(
+            r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":9},"output":"c",
+            "components":{"card":{"inputs":["under"],"params":{"p":0.5},"output":"l","nodes":{
+              "sky":{"op":"solid"},
+              "l":{"op":"list","items":[{"id":"sky","source":"sky","parallax":"$p"},{"source":"$under","sounds":["sky"]}]}}}},
+            "nodes":{"bg":{"op":"solid"},"c":{"op":"card","inputs":{"under":"bg"}}}}"##,
+        )
+        .unwrap();
+        let flat = doc.flatten().unwrap();
+        let items = &flat.doc.nodes["c/l"].items;
+        assert_eq!(items[0].source.as_deref(), Some("c/sky"));
+        assert_eq!(items[0].params["parallax"], Param::Number(0.5));
+        assert_eq!(items[1].source.as_deref(), Some("bg"));
+        assert_eq!(items[1].sounds, ["c/sky"]);
+        let order = flat.doc.reachable_topo_order().unwrap();
+        assert_eq!(order.last().unwrap(), "c/l");
+        assert_eq!(order.len(), 3);
+        let json = doc.to_json();
+        assert_eq!(Document::from_json(&json).unwrap(), doc);
+        let bad = json.replace("\"$under\"", "\"nowhere\"");
+        assert!(Document::from_json(&bad).unwrap().flatten().is_err());
+        let loose = r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":1},"output":"l",
+            "nodes":{"l":{"op":"list","items":[{"id":"a","source":"gone"}]}}}"##;
+        let e = Document::from_json(loose).unwrap_err().to_string();
+        assert!(e.contains("`items#a.source`") && e.contains("`gone`"), "{e}");
     }
 
     #[test]

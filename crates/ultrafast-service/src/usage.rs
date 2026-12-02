@@ -26,6 +26,9 @@ pub fn usage(doc: &Document, from: f64, to: f64) -> Result<HashMap<String, Usage
     } else {
         (&doc.nodes, None)
     };
+    // Until the words its cues look in are here, when a node plays is not
+    // known: its whole source may be read.
+    let anytime = doc.cues_unread() && doc.uses_cues();
     let fps = doc.format.fps.max(1.0);
     // Frame times, and half a frame either side when motion blur samples
     // the shutter.
@@ -62,7 +65,7 @@ pub fn usage(doc: &Document, from: f64, to: f64) -> Result<HashMap<String, Usage
         match node.op.as_str() {
             "video" | "clip_camera" => {
                 let Some(src) = text("src") else { continue };
-                if matches!(node.params.get("loop"), Some(Param::Bool(true))) {
+                if anytime || matches!(node.params.get("loop"), Some(Param::Bool(true))) {
                     add(src, None);
                     continue;
                 }
@@ -94,6 +97,10 @@ pub fn usage(doc: &Document, from: f64, to: f64) -> Result<HashMap<String, Usage
             }
             "audio" => {
                 let Some(src) = text("src") else { continue };
+                if anytime {
+                    add(src, None);
+                    continue;
+                }
                 let rate = node
                     .params
                     .get("rate")
@@ -117,6 +124,11 @@ pub fn usage(doc: &Document, from: f64, to: f64) -> Result<HashMap<String, Usage
                 }
             }
         }
+    }
+    if let Some(src) = doc.cues.as_ref().and_then(|c| c.src.as_deref())
+        && crate::refs::looks_like_ref(src)
+    {
+        add(src, None);
     }
     Ok(out)
 }

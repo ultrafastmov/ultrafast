@@ -54,6 +54,8 @@ impl<'a> Keys<'a> {
             h.update(s.as_bytes());
             h.update(b"\0");
         }
+        // (Where its cues look, and the words there.)
+        h.update(&content(&serde_json::to_value(&doc.cues).unwrap_or_default(), dir));
         let base = *h.finalize().as_bytes();
         let components = content(&serde_json::to_value(&doc.components).unwrap_or_default(), dir);
         let nodes = doc
@@ -110,10 +112,11 @@ impl<'a> Keys<'a> {
     /// all of them, or where its window is shut throughout, the one it passes
     /// on. (Windows are judged at frames' own times, under motion blur too.)
     fn shown(&self, id: &str, n: &'a Node, first: f64, last: f64) -> Vec<&'a str> {
-        let all = || n.inputs.values().map(String::as_str).collect();
+        let all = || n.sources().map(String::as_str).collect();
         let shut = n
             .timing
             .as_ref()
+            .filter(|_| n.timing_cues.is_none())
             .is_some_and(|t| t.out_point.is_some_and(|out| out <= first) || t.in_point.is_some_and(|at| at > last));
         if !shut || self.doc.components.contains_key(&n.op) {
             return all();

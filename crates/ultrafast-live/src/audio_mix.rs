@@ -74,7 +74,7 @@ impl AudioMix {
     ) -> Result<Option<Self>, String> {
         let flat;
         let (nodes, chains) = if doc.needs_flatten() {
-            flat = doc.flatten().map_err(|e| e.to_string())?;
+            flat = doc.flatten_in(base_dir).map_err(|e| e.to_string())?;
             (&flat.doc.nodes, Some(&flat.chains))
         } else {
             (&doc.nodes, None)

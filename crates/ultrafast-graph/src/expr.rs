@@ -3,7 +3,8 @@
 //! `{"expr": ["540 + 80 * noise(t)", "960"]}`. Parsed once when the
 //! document loads (errors point at the expression), evaluated per frame.
 //!
-//! Variables: `t` (the node's local time, seconds), `pi`, `tau`, `e`.
+//! Variables: `t` (the node's local time, seconds), `pi`, `tau`, `e`, and
+//! `@name`: a named cue (see [`crate::cues`]) on the same clock.
 //! Operators: `+ - * / %`, `^` (power), unary `-`, comparisons `< > <= >=`
 //! (1 or 0), parentheses. Functions: sin cos tan asin acos atan atan2 abs
 //! sign floor ceil round fract sqrt exp ln log10 pow min max clamp mix
@@ -16,6 +17,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 enum Ast {
     Num(f64),
     Var(char),
+    /// A cue by name (`@fire`), until flattening reads it.
+    Cue(String),
     Neg(Box<Ast>),
     Bin(char, Box<Ast>, Box<Ast>),
     Call(String, Vec<Ast>),
@@ -34,7 +37,7 @@ pub struct Expr {
 
 impl PartialEq for Expr {
     fn eq(&self, o: &Self) -> bool {
-        self.src == o.src
+        self.src == o.src && self.ast == o.ast
     }
 }
 
@@ -71,6 +74,48 @@ impl Expr {
             .iter()
             .map(|a| a.as_ref().map(|a| eval(a, t)).unwrap_or(0.0))
             .collect()
+    }
+
+    /// The cues it names (`@fire`).
+    pub fn cues(&self) -> impl Iterator<Item = &str> {
+        fn walk<'a>(a: &'a Ast, out: &mut Vec<&'a str>) {
+            match a {
+                Ast::Cue(c) => out.push(c),
+                Ast::Neg(x) => walk(x, out),
+                Ast::Bin(_, x, y) => {
+                    walk(x, out);
+                    walk(y, out);
+                }
+                Ast::Call(_, args) => args.iter().for_each(|x| walk(x, out)),
+                Ast::Num(_) | Ast::Var(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        for a in self.ast.iter().flatten() {
+            walk(a, &mut out);
+        }
+        out.into_iter()
+    }
+
+    /// The expression with its cues as seconds.
+    pub fn bound(&self, time: &mut dyn FnMut(&str) -> f64) -> Expr {
+        fn walk(a: &mut Ast, time: &mut dyn FnMut(&str) -> f64) {
+            match a {
+                Ast::Cue(c) => *a = Ast::Num(time(c)),
+                Ast::Neg(x) => walk(x, time),
+                Ast::Bin(_, x, y) => {
+                    walk(x, time);
+                    walk(y, time);
+                }
+                Ast::Call(_, args) => args.iter_mut().for_each(|x| walk(x, time)),
+                Ast::Num(_) | Ast::Var(_) => {}
+            }
+        }
+        let mut e = self.clone();
+        for a in e.ast.iter_mut().flatten() {
+            walk(a, time);
+        }
+        e
     }
 
     /// Problems with the expressions, one line each.
@@ -197,6 +242,17 @@ impl P<'_> {
                 let txt = std::str::from_utf8(&self.s[start..self.i]).unwrap();
                 txt.parse().map(Ast::Num).map_err(|_| format!("bad number `{txt}`"))
             }
+            Some(b'@') => {
+                let start = self.i;
+                self.i += 1;
+                while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+                    self.i += 1;
+                }
+                match std::str::from_utf8(&self.s[start..self.i]).unwrap() {
+                    "@" => Err("`@` takes the name of a cue".into()),
+                    name => Ok(Ast::Cue(name.to_string())),
+                }
+            }
             Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = self.i;
                 while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
@@ -277,6 +333,7 @@ fn eval(a: &Ast, t: f64) -> f64 {
     match a {
         Ast::Num(v) => *v,
         Ast::Var(_) => t,
+        Ast::Cue(_) => 0.0,
         Ast::Neg(x) => -eval(x, t),
         Ast::Bin(op, x, y) => {
             let (x, y) = (eval(x, t), eval(y, t));

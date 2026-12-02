@@ -1,14 +1,61 @@
+use crate::Time;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// One keyframe. `ease` shapes the segment that starts at this key.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(from = "WrittenKey", into = "WrittenKey")]
 pub struct Key {
     pub t: f64,
     /// A number, a vector, or a `#rrggbb[aa]` color (as 0..1 components).
-    #[serde(deserialize_with = "key_value")]
     pub v: Vec<f64>,
-    #[serde(default, deserialize_with = "ease_value")]
     pub ease: Ease,
+    /// The cue `t` is written as (`t` is 0 until flattening reads it).
+    pub cue: Option<Box<str>>,
+}
+
+/// A key as it is written: an object, or a list in this order.
+#[derive(Serialize, Deserialize)]
+struct WrittenKey {
+    t: Time,
+    #[serde(deserialize_with = "key_value")]
+    v: Vec<f64>,
+    #[serde(default, deserialize_with = "ease_value")]
+    ease: Ease,
+}
+
+impl From<WrittenKey> for Key {
+    fn from(k: WrittenKey) -> Self {
+        let (t, cue) = match k.t {
+            Time::At(t) => (t, None),
+            Time::Cue(c) => (0.0, Some(c.into_boxed_str())),
+        };
+        Key {
+            t,
+            v: k.v,
+            ease: k.ease,
+            cue,
+        }
+    }
+}
+
+impl From<Key> for WrittenKey {
+    fn from(k: Key) -> Self {
+        WrittenKey {
+            t: k.time(),
+            v: k.v,
+            ease: k.ease,
+        }
+    }
+}
+
+impl Key {
+    /// Its time as it is written.
+    pub fn time(&self) -> Time {
+        match &self.cue {
+            Some(c) => Time::Cue(c.to_string()),
+            None => Time::At(self.t),
+        }
+    }
 }
 
 /// An ease: a name (`out_cubic`, `out_back`, `spring`, ...),

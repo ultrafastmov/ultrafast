@@ -581,6 +581,7 @@ impl Builder<'_> {
                 params,
                 inputs: inputs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
                 timing,
+                ..Default::default()
             },
         );
         id

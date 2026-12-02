@@ -9,6 +9,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &[],
         params: &[("color", "color", "#000000", "fill color")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "gradient",
@@ -16,6 +17,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &[],
         params: GRADIENT,
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "shape",
@@ -39,6 +41,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("softness", "number", "1", "edge softness in output pixels"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "checker",
@@ -50,6 +53,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("size", "number", "32", "cell px"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "noise",
@@ -64,6 +68,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("octaves", "number", "4", "1..8"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "image",
@@ -99,6 +104,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("first_frame", "number", "0", "sequence frame number at local time 0"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "video",
@@ -141,6 +147,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "path",
@@ -188,6 +195,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("trim_end", "number", "1", "0..1 of length (animate for draw-on)"),
         ],
         extra: &[STROKE, PLACEMENT],
+        items: &[],
     },
     OpSchema {
         name: "text",
@@ -347,6 +355,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[STROKE, PLACEMENT],
+        items: &[],
     },
     OpSchema {
         name: "shader",
@@ -375,5 +384,6 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
 ];

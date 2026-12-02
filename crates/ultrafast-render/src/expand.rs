@@ -194,6 +194,20 @@ impl Renderer {
         // instance with the instance's values in, so those nodes expand
         // wherever they are.
         let mut own = specialize::per_instance(doc, PER_INSTANCE);
+        // Cues are read before nodes that expand from their times.
+        if doc.uses_cues() {
+            let mut d = own.unwrap_or_else(|| doc.clone());
+            let failed = d.load_cues(&self.base_dir).err();
+            let mut problems = d.read_cues();
+            if let Some(message) = failed {
+                problems = vec![(
+                    String::new(),
+                    ultrafast_graph::cues::CueProblem { error: true, message },
+                )];
+            }
+            self.report_cues(problems);
+            own = Some(d);
+        }
         for pass in PASSES {
             let d = own.as_ref().unwrap_or(doc);
             if (pass.used_by)(d) {
@@ -203,10 +217,11 @@ impl Renderer {
         }
         let doc = own.as_ref().unwrap_or(doc);
         let mut f = if builtins::used_by(doc) {
-            builtins::with_builtins(doc).flatten()?
+            builtins::with_builtins(doc).flatten_in(&self.base_dir)?
         } else {
-            doc.flatten()?
+            doc.flatten_in(&self.base_dir)?
         };
+        self.report_cues(std::mem::take(&mut f.cue_problems));
         self.bake_audio_drivers(&mut f.doc);
         if pushdown::wanted(&f.doc) {
             pushdown::distribute(&mut f);
@@ -220,6 +235,12 @@ impl Renderer {
     fn report(&mut self, problems: Vec<(String, String)>) {
         for (n, m) in problems {
             self.diagnose(&n, m);
+        }
+    }
+
+    fn report_cues(&mut self, problems: Vec<(String, ultrafast_graph::cues::CueProblem)>) {
+        for (n, p) in problems.into_iter().filter(|(_, p)| p.error) {
+            self.diagnose(&n, p.message);
         }
     }
 
@@ -558,7 +579,7 @@ impl Renderer {
                         ultrafast_graph::Key {
                             t,
                             v: vec![lo + (hi - lo) * v],
-                            ease: ultrafast_graph::Ease::Linear,
+                            ..Default::default()
                         }
                     })
                     .collect();

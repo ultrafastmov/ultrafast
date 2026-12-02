@@ -72,6 +72,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("opacity", "number", "1", "0..1"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "light",
@@ -85,6 +86,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("intensity", "number", "3", ""),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "camera",
@@ -105,6 +107,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("far", "number", "1000", ""),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "render3d",
@@ -161,5 +164,6 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
 ];

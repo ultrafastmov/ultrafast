@@ -448,6 +448,8 @@ impl Session {
                 Edit::AddNode { id, .. } | Edit::AddLayer { id, .. } => id,
                 Edit::Connect { node, .. } | Edit::Disconnect { node, .. } => node,
                 Edit::SetInputs { node, .. } | Edit::SetTiming { node, .. } => node,
+                Edit::SetItems { node, .. } | Edit::AddItem { node, .. } | Edit::SetItem { node, .. } => node,
+                Edit::RemoveItem { node, .. } | Edit::MoveItem { node, .. } => node,
                 _ => continue,
             };
             if self.doc.nodes.contains_key(n) && !touched.contains(n) {
@@ -969,7 +971,10 @@ pub fn ops_vocabulary() -> Vec<Value> {
 
 pub fn read_doc(path: &Path) -> Result<Document, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Document::from_json(&s).map_err(|e| format!("{}: {e}", path.display()))
+    let mut doc = Document::from_json(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+    // (What can't be read is reported where its cues are used.)
+    let _ = doc.load_cues(path.parent().unwrap_or(Path::new(".")));
+    Ok(doc)
 }
 
 /// RGBA8 pixels as a PNG takes them: RGB when nothing is see-through (an

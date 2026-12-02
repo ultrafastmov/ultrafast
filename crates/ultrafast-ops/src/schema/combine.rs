@@ -9,6 +9,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source"],
         params: &[("opacity", "number", "1", "0..1")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "over",
@@ -19,6 +20,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("space", "enum(linear|srgb)", "linear", "blend space"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "blend",
@@ -35,6 +37,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("space", "enum(linear|srgb)", "linear", "blend space"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "composite",
@@ -42,6 +45,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["fg", "bg"],
         params: &[("operator", "enum(in|out|atop|xor|plus|over)", "over", "operator")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "mask",
@@ -54,6 +58,7 @@ pub(super) const OPS: &[OpSchema] = &[
             "matte channel",
         )],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "mix",
@@ -61,6 +66,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["a", "b"],
         params: &[("t", "number", "0.5", "0 = a, 1 = b")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "adjust",
@@ -75,6 +81,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("gamma", "number", "1", "gamma"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "levels",
@@ -88,6 +95,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("out_white", "number", "1", ""),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "color_matrix",
@@ -95,6 +103,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source"],
         params: &[("matrix", "number[]", "identity", "20 numbers, row-major")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "lut",
@@ -111,6 +120,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "invert",
@@ -118,6 +128,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source"],
         params: &[("amount", "number", "1", "0..1")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "tint",
@@ -128,6 +139,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("light", "color", "#ffffff", "highlights"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "threshold",
@@ -135,6 +147,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source"],
         params: &[("level", "number", "0.5", ""), ("softness", "number", "0.01", "")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "crop",
@@ -145,6 +158,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("softness", "number", "1", "edge px"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "transform",
@@ -158,6 +172,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("skew", "number", "0", "degrees"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "corner_pin",
@@ -168,6 +183,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("source_rect", "vec4", "frame", "[x,y,w,h] of the source mapped"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "wave",
@@ -180,6 +196,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("direction", "number", "0", "degrees"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "twirl",
@@ -191,6 +208,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("angle", "number", "90", "degrees"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "tile",
@@ -198,6 +216,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source"],
         params: &[("origin", "vec2", "[0,0]", ""), ("size", "vec2", "frame", "")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "displace",
@@ -205,6 +224,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source", "map"],
         params: &[("amount", "vec2", "[20,20]", "px")],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "blur",
@@ -212,5 +232,6 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["source"],
         params: &[("radius", "number", "8", "sigma px")],
         extra: &[],
+        items: &[],
     },
 ];

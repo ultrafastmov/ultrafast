@@ -106,7 +106,9 @@ class Gen:
     def define(self, name: str, s: Dict[str, Any]) -> None:
         """Emit ``name`` for a schema: a TypedDict for an object, else an alias."""
         alts = s.get("oneOf") or s.get("anyOf")
-        if s.get("properties") and not alts:
+        # (A TypedDict has no room for other keys.)
+        open_keys = isinstance(s.get("additionalProperties"), dict)
+        if s.get("properties") and not alts and not open_keys:
             self.typed_dict(name, s["properties"], one_line(s.get("description", "")))
             return
         if alts:
@@ -158,6 +160,8 @@ class Gen:
                     return f"Vec{n}"
                 return "Numbers"
             return f"List[{self.py(items, hint, key) if items else 'Any'}]"
+        if s.get("properties") and isinstance(s.get("additionalProperties"), dict):
+            return "Dict[str, Any]"
         if s.get("properties"):
             sub = self.name(camel(key), hint)
             self.typed_dict(sub, s["properties"], one_line(s.get("description", "")))

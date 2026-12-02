@@ -247,7 +247,7 @@ fn audio_key(session: &Session) -> u64 {
     let mut any = false;
     let flat;
     let (nodes, chains) = if doc.needs_flatten() {
-        match doc.flatten() {
+        match doc.flatten_in(session.renderer.base_dir()) {
             Ok(f) => {
                 flat = f;
                 (&flat.doc.nodes, Some(&flat.chains))

@@ -85,6 +85,17 @@ export interface Component {
 /** inside a component: the value of the component's param of this name */
 export type ComponentParam = `$${string}`;
 
+/** a word cue: @s02 (a section's start), @s02/fire#2+0.1 (the second fire in it, 0.1 s later), @s02.end, or a name from the document's cues */
+export type Cue = string;
+
+/** where word cues look */
+export interface Cues {
+  /** moments by name: @name is one */
+  names?: Record<string, Time>;
+  /** the spoken words' times (any file `captions` reads, or sections with words), relative to the document */
+  src?: string;
+}
+
 /** One form of `Ease`. */
 export interface EaseBezier {
   /** CSS cubic-bezier x1, y1, x2, y2 */
@@ -139,27 +150,42 @@ export interface Format {
   width: number;
 }
 
+/** one entry of a node's items; its other keys are params */
+export interface Item {
+  /** its name within the node */
+  id?: string;
+  /** ids of audio nodes that go with it */
+  sounds?: string[];
+  /** id of the node it shows */
+  source?: string;
+  /** id of another node it uses */
+  with?: string;
+  [key: string]: unknown;
+}
+
 export interface Key {
   /** the ease into the next key. Default: linear. */
   ease?: Ease;
-  /** seconds */
-  t: number;
+  t: Time;
   /** a number, a list or a #hex colour */
   v: number | number[] | HexColor;
 }
 
 /** a key written short: [t, v] or [t, v, ease] */
-export type KeyTuple = [number, number | number[] | HexColor] | [number, number | number[] | HexColor, Ease];
+export type KeyTuple = [Time, number | number[] | HexColor] | [Time, number | number[] | HexColor, Ease];
+
+/** seconds, or a word cue */
+export type Time = number | Cue;
 
 export interface Timing {
   /** on screen from this time (parent seconds) */
-  in?: number;
+  in?: Time;
   /** local time wraps at this duration */
   loop?: number;
   /** where local time zero sits in parent time. Default: 0. */
-  offset?: number;
+  offset?: Time;
   /** on screen until this time */
-  out?: number;
+  out?: Time;
   /** local seconds per parent second; negative plays backwards. Default: 1. */
   speed?: number;
 }
@@ -479,7 +505,7 @@ export interface VideoParams {
   /** file path */
   src?: Param<string>;
   /** source seconds at local time 0. Default: 0. */
-  start?: Param<number>;
+  start?: Param<number | Cue>;
   /** explicit source time (animate for time remapping) */
   time?: Param<number>;
 }
@@ -1352,7 +1378,7 @@ export interface FluidParams {
   /** turbulence pattern. Default: 1. */
   seed?: Param<number>;
   /** local time the simulation starts (blank before). Default: 0. */
-  start?: Param<number>;
+  start?: Param<number | Cue>;
   /** push away from the edges of the `stir` image. Default: 2500. */
   stir?: Param<number>;
   /** steps per frame (1..8). Default: 1. */
@@ -1387,7 +1413,7 @@ export interface FeedbackParams {
   /** state grid, fraction of the frame. Default: 1. */
   resolution?: Param<number>;
   /** local time the simulation starts (blank before). Default: 0. */
-  start?: Param<number>;
+  start?: Param<number | Cue>;
   /** updates per frame (1..64). Default: 1. */
   substeps?: Param<number>;
   /** up to 16 values, param(i) */
@@ -1457,7 +1483,7 @@ export interface RaymarchNode {
 /** Params of `transition`. */
 export interface TransitionParams {
   /** start, seconds. Default: 0. */
-  at?: Param<number>;
+  at?: Param<number | Cue>;
   /** iris and zoom center px. Default: frame center. */
   center?: Param<number | [number, number]>;
   /** dip color; wipe and dissolve edge glow color (dissolve: ember #ff9a4a). Default: #000000. */
@@ -1614,7 +1640,7 @@ export interface LottieNode {
 /** Params of `code`. */
 export interface CodeParams {
   /** when typing starts. Default: 0. */
-  at?: Param<number>;
+  at?: Param<number | Cue>;
   /** the panel and its shadow. Default: true. */
   background?: Param<boolean>;
   /** a blinking caret while and after typing. Default: true. */
@@ -1669,7 +1695,7 @@ export interface StackParams {
   /** which point of the block sits at position. Default: top_left. */
   anchor?: Param<"top_left" | "top" | "top_right" | "left" | "center" | "right" | "bottom_left" | "bottom" | "bottom_right">;
   /** seconds at which children are measured (when their entrances have landed). Default: 0. */
-  at?: Param<number>;
+  at?: Param<number | Cue>;
   /** stack downward or rightward. Default: column. */
   direction?: Param<"column" | "row">;
   /** px between children. Default: 24. */
@@ -1698,7 +1724,7 @@ export interface ClipCameraParams {
   /** source video */
   src?: Param<string>;
   /** source seconds where the clip begins. Default: 0. */
-  start?: Param<number>;
+  start?: Param<number | Cue>;
   /** camera tuning overrides as JSON */
   tuning?: Param<string>;
 }
@@ -1793,7 +1819,7 @@ export interface AudioParams {
   /** seconds it plays from `from` (0: until the source ends). Default: 0. */
   duration?: Param<number>;
   /** local seconds the sound starts at (silent before). Default: 0. */
-  from?: Param<number>;
+  from?: Param<number | Cue>;
   /** linear, animatable. Default: 1. */
   gain?: Param<number>;
   /** playback speed with the pitch kept (time stretched). Default: 1. */
@@ -1801,7 +1827,7 @@ export interface AudioParams {
   /** any media file with audio */
   src?: Param<string>;
   /** source seconds playing at local time `from`. Default: 0. */
-  start?: Param<number>;
+  start?: Param<number | Cue>;
 }
 
 /** A `audio` node. */
@@ -2455,6 +2481,7 @@ export interface Meta {
 export interface Document {
   /** reusable sub-graphs: a node whose op names one is an instance */
   components?: Record<string, Component>;
+  cues?: Cues;
   format: Format;
   /** free-form notes and tool data; not rendered */
   meta?: Meta;

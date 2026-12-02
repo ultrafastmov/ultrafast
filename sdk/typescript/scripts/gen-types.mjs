@@ -107,6 +107,9 @@ function members(s, ind, override = {}) {
     const key = patternKey(p);
     if (key) lines.push(jsdoc(`Keys matching \`${p}\`: ${v.description ?? ""}`, ind + "  ") + `${ind}  [key: ${key}]: ${ts(v, ind + "  ")};`);
   }
+  if (s.properties && s.additionalProperties && typeof s.additionalProperties === "object") {
+    lines.push(`${ind}  [key: string]: unknown;`);
+  }
   return lines;
 }
 

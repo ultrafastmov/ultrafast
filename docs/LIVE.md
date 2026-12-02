@@ -83,6 +83,11 @@ of the edits). The script is a list of steps:
 {"edit": "set_output", "node": "id"}
 {"edit": "set_format", "format": {"width": 1920, "height": 1080, "fps": 60, "duration": 5}}
 {"edit": "set_timing", "node": "id", "timing": {"in": 1, "out": 3}}       (null clears)
+{"edit": "add_item", "node": "film", "item": {"id": "hut", "source": "hut"}, "at": 2}
+{"edit": "set_item", "node": "film", "item": "hut", "set": {"start": "@s02"}}   (null takes a key away)
+{"edit": "remove_item", "node": "film", "item": "hut"}
+{"edit": "move_item", "node": "film", "item": "hut", "to": 0}
+{"edit": "set_cues", "cues": {"src": "vo/timeline.json"}}                 (null clears)
 {"edit": "set_component", "name": "lower_third", "component": {...}}      (null removes)
 ```
 

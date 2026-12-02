@@ -77,7 +77,7 @@ A param is a constant or animated:
   `phase`, `wave`), `audio` (follows a soundtrack band: `src`, `band`
   all|low|mid|high, `range` [silent, loudest], `smooth`, `start`).
 - **Expressions**: `{"expr": "..."}`, a formula of `t`; a list of formulas
-  for vectors.
+  for vectors. `@name` in one is a named cue (below).
 
 ## timing
 
@@ -99,6 +99,37 @@ A param is a constant or animated:
 - Windows inside a component are in the component's time, and move with it.
   For cuts between shots, use `transition` nodes or `over` with a window:
   each shot renders only while it is on screen.
+
+## cues
+
+A time can be a **word cue** instead of a number: text starting with `@`,
+for a film that follows its narration. It works as a key's time, as
+`timing` `in`, `out` and `offset`, and in the params `at`, `start`, `end`
+and `from`.
+
+```json
+"cues": { "src": "vo/timeline.json", "names": { "fire": "@s02/fire", "drop": 31.2 } }
+"opacity": { "keys": [ ["@s16/ochre#2", 0], ["@s16/ochre#2+0.4", 1] ] }
+"timing": { "in": "@s02", "out": "@s02.end", "offset": "@s02" }
+"scale": { "expr": "1 + smoothstep(@fire, @fire + 0.4, t)" }
+```
+
+- `cues.src` is the file with the spoken words' times: any file `captions`
+  reads, or `{"sections": [{"id", "start", "end", "words": [...]}]}`.
+- `@s02` is where section `s02` starts, `@s02.end` where it ends.
+  `@s02/fire` is the first "fire" in it, `#2` the second, `@s02/red fire` a
+  phrase, `@/fire` the first in the whole film. `+0.4` or `-0.1` moves it.
+- Words match whole. `check` names a word that is not said (with the nearest
+  that are) and one said more than once without a `#`.
+- A cue is a moment of the film. On a node with a clock of its own it is that
+  same moment on that clock.
+
+## items
+
+Some ops take an ordered list, `items`, beside their params (the op
+reference lists what each entry takes). An item has an optional `id` (it is
+`node#id` in messages), may name a `source` node, and its other keys are
+params, animated like any other.
 
 ## components
 
@@ -150,6 +181,12 @@ in order, all or nothing:
 | `set_output` | `node` |
 | `set_format` | `format` (the whole format object) |
 | `set_timing` | `node`, `timing` (`null` clears it) |
+| `set_items` | `node`, `items`: the whole list |
+| `add_item` | `node`, `item`, `at` (a place from 0; the end without it) |
+| `set_item` | `node`, `item` (its id or place), `set`: the keys to change (`null` removes one) |
+| `remove_item` | `node`, `item` |
+| `move_item` | `node`, `item`, `to` (its new place) |
+| `set_cues` | `cues` (`null` removes them) |
 | `set_component` | `name`, `component` (`null` removes it) |
 
 The reply lists problems on the nodes you touched.

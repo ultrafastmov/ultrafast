@@ -55,6 +55,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("blend", "enum(over|add)", "over", "how particles combine"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "particles",
@@ -91,6 +92,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("emit_end", "number", "forever", "emission end, s"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "fluid",
@@ -140,6 +142,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("seed", "number", "1", "turbulence pattern"),
         ],
         extra: &[],
+        items: &[],
     },
     OpSchema {
         name: "feedback",
@@ -159,5 +162,6 @@ pub(super) const OPS: &[OpSchema] = &[
             ("u0", "number", "", "u0..u15 individually (animatable)"),
         ],
         extra: &[],
+        items: &[],
     },
 ];

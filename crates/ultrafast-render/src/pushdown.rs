@@ -447,7 +447,7 @@ fn node<const P: usize, const I: usize>(op: &str, params: [(&str, Param); P], in
         op: op.to_string(),
         params: params.map(|(k, v)| (k.to_string(), v)).into(),
         inputs: inputs.map(|(k, v)| (k.to_string(), v)).into(),
-        timing: None,
+        ..Default::default()
     }
 }
 
