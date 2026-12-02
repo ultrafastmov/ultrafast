@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use ultrafast_gpu::{Device, human_bytes};
 use ultrafast_live::export::{
-    CANCELLED, ExportOptions, ExportReport, Workers, export_parallel, export_target, prewarm,
+    CANCELLED, ExportOptions, ExportReport, Keep, Workers, export_parallel, export_target, prewarm,
 };
 use ultrafast_render::Renderer;
 
@@ -50,6 +50,17 @@ fn stop_on_signals() {
 
 #[cfg(not(unix))]
 fn stop_on_signals() {}
+
+/// Where the export's notes go: its [`Voice`], which nothing waits for.
+static NOTES: std::sync::Mutex<Option<SyncSender<Line>>> = std::sync::Mutex::new(None);
+
+fn tell(text: &str) {
+    if let Ok(tx) = NOTES.lock()
+        && let Some(tx) = &*tx
+    {
+        let _ = tx.try_send(Line::Err(format!("ultrafast: {text}")));
+    }
+}
 
 enum Line {
     Out(String),
@@ -128,6 +139,9 @@ impl Voice {
             }
             let _ = ended.send(());
         });
+        if let Ok(mut notes) = NOTES.lock() {
+            *notes = Some(tx.clone());
+        }
         Ok(Voice { tx: Some(tx), over })
     }
 
@@ -159,6 +173,9 @@ impl Voice {
     /// Lets what was said reach its reader, if it reads.
     fn finish(mut self) {
         drop(self.tx.take());
+        if let Ok(mut notes) = NOTES.lock() {
+            *notes = None;
+        }
         match self.over.recv_timeout(Duration::from_secs(2)) {
             Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
@@ -229,6 +246,12 @@ fn export(
         deadline: None,
         cancel: Some(&STOP),
         memory_wait: crate::memory_wait(),
+        keep: match (has("--keep-parts"), has("--resume")) {
+            (true, _) => Keep::Always,
+            (false, true) => Keep::Unfinished,
+            (false, false) => Keep::Nothing,
+        },
+        tell: Some(tell),
     };
     // Every combination is checked before anything renders.
     let target = opts
@@ -252,7 +275,7 @@ fn export(
             voice.progress(format!("  {done}/{total} frames"));
         }
     };
-    if workers != Workers::Exactly(1) {
+    if workers != Workers::Exactly(1) || opts.keep != Keep::Nothing {
         // A queue for each worker's fork, besides this handle's own.
         let device = Device::with_lanes(match workers {
             Workers::Exactly(n) => n + 1,
@@ -291,6 +314,9 @@ fn export(
 fn details(voice: &Voice, rep: &ExportReport, note: &str) {
     if rep.frames == 0 {
         return;
+    }
+    if rep.reused > 0 {
+        voice.out(format!("  {} of them kept from earlier", rep.reused));
     }
     if rep.bytes > 0 {
         voice.out(format!("  {}", size(rep)));

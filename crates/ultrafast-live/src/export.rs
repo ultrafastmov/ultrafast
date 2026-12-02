@@ -29,6 +29,7 @@ use crate::ffmpeg::{self, Pixels};
 use crate::output::Rate;
 use crate::output::{Container, Quality, Settings, Target, VideoCodec};
 use crate::parts::{self, Board, Short};
+use crate::resume::{self, Shelf};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportOptions {
@@ -46,6 +47,27 @@ pub struct ExportOptions {
     /// How long a frame that doesn't fit in what other programs leave of
     /// the GPU waits for them to free some (default: not at all).
     pub memory_wait: std::time::Duration,
+    /// Which finished parts outlive the export, for [`export_parallel`] to
+    /// use again (video files).
+    pub keep: Keep,
+    /// Who to tell what happens on the way (going on with fewer workers);
+    /// default: stderr.
+    pub tell: Option<fn(&str)>,
+}
+
+/// Which finished parts of an export are kept beside its file (in
+/// `film.parts` by `film.mp4`) and used again by the next export of it, as
+/// far as they show the same picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Keep {
+    /// None.
+    #[default]
+    Nothing,
+    /// Those of an export that stopped before it was done.
+    Unfinished,
+    /// Those of a finished one too: exporting it again renders only what
+    /// changed.
+    Always,
 }
 
 impl ExportOptions {
@@ -85,6 +107,8 @@ pub struct ExportReport {
     pub workers: usize,
     /// The size of the file written (0 for a sequence).
     pub bytes: u64,
+    /// Frames taken from parts kept from earlier (of `frames`).
+    pub reused: u64,
     /// What was written: container, codecs, size and frame rate.
     pub target: Target,
 }
@@ -407,9 +431,10 @@ fn export_frames(
     if nvenc::takes(&target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0") {
         match nvenc::export(renderer, doc, path, target, clock, progress, run) {
             Ok(r) => return Ok(r),
-            Err(nvenc::Error::Unavailable(e)) => note(&format!(
-                "NVENC unavailable ({e}); exporting through ffmpeg with readbacks"
-            )),
+            Err(nvenc::Error::Unavailable(e)) => note(
+                &opts,
+                &format!("NVENC unavailable ({e}); exporting through ffmpeg with readbacks"),
+            ),
             Err(nvenc::Error::Failed(e)) => return Err(e),
         }
     }
@@ -543,6 +568,7 @@ fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Cloc
         peak_memory: 0,
         workers: 0,
         bytes: 0,
+        reused: 0,
         target: t,
     })
 }
@@ -688,6 +714,7 @@ fn export_ffmpeg(
         peak_memory: renderer.device().memory_peak(),
         workers: 1,
         bytes: 0,
+        reused: 0,
         target: t,
     })
 }
@@ -881,6 +908,7 @@ mod metal {
             peak_memory: renderer.device().memory_peak(),
             workers: 1,
             bytes: 0,
+            reused: 0,
             target: t,
         })
     }
@@ -1184,6 +1212,7 @@ mod nvenc {
             peak_memory: renderer.device().memory_peak(),
             workers: 1,
             bytes: 0,
+            reused: 0,
             target: t,
         })
     }
@@ -1313,42 +1342,91 @@ pub fn export_parallel(
         Workers::Exactly(_) => most,
     };
     let most = (most as u64).clamp(1, clock.total.max(1));
-    if most == 1 || target.video.is_none() || target.container == Container::Gif {
+    let parts_kept = opts.keep != Keep::Nothing;
+    if parts_kept && (target.video.is_none() || target.container == Container::Gif || target.container.is_sequence()) {
+        return Err(format!(
+            "only video files are exported in parts to keep, not {}",
+            target.label()
+        ));
+    }
+    if target.video.is_none() || target.container == Container::Gif || (most == 1 && !parts_kept) {
         let mut r = Renderer::new_on_demand(device.fork().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         r.set_base_dir(&base);
         return export_target(&mut r, doc, path, target, opts, progress);
     }
     let sequence = target.container.is_sequence();
-    let parts_dir = path.with_extension("parts");
+    // Parts that aren't to be kept stay apart from those that were.
+    let parts_dir = path.with_extension(if parts_kept { "parts" } else { "partial.parts" });
     if !sequence {
         std::fs::create_dir_all(&parts_dir).map_err(|e| format!("{}: {e}", parts_dir.display()))?;
     }
-    let _parts = Scratch((!sequence).then(|| parts_dir.clone()));
-    let out = Partial::new(path, &target);
-    let ranges = match workers {
-        Workers::Exactly(_) => parts::split(clock.total, most),
-        Workers::Auto => parts::split(clock.total, most.min(clock.total / AUTO_PART)),
+    // Two exports to one file would write each other's parts.
+    let lock = match sequence {
+        true => None,
+        false => Some(parts_lock(&parts_dir)?),
     };
+    let scratch = Scratch {
+        dir: (!sequence).then(|| parts_dir.clone()),
+        keep: parts_kept,
+        _lock: lock,
+    };
+    if !sequence && !parts_kept {
+        // What an export that was killed left.
+        scratch.clear_parts();
+    }
+    let out = Partial::new(path, &target);
+    // Parts go by their first frame on the output's own clock, whatever
+    // range of it is exported.
+    let name_of = |start: u64| format!("part{:07}.{}", clock.first + start, target.container.name());
     let file_of = |start: u64| match sequence {
         true => path.to_path_buf(),
-        false => parts_dir.join(format!("part{start:07}.{}", target.container.name())),
+        false => parts_dir.join(name_of(start)),
     };
     let own = tuned(doc, &target);
     let film = own.as_ref().unwrap_or(doc);
+    // What earlier exports left that still holds.
+    let whole = 0..clock.total;
+    let keys = parts_kept.then(|| resume::Keys::new(film, &base, &target, &device.name()));
+    let key_of = |frames: &std::ops::Range<u64>| {
+        keys.as_ref()
+            .map(|k| k.part(clock.time(frames.start), clock.time(frames.end - 1)))
+            .unwrap_or_default()
+    };
+    let shelf = std::sync::Mutex::new(parts_kept.then(|| Shelf::open(&parts_dir)));
+    let on_clock = |f: &std::ops::Range<u64>| clock.first + f.start..clock.first + f.end;
+    let off_clock = |f: &std::ops::Range<u64>| f.start - clock.first..f.end - clock.first;
+    let mut kept: Vec<std::ops::Range<u64>> = match &*shelf.lock().unwrap() {
+        Some(s) => s
+            .usable(&on_clock(&whole), |f| key_of(&off_clock(f)))
+            .into_iter()
+            .filter(|(f, name)| *name == name_of(off_clock(f).start))
+            .map(|(f, _)| off_clock(&f))
+            .collect(),
+        None => Vec::new(),
+    };
+    kept.sort_by_key(|f| f.start);
+    let reused: u64 = kept.iter().map(|f| f.end - f.start).sum();
+    let cuts = crate::estimate::cuts(film, clock.fps, clock.first, clock.first + clock.total);
+    let cuts: Vec<u64> = cuts.iter().map(|c| c - clock.first).collect();
+    // As many parts as the workers make of the whole film, or what is left.
+    let workers_for = |frames: u64| match workers {
+        Workers::Exactly(_) => most,
+        Workers::Auto => most.min((frames / AUTO_PART).max(1)),
+    };
+    let ranges: Vec<std::ops::Range<u64>> = resume::gaps(&whole, &kept)
+        .iter()
+        .flat_map(|gap| parts::split_at(gap, workers_for(gap.end - gap.start), &cuts))
+        .collect();
     let budget = device.memory_bytes() / 3 / most;
     // Forks share the device's counters: one delta counts every worker.
     let before = device.stats();
     let start = Instant::now();
     // Starting a part in the middle of a simulation replays it from its
     // start: those films keep to the parts they were cut into.
-    let simulated = film
-        .nodes
-        .values()
-        .any(|n| matches!(n.op.as_str(), "fluid" | "feedback"));
-    let board = Board::new(&ranges, &[], !simulated);
+    let board = Board::new(&ranges, &kept, !resume::simulated(film));
     let gpu_us = AtomicU64::new(0);
     // Frames in finished parts, and in the part each worker is on.
-    let finished = AtomicU64::new(0);
+    let finished = AtomicU64::new(reused);
     let current: Vec<AtomicU64> = (0..most).map(|_| AtomicU64::new(0)).collect();
     device.reset_peak();
     let empty = device.memory_live();
@@ -1396,10 +1474,13 @@ pub fn export_parallel(
                     1 => opts.memory_wait,
                     _ => std::time::Duration::ZERO,
                 });
+                // Whole parts by their names only.
+                let file = file_of(start);
+                let part = Partial::new(&file, &part_target);
                 let report = export_target_as(
                     &mut r,
                     film,
-                    &file_of(start),
+                    &part.file,
                     part_target,
                     part_options(&taken.frames),
                     |d, _| current.store(d, Ordering::Relaxed),
@@ -1409,6 +1490,7 @@ pub fn export_parallel(
                     },
                 )?;
                 renderer = Some(r);
+                part.finish()?;
                 Ok(report)
             });
             current.store(0, Ordering::Relaxed);
@@ -1416,16 +1498,21 @@ pub fn export_parallel(
                 Ok(report) => {
                     timing.add(&report.timing);
                     let frames = board.done(start);
+                    if let Some(s) = shelf.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                        && let Err(e) = s.put(&name_of(start), on_clock(&frames), key_of(&frames))
+                    {
+                        note(&opts, &format!("{e}: this part will not be kept"));
+                    }
                     finished.fetch_add(frames.end - frames.start, Ordering::Relaxed);
                     last = Some(frames.end);
                 }
                 // The renderer and what it held are gone by now.
                 Err(e) if is_out_of_memory(&e) => match board.short_of_memory(&taken) {
                     Short::Stop(left) => {
-                        note(&format!(
-                            "{e}\n  going on with {left} worker{}",
-                            if left == 1 { "" } else { "s" }
-                        ));
+                        note(
+                            &opts,
+                            &format!("{e}\n  going on with {left} worker{}", if left == 1 { "" } else { "s" }),
+                        );
                         return timing;
                     }
                     Short::Again => last = None,
@@ -1499,6 +1586,19 @@ pub fn export_parallel(
         }
     });
     if let Some(e) = board.failed() {
+        if let Some(s) = &*shelf.lock().unwrap_or_else(|e| e.into_inner())
+            && s.frames() > 0
+        {
+            note(
+                &opts,
+                &format!(
+                    "{} of {} frames are kept in {}: the same command goes on from there",
+                    s.frames().min(clock.total),
+                    clock.total,
+                    parts_dir.display()
+                ),
+            );
+        }
         return Err(e);
     }
     let stats = device.stats() - before;
@@ -1553,6 +1653,16 @@ pub fn export_parallel(
         r?;
     }
     let bytes = out.finish()?;
+    match opts.keep {
+        Keep::Always => {
+            // Those the film has now, and no others.
+            let names = board.finished().iter().map(|r| name_of(r.start)).collect();
+            if let Some(s) = shelf.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                s.keep_only(&names)?;
+            }
+        }
+        _ => scratch.clear(),
+    }
     let seconds = start.elapsed().as_secs_f64();
     Ok(ExportReport {
         frames: clock.total,
@@ -1563,34 +1673,69 @@ pub fn export_parallel(
         peak_memory: device.memory_peak(),
         workers: most_active,
         bytes,
+        reused,
         target,
     })
 }
 
 /// The folder of an export's parts: they are taken away when it ends,
-/// however it does, and the folder with them when nothing else is in it.
-struct Scratch(Option<PathBuf>);
+/// however it does, unless they are to be kept, and the folder with them
+/// when nothing else is in it.
+struct Scratch {
+    dir: Option<PathBuf>,
+    keep: bool,
+    _lock: Option<std::fs::File>,
+}
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let Some(dir) = &self.0 else { return };
-        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let name = f.file_name();
-            let name = name.to_string_lossy();
-            if name == "parts.txt"
-                || (name.starts_with("part") && name.as_bytes().get(4).is_some_and(u8::is_ascii_digit))
-            {
-                let _ = std::fs::remove_file(f.path());
-            }
+impl Scratch {
+    /// Takes the parts away.
+    fn clear_parts(&self) {
+        let Some(dir) = &self.dir else { return };
+        resume::remove_parts(dir, |_| true);
+        for name in ["parts.txt", "parts.json", "parts.json.new"] {
+            let _ = std::fs::remove_file(dir.join(name));
         }
-        let _ = std::fs::remove_dir(dir);
+    }
+
+    /// And the folder.
+    fn clear(&self) {
+        self.clear_parts();
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join("parts.lock"));
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
-/// A line for whoever runs the export, on stderr (closed or not).
-fn note(text: &str) {
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.clear();
+        }
+    }
+}
+
+/// Holds `dir` for one export at a time.
+fn parts_lock(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join("parts.lock");
+    let f = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!("another export is writing {}", dir.display())),
+        // A file system without locks: as before.
+        Err(std::fs::TryLockError::Error(_)) => Ok(f),
+    }
+}
+
+/// A line for whoever runs the export (stderr may be closed).
+fn note(opts: &ExportOptions, text: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "ultrafast: {text}");
+    match opts.tell {
+        Some(tell) => tell(text),
+        None => {
+            let _ = writeln!(std::io::stderr(), "ultrafast: {text}");
+        }
+    }
 }
 
 /// What a panic said.

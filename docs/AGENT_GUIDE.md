@@ -40,7 +40,8 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
    format (`.mov`, `.webm`, `.gif`, `frames/` for PNGs, `.wav`), and
    `--quality draft|standard|high|master`, `--size 720p|1080p|4k`, `--fps`,
    `--codec h264|hevc|av1|vp9|prores` and `--alpha` cover the rest; a draft
-   is the quickest way to watch the motion.
+   is the quickest way to watch the motion. Long films: see
+   [Long exports](#long-exports).
 
 ## Making it look good
 
@@ -177,6 +178,30 @@ See [RECONSTRUCTION.md](RECONSTRUCTION.md): `ultrafast reconstruct video.mp4
 --out-dir rec` gives an editable draft (shots, text layers with matched fonts,
 backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
 `compare`, `fit` and `fit-motion` refine it.
+
+## Long exports
+
+    ultrafast estimate film.json --size 4k --memory
+    ultrafast export film.json film.mp4 --size 4k --workers auto --resume --log film.log
+
+- `film.mp4` appears when it is whole. An export that fails or is stopped
+  (Ctrl-C, TERM) leaves the file that was there before, or none.
+- `--resume` keeps the finished parts of an export that stops, in
+  `film.parts`; the same command goes on from them. A part is used again only
+  if its frames would come out the same: editing one shot renders that shot's
+  parts again and keeps the rest. The sound is always mixed afresh.
+  `--keep-parts` keeps a finished export's parts too, so the next one renders
+  only what changed (it takes as much disk again as the film; delete
+  `film.parts` when you are done). An export with neither flag leaves those
+  parts alone.
+- `--log FILE` keeps what the export says. Without it, an export whose output
+  is closed (`| head -1`, a script that was killed) stops; one whose output
+  nobody reads goes on and never waits for a reader.
+- `--bitrate 40M` is an average, and busy pictures run over it. `--bitrate 40M
+  --max-bitrate 40M` holds the film to it: the average stays within 5%, and
+  one second can go up to a third over. `--max-bitrate` alone caps the quality
+  level's bits (on a Mac it only lowers the average). The export prints the
+  bitrate it came to.
 
 ## When something is slow
 

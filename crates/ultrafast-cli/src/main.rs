@@ -84,7 +84,7 @@ usage:
   ultrafast export <doc.json> <out> [--quality draft|standard|high|master] [--size 720p|1080p|4k|WxH | --scale S]
                [--fps N] [--format F] [--codec h264|hevc|av1|vp9|prores] [--prores-profile P] [--alpha]
                [--crf N | --bitrate 8M] [--max-bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
-               [--from S] [--to S] [--workers N|auto] [--log FILE]
+               [--from S] [--to S] [--workers N|auto] [--log FILE] [--resume | --keep-parts]
                                              encode the composition; the format follows <out>: .mp4 .mov .mkv
                                              .webm .gif, a folder/ or frames/{frame:05}.png|.exr for a
                                              sequence, .wav .mp3 .m4a .flac .opus for sound alone. H.264 and
@@ -93,7 +93,11 @@ usage:
                                              --bitrate is an average; --max-bitrate holds the film to
                                              it. <out> appears when it is whole: a failed, interrupted or
                                              unread export (its output closed) leaves nothing. --log
-                                             appends what it says to FILE, and lets its output close
+                                             appends what it says to FILE, and lets its output close.
+                                             --resume keeps the finished parts of an export that stops
+                                             (in <out>'s .parts folder) and goes on from them the next
+                                             time, rendering only what is missing or has changed since;
+                                             --keep-parts keeps a finished export's too
   ultrafast serve  [--port 8080] [--host ::]
                                              the self-hosted render service on this machine: the
                                              v1 HTTP API (render, uploads, frames, sheets, check,
@@ -217,6 +221,8 @@ fn main() -> Result<()> {
             "--cloud",
             "--memory",
             "--wait",
+            "--resume",
+            "--keep-parts",
         ];
         let mut v = Vec::new();
         let mut i = 0;

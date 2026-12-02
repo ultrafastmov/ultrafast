@@ -187,9 +187,9 @@ impl Probe<'_> {
     }
 }
 
-/// The middle frame of every stretch of `first..last` between two times
-/// where a node's window opens or closes (the longest `most` of them).
-fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: u64) -> Vec<u64> {
+/// The frames in `first..last` where a node's window opens or closes, in
+/// order.
+pub(crate) fn cuts(doc: &Document, fps: f64, first: u64, last: u64) -> Vec<u64> {
     let mut at: Vec<u64> = doc
         .nodes
         .values()
@@ -199,8 +199,17 @@ fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: u64) -> V
         .filter(|s| s.is_finite() && *s >= 0.0)
         .map(|s| (s * fps).round() as u64)
         .filter(|f| (first..last).contains(f))
-        .chain([first, last])
         .collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// The middle frame of every stretch of `first..last` between two times
+/// where a node's window opens or closes (the longest `most` of them).
+fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: u64) -> Vec<u64> {
+    let mut at = cuts(doc, fps, first, last);
+    at.extend([first, last]);
     at.sort_unstable();
     at.dedup();
     let mut spans: Vec<(u64, u64)> = at.windows(2).map(|w| (w[0], w[1])).collect();

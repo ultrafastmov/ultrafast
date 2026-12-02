@@ -137,6 +137,8 @@ pub fn export_options(args: &Value) -> Result<ultrafast_live::export::ExportOpti
         deadline: None,
         cancel: None,
         memory_wait: Default::default(),
+        keep: Default::default(),
+        tell: None,
     })
 }
 

@@ -2880,6 +2880,7 @@ dependencies = [
 name = "ultrafast-live"
 version = "0.2.2"
 dependencies = [
+ "blake3",
  "cpal",
  "png",
  "serde",

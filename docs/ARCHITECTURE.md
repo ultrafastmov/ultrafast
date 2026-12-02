@@ -523,8 +523,10 @@ and zero uploads beyond uniforms**.
    (see Motion blur).
 10. ✅ Vulkan backend on NVIDIA: renders on a Cloud Run L4 with
     zero-readback NVENC export and NVDEC decode; `export --workers N` runs
-    render threads with a GPU queue each (flagship: 23 fps on the L4, 20 on
-    an M3 Max; a 12 s talking-head short in about 1 s warm). The same
+    render threads with a GPU queue each, taking turns at the film's parts
+    (about 500 frames, ended at cuts) and halving what another has left when
+    they run out; parts are joined without re-encoding (flagship: 23 fps on the
+    L4, 20 on an M3 Max; a 12 s talking-head short in about 1 s warm). The same
     backend runs on Windows (NVENC, ffmpeg decode).
 11. ✅ Reconstruction loop: `probe` (format, shots, contact sheet),
     `extract`, `compare` (PSNR/SSIM, diff images), `fit` (Nelder-Mead over

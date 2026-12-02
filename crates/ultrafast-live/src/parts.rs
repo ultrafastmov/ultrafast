@@ -23,6 +23,34 @@ pub fn split(total: u64, workers: u64) -> Vec<Range<u64>> {
     (0..n).map(|i| total * i / n..total * (i + 1) / n).collect()
 }
 
+/// Like [`split`] for the frames `span`, with the ends of parts moved to a
+/// cut near them (`cuts`, in order): a part then shows as few shots as it
+/// can, so changing one changes few parts, and starts where a key frame
+/// would come anyway.
+pub fn split_at(span: &Range<u64>, workers: u64, cuts: &[u64]) -> Vec<Range<u64>> {
+    let even = split(span.end - span.start, workers);
+    let reach = even.first().map_or(0, |p| (p.end - p.start) / 3);
+    let mut ends: Vec<u64> = Vec::new();
+    for p in &even {
+        let end = span.start + p.end;
+        let near = cuts
+            .iter()
+            .copied()
+            .filter(|c| c.abs_diff(end) <= reach && *c > ends.last().copied().unwrap_or(span.start) && *c < span.end)
+            .min_by_key(|c| c.abs_diff(end));
+        ends.push(if end == span.end { end } else { near.unwrap_or(end) });
+    }
+    let mut at = span.start;
+    let mut out = Vec::new();
+    for end in ends {
+        if end > at {
+            out.push(at..end);
+            at = end;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Waiting,
@@ -297,6 +325,21 @@ mod tests {
             assert!(parts.windows(2).all(|w| w[0].end == w[1].start));
             assert!(parts.iter().all(|p| !p.is_empty()));
         }
+    }
+
+    #[test]
+    fn parts_end_at_cuts_near_their_ends() {
+        // 3 parts of 500: the cut at 480 is near the first end, 1200 is not
+        // near the second's.
+        assert_eq!(
+            split_at(&(0..1500), 1, &[30, 480, 700, 1200]),
+            [0..480, 480..1000, 1000..1500]
+        );
+        assert_eq!(split_at(&(2000..3500), 1, &[]), [2000..2500, 2500..3000, 3000..3500]);
+        // Never empty, never out of order.
+        let parts = split_at(&(0..10), 5, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!((parts[0].start, parts[parts.len() - 1].end), (0, 10));
+        assert!(parts.windows(2).all(|w| w[0].end == w[1].start && !w[0].is_empty()));
     }
 
     #[test]
