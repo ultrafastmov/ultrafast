@@ -135,6 +135,7 @@ pub fn export_options(args: &Value) -> Result<ultrafast_live::export::ExportOpti
         end: args.get("to").and_then(Value::as_f64),
         deadline: None,
         cancel: None,
+        memory_wait: Default::default(),
     })
 }
 

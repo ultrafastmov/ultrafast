@@ -469,6 +469,7 @@ impl Engine {
             end: Some(p.to),
             deadline: Some(deadline),
             cancel: None,
+            memory_wait: Default::default(),
         };
         let t_render = Instant::now();
         let mut first_frame: Option<f64> = None;

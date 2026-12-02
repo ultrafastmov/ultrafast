@@ -208,3 +208,11 @@ a frame doesn't fit with the GPU to itself, and the error names the frame, the
 layer and the bytes. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the
 first frame and every Nth after it, each frame's peak and largest layers
 included; `ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates.
+
+Several jobs on one GPU (other agents' renders, other programs): add `--wait`
+to a command that renders, or set `ULTRAFAST_GPU_LOCK=path` for all of them,
+and they run one at a time in the order they came; `flock path command` in
+your own scripts shares the same lock. `check` and `plan` need next to no GPU
+memory and never wait. Without the lock, a frame that other programs left no
+room for frees what its process holds and waits for them, up to
+`ULTRAFAST_GPU_WAIT` seconds (60; 0 fails at once).

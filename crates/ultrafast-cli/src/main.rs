@@ -8,6 +8,7 @@ use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Node, Param};
 use ultrafast_render::{Mode, Renderer};
 
+mod gpulock;
 mod mcp;
 mod serve;
 
@@ -138,7 +139,11 @@ usage:
                                              shows a reference video split against it
   ultrafast send   '<json request>' [--port 7878]
                                              send one request to a live session
-                                             (reads requests from stdin if none given)";
+                                             (reads requests from stdin if none given)
+
+Several jobs on one GPU: --wait on a rendering command (or ULTRAFAST_GPU_LOCK=path, for every one)
+runs them one at a time, in the order they came, sharing the lock with scripts that use `flock path`.
+A frame that other programs left no memory for waits for them, ULTRAFAST_GPU_WAIT seconds (60).";
 
 /// The usage of `cmd` (each of its forms, with their notes), or all of it
 /// when `cmd` is not a command.
@@ -153,6 +158,8 @@ fn usage_for(cmd: &str) -> String {
                 .strip_prefix(&head)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
         }
+        // What follows the commands is about all of them.
+        keep &= !t.is_empty();
         if keep {
             lines.push(line);
         }
@@ -204,6 +211,7 @@ fn main() -> Result<()> {
             "--json",
             "--cloud",
             "--memory",
+            "--wait",
         ];
         let mut v = Vec::new();
         let mut i = 0;
@@ -218,6 +226,38 @@ fn main() -> Result<()> {
         v
     };
     let doc_path = || pos.get(1).map(PathBuf::from).context("missing <doc.json>");
+
+    // Jobs that fill the GPU take turns, when asked to; those that use next
+    // to none of it (check, plan) and those that stay (live, serve, mcp)
+    // don't.
+    const JOBS: &[&str] = &[
+        "render",
+        "sheet",
+        "frames",
+        "review",
+        "inspect",
+        "profile",
+        "estimate",
+        "bench",
+        "export",
+        "batch",
+        "warm",
+        "extract",
+        "compare",
+        "fit",
+        "fit-motion",
+        "match-font",
+        "plate",
+        "reconstruct",
+        "layers",
+    ];
+    let _gpu = match gpulock::path(has("--wait")) {
+        Some(path) if JOBS.contains(&cmd.as_str()) => Some(
+            gpulock::take(&path, |text| say(&format!("ultrafast: {text}")))
+                .with_context(|| format!("the GPU lock {}", path.display()))?,
+        ),
+        _ => None,
+    };
 
     match cmd.as_str() {
         "mcp" => mcp::serve()?,
@@ -712,6 +752,7 @@ fn main() -> Result<()> {
                 end: flag("--to").map(|s| s.parse()).transpose()?,
                 deadline: None,
                 cancel: None,
+                memory_wait: memory_wait(),
             };
             // Every combination is checked before anything renders.
             let target = opts
@@ -1388,7 +1429,22 @@ fn parse_times(s: &str) -> Result<Vec<f64>> {
 /// A renderer for a command that renders and exits: kernels compile as
 /// its frames need them (see `Renderer::new_on_demand`).
 fn renderer(doc_path: &Path) -> Result<Renderer> {
-    renderer_with(doc_path, Renderer::new_on_demand(Device::new()?)?)
+    let mut r = renderer_with(doc_path, Renderer::new_on_demand(Device::new()?)?)?;
+    r.set_memory_wait(memory_wait());
+    Ok(r)
+}
+
+/// How long a frame waits for other programs to free GPU memory:
+/// ULTRAFAST_GPU_WAIT seconds (default 60; 0: not at all).
+fn memory_wait() -> std::time::Duration {
+    let seconds = std::env::var("ULTRAFAST_GPU_WAIT").ok().and_then(|v| v.parse().ok());
+    std::time::Duration::try_from_secs_f64(seconds.unwrap_or(60.0)).unwrap_or_default()
+}
+
+/// A line on stderr, closed or not.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 fn renderer_with(doc_path: &Path, mut r: Renderer) -> Result<Renderer> {

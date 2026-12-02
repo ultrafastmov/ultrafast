@@ -43,6 +43,9 @@ pub struct ExportOptions {
     /// Give up with [`CANCELLED`] once this is set (Ctrl-C); checked before
     /// every frame.
     pub cancel: Option<&'static AtomicBool>,
+    /// How long a frame that doesn't fit in what other programs leave of
+    /// the GPU waits for them to free some (default: not at all).
+    pub memory_wait: std::time::Duration,
 }
 
 impl ExportOptions {
@@ -321,6 +324,7 @@ fn export_target_as(
     renderer.set_output_size(size);
     if run.whole == Whole::File {
         renderer.device().reset_peak();
+        renderer.set_memory_wait(opts.memory_wait);
     }
     let result = export_frames(renderer, doc, path, target, clock, opts, &mut progress, run);
     renderer.set_output_size(own_size);
@@ -1303,6 +1307,12 @@ pub fn export_parallel(
                 None => renderer_for(),
             };
             let result = made.and_then(|mut r| {
+                // Alone, it waits for other programs; with others of this
+                // export running, it leaves the film to them.
+                r.set_memory_wait(match board.active() {
+                    1 => opts.memory_wait,
+                    _ => std::time::Duration::ZERO,
+                });
                 let report = export_target_as(
                     &mut r,
                     film,

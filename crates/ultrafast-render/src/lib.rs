@@ -186,7 +186,8 @@ pub struct FrameReport {
     /// time will differ, so a paused player draws again.
     pub media_pending: usize,
     /// The frame ran out of GPU memory at first, and fit once everything
-    /// kept from earlier frames was let go.
+    /// kept from earlier frames was let go (or other programs had freed
+    /// some; see [`Renderer::set_memory_wait`]).
     pub retried: bool,
     pub cpu_encode_ms: f64,
     pub plan_ms: f64,
@@ -631,6 +632,8 @@ pub struct Renderer {
     mb_release: Vec<Texture>,
     /// The group being encoded (what an allocation that fails was for).
     encoding: Option<usize>,
+    /// How long a frame waits for other programs to free GPU memory.
+    memory_wait: std::time::Duration,
     /// Motion blur turned off (a player while it plays: one sample a frame).
     mb_off: bool,
     /// Bytes of resident slot textures before unused ones are given back.
@@ -777,6 +780,7 @@ impl Renderer {
             mb_acc: Vec::new(),
             mb_release: Vec::new(),
             encoding: None,
+            memory_wait: std::time::Duration::ZERO,
             mb_off: false,
             slot_budget: 0,
             sequential: false,
@@ -2036,13 +2040,18 @@ impl Renderer {
                     retried: true,
                     ..Default::default()
                 };
-                match self.encode_frame(doc, t, &mut report) {
-                    Err(e) => {
-                        let e = self.shortage_at(e, t);
-                        self.release_gpu();
+                let deadline = Instant::now() + self.memory_wait;
+                loop {
+                    let e = match self.encode_frame(doc, t, &mut report) {
+                        Ok(o) => break o,
+                        Err(e) => self.shortage_at(e, t),
+                    };
+                    let export = self.export.take();
+                    self.release_gpu();
+                    self.export = export;
+                    if !e.is_out_of_memory() || !self.wait_for_room(deadline) {
                         return Err(e);
                     }
-                    ok => ok?,
                 }
             }
             other => other?,
@@ -2179,6 +2188,33 @@ impl Renderer {
         // Consumers get the frame in device texels: the texture at the
         // view's density, its origin and the header's size in texels.
         self.on_device_grid(result?, doc, t, list)
+    }
+
+    /// How long a frame that doesn't fit in what other programs leave of the
+    /// GPU waits for them to free some (it holds next to nothing
+    /// meanwhile). Zero, the default: not at all.
+    pub fn set_memory_wait(&mut self, wait: std::time::Duration) {
+        self.memory_wait = wait;
+    }
+
+    /// Waits a moment for other programs to free GPU memory. False when
+    /// they hold too little to be the reason, or `deadline` has passed.
+    fn wait_for_room(&self, deadline: Instant) -> bool {
+        let start = self.device.memory_state();
+        let now = Instant::now();
+        if now >= deadline || start.others() < start.total / 20 {
+            return false;
+        }
+        // Until they have freed something worth trying again for; now and
+        // then anyway (what little this one was short of may have come).
+        let until = deadline.min(now + std::time::Duration::from_secs(2));
+        while Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.device.memory_state().free() > start.free() + (64 << 20) {
+                break;
+            }
+        }
+        true
     }
 
     /// `e` as the error of the frame at `t`, naming what was being drawn.

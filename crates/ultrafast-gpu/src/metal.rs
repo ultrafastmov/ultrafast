@@ -71,6 +71,8 @@ struct Inner {
     /// The most memory this process may allocate (0: whatever there is),
     /// and the most it has held since [`Device::reset_peak`].
     limit: AtomicU64,
+    /// Memory to count as other programs' ([`Device::pretend_others`]).
+    others: AtomicU64,
     peak_bytes: AtomicU64,
     frame_peak: AtomicU64,
 }
@@ -203,6 +205,7 @@ impl Device {
                         .and_then(|v| v.parse::<u64>().ok())
                         .map_or(0, |mb| mb << 20),
                 ),
+                others: AtomicU64::new(0),
                 peak_bytes: AtomicU64::new(0),
                 frame_peak: AtomicU64::new(0),
             }),
@@ -275,7 +278,7 @@ impl Device {
         MemoryState {
             total,
             used: self.memory_in_use(),
-            budget: total,
+            budget: total.saturating_sub(self.inner.others.load(Ordering::Relaxed)),
         }
     }
 
@@ -284,6 +287,12 @@ impl Device {
     /// ULTRAFAST_GPU_MEMORY_MB sets it from the start.
     pub fn set_memory_limit(&self, bytes: u64) {
         self.inner.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` of the memory limit as held by other programs: what a
+    /// shared GPU looks like, for tests.
+    pub fn pretend_others(&self, bytes: u64) {
+        self.inner.others.store(bytes, Ordering::Relaxed);
     }
 
     /// The most memory allocated at once since [`Device::reset_peak`].
@@ -348,7 +357,8 @@ impl Device {
             self.shortage(&what, bytes)
         };
         let limit = self.inner.limit.load(Ordering::Relaxed);
-        if limit > 0 && self.memory_in_use() + bytes > limit {
+        let others = self.inner.others.load(Ordering::Relaxed);
+        if limit > 0 && self.memory_in_use() + bytes + others > limit {
             return Err(shortage());
         }
         let raw = unsafe {

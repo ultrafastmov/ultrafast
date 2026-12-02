@@ -295,3 +295,46 @@ fn a_fade_starting_inside_the_shutter_is_not_skipped() {
     // The frame the fade starts in shows it: the case is the one meant.
     assert_eq!(lit, [false, true, true]);
 }
+
+/// A frame that other programs left no room for waits for them, as long as
+/// it is told to.
+#[test]
+fn a_frame_waits_for_other_programs_to_free_memory() {
+    use std::time::{Duration, Instant};
+    let d = film(false);
+    let mut r = renderer(&d);
+    let want = r.render_rgba8(&d, 0.5).unwrap().0;
+    r.release_gpu();
+    let base = r.device().memory_live();
+    let needs = {
+        r.device().reset_peak();
+        r.render_rgba8(&d, 0.5).unwrap();
+        r.device().memory_peak() - base
+    };
+    r.release_gpu();
+    // A GPU with room for four such frames, the rest of it taken.
+    let total = base + 4 * needs;
+    r.device().set_memory_limit(total);
+    r.device().pretend_others(total - base - needs / 4);
+    let t0 = Instant::now();
+    let e = r.render_rgba8(&d, 0.5).unwrap_err();
+    assert!(e.to_string().contains("other programs"), "{e}");
+    assert!(t0.elapsed() < Duration::from_millis(500), "it wasn't told to wait");
+    // They let go of it after half a second.
+    r.set_memory_wait(Duration::from_secs(20));
+    let device = r.device().clone();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        device.pretend_others(0);
+    });
+    let t0 = Instant::now();
+    let (px, report) = r.render_rgba8(&d, 0.5).unwrap();
+    freed.join().unwrap();
+    assert!(px == want && report.retried);
+    assert!((0.4..5.0).contains(&t0.elapsed().as_secs_f64()), "{:?}", t0.elapsed());
+    // A frame too large for the GPU itself is not waited for.
+    r.device().set_memory_limit(base + needs / 4);
+    let t0 = Instant::now();
+    assert!(r.render_rgba8(&d, 2.5).is_err());
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+}

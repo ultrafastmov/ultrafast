@@ -284,6 +284,8 @@ struct Inner {
     /// The most device-local memory this process may allocate (0: whatever
     /// the GPU has).
     limit: std::sync::atomic::AtomicU64,
+    /// Device memory to count as other programs' ([`Device::pretend_others`]).
+    others: std::sync::atomic::AtomicU64,
     timestamp_period: f64,
     queue_family: u32,
     name: String,
@@ -738,7 +740,8 @@ impl Inner {
         };
         let device = location == MemoryLocation::GpuOnly;
         let limit = self.limit.load(Ordering::Relaxed);
-        if device && limit > 0 && self.live_bytes.load(Ordering::Relaxed) + requirements.size > limit {
+        let others = self.others.load(Ordering::Relaxed);
+        if device && limit > 0 && self.live_bytes.load(Ordering::Relaxed) + requirements.size + others > limit {
             return Err(self.shortage(name, requirements.size));
         }
         let allocate = |scheme| {
@@ -801,9 +804,9 @@ impl Inner {
         let live = self.live_bytes.load(Ordering::Relaxed);
         if limit > 0 {
             return MemoryState {
-                total: limit.min(size.max(limit)),
+                total: limit,
                 used: live,
-                budget: limit,
+                budget: limit.saturating_sub(self.others.load(Ordering::Relaxed)),
             };
         }
         if !self.memory_budget {
@@ -1226,6 +1229,7 @@ impl Device {
                     .and_then(|v| v.parse::<u64>().ok())
                     .map_or(0, |mb| mb << 20),
             ),
+            others: Default::default(),
             timestamp_period: props.limits.timestamp_period as f64,
             queue_family,
             name,
@@ -1282,6 +1286,12 @@ impl Device {
     /// GPU. ULTRAFAST_GPU_MEMORY_MB sets it from the start.
     pub fn set_memory_limit(&self, bytes: u64) {
         self.inner.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` of the memory limit as held by other programs: what a
+    /// shared GPU looks like, for tests.
+    pub fn pretend_others(&self, bytes: u64) {
+        self.inner.others.store(bytes, Ordering::Relaxed);
     }
 
     /// The most device memory live at once since [`Device::reset_peak`]
