@@ -1,0 +1,21 @@
+{
+ "params": {
+  "amount": 8
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  float2 c = size() * 0.5;\n  float2 dir = (pos - c) / size().y;\n  float k = param(0);\n  float4 g = input(0, pos);\n  float2 lo = float2(0.5), hi = size() - 0.5;\n  float r = input(0, clamp(pos + dir * k, lo, hi)).r;\n  float b = input(0, clamp(pos - dir * k, lo, hi)).b;\n  return float4(r, g.g, b, g.a);\n}",
+    "u0": "$amount"
+   }
+  }
+ }
+}

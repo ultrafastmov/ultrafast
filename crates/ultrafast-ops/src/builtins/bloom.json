@@ -1,0 +1,64 @@
+{
+ "params": {
+  "threshold": 0.75,
+  "radius": 32,
+  "intensity": 0.6,
+  "wide": 0.3
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "hot": {
+   "op": "levels",
+   "inputs": {
+    "source": "$source"
+   },
+   "params": {
+    "in_black": "$threshold",
+    "in_white": 2.0
+   }
+  },
+  "near": {
+   "op": "blur",
+   "inputs": {
+    "source": "hot"
+   },
+   "params": {
+    "radius": "$radius"
+   }
+  },
+  "far": {
+   "op": "blur",
+   "inputs": {
+    "source": "hot"
+   },
+   "params": {
+    "radius": 140
+   }
+  },
+  "lit": {
+   "op": "blend",
+   "inputs": {
+    "fg": "near",
+    "bg": "$source"
+   },
+   "params": {
+    "mode": "add",
+    "opacity": "$intensity"
+   }
+  },
+  "out": {
+   "op": "blend",
+   "inputs": {
+    "fg": "far",
+    "bg": "lit"
+   },
+   "params": {
+    "mode": "add",
+    "opacity": "$wide"
+   }
+  }
+ }
+}

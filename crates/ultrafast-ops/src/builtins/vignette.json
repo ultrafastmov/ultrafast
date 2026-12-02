@@ -1,0 +1,8 @@
+{
+        "params": { "inner": "#00000000", "outer": "#000000b0" },
+        "inputs": ["source"],
+        "output": "out",
+        "nodes": {
+            "shade": { "op": "gradient", "params": { "kind": "radial", "a": "$inner", "b": "$outer" } },
+            "out": { "op": "over", "inputs": { "fg": "shade", "bg": "$source" } }
+        }}

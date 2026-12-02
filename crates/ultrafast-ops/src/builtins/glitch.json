@@ -1,0 +1,25 @@
+{
+ "params": {
+  "amount": 0.5,
+  "roll": 0.35,
+  "tracking": 0.3
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "float h2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }\nfloat4 shade(float2 pos, float px) {\n  float t = time();\n  float amt = param(0);\n  float frame = floor(t * 30.0);\n  // Tear the frame into bands of random height and slide some sideways.\n  float coarse = floor(pos.y / 64.0);\n  float bandH = 6.0 + 90.0 * h2(float2(coarse, frame));\n  float band = floor(pos.y / bandH);\n  float pick = h2(float2(band, frame + 1.0));\n  float shift = pick > 1.0 - 0.4 * amt ? (h2(float2(band, frame + 7.0)) - 0.5) * 260.0 * amt : 0.0;\n  float2 p = pos + float2(shift, 0.0);\n  // Split the channels.\n  float split = (2.0 + 22.0 * amt) * (0.6 + 0.8 * h2(float2(frame, 3.0)));\n  float4 g = input(0, p);\n  float r = input(0, p + float2(split, 0.0)).r;\n  float b = input(0, p - float2(split, 0.0)).b;\n  float4 c = float4(r, g.g, b, g.a);\n  // Blocks of the picture freeze to a flat color now and then.\n  float2 blk = floor(pos / 24.0);\n  if (h2(blk + frame * 0.37) > 1.0 - 0.05 * amt * amt) c.rgb = input(0, (blk + 0.5) * 24.0).rgb * 1.3;\n  // Scanlines, a rolling tracking band, and snow.\n  c.rgb *= 0.86 + 0.14 * step(1.5, fmod(pos.y, 3.0));\n  float roll = frac(t * param(1)) * (size().y + 200.0) - 100.0;\n  float trk = smoothstep(46.0, 0.0, abs(pos.y - roll)) * param(2);\n  c.rgb = lerp(c.rgb, float3(h2(float2(pos.x * 0.05, frame + pos.y))) * 0.6, trk * 0.7);\n  c.rgb += (h2(pos + frame * 13.0) - 0.5) * (0.04 + 0.12 * amt);\n  return float4(max(c.rgb, 0.0), c.a);\n}",
+    "u0": "$amount",
+    "u1": "$roll",
+    "u2": "$tracking"
+   }
+  }
+ }
+}

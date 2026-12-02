@@ -1,0 +1,12 @@
+{
+        "params": { "color": "#000000", "opacity": 0.6, "offset": [8, 8], "radius": 12 },
+        "inputs": ["source"],
+        "output": "out",
+        "nodes": {
+            "tint": { "op": "solid", "params": { "color": "$color" } },
+            "silhouette": { "op": "mask", "inputs": { "source": "tint", "matte": "$source" } },
+            "soft": { "op": "blur", "inputs": { "source": "silhouette" }, "params": { "radius": "$radius" } },
+            "moved": { "op": "transform", "inputs": { "source": "soft" }, "params": { "anchor": [0, 0], "position": "$offset" } },
+            "faded": { "op": "opacity", "inputs": { "source": "moved" }, "params": { "opacity": "$opacity" } },
+            "out": { "op": "over", "inputs": { "fg": "$source", "bg": "faded" } }
+        }}

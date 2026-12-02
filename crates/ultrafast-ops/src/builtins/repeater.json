@@ -1,0 +1,15 @@
+{
+ "params": { "count": 6, "dx": 0, "dy": 0, "rotate": 0, "scale": 1, "fade": 1, "cx": 0, "cy": 0 },
+ "inputs": ["source"],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": { "in0": "$source" },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  int n = clamp(int(param(0) + 0.5), 1, 128);\n  float2 step = float2(param(1), param(2));\n  float rot = param(3) * 0.01745329;\n  float2 c = float2(param(6), param(7));\n  float4 acc = float4(0.0);\n  // Back to front, so copy 0 (the original) ends on top.\n  for (int i = n - 1; i >= 0; i--) {\n    float k = float(i);\n    float a = -rot * k;\n    float s = pow(max(param(4), 1e-3), k);\n    float2 q = pos - step * k - c;\n    q = float2(cos(a) * q.x - sin(a) * q.y, sin(a) * q.x + cos(a) * q.y) / s + c;\n    float4 v = input(0, q) * pow(saturate(param(5)), k);\n    acc = v + acc * (1.0 - v.a);\n  }\n  return acc;\n}",
+    "u0": "$count", "u1": "$dx", "u2": "$dy", "u3": "$rotate", "u4": "$scale", "u5": "$fade", "u6": "$cx", "u7": "$cy"
+   }
+  }
+ }
+}

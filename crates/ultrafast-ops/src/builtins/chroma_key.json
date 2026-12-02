@@ -1,0 +1,15 @@
+{
+ "params": { "r": 0.0, "g": 0.69, "b": 0.25, "tolerance": 0.12, "softness": 0.08, "spill": 0.8 },
+ "inputs": ["source"],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": { "in0": "$source" },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  float4 c = input(0, pos);\n  if (c.a <= 1e-5) return c;\n  float3 rgb = linear_to_srgb(saturate(c.rgb / c.a));\n  float3 key = float3(param(0), param(1), param(2));\n  // Distance in chroma (Cb, Cr), so shadows on the screen key too.\n  float2 ch = float2(dot(rgb, float3(-0.169, -0.331, 0.5)), dot(rgb, float3(0.5, -0.419, -0.081)));\n  float2 kc = float2(dot(key, float3(-0.169, -0.331, 0.5)), dot(key, float3(0.5, -0.419, -0.081)));\n  float d = length(ch - kc);\n  float a = smoothstep(param(3), param(3) + max(param(4), 1e-4), d);\n  // Spill: the key's channel may not exceed the other two.\n  float s = param(5);\n  if (key.g >= key.r && key.g >= key.b) rgb.g = lerp(rgb.g, min(rgb.g, max(rgb.r, rgb.b)), s);\n  else if (key.b >= key.r) rgb.b = lerp(rgb.b, min(rgb.b, max(rgb.r, rgb.g)), s);\n  else rgb.r = lerp(rgb.r, min(rgb.r, max(rgb.g, rgb.b)), s);\n  float alpha = a * c.a;\n  return float4(srgb_to_linear(rgb) * alpha, alpha);\n}",
+    "u0": "$r", "u1": "$g", "u2": "$b", "u3": "$tolerance", "u4": "$softness", "u5": "$spill"
+   }
+  }
+ }
+}

@@ -1,0 +1,27 @@
+{
+ "params": {
+  "cell": 11,
+  "r": 0.49,
+  "g": 1.0,
+  "b": 0.61
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  // Re-sample the wordmark on an LED dot grid.\n  float cell = param(0);\n  float2 c = (floor(pos / cell) + 0.5) * cell;\n  float a = input(0, c).a;\n  float d = length(pos - c) / cell;\n  float dot_ = smoothstep(0.42, 0.30, d) * step(0.35, a);\n  float3 col = srgb_to_linear(float3(param(1), param(2), param(3)));\n  return float4(col * dot_, dot_);\n}",
+    "u0": "$cell",
+    "u1": "$r",
+    "u2": "$g",
+    "u3": "$b"
+   }
+  }
+ }
+}

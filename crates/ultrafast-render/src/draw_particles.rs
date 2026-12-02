@@ -1,0 +1,180 @@
+//! The particle pass: sprites drawn into a texture sized to their bounds.
+
+use super::*;
+
+impl Renderer {
+    /// Draws a particle system into a texture sized to its bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_particles(
+        &mut self,
+        plan: &Plan,
+        g: &plan::Group,
+        sprite: Option<Placed>,
+        prev: Option<Placed>,
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Result<Placed, RenderError> {
+        let pn = &plan.nodes[g.root];
+        let (lt, on) = local_time(pn, self.at(t));
+        let node = &doc.nodes[&pn.id];
+        let sys = if on && node.op == "swarm" {
+            swarm::evaluate(&pn.id, node, lt, &mut self.fonts, &self.base_dir, &mut self.swarm_homes)?
+        } else if on {
+            particles::evaluate(&pn.id, node, lt)?
+        } else {
+            particles::Particles {
+                data: Vec::new(),
+                count: 0,
+                bounds: [0.0; 4],
+            }
+        };
+        if self.sprites.is_none() {
+            let target = if self.device.backend() == "metal" {
+                ultrafast_shaderc::Target::Metal
+            } else {
+                ultrafast_shaderc::Target::Spirv
+            };
+            let code = ultrafast_shaderc::Compiler::new()
+                .compile_stages(
+                    include_str!("../shaders/particles.slang"),
+                    &[
+                        ("vs_particle", ultrafast_shaderc::Stage::Vertex),
+                        ("fs_particle", ultrafast_shaderc::Stage::Fragment),
+                    ],
+                    target,
+                )
+                .map_err(|e| RenderError::Setup(e.to_string()))?;
+            let lib = self.device.library(&code.code)?;
+            let over = self.device.draw_pipeline(
+                &lib,
+                "vs_particle",
+                "fs_particle",
+                1,
+                false,
+                ultrafast_gpu::Blend::Over,
+                PixelFormat::Rgba16Float,
+            )?;
+            let add = self.device.draw_pipeline(
+                &lib,
+                "vs_particle",
+                "fs_particle",
+                1,
+                false,
+                ultrafast_gpu::Blend::Add,
+                PixelFormat::Rgba16Float,
+            )?;
+            let one = 0x3c00u16.to_le_bytes();
+            let white = self.device.upload_texture(
+                TextureDesc {
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Rgba16Float,
+                    cpu_readable: false,
+                },
+                &[one[0], one[1], one[0], one[1], one[0], one[1], one[0], one[1]],
+            )?;
+            self.sprites = Some((over, add, self.device.create_buffer(16, None)?, white));
+        }
+        // Under motion blur, drawn once, each particle blurs itself along its
+        // path over the shutter (within the sampled waves the samples do).
+        let span = match (&self.mb_frame, self.mb_sample) {
+            (Some(f), None) if !self.mb_full => f.span,
+            _ => 0.0,
+        };
+        let reach = if span > 0.0 {
+            sys.data
+                .chunks_exact(12)
+                .map(|d| (d[8] as f64).hypot(d[9] as f64))
+                .fold(0.0, f64::max)
+                * span
+                / 2.0
+                + 1.0
+        } else {
+            0.0
+        };
+        // Region: the particles' bounds, clipped to a window around the
+        // frame, in device texels (px frame px each).
+        let px = self.view.px as f64;
+        let (fw, fh) = (self.view.w as f64, self.view.h as f64);
+        let b = [
+            (sys.bounds[0] - reach) / px,
+            (sys.bounds[1] - reach) / px,
+            (sys.bounds[2] + reach) / px,
+            (sys.bounds[3] + reach) / px,
+        ];
+        let r = if sys.count == 0 {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            intersect(
+                [b[0].floor(), b[1].floor(), b[2].ceil(), b[3].ceil()],
+                [-fw, -fh, 2.0 * fw, 2.0 * fh],
+            )
+        };
+        let (rw, rh) = (((r[2] - r[0]).max(1.0)) as u32, ((r[3] - r[1]).max(1.0)) as u32);
+        let bucket = |v: u32| (v.div_ceil(RASTER_BUCKET) * RASTER_BUCKET).max(RASTER_BUCKET);
+        let desc = TextureDesc {
+            width: bucket(rw).min(8192),
+            height: bucket(rh).min(8192),
+            format: PixelFormat::Rgba16Float,
+            cpu_readable: false,
+        };
+        let out = match prev {
+            Some(p) if p.tex.desc() == desc => p.tex,
+            Some(p) => {
+                self.pool.give_back(p.tex);
+                self.pool.lease(&self.device, desc)?
+            }
+            None => self.pool.lease(&self.device, desc)?,
+        };
+        // Sequential indices 0..6n, grown as needed.
+        let need = sys.count * 6 * 4;
+        let (over, add, mut idx, white) = self.sprites.clone().unwrap();
+        if idx.len() < need {
+            let n = (sys.count * 6).next_power_of_two();
+            let seq: Vec<u32> = (0..n as u32).collect();
+            idx = self.device.create_buffer(n * 4, Some(u32_bytes(&seq)))?;
+            self.sprites.as_mut().unwrap().2 = idx.clone();
+        }
+        let additive = ops::text(node, "blend") == Some("add");
+        // Region origin and size in frame px: particles are placed there.
+        let mut p = header(doc, t, self.view).to_vec();
+        p.extend([
+            (r[0] * px) as f32,
+            (r[1] * px) as f32,
+            (desc.width as f64 * px) as f32,
+            (desc.height as f64 * px) as f32,
+            span as f32,
+        ]);
+        let sprite_tex = sprite.as_ref().map(|s| &s.tex).unwrap_or(&white);
+        let draws = if sys.count > 0 {
+            vec![ultrafast_gpu::Draw {
+                pipeline: if additive { &add } else { &over },
+                params: &p,
+                vertices: ultrafast_gpu::BufferBinding::Data(f32_bytes(&sys.data)),
+                indices: &idx,
+                index_count: (sys.count * 6) as u32,
+                texture: sprite_tex,
+                texture2: &white,
+                texture3: &white,
+                texture4: &white,
+            }]
+        } else {
+            Vec::new()
+        };
+        list.draw_pass(
+            ultrafast_gpu::DrawTarget {
+                resolve: &out,
+                color: None,
+                depth: None,
+                clear: [0.0; 4],
+            },
+            &draws,
+        );
+        Ok(Placed {
+            tex: out,
+            origin: [(r[0] * px) as f32, (r[1] * px) as f32],
+            scale: px as f32,
+        })
+    }
+}

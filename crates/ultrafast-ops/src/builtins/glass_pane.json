@@ -1,0 +1,48 @@
+{
+ "params": {
+  "x": 540,
+  "y": 540,
+  "width": 600,
+  "height": 400,
+  "radius": 48,
+  "frost": 26,
+  "bend": 36,
+  "bevel": 34,
+  "gain": 0.92,
+  "lift": 0.06,
+  "light": 1.0
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "pane": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  float2 c = float2(param(0), param(1));\n  float2 hs = float2(param(2), param(3)) * 0.5;\n  float r = param(4);\n  float2 q = pos - c;\n  float d = sd_round_box(q, hs, r);\n  if (d > 2.0) return float4(0.0);\n  float aa = saturate(0.5 - d / max(px, 1e-3));\n  float e = 1.0;\n  float2 g = float2(sd_round_box(q + float2(e, 0.0), hs, r) - sd_round_box(q - float2(e, 0.0), hs, r),\n                    sd_round_box(q + float2(0.0, e), hs, r) - sd_round_box(q - float2(0.0, e), hs, r));\n  float2 n = g / max(length(g), 1e-5);\n  // The rim is a lens: bend light inwards near the edge.\n  float h = saturate(1.0 + d / param(6));\n  float2 sp = pos - n * h * h * param(5);\n  // Frost: a golden-angle disk of taps.\n  float rad = param(7);\n  float4 acc = float4(0.0);\n  for (int k = 0; k < 16; k++) {\n    float rr = rad * sqrt((float(k) + 0.5) / 16.0);\n    float a = float(k) * 2.39996;\n    acc += input(0, sp + rr * float2(cos(a), sin(a)));\n  }\n  float3 col = acc.rgb / 16.0;\n  col = col * param(8) + param(9);\n  // Light catches the upper-left rim; a softer return on the lower right.\n  float rim = pow(h, 5.0);\n  float lit = saturate(dot(n, float2(-0.55, -0.83)));\n  col += rim * (0.55 * lit + 0.12) * param(10);\n  // A hairline at the very edge.\n  col += smoothstep(1.8, 0.0, abs(d + 1.0)) * 0.22 * param(10);\n  return float4(col * aa, aa);\n}",
+    "u0": "$x",
+    "u1": "$y",
+    "u2": "$width",
+    "u3": "$height",
+    "u4": "$radius",
+    "u5": "$bend",
+    "u6": "$bevel",
+    "u7": "$frost",
+    "u8": "$gain",
+    "u9": "$lift",
+    "u10": "$light"
+   }
+  },
+  "out": {
+   "op": "over",
+   "inputs": {
+    "fg": "pane",
+    "bg": "$source"
+   }
+  }
+ }
+}

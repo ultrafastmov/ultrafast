@@ -617,6 +617,23 @@ impl Document {
         serde_json::to_string_pretty(self).expect("document serializes")
     }
 
+    /// A document of one graph's nodes (a component's, say), without
+    /// components or bookkeeping.
+    pub fn of_graph(version: u32, format: Format, output: NodeId, nodes: BTreeMap<NodeId, Node>) -> Self {
+        Document {
+            version,
+            format,
+            output,
+            nodes,
+            components: BTreeMap::new(),
+            revision: 0,
+            structure_revision: 0,
+            instance: 0,
+            unread: Vec::new(),
+            short_keys: false,
+        }
+    }
+
     /// A copy that renderers treat as a document of its own. A plain clone
     /// keeps the instance, so two clones edited the same number of times
     /// would look to a renderer like content it has already seen: make

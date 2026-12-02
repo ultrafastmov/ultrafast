@@ -1,0 +1,33 @@
+{
+ "params": {
+  "cell": 9,
+  "angle": 15,
+  "r": 1.0,
+  "g": 0.28,
+  "b": 0.69,
+  "seed": 1,
+  "tone": 0
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  float ang = param(0) * 0.01745329;\n  float cell = param(1);\n  float2x2 R = float2x2(cos(ang), -sin(ang), sin(ang), cos(ang));\n  float2 q = mul(R, pos) / cell;\n  float2 c = floor(q) + 0.5;\n  float2 cpos = mul(transpose(R), c * cell);\n  float4 s = input(0, cpos);\n  // Dots from coverage (type, shapes, mattes) or, with tone, from how dark the source is (footage).\n  float dark = s.a > 0.0 ? 1.0 - dot(s.rgb / s.a, float3(0.2126, 0.7152, 0.0722)) : 0.0;\n  float d = saturate(param(6) > 0.5 ? dark * s.a : s.a);\n  // Dot radius from coverage (area-true up to touching dots, then filling in).\n  float r = d < 0.785 ? sqrt(d / 3.14159) : 0.5 + (d - 0.785) * 1.1;\n  float dist = length(q - c);\n  float cov = saturate((r - dist) * cell / max(px, 1e-3) + 0.5);\n  // Riso ink is uneven: mottle it.\n  float m = 0.86 + 0.14 * snoise(float3(pos * 0.035, param(5)));\n  cov *= m;\n  float3 ink = srgb_to_linear(float3(param(2), param(3), param(4)));\n  return float4(ink * cov, cov);\n}",
+    "u0": "$angle",
+    "u1": "$cell",
+    "u2": "$r",
+    "u3": "$g",
+    "u4": "$b",
+    "u5": "$seed",
+    "u6": "$tone"
+   }
+  }
+ }
+}

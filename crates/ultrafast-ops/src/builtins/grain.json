@@ -1,0 +1,28 @@
+{
+ "params": {
+  "amount": 0.07
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "noise": {
+   "op": "shader",
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  float2 p = floor(pos) + floor(time() * 24.0) * float2(37.0, 17.0);\n  float h = frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453);\n  float g = frac(sin(dot(p + 3.1, float2(39.346, 11.135))) * 24634.6345);\n  float n = (h + g) * 0.5;\n  return float4(float3(n), 1.0);\n}"
+   }
+  },
+  "out": {
+   "op": "blend",
+   "inputs": {
+    "fg": "noise",
+    "bg": "$source"
+   },
+   "params": {
+    "mode": "overlay",
+    "opacity": "$amount"
+   }
+  }
+ }
+}

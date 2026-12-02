@@ -1,0 +1,40 @@
+{
+ "params": {
+  "phosphor": 0.9
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "glow": {
+   "op": "blur",
+   "inputs": {
+    "source": "$source"
+   },
+   "params": {
+    "radius": 14
+   }
+  },
+  "lit": {
+   "op": "blend",
+   "inputs": {
+    "fg": "glow",
+    "bg": "$source"
+   },
+   "params": {
+    "mode": "add",
+    "opacity": "$phosphor"
+   }
+  },
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "lit"
+   },
+   "params": {
+    "code": "float4 shade(float2 pos, float px) {\n  float2 sz = size();\n  float2 uv = pos / sz * 2.0 - 1.0;\n  // Curved glass.\n  uv *= 1.0 + float2(0.045, 0.07) * float2(uv.y * uv.y, uv.x * uv.x);\n  float2 p = (uv * 0.5 + 0.5) * sz;\n  float2 e = abs(uv);\n  float inside = smoothstep(1.0, 0.985, max(e.x, e.y));\n  float4 c = input(0, p);\n  // Beam rows and an aperture grille.\n  float row = 0.62 + 0.38 * pow(abs(sin(pos.y * 3.14159 / 3.0)), 0.8);\n  float m = fmod(floor(pos.x), 3.0);\n  float3 grille = m < 1.0 ? float3(1.0, 0.72, 0.72) : (m < 2.0 ? float3(0.72, 1.0, 0.72) : float3(0.72, 0.72, 1.0));\n  float flick = 0.97 + 0.03 * sin(time() * 115.0) + 0.02 * sin(time() * 7.0);\n  float vig = 1.0 - 0.35 * dot(uv, uv) * 0.5;\n  c.rgb *= grille * row * flick * vig;\n  // The glass itself: a faint sheen and a dark bezel.\n  c.rgb += 0.012 * float3(0.7, 1.0, 0.8) * (1.0 - smoothstep(0.0, 1.2, length(uv - float2(-0.4, -0.5))));\n  return float4(c.rgb * inside, 1.0) + float4(float3(0.004), 1.0) * (1.0 - inside);\n}"
+   }
+  }
+ }
+}

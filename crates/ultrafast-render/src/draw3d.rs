@@ -1,0 +1,762 @@
+//! The 3D pass: meshes, lights and a camera, with depth, shadows and depth
+//! of field.
+
+use super::*;
+
+/// Hash of every parameter a 3D pass depends on, for static caching.
+pub(crate) fn scene_key(plan: &Plan, g: &plan::Group, doc: &Document, t: At) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for &m in &g.nodes {
+        let pn = &plan.nodes[m];
+        let (lt, on) = local_time(pn, t);
+        on.hash(&mut h);
+        geom::geometry_key(&doc.nodes[&pn.id], lt, &ops::Affine::IDENTITY).hash(&mut h);
+    }
+    h.finish()
+}
+
+impl Renderer {
+    /// Largest on-screen movement (frame px) of any mesh's bounds between
+    /// t0 and t1; infinite when it cannot tell (meshes not built yet,
+    /// visibility changing, corners behind the camera).
+    pub(crate) fn scene_motion_px(&self, plan: &Plan, g: &plan::Group, doc: &Document, t0: f64, t1: f64) -> f32 {
+        use scene3d::{Mat4, Params};
+        let Some(three) = self.three.as_ref() else {
+            return f32::INFINITY;
+        };
+        let (fw, fh) = (doc.format.width as f32, doc.format.height as f32);
+        let project = |t: f64| -> Option<Vec<[f32; 2]>> {
+            let (mut eye, mut target, mut up) = ([0.0f32, 0.0, 5.0], [0.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0]);
+            let (mut fov, mut near, mut far) = (45.0f32, 0.1f32, 1000.0f32);
+            for &o in &g.nodes[..g.nodes.len() - 1] {
+                let pn = &plan.nodes[o];
+                let (lt, on) = local_time(pn, self.at(t));
+                if pn.def.name != "camera" || !on {
+                    continue;
+                }
+                let node = &doc.nodes[&pn.id];
+                let p = Params { node, t: lt };
+                target = p.vec("target", target);
+                up = p.vec("up", up);
+                fov = p.num("fov", fov);
+                near = p.num("near", near);
+                far = p.num("far", far);
+                eye = if pn_has(node, "orbit") {
+                    let [az, el, dist] = p.vec("orbit", [0.0, 0.0, 5.0]);
+                    let (az, el) = (az.to_radians(), el.to_radians());
+                    [
+                        target[0] + dist * el.cos() * az.sin(),
+                        target[1] + dist * el.sin(),
+                        target[2] + dist * el.cos() * az.cos(),
+                    ]
+                } else {
+                    p.vec("position", eye)
+                };
+            }
+            let vp = Mat4::perspective(fov, fw / fh.max(1.0), near, far).mul(&Mat4::look_at(eye, target, up));
+            let mut pts = Vec::new();
+            for &o in &g.nodes[..g.nodes.len() - 1] {
+                let pn = &plan.nodes[o];
+                if pn.def.name != "mesh" {
+                    continue;
+                }
+                let (lt, on) = local_time(pn, self.at(t));
+                if !on {
+                    continue;
+                }
+                let node = &doc.nodes[&pn.id];
+                let [lo, hi] = three.meshes.get(&scene3d::mesh_key(node))?.3;
+                let m = Params { node, t: lt }.model().0;
+                let v = &vp.0;
+                for corner in 0..8 {
+                    let c = [
+                        if corner & 1 == 0 { lo[0] } else { hi[0] },
+                        if corner & 2 == 0 { lo[1] } else { hi[1] },
+                        if corner & 4 == 0 { lo[2] } else { hi[2] },
+                    ];
+                    let w = [
+                        m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + m[3],
+                        m[4] * c[0] + m[5] * c[1] + m[6] * c[2] + m[7],
+                        m[8] * c[0] + m[9] * c[1] + m[10] * c[2] + m[11],
+                        1.0,
+                    ];
+                    let clip: Vec<f32> = (0..4).map(|r| (0..4).map(|k| v[r * 4 + k] * w[k]).sum()).collect();
+                    // Corners behind the camera (a ground plane) say nothing.
+                    if clip[3] <= 1e-3 {
+                        pts.push([f32::NAN, f32::NAN]);
+                        continue;
+                    }
+                    pts.push([
+                        (clip[0] / clip[3] * 0.5 + 0.5) * fw,
+                        (0.5 - clip[1] / clip[3] * 0.5) * fh,
+                    ]);
+                }
+            }
+            Some(pts)
+        };
+        match (project(t0), project(t1)) {
+            (Some(a), Some(b)) if a.len() == b.len() => a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| {
+                    let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
+                    if d.is_nan() { 0.0 } else { d }
+                })
+                .fold(0.0, f32::max),
+            _ => f32::INFINITY,
+        }
+    }
+
+    /// Renders a `render3d` group: every connected mesh, lit by the connected
+    /// lights (the first directional light casts a shadow map), seen through
+    /// the connected camera, with depth and 4x MSAA.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_render3d(
+        &mut self,
+        plan: &Plan,
+        g: &plan::Group,
+        inputs: &[Placed],
+        out: &Texture,
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Result<(), RenderError> {
+        use scene3d::{Mat4, Params};
+        let when = self.at(t);
+        const SAMPLES: u32 = 4;
+        const SHADOW: u32 = 2048;
+        let (fw, fh) = (doc.format.width, doc.format.height);
+        // The scene draws on the device grid (the view's size); the shaders
+        // place textures and find screen positions in its texels, and every
+        // input texture is at the view's density.
+        let v = self.view;
+        let (dw, dh) = (v.w, v.h);
+        let dev = |o: [f32; 2]| [o[0] / v.px, o[1] / v.px];
+        if self.three.is_none() {
+            let target = if self.device.backend() == "metal" {
+                ultrafast_shaderc::Target::Metal
+            } else {
+                ultrafast_shaderc::Target::Spirv
+            };
+            use ultrafast_shaderc::Stage;
+            let code = ultrafast_shaderc::Compiler::new()
+                .compile_stages(
+                    include_str!("../shaders/lib3d.slang"),
+                    &[
+                        ("vs_mesh", Stage::Vertex),
+                        ("fs_mesh", Stage::Fragment),
+                        ("vs_shadow", Stage::Vertex),
+                        ("fs_shadow", Stage::Fragment),
+                        ("fs_dist", Stage::Fragment),
+                    ],
+                    target,
+                )
+                .map_err(|e| RenderError::Setup(e.to_string()))?;
+            let lib = self.device.library(&code.code)?;
+            let pipeline = self.device.draw_pipeline(
+                &lib,
+                "vs_mesh",
+                "fs_mesh",
+                SAMPLES,
+                true,
+                ultrafast_gpu::Blend::Opaque,
+                PixelFormat::Rgba16Float,
+            )?;
+            let shadow_pipeline = self.device.draw_pipeline(
+                &lib,
+                "vs_shadow",
+                "fs_shadow",
+                1,
+                true,
+                ultrafast_gpu::Blend::Opaque,
+                PixelFormat::R32Float,
+            )?;
+            let dist_pipeline = self.device.draw_pipeline(
+                &lib,
+                "vs_shadow",
+                "fs_dist",
+                1,
+                true,
+                ultrafast_gpu::Blend::Opaque,
+                PixelFormat::R32Float,
+            )?;
+            // 1x1 white RGBA16F (half 1.0 = 0x3c00).
+            let one = 0x3c00u16.to_le_bytes();
+            let white = self.device.upload_texture(
+                TextureDesc {
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Rgba16Float,
+                    cpu_readable: false,
+                },
+                &[one[0], one[1], one[0], one[1], one[0], one[1], one[0], one[1]],
+            )?;
+            let shadow_map = self.device.create_texture(TextureDesc {
+                width: SHADOW,
+                height: SHADOW,
+                format: PixelFormat::R32Float,
+                cpu_readable: false,
+            })?;
+            let shadow_depth = self
+                .device
+                .create_attachment(SHADOW, SHADOW, PixelFormat::Depth32Float, 1)?;
+            self.three = Some(Three {
+                pipeline,
+                shadow_pipeline,
+                shadow_map,
+                shadow_depth,
+                attachments: None,
+                dist_pipeline,
+                dof: None,
+                white,
+                meshes: HashMap::new(),
+            });
+        }
+
+        let root = &plan.nodes[g.root];
+        let (root_t, active) = local_time(root, when);
+        let rp = Params {
+            node: &doc.nodes[&root.id],
+            t: root_t,
+        };
+        let clear = rp.color("background", [0.0, 0.0, 0.0, 0.0]);
+        // Outside its time window the scene draws nothing, background included.
+        let clear = if active {
+            [clear[0] * clear[3], clear[1] * clear[3], clear[2] * clear[3], clear[3]]
+        } else {
+            [0.0; 4]
+        };
+        let sky = rp.color("sky", [0.9, 0.95, 1.0, 1.0]);
+        let ground = rp.color("ground", [0.35, 0.3, 0.28, 1.0]);
+        let ambient = rp.num("ambient", 0.35);
+        let shadows_on = !matches!(
+            doc.nodes[&root.id].params.get("shadows"),
+            Some(ultrafast_graph::Param::Bool(false))
+        );
+        let shadow_strength = rp.num("shadow_strength", 0.85);
+        // Fog toward `fog_color` (the background by default) between
+        // `fog` [start, end] world units from the camera.
+        let fog = match doc.nodes[&root.id].params.get("fog").and_then(|p| p.eval(root_t)) {
+            Some(v) if v.len() >= 2 => Some((v[0] as f32, (v[1] as f32).max(v[0] as f32 + 1e-3))),
+            _ => None,
+        };
+        let fog_color = {
+            let c = rp.color("fog_color", rp.color("background", [0.0, 0.0, 0.0, 1.0]));
+            [c[0], c[1], c[2]]
+        };
+        let env_intensity = rp.num("environment_intensity", 1.0);
+        let env_rotation = rp.num("environment_rotation", 0.0);
+        // An image on the `environment` port lights and reflects in the scene.
+        let env: Option<usize> = doc.nodes[&root.id].inputs.get("environment").and_then(|src| {
+            let si = root.inputs.iter().copied().find(|&i| plan.nodes[i].id == *src)?;
+            g.textures
+                .iter()
+                .position(|ts| *ts == TexSource::Group(plan.group_of[si]))
+        });
+        let env_origin = dev(env.map(|i| inputs[i].origin).unwrap_or([0.0, 0.0]));
+        // A blurred copy of the environment, for rough surfaces and diffuse
+        // light (a sparse disk over the sharp image would band).
+        let env_soft: Option<Placed> = match env {
+            Some(i) if active => {
+                let frame_rect = [0.0, 0.0, fw as f64, fh as f64];
+                let sigma = fw.max(fh) as f64 * 0.025;
+                let spread = Spread::even(sigma);
+                Some(
+                    self.encode_blur(&inputs[i], spread.grow(frame_rect), &spread, None, false, doc, t, list)?
+                        .0,
+                )
+            }
+            _ => None,
+        };
+        let env_soft_origin = dev(env_soft.as_ref().map(|p| p.origin).unwrap_or([0.0, 0.0]));
+        // Constant depth bias, in shadow-map texels of depth.
+        let shadow_bias = rp.num("shadow_bias", 1.0);
+
+        // Camera and lights.
+        let aspect = fw as f32 / fh.max(1) as f32;
+        let mut eye = [0.0f32, 0.0, 5.0];
+        let mut target = [0.0f32, 0.0, 0.0];
+        let mut up = [0.0f32, 1.0, 0.0];
+        let (mut fov, mut near, mut far) = (45.0f32, 0.1f32, 1000.0f32);
+        let mut lights: Vec<[f32; 8]> = Vec::new();
+        let mut meshes: Vec<usize> = Vec::new();
+        for &o in &g.nodes[..g.nodes.len() - 1] {
+            let pn = &plan.nodes[o];
+            let (lt, on) = local_time(pn, when);
+            if !on || !active {
+                continue;
+            }
+            let p = Params {
+                node: &doc.nodes[&pn.id],
+                t: lt,
+            };
+            match pn.def.name {
+                "camera" => {
+                    target = p.vec("target", target);
+                    up = p.vec("up", up);
+                    fov = p.num("fov", fov);
+                    near = p.num("near", near);
+                    far = p.num("far", far);
+                    eye = if pn_has(&doc.nodes[&pn.id], "orbit") {
+                        // Orbit: azimuth, elevation (degrees), distance around target.
+                        let [az, el, dist] = p.vec("orbit", [0.0, 0.0, 5.0]);
+                        let (az, el) = (az.to_radians(), el.to_radians());
+                        [
+                            target[0] + dist * el.cos() * az.sin(),
+                            target[1] + dist * el.sin(),
+                            target[2] + dist * el.cos() * az.cos(),
+                        ]
+                    } else {
+                        p.vec("position", eye)
+                    };
+                }
+                "light" => {
+                    let c = p.color("color", [1.0, 1.0, 1.0, 1.0]);
+                    let point = p.text("kind") == Some("point");
+                    let v = if point {
+                        p.vec("position", [0.0, 2.0, 2.0])
+                    } else {
+                        p.vec("direction", [0.4, 0.8, 0.6])
+                    };
+                    lights.push([
+                        point as u8 as f32,
+                        v[0],
+                        v[1],
+                        v[2],
+                        c[0],
+                        c[1],
+                        c[2],
+                        p.num("intensity", 3.0),
+                    ]);
+                }
+                "mesh" => meshes.push(o),
+                _ => {}
+            }
+        }
+        if lights.is_empty() {
+            // A default key and rim light so an unlit scene is still readable.
+            lights.push([0.0, 0.5, 0.8, 0.6, 1.0, 0.98, 0.95, 3.0]);
+            lights.push([0.0, -0.6, 0.3, -0.7, 0.6, 0.7, 1.0, 1.2]);
+        }
+        // The first directional light casts the shadow: put it first.
+        if let Some(i) = lights.iter().position(|l| l[0] < 0.5) {
+            lights.swap(0, i);
+        }
+        lights.truncate(16);
+        let view = Mat4::look_at(eye, target, up);
+        let view_proj = Mat4::perspective(fov, aspect, near, far).mul(&view);
+
+        // Meshes: geometry from the cache, uploaded once.
+        let three = self.three.as_mut().unwrap();
+        if three
+            .attachments
+            .as_ref()
+            .is_none_or(|(c, _)| c.desc().width != dw || c.desc().height != dh)
+        {
+            three.attachments = Some((
+                self.device
+                    .create_attachment(dw, dh, PixelFormat::Rgba16Float, SAMPLES)?,
+                self.device
+                    .create_attachment(dw, dh, PixelFormat::Depth32Float, SAMPLES)?,
+            ));
+        }
+        struct MeshDraw {
+            key: String,
+            model: Mat4,
+            params: Vec<f32>,
+            texture: Option<usize>,
+            /// Glass: transmission, index of refraction, thickness,
+            /// dispersion.
+            glass: Option<[f32; 4]>,
+        }
+        let mut draws_params: Vec<MeshDraw> = Vec::new();
+        let mut scene_min = [f32::MAX; 3];
+        let mut scene_max = [f32::MIN; 3];
+        for &o in &meshes {
+            let pn = &plan.nodes[o];
+            let node = &doc.nodes[&pn.id];
+            let key = scene3d::mesh_key(node);
+            if !three.meshes.contains_key(&key) {
+                let m = scene3d::build_mesh(&pn.id, node, &self.base_dir, &mut self.fonts)?;
+                let vb = self
+                    .device
+                    .create_buffer(m.vertices.len() * 4, Some(f32_bytes(&m.vertices)))?;
+                let ib = self
+                    .device
+                    .create_buffer(m.indices.len() * 4, Some(u32_bytes(&m.indices)))?;
+                let mut lo = [f32::MAX; 3];
+                let mut hi = [f32::MIN; 3];
+                for v in m.vertices.chunks_exact(8) {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v[k]);
+                        hi[k] = hi[k].max(v[k]);
+                    }
+                }
+                three
+                    .meshes
+                    .insert(key.clone(), (vb, ib, m.indices.len() as u32, [lo, hi]));
+            }
+            let p = Params {
+                node,
+                t: local_time(pn, when).0,
+            };
+            let model = p.model();
+            // World bounds for fitting the shadow camera.
+            let [lo, hi] = three.meshes[&key].3;
+            for corner in 0..8 {
+                let c = [
+                    if corner & 1 == 0 { lo[0] } else { hi[0] },
+                    if corner & 2 == 0 { lo[1] } else { hi[1] },
+                    if corner & 4 == 0 { lo[2] } else { hi[2] },
+                ];
+                let m = &model.0;
+                let w = [
+                    m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + m[3],
+                    m[4] * c[0] + m[5] * c[1] + m[6] * c[2] + m[7],
+                    m[8] * c[0] + m[9] * c[1] + m[10] * c[2] + m[11],
+                ];
+                for k in 0..3 {
+                    scene_min[k] = scene_min[k].min(w[k]);
+                    scene_max[k] = scene_max[k].max(w[k]);
+                }
+            }
+            let normal = model.inverse_affine().transpose();
+            let base = p.color("color", [0.8, 0.8, 0.8, 1.0]);
+            let emissive = p.color("emissive", [0.0, 0.0, 0.0, 1.0]);
+            let texture = pn.inputs.first().and_then(|&src| {
+                g.textures
+                    .iter()
+                    .position(|ts| *ts == TexSource::Group(plan.group_of[src]))
+            });
+            let origin = dev(texture.map(|i| inputs[i].origin).unwrap_or([0.0, 0.0]));
+            let mut prm = header(doc, t, self.view).to_vec();
+            prm.extend(model.0);
+            prm.extend(view_proj.0);
+            prm.extend(normal.0);
+            prm.extend(base);
+            prm.extend([
+                p.num("metallic", 0.0),
+                p.num("roughness", 0.5),
+                texture.is_some() as u8 as f32,
+                p.num("opacity", 1.0),
+            ]);
+            prm.extend([emissive[0], emissive[1], emissive[2], 0.0]);
+            prm.extend([eye[0], eye[1], eye[2], lights.len() as f32]);
+            prm.extend([sky[0], sky[1], sky[2], ambient, ground[0], ground[1], ground[2], 0.0]);
+            prm.extend([origin[0], origin[1], fw as f32 / v.px, fh as f32 / v.px]);
+            let transmission = p.num("transmission", 0.0);
+            let glass = (transmission > 0.0).then(|| {
+                [
+                    transmission.min(1.0),
+                    p.num("ior", 1.45).max(1.0),
+                    p.num("thickness", 0.5),
+                    p.num("dispersion", 0.0),
+                ]
+            });
+            draws_params.push(MeshDraw {
+                key,
+                model,
+                params: prm,
+                texture,
+                glass,
+            });
+        }
+
+        // Shadow camera: orthographic along the shadow light, fitted to the
+        // scene's bounding sphere.
+        let shadow_light = lights
+            .first()
+            .filter(|l| l[0] < 0.5 && shadows_on && !draws_params.is_empty())
+            .copied();
+        let light_vp = shadow_light.map(|l| {
+            let c = [
+                (scene_min[0] + scene_max[0]) / 2.0,
+                (scene_min[1] + scene_max[1]) / 2.0,
+                (scene_min[2] + scene_max[2]) / 2.0,
+            ];
+            let r = ((0..3).map(|k| (scene_max[k] - scene_min[k]).powi(2)).sum::<f32>()).sqrt() / 2.0 + 1e-3;
+            let len = (l[1] * l[1] + l[2] * l[2] + l[3] * l[3]).sqrt().max(1e-6);
+            let d = [l[1] / len, l[2] / len, l[3] / len];
+            let eye = [c[0] + d[0] * r * 2.0, c[1] + d[1] * r * 2.0, c[2] + d[2] * r * 2.0];
+            let up = if d[1].abs() > 0.95 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let view = Mat4::look_at(eye, c, up);
+            let (n, f) = (r * 0.5, r * 3.5);
+            let ortho = Mat4([
+                1.0 / r,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / r,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -1.0 / (f - n),
+                -n / (f - n),
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ]);
+            (ortho.mul(&view), 2.0 * r)
+        });
+        for d in &mut draws_params {
+            match light_vp {
+                Some((lvp, extent)) => {
+                    d.params.extend(lvp.0);
+                    // Biases scale with how much world one shadow texel covers.
+                    let texel_world = extent / SHADOW as f32;
+                    d.params
+                        .extend([1.0, shadow_bias / SHADOW as f32, 1.0 / SHADOW as f32, shadow_strength]);
+                    d.params.push(texel_world * 1.5);
+                }
+                None => {
+                    d.params.extend(Mat4::IDENTITY.0);
+                    d.params.extend([0.0; 5]);
+                }
+            }
+            // [101..106] environment, [106..112] fog.
+            d.params.extend([
+                env.is_some() as u8 as f32,
+                env_intensity,
+                env_rotation,
+                env_origin[0],
+                env_origin[1],
+                fog.is_some() as u8 as f32,
+                fog.map(|f| f.0).unwrap_or(0.0),
+                fog.map(|f| f.1).unwrap_or(1.0),
+                fog_color[0],
+                fog_color[1],
+                fog_color[2],
+            ]);
+            // [112..114] blurred environment origin, [114..118] glass,
+            // [118..120] unused.
+            let g = d.glass.unwrap_or([0.0; 4]);
+            d.params
+                .extend([env_soft_origin[0], env_soft_origin[1], g[0], g[1], g[2], g[3], 0.0, 0.0]);
+            for l in &lights {
+                d.params.extend(l);
+            }
+        }
+
+        if active && let Some((lvp, _)) = light_vp {
+            let shadow_params: Vec<Vec<f32>> = draws_params
+                .iter()
+                .map(|d| {
+                    let mut p = header(doc, t, self.view).to_vec();
+                    p.extend(d.model.0);
+                    p.extend(lvp.0);
+                    p
+                })
+                .collect();
+            let shadow_draws: Vec<ultrafast_gpu::Draw> = draws_params
+                .iter()
+                .zip(&shadow_params)
+                .map(|(d, p)| {
+                    let (vb, ib, n, _) = &three.meshes[&d.key];
+                    ultrafast_gpu::Draw {
+                        pipeline: &three.shadow_pipeline,
+                        params: p,
+                        vertices: ultrafast_gpu::BufferBinding::Buffer(vb),
+                        indices: ib,
+                        index_count: *n,
+                        texture: &three.white,
+                        texture2: &three.white,
+                        texture3: &three.white,
+                        texture4: &three.white,
+                    }
+                })
+                .collect();
+            list.draw_pass(
+                ultrafast_gpu::DrawTarget {
+                    resolve: &three.shadow_map,
+                    color: None,
+                    depth: Some(&three.shadow_depth),
+                    clear: [1.0, 1.0, 1.0, 1.0],
+                },
+                &shadow_draws,
+            );
+        }
+        // Depth of field: a camera-distance pass, the sharp image, a gather.
+        let aperture = rp.num("aperture", 0.0);
+        let focus = if pn_has(&doc.nodes[&root.id], "focus") {
+            rp.num("focus", 5.0)
+        } else {
+            ((eye[0] - target[0]).powi(2) + (eye[1] - target[1]).powi(2) + (eye[2] - target[2]).powi(2)).sqrt()
+        };
+        let dof_on = active && aperture > 0.25 && !draws_params.is_empty();
+        if dof_on {
+            if three
+                .dof
+                .as_ref()
+                .is_none_or(|(d, _, _)| d.desc().width != dw || d.desc().height != dh)
+            {
+                let tex = |format| TextureDesc {
+                    width: dw,
+                    height: dh,
+                    format,
+                    cpu_readable: false,
+                };
+                three.dof = Some((
+                    self.device.create_texture(tex(PixelFormat::R32Float))?,
+                    self.device.create_attachment(dw, dh, PixelFormat::Depth32Float, 1)?,
+                    self.device.create_texture(tex(PixelFormat::Rgba16Float))?,
+                ));
+            }
+            let dist_params: Vec<Vec<f32>> = draws_params
+                .iter()
+                .map(|d| {
+                    let mut p = header(doc, t, self.view).to_vec();
+                    p.extend(d.model.0);
+                    p.extend(view_proj.0);
+                    p.extend(eye);
+                    p
+                })
+                .collect();
+            let (dist, dist_depth, _) = three.dof.as_ref().unwrap();
+            let dist_draws: Vec<ultrafast_gpu::Draw> = draws_params
+                .iter()
+                .zip(&dist_params)
+                .map(|(d, p)| {
+                    let (vb, ib, n, _) = &three.meshes[&d.key];
+                    ultrafast_gpu::Draw {
+                        pipeline: &three.dist_pipeline,
+                        params: p,
+                        vertices: ultrafast_gpu::BufferBinding::Buffer(vb),
+                        indices: ib,
+                        index_count: *n,
+                        texture: &three.white,
+                        texture2: &three.white,
+                        texture3: &three.white,
+                        texture4: &three.white,
+                    }
+                })
+                .collect();
+            list.draw_pass(
+                ultrafast_gpu::DrawTarget {
+                    resolve: dist,
+                    color: None,
+                    depth: Some(dist_depth),
+                    clear: [1.0e6, 0.0, 0.0, 1.0],
+                },
+                &dist_draws,
+            );
+        }
+        let (color, depth) = three.attachments.as_ref().unwrap();
+        // Glass draws after everything else, refracting the finished opaque
+        // scene (which it samples instead of an albedo texture).
+        let draws: Vec<ultrafast_gpu::Draw> = if active {
+            draws_params
+                .iter()
+                .filter(|d| d.glass.is_none())
+                .map(|d| {
+                    let (vb, ib, n, _) = &three.meshes[&d.key];
+                    ultrafast_gpu::Draw {
+                        pipeline: &three.pipeline,
+                        params: &d.params,
+                        vertices: ultrafast_gpu::BufferBinding::Buffer(vb),
+                        indices: ib,
+                        index_count: *n,
+                        texture: d.texture.map(|i| &inputs[i].tex).unwrap_or(&three.white),
+                        texture2: &three.shadow_map,
+                        texture3: env.map(|i| &inputs[i].tex).unwrap_or(&three.white),
+                        texture4: env_soft.as_ref().map(|p| &p.tex).unwrap_or(&three.white),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let target_tex = if dof_on { &three.dof.as_ref().unwrap().2 } else { out };
+        list.draw_pass(
+            ultrafast_gpu::DrawTarget {
+                resolve: target_tex,
+                color: Some(color),
+                depth: Some(depth),
+                clear,
+            },
+            &draws,
+        );
+        if dof_on {
+            let (dist, _, sharp) = three.dof.as_ref().unwrap();
+            // Gather at half resolution, then mix back by each pixel's blur.
+            // Both passes work in device texels: the header's frame is the
+            // device's, and the aperture (the largest blur, frame px) is
+            // measured in its texels.
+            let half = TextureDesc {
+                width: dw.div_ceil(2),
+                height: dh.div_ceil(2),
+                format: PixelFormat::Rgba16Float,
+                cpu_readable: false,
+            };
+            let soft = self.pool.lease(&self.device, half)?;
+            let (tf, dwf, dhf) = (t as f32, dw as f32, dh as f32);
+            let ap = aperture / v.px;
+            let p = [tf, 2.0, dwf, dhf, focus, ap, (aperture * 2.5).clamp(24.0, 64.0)];
+            list.dispatch(&self.kernels.utility("k_dof"), &soft, &[sharp, dist], &p);
+            let p = [tf, 1.0, dwf, dhf, focus, ap, 0.0, 2.0];
+            list.dispatch(&self.kernels.utility("k_dof_mix"), out, &[sharp, &soft, dist], &p);
+            self.pool.give_back(soft);
+        }
+        if active && draws_params.iter().any(|d| d.glass.is_some()) {
+            let frame = TextureDesc {
+                width: dw,
+                height: dh,
+                format: PixelFormat::Rgba16Float,
+                cpu_readable: false,
+            };
+            let scene = self.pool.lease(&self.device, frame)?;
+            list.dispatch(
+                &self.kernels.utility("k_copy"),
+                &scene,
+                &[out],
+                &header(doc, t, self.view),
+            );
+            let glass_tex = self.pool.lease(&self.device, frame)?;
+            let three = self.three.as_ref().unwrap();
+            let (color, depth) = three.attachments.as_ref().unwrap();
+            let glass: Vec<ultrafast_gpu::Draw> = draws_params
+                .iter()
+                .filter(|d| d.glass.is_some())
+                .map(|d| {
+                    let (vb, ib, n, _) = &three.meshes[&d.key];
+                    ultrafast_gpu::Draw {
+                        pipeline: &three.pipeline,
+                        params: &d.params,
+                        vertices: ultrafast_gpu::BufferBinding::Buffer(vb),
+                        indices: ib,
+                        index_count: *n,
+                        texture: &scene,
+                        texture2: &three.shadow_map,
+                        texture3: env.map(|i| &inputs[i].tex).unwrap_or(&three.white),
+                        texture4: env_soft.as_ref().map(|p| &p.tex).unwrap_or(&three.white),
+                    }
+                })
+                .collect();
+            list.draw_pass(
+                ultrafast_gpu::DrawTarget {
+                    resolve: &glass_tex,
+                    color: Some(color),
+                    depth: Some(depth),
+                    clear: [0.0; 4],
+                },
+                &glass,
+            );
+            let mut p = header(doc, t, self.view).to_vec();
+            p.extend([0.0, 0.0, 0.0, 0.0]);
+            list.dispatch(&self.kernels.utility("k_over_frames"), out, &[&glass_tex, &scene], &p);
+            self.pool.give_back(scene);
+            self.pool.give_back(glass_tex);
+        }
+        if let Some(p) = env_soft {
+            self.pool.give_back(p.tex);
+        }
+        Ok(())
+    }
+}

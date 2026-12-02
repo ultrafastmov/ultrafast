@@ -1,0 +1,9 @@
+{
+        "params": { "radius": 16, "intensity": 1.0 },
+        "inputs": ["source"],
+        "output": "out",
+        "nodes": {
+            "soft": { "op": "blur", "inputs": { "source": "$source" }, "params": { "radius": "$radius" } },
+            "strength": { "op": "opacity", "inputs": { "source": "soft" }, "params": { "opacity": "$intensity" } },
+            "out": { "op": "blend", "inputs": { "fg": "strength", "bg": "$source" }, "params": { "mode": "add" } }
+        }}

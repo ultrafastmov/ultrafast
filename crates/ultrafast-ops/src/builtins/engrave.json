@@ -1,0 +1,35 @@
+{
+ "params": {
+  "spacing": 6,
+  "backdrop": 0.3,
+  "ink_r": 0.12,
+  "ink_g": 0.07,
+  "ink_b": 0.04,
+  "paper_r": 0.93,
+  "paper_g": 0.88,
+  "paper_b": 0.76
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "float fbm2(float2 p, int oct) {\n  float s = 0.0, a = 0.5;\n  for (int i = 0; i < oct; i++) { s += a * snoise(float3(p, 1.7 * float(i))); p = p * 2.03 + float2(5.1, 1.7); a *= 0.5; }\n  return s;\n}\n// Copperplate engraving: tone becomes three layers of hatching that switch\n// on as the image darkens, each line thickening with its tone; contours are\n// inked; what is darker than `backdrop` is left as bare paper.\nfloat lum(float2 p) { return pow(saturate(dot(input(0, p).rgb, float3(0.3, 0.59, 0.11))), 0.45); }\nfloat hatch(float2 pos, float px, float ang, float spacing, float tone, float thr) {\n  float2 d = float2(cos(ang), sin(ang));\n  float u = dot(pos, float2(-d.y, d.x)) / spacing;\n  float w = saturate((thr - tone) / thr) * 0.5;\n  float dist = 0.5 - abs(frac(u) - 0.5);\n  float aa = 0.75 * px / spacing;\n  return smoothstep(w + aa, w - aa, dist) * step(0.02, w);\n}\nfloat4 shade(float2 pos, float px) {\n  float sp = max(param(0), 2.0);\n  float raw = lum(pos);\n  float back = param(1);\n  float bg = back > 0.0 ? smoothstep(back, back + 0.12, raw) : 1.0;\n  float L = lerp(1.0, saturate((raw - back) / max(0.92 - back, 0.05)), bg);\n  float ink = 0.0;\n  ink = max(ink, hatch(pos, px, radians(35.0), sp, L, 0.72));\n  ink = max(ink, hatch(pos, px, radians(-35.0), sp, L, 0.42));\n  ink = max(ink, hatch(pos, px, radians(90.0), sp * 0.85, L, 0.2));\n  float gx = lum(pos + float2(1, -1)) + 2.0 * lum(pos + float2(1, 0)) + lum(pos + float2(1, 1))\n           - lum(pos + float2(-1, -1)) - 2.0 * lum(pos + float2(-1, 0)) - lum(pos + float2(-1, 1));\n  float gy = lum(pos + float2(-1, 1)) + 2.0 * lum(pos + float2(0, 1)) + lum(pos + float2(1, 1))\n           - lum(pos + float2(-1, -1)) - 2.0 * lum(pos + float2(0, -1)) - lum(pos + float2(1, -1));\n  ink = max(ink, smoothstep(0.25, 0.6, length(float2(gx, gy))));\n  float3 paper = float3(param(5), param(6), param(7)) * (0.95 + 0.05 * fbm2(pos / 2.5, 2)) * (0.94 + 0.06 * fbm2(pos / 220.0, 3));\n  float3 c = lerp(paper, float3(param(2), param(3), param(4)), ink * 0.92);\n  return float4(srgb_to_linear(c), 1.0);\n}",
+    "u0": "$spacing",
+    "u1": "$backdrop",
+    "u2": "$ink_r",
+    "u3": "$ink_g",
+    "u4": "$ink_b",
+    "u5": "$paper_r",
+    "u6": "$paper_g",
+    "u7": "$paper_b"
+   }
+  }
+ }
+}

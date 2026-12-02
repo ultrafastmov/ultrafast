@@ -1,0 +1,180 @@
+{
+ "params": {
+  "halation": 0.9,
+  "softness": 0.55,
+  "grit": 0.35,
+  "lift": 0.03,
+  "saturation": 0.82,
+  "grain": 0.09,
+  "vignette": "#000000b0",
+  "aberration": 0.8
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "soft": {
+   "op": "blur",
+   "inputs": {
+    "source": "$source"
+   },
+   "params": {
+    "radius": 0.8
+   }
+  },
+  "lens": {
+   "op": "mix",
+   "inputs": {
+    "a": "$source",
+    "b": "soft"
+   },
+   "params": {
+    "t": "$softness"
+   }
+  },
+  "hi": {
+   "op": "levels",
+   "inputs": {
+    "source": "lens"
+   },
+   "params": {
+    "in_black": 0.42,
+    "in_white": 1.0
+   }
+  },
+  "halo": {
+   "op": "blur",
+   "inputs": {
+    "source": "hi"
+   },
+   "params": {
+    "radius": 22
+   }
+  },
+  "red": {
+   "op": "color_matrix",
+   "inputs": {
+    "source": "halo"
+   },
+   "params": {
+    "matrix": [
+     1.0,
+     0,
+     0,
+     0,
+     0,
+     0.25,
+     0,
+     0,
+     0,
+     0,
+     0.05,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     1,
+     0
+    ]
+   }
+  },
+  "halated": {
+   "op": "blend",
+   "inputs": {
+    "fg": "red",
+    "bg": "lens"
+   },
+   "params": {
+    "mode": "add",
+    "opacity": "$halation"
+   }
+  },
+  "bloomed": {
+   "op": "bloom",
+   "inputs": {
+    "source": "halated"
+   },
+   "params": {
+    "threshold": 0.7,
+    "radius": 40,
+    "intensity": 0.4,
+    "wide": 0.5
+   }
+  },
+  "grit_noise": {
+   "op": "noise",
+   "params": {
+    "a": "#5a5a5a",
+    "b": "#a6a6a6",
+    "scale": [
+     260,
+     260
+    ],
+    "octaves": 5
+   }
+  },
+  "gritted": {
+   "op": "blend",
+   "inputs": {
+    "fg": "grit_noise",
+    "bg": "bloomed"
+   },
+   "params": {
+    "mode": "soft_light",
+    "opacity": "$grit"
+   }
+  },
+  "lifted": {
+   "op": "levels",
+   "inputs": {
+    "source": "gritted"
+   },
+   "params": {
+    "out_black": "$lift",
+    "gamma": 0.92
+   }
+  },
+  "graded": {
+   "op": "adjust",
+   "inputs": {
+    "source": "lifted"
+   },
+   "params": {
+    "saturation": "$saturation",
+    "contrast": 0.95
+   }
+  },
+  "fringed": {
+   "op": "aberration",
+   "inputs": {
+    "source": "graded"
+   },
+   "params": {
+    "amount": "$aberration"
+   }
+  },
+  "vignetted": {
+   "op": "vignette",
+   "inputs": {
+    "source": "fringed"
+   },
+   "params": {
+    "inner": "#00000000",
+    "outer": "$vignette"
+   }
+  },
+  "out": {
+   "op": "grain",
+   "inputs": {
+    "source": "vignetted"
+   },
+   "params": {
+    "amount": "$grain"
+   }
+  }
+ }
+}

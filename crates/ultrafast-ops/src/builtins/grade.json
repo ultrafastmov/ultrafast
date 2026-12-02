@@ -1,0 +1,23 @@
+{
+ "params": {
+  "look": 0,
+  "amount": 1.0
+ },
+ "inputs": [
+  "source"
+ ],
+ "output": "out",
+ "nodes": {
+  "out": {
+   "op": "shader",
+   "inputs": {
+    "in0": "$source"
+   },
+   "params": {
+    "code": "\nfloat3 lift_gamma_gain(float3 c, float3 lift, float3 gamma, float3 gain) {\n  c = c * gain + lift * (1.0 - c);\n  return pow(max(c, 0.0), 1.0 / gamma);\n}\nfloat4 shade(float2 pos, float px) {\n  float4 src = input(0, pos);\n  if (src.a <= 1e-5) return src;\n  float3 lin = src.rgb / src.a;\n  float3 c = linear_to_srgb(saturate(lin));\n  float y = dot(c, float3(0.2126, 0.7152, 0.0722));\n  int look = int(param(0) + 0.5);\n  float3 g = c;\n  if (look == 0) {\n    // Teal and orange: cool shadows, warm skin and highlights.\n    float3 shadow = float3(0.0, 0.52, 0.58), high = float3(1.0, 0.62, 0.32);\n    g = lerp(c, lerp(c * shadow * 1.6, c * high * 1.5, smoothstep(0.15, 0.75, y)), 0.45);\n    g = lerp(float3(dot(g, float3(0.333))), g, 1.15);\n  } else if (look == 1) {\n    // Bleach bypass: silver, contrasty, desaturated.\n    float3 mono = float3(y);\n    float3 over = y < 0.5 ? 2.0 * c * mono : 1.0 - 2.0 * (1.0 - c) * (1.0 - mono);\n    g = lerp(c, over, 0.85);\n    g = lerp(float3(dot(g, float3(0.2126, 0.7152, 0.0722))), g, 0.45);\n  } else if (look == 2) {\n    // Warm film: lifted blacks, creamy highlights, gentle rolloff.\n    g = lift_gamma_gain(c, float3(0.05, 0.035, 0.02), float3(1.0, 0.97, 0.9), float3(1.0, 0.96, 0.86));\n    g = lerp(float3(dot(g, float3(0.2126, 0.7152, 0.0722))), g, 0.85);\n  } else if (look == 3) {\n    // Night: cool, crushed, a little green in the mids.\n    g = lift_gamma_gain(c, float3(0.0, 0.01, 0.03), float3(0.95, 1.02, 1.05), float3(0.85, 0.95, 1.08));\n    g = pow(g, float3(1.15));\n  } else {\n    // Mono with a print's contrast.\n    float m = smoothstep(0.03, 0.97, y);\n    g = float3(m);\n  }\n  float3 out_ = lerp(c, saturate(g), param(1));\n  return float4(srgb_to_linear(out_) * src.a, src.a);\n}",
+    "u0": "$look",
+    "u1": "$amount"
+   }
+  }
+ }
+}

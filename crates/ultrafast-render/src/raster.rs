@@ -1,0 +1,309 @@
+//! Vector layers: geometry built and kept per node, and drawn by the GPU
+//! coverage rasterizer into textures of their own.
+
+use super::*;
+
+impl Renderer {
+    /// Flattened geometry for a raster node, rebuilt only when its key changes.
+    pub(crate) fn geometry(
+        &mut self,
+        id: &str,
+        doc: &Document,
+        t: f64,
+        outer: ops::Affine,
+        key: u64,
+    ) -> Result<Arc<geom::Geometry>, RenderError> {
+        if let Some((k, _, _, g)) = self.geometry.get(id)
+            && *k == key
+        {
+            return Ok(g.clone());
+        }
+        let node = &doc.nodes[id];
+        let content = geom::content_key(node, t);
+        let full = outer.mul(geom::placement_affine(node, t));
+        // Moved, turned or shrunk but otherwise unchanged (the common
+        // animated case): map the geometry as last built instead of building
+        // it again (curves flattened for its size stay as fine; grown, it is
+        // built again).
+        if let Some((_, c, built_at, built)) = self.built.get(id)
+            && *c == content
+            && let Some(back) = built_at.inverse()
+        {
+            let m = full.mul(back);
+            let same_linear = (0..4).all(|i| (built_at.0[i] - full.0[i]).abs() < 1e-9);
+            // Largest stretch of the 2x2 part: its biggest singular value.
+            let [a, b, cc, d, ..] = m.0;
+            let (p, q) = ((a * a + b * b + cc * cc + d * d) / 2.0, (a * d - b * cc).abs());
+            let stretch = (p + (p * p - q * q).max(0.0).sqrt()).sqrt();
+            if same_linear || stretch <= 1.0005 {
+                let g = Arc::new(if same_linear {
+                    built.translated(full.0[4] - built_at.0[4], full.0[5] - built_at.0[5])
+                } else {
+                    built.transformed(m.0)
+                });
+                self.bounds.insert(id.to_string(), self.frame_bounds(g.bounds));
+                self.geometry.insert(id.to_string(), (key, content, full, g.clone()));
+                return Ok(g);
+            }
+        }
+        let g = Arc::new(match node.op.as_str() {
+            "text" => geom::text_node(id, node, &doc.format, t, outer, &mut self.fonts, &self.base_dir)?,
+            _ => geom::path(id, node, &doc.format, t, outer)?,
+        });
+        if let Some(m) = reveal_falls_short(node, g.units) {
+            self.diagnose(id, m);
+        }
+        self.bounds.insert(id.to_string(), self.frame_bounds(g.bounds));
+        self.geometry.insert(id.to_string(), (key, content, full, g.clone()));
+        self.built.insert(id.to_string(), (key, content, full, g.clone()));
+        Ok(g)
+    }
+
+    /// Bounds of geometry built on the device grid, in frame px (what
+    /// picking, inspection and motion extents read).
+    pub(crate) fn frame_bounds(&self, b: [f32; 4]) -> [f32; 4] {
+        let px = self.view.px;
+        [b[0] * px, b[1] * px, b[2] * px, b[3] * px]
+    }
+
+    /// The color glyphs of `geo` for `k_raster_resolve`: their bitmaps put
+    /// in the atlas (recorded on `list` before the resolve reads them), and
+    /// twelve floats each (see `glyph_images` in lib.slang).
+    pub(crate) fn glyph_records(&mut self, geo: &geom::Geometry, list: &mut CommandList) -> Result<Vec<f32>, GpuError> {
+        if geo.images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let put = self.kernels.utility("k_atlas_put");
+        if self.glyph_atlas.is_none() {
+            self.glyph_atlas = Some(glyph_atlas::GlyphAtlas::new(&self.device)?);
+        }
+        let atlas = self.glyph_atlas.as_mut().unwrap();
+        let mut place_all = |atlas: &mut glyph_atlas::GlyphAtlas| -> Result<Vec<Option<[u32; 4]>>, GpuError> {
+            geo.images
+                .iter()
+                .map(|im| atlas.place(&self.device, list, &put, &im.bitmap))
+                .collect()
+        };
+        let generation = atlas.generation;
+        let mut rects = place_all(atlas)?;
+        // The atlas started over partway: place them all again.
+        if atlas.generation != generation {
+            rects = place_all(atlas)?;
+        }
+        let mut out = Vec::with_capacity(geo.images.len() * 12);
+        for (im, rect) in geo.images.iter().zip(rects) {
+            let Some(r) = rect else { continue };
+            let m = im.xf;
+            let det = m[0] * m[3] - m[1] * m[2];
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            // Inverse of (u, v) -> (a u + c v + e, b u + d v + f).
+            let (ia, ib, ic, id) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
+            let (ie, if_) = (-(ia * m[4] + ic * m[5]), -(ib * m[4] + id * m[5]));
+            out.extend([
+                ia as f32,
+                ic as f32,
+                ie as f32,
+                im.weight,
+                ib as f32,
+                id as f32,
+                if_ as f32,
+                0.0,
+                r[0] as f32,
+                r[1] as f32,
+                r[2] as f32,
+                r[3] as f32,
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// The region (device texels) a raster group draws: the geometry's
+    /// bounds, even off-frame, as far as `need` (frame px; see
+    /// [`reach::needs`]) says anything reads them (when that is anywhere, or
+    /// more than three frames across, within a frame around the frame:
+    /// content placed outside may be moved in by later warps or shaders),
+    /// and the texture size limit. Layers zoomed far past the frame then cost a frame plus what
+    /// their readers reach, not nine.
+    pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>) -> [i64; 4] {
+        // In device texels: the geometry was built on the view's grid.
+        let (fw, fh) = (self.view.w as i64, self.view.h as i64);
+        let around = [-fw, -fh, 2 * fw, 2 * fh];
+        let [wx0, wy0, wx1, wy1] = match need {
+            None => around,
+            Some(r) => {
+                let px = self.view.px as f64;
+                let down = |v: f64| (v / px + 1e-6).floor() as i64;
+                let up = |v: f64| (v / px - 1e-6).ceil() as i64;
+                let r = [down(r[0]), down(r[1]), up(r[2]), up(r[3])];
+                // A camera looking elsewhere reads it there; one looking at
+                // more than three frames each way, around the frame only.
+                let side = |lo: i64, hi: i64, size: i64, k: usize| {
+                    if hi - lo <= 3 * size {
+                        (lo, hi)
+                    } else {
+                        (lo.max(around[k]), hi.min(around[k + 2]))
+                    }
+                };
+                let ((x0, x1), (y0, y1)) = (side(r[0], r[2], fw, 0), side(r[1], r[3], fh, 1));
+                [x0, y0, x1, y1]
+            }
+        };
+        let b = geo.bounds;
+        let (x0, y0, mut x1, mut y1) = if geo.is_empty() || b[0] > b[2] {
+            (0, 0, 1, 1)
+        } else {
+            (
+                (b[0].floor() as i64 - 1).max(wx0),
+                (b[1].floor() as i64 - 1).max(wy0),
+                (b[2].ceil() as i64 + 2).min(wx1),
+                (b[3].ceil() as i64 + 2).min(wy1),
+            )
+        };
+        x1 = x1.min(x0 + MAX_RASTER);
+        y1 = y1.min(y0 + MAX_RASTER);
+        if x1 <= x0 || y1 <= y0 {
+            return [0, 0, 1, 1];
+        }
+        [x0, y0, x1, y1]
+    }
+
+    /// Rasterizes geometry into a texture covering `region` (device texels,
+    /// from [`Renderer::raster_region`]): clear the accumulator rows it
+    /// touches, deposit segment areas, prefix-sum rows into coverage times
+    /// color. Reuses `prev` when its size still fits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_raster(
+        &mut self,
+        geo: &geom::Geometry,
+        prev: Option<Placed>,
+        image_opacity: f32,
+        region: [i64; 4],
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Result<Placed, RenderError> {
+        let [x0, y0, x1, y1] = region;
+        let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let bucket = |v: usize| ((v as u32).div_ceil(RASTER_BUCKET) * RASTER_BUCKET).max(RASTER_BUCKET);
+        let desc = TextureDesc {
+            width: bucket(rw),
+            height: bucket(rh),
+            format: PixelFormat::Rgba16Float,
+            cpu_readable: false,
+        };
+        // The last texture is kept while the geometry fits and fills at
+        // least four fifths of it (the resolve clears the rest, so slack
+        // costs GPU time). Geometry that grows (zooming type) gets an eighth
+        // more room, so it does not need a new texture on every frame and
+        // motion-blur sample; each replaced one stays alive until the frames
+        // using it finish.
+        let area = |d: TextureDesc| d.width as u64 * d.height as u64;
+        let tex = match prev {
+            Some(p)
+                if p.tex.desc().width >= desc.width
+                    && p.tex.desc().height >= desc.height
+                    && area(p.tex.desc()) * 4 <= 5 * area(desc) =>
+            {
+                p.tex
+            }
+            Some(p) => {
+                let grew = p.tex.desc().width < desc.width || p.tex.desc().height < desc.height;
+                self.pool.give_back(p.tex);
+                let room = |v: usize, b: u32| {
+                    if grew {
+                        bucket(v + v / 8).min(MAX_RASTER as u32 + RASTER_BUCKET)
+                    } else {
+                        b
+                    }
+                };
+                let grown = TextureDesc {
+                    width: room(rw, desc.width),
+                    height: room(rh, desc.height),
+                    ..desc
+                };
+                self.pool.lease(&self.device, grown)?
+            }
+            None => self.pool.lease(&self.device, desc)?,
+        };
+
+        // One accumulator plane per color group (grown with room to spare:
+        // a replaced buffer also lives until in-flight frames finish).
+        let groups = geo.groups.len().max(1);
+        let bytes = (rw + 2) * rh * 4 * groups;
+        if self.acc.as_ref().is_none_or(|b| b.len() < bytes) {
+            self.acc = Some(self.device.create_private_buffer(bytes + bytes / 2)?);
+        }
+        let acc = self.acc.clone().unwrap();
+        list.clear_buffer_range(&acc, 0, bytes);
+
+        let hdr = header(doc, t, self.view);
+        let n = geo.count();
+        if n > 0 {
+            let seg_bytes =
+                unsafe { std::slice::from_raw_parts(geo.segments.as_ptr().cast::<u8>(), geo.segments.len() * 4) };
+            let mut p = hdr.to_vec();
+            p.extend([n as f32, rw as f32, rh as f32, x0 as f32, y0 as f32]);
+            list.dispatch_ex(
+                &self.kernels.utility("k_raster_lines"),
+                &tex,
+                &[],
+                &p,
+                Bindings {
+                    buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(seg_bytes)],
+                    grid: Some((n as u32, 1)),
+                    threadgroup: Some((64, 1)),
+                },
+            );
+        }
+        // Packed after the header: [4..8] color, [8] fill rule.
+        let mut p = hdr.to_vec();
+        p.push(self.scratch[8]);
+        p.extend_from_slice(&self.scratch[4..8]);
+        p.extend([rw as f32, rh as f32, groups as f32]);
+        // Group colors: the node's own, or a group's color faded with it.
+        let node_alpha = self.scratch[7];
+        if geo.groups.is_empty() {
+            p.extend_from_slice(&self.scratch[4..8]);
+        }
+        for g in &geo.groups {
+            match g {
+                None => p.extend_from_slice(&self.scratch[4..8]),
+                Some(c) => {
+                    let a = c[3] * node_alpha;
+                    p.extend([c[0] * a, c[1] * a, c[2] * a, a]);
+                }
+            }
+        }
+        // Color glyphs: their bitmaps in the atlas, and per glyph the map
+        // from frame px to its unit square.
+        let records = self.glyph_records(geo, list)?;
+        p.extend([(records.len() / 12) as f32, x0 as f32, y0 as f32, image_opacity]);
+        let atlas = match (&self.glyph_atlas, records.is_empty()) {
+            (Some(a), false) => a.tex.clone(),
+            _ => self.placeholder.clone(),
+        };
+        let record_bytes: &[u8] = if records.is_empty() {
+            &[0u8; 48]
+        } else {
+            unsafe { std::slice::from_raw_parts(records.as_ptr().cast::<u8>(), records.len() * 4) }
+        };
+        list.dispatch_ex(
+            &self.kernels.utility("k_raster_resolve"),
+            &tex,
+            &[&atlas],
+            &p,
+            Bindings {
+                buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(record_bytes)],
+                grid: Some((256, tex.desc().height)),
+                threadgroup: Some((256, 1)),
+            },
+        );
+        Ok(Placed {
+            tex,
+            origin: [x0 as f32 * self.view.px, y0 as f32 * self.view.px],
+            scale: self.view.px,
+        })
+    }
+}

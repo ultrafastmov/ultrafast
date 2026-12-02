@@ -1,0 +1,11 @@
+{
+        "params": { "color": "#ffffff", "width": 4 },
+        "inputs": ["source"],
+        "output": "out",
+        "nodes": {
+            "tint": { "op": "solid", "params": { "color": "$color" } },
+            "grown": { "op": "blur", "inputs": { "source": "$source" }, "params": { "radius": "$width" } },
+            "edge": { "op": "shader", "inputs": { "in0": "grown" }, "params": { "code": "float4 shade(float2 pos, float px) {\n  // The blurred coverage, cut where it is about `width` px out.\n  float k = smoothstep(0.08, 0.2, input(0, pos).a);\n  return float4(k, k, k, k);\n}" } },
+            "silhouette": { "op": "mask", "inputs": { "source": "tint", "matte": "edge" }, "params": { "mode": "alpha" } },
+            "out": { "op": "over", "inputs": { "fg": "$source", "bg": "silhouette" } }
+        }}
