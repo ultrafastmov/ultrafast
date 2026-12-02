@@ -65,6 +65,7 @@ fn with_export(mut props: Value) -> Value {
         "quality": { "type": "string", "enum": ["draft", "standard", "high", "master"], "description": "draft: a fast preview without motion blur; standard (default); high: more motion-blur samples, a slower better encode; master: the most of both" },
         "crf": { "type": "number", "description": "Constant quality on the codec's scale (lower is better; H.264/HEVC 0-51, AV1/VP9 0-63), instead of the quality level's" },
         "bitrate": { "type": ["number", "string"], "description": "Average bits per second (or \"8M\") instead of constant quality" },
+        "max_bitrate": { "type": ["number", "string"], "description": "A limit on the bits per second (h264, hevc): the average stays within 5% of it; the same as bitrate holds the file to it" },
         "prores_profile": { "type": "string", "enum": ["proxy", "light", "standard", "hq", "4444", "4444-xq"], "description": "ProRes flavor (default hq; 4444 with alpha)" },
         "alpha": { "type": "boolean", "description": "Keep transparency: ProRes 4444 (.mov), VP9 (.webm), GIF, or a PNG or EXR sequence" },
         "size": { "type": "string", "description": "Output size, sharp at any size: 720p, 1080p, 1440p, 4k (the short side, so vertical stays vertical) or WxH of the document's shape" },

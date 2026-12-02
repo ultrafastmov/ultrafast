@@ -8,6 +8,7 @@ use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Node, Param};
 use ultrafast_render::{Mode, Renderer};
 
+mod export;
 mod gpulock;
 mod mcp;
 mod serve;
@@ -82,13 +83,17 @@ usage:
                                              GPU throughput, no readback
   ultrafast export <doc.json> <out> [--quality draft|standard|high|master] [--size 720p|1080p|4k|WxH | --scale S]
                [--fps N] [--format F] [--codec h264|hevc|av1|vp9|prores] [--prores-profile P] [--alpha]
-               [--crf N | --bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
-               [--from S] [--to S] [--workers N|auto]
+               [--crf N | --bitrate 8M] [--max-bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
+               [--from S] [--to S] [--workers N|auto] [--log FILE]
                                              encode the composition; the format follows <out>: .mp4 .mov .mkv
                                              .webm .gif, a folder/ or frames/{frame:05}.png|.exr for a
                                              sequence, .wav .mp3 .m4a .flac .opus for sound alone. H.264 and
                                              HEVC hardware-encode with zero readback. --workers auto adds
-                                             workers while GPU memory has room and they make it faster
+                                             workers while GPU memory has room and they make it faster.
+                                             --bitrate is an average; --max-bitrate holds the film to
+                                             it. <out> appears when it is whole: a failed, interrupted or
+                                             unread export (its output closed) leaves nothing. --log
+                                             appends what it says to FILE, and lets its output close
   ultrafast serve  [--port 8080] [--host ::]
                                              the self-hosted render service on this machine: the
                                              v1 HTTP API (render, uploads, frames, sheets, check,
@@ -739,80 +744,12 @@ fn main() -> Result<()> {
         }
         "export" => {
             let path = doc_path()?;
-            let doc = load(&path)?;
-            warn_params(&doc);
             let out = PathBuf::from(
                 flag("--out")
                     .or_else(|| pos.get(2).cloned())
                     .context("missing output path")?,
             );
-            let opts = ultrafast_live::export::ExportOptions {
-                settings: export_settings(&flag, &has)?,
-                start: flag("--from").map(|s| s.parse()).transpose()?.unwrap_or(0.0),
-                end: flag("--to").map(|s| s.parse()).transpose()?,
-                deadline: None,
-                cancel: None,
-                memory_wait: memory_wait(),
-            };
-            // Every combination is checked before anything renders.
-            let target = opts
-                .settings
-                .resolve(Some(&out), &doc.format)
-                .map_err(anyhow::Error::msg)?;
-            // The encoder's driver starts while the GPU does.
-            ultrafast_live::export::prewarm(&target);
-            if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            use ultrafast_live::export::Workers;
-            let workers: Workers = flag("--workers")
-                .map(|s| s.parse())
-                .transpose()
-                .map_err(anyhow::Error::msg)?
-                .unwrap_or(Workers::Exactly(1));
-            let mut last = Instant::now();
-            let mut tick = |done: u64, total: u64| {
-                if last.elapsed().as_secs_f64() > 1.0 || done == total {
-                    last = Instant::now();
-                    eprintln!("  {done}/{total} frames");
-                }
-            };
-            if workers != Workers::Exactly(1) {
-                // A queue for each worker's fork, besides this handle's own.
-                let device = Device::with_lanes(match workers {
-                    Workers::Exactly(n) => n + 1,
-                    Workers::Auto => ultrafast_live::estimate::MAX_WORKERS + 1,
-                })?;
-                let rep = ultrafast_live::export::export_parallel(&device, &path, &doc, &out, opts, workers, tick)
-                    .map_err(anyhow::Error::msg)?;
-                println!(
-                    "exported {} with {} worker{}, {} readbacks -> {}",
-                    export_summary(&rep),
-                    rep.workers,
-                    if rep.workers == 1 { "" } else { "s" },
-                    rep.readbacks,
-                    out.display()
-                );
-                print_memory(&rep);
-                println!("  {} (summed over workers)", rep.timing.summary(rep.frames));
-                print_pipelines(&device);
-                return Ok(());
-            }
-            let mut r = renderer(&path)?;
-            let rep = ultrafast_live::export::export_target(&mut r, &doc, &out, target, opts, &mut tick)
-                .map_err(anyhow::Error::msg)?;
-            println!(
-                "exported {}, {} readbacks -> {}",
-                export_summary(&rep),
-                rep.readbacks,
-                out.display()
-            );
-            if rep.frames > 0 {
-                print_memory(&rep);
-                println!("  {}", rep.timing.summary(rep.frames));
-            }
-            report_diagnostics(&r);
-            print_pipelines(r.device());
+            export::run(&path, &out, &flag, &has)?;
         }
         "serve" if pos.get(1).is_some_and(|p| p == "key") => serve::new_key(),
         "serve" => {
@@ -982,7 +919,7 @@ fn main() -> Result<()> {
                 }
                 r.release_document();
             }
-            print_pipelines(r.device());
+            pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             eprintln!("served for {:.1} s", ready.elapsed().as_secs_f64());
         }
         "warm" => {
@@ -1015,7 +952,7 @@ fn main() -> Result<()> {
                 }
                 r.release_document();
             }
-            print_pipelines(r.device());
+            pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             println!("warmed in {:.1} s", t0.elapsed().as_secs_f64());
         }
         "faces" => {
@@ -1488,11 +1425,9 @@ fn renderer_with(doc_path: &Path, mut r: Renderer) -> Result<Renderer> {
 
 /// How many pipelines came from stored driver binaries and how many the
 /// driver compiled (Vulkan; a cold start's main cost).
-fn print_pipelines(device: &Device) {
+fn pipelines(device: &Device) -> Option<String> {
     let (loaded, compiled, secs) = device.pipeline_stats();
-    if loaded + compiled > 0 {
-        println!("  pipelines: {loaded} from cache, {compiled} compiled ({secs:.1} s)");
-    }
+    (loaded + compiled > 0).then(|| format!("  pipelines: {loaded} from cache, {compiled} compiled ({secs:.1} s)"))
 }
 
 /// The size `--size` or `--scale` asks a still to render at (None: the
@@ -1544,30 +1479,6 @@ fn export_settings(
     has: &dyn Fn(&str) -> bool,
 ) -> Result<ultrafast_live::output::Settings> {
     ultrafast_live::output::Settings::from_flags(flag, has).map_err(anyhow::Error::msg)
-}
-
-/// What an export wrote, in one phrase: `348 frames (1080x1920 @ 30 fps,
-/// mp4 h264, standard) in 2.10 s = 166 fps`.
-fn export_summary(rep: &ultrafast_live::export::ExportReport) -> String {
-    let t = &rep.target;
-    if t.video.is_none() {
-        return format!("{} sound in {:.2} s", t.label(), rep.seconds);
-    }
-    format!(
-        "{} frames ({}x{} @ {} fps, {}) in {:.2} s = {:.0} fps",
-        rep.frames,
-        t.width,
-        t.height,
-        (t.fps * 1000.0).round() / 1000.0,
-        t.label(),
-        rep.seconds,
-        rep.fps
-    )
-}
-
-/// The GPU memory an export took at its most.
-fn print_memory(rep: &ultrafast_live::export::ExportReport) {
-    println!("  peak GPU memory {}", ultrafast_gpu::human_bytes(rep.peak_memory));
 }
 
 fn report_diagnostics(r: &Renderer) {

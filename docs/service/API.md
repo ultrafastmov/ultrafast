@@ -123,6 +123,7 @@ A transparent ProRes master at 4K and 60 fps from the same document
     | `quality` | `draft` (a fast preview: no motion blur, the fastest encode), `standard`, `high`, `master` (twice the motion-blur samples, the slowest and best encode) | `standard` |
     | `crf` | constant quality on the codec's scale, lower is better (H.264 and HEVC 0-51, as libx264 and libx265 count it on every encoder; AV1 and VP9 0-63) | the quality level's: H.264 28/18/15/12, HEVC 30/23/20/16, AV1 42/30/25/20, VP9 42/28/24/18 |
     | `bitrate` | bits per second, or text such as `"8M"`; instead of `crf` | null |
+    | `max_bitrate` | a limit on the bits per second (H.264 and HEVC), with `crf` or `bitrate`: the film's average stays within 5% of it, one second can go up to a third over; the same as `bitrate` holds the file to it | null: an average may run to twice itself |
     | `prores_profile` | `proxy`, `light`, `standard`, `hq`, `4444`, `4444-xq` | `hq`; `4444` with `alpha`; `proxy` for a draft |
     | `alpha` | keep transparency: ProRes 4444, VP9, GIF (on or off per pixel), PNG, EXR | false |
     | `size` | `720p`, `1080p`, `1440p`, `4k` (the short side, so a vertical film stays vertical), `"WxH"` or `[w, h]` of the document's shape; rendered at that size, not scaled up | the document's |
@@ -577,3 +578,5 @@ drivers may differ in the last bits.
   `retry_after_s`, and `Retry-After` follows the queue (all additive).
   `ultrafast serve` queues 128 requests by default (was 16) and listens on
   IPv6 as well as IPv4.
+- 2026-12-02: `max_bitrate` in `output` (additive): a limit on the bitrate of
+  an H.264 or HEVC video.

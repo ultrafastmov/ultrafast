@@ -62,6 +62,9 @@ pub struct EncodeRate {
     /// Constant quality on the codec's quantizer scale (lower is better),
     /// instead of an average bitrate.
     pub quality: Option<f64>,
+    /// The bits per second to stay at or under (None: twice an average bitrate,
+    /// or `bitrate` with `quality`).
+    pub cap: Option<u64>,
     /// Speed: 1 (fastest) to 7 (best), NVENC's P1..P7.
     pub preset: u8,
     /// A full-resolution first pass.
@@ -84,6 +87,7 @@ impl EncodeRate {
         EncodeRate {
             bitrate,
             quality: None,
+            cap: None,
             preset: 4,
             multipass: false,
             b_frames: 0,

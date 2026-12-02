@@ -2809,6 +2809,7 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "image",
+ "libc",
  "png",
  "serde",
  "serde_json",

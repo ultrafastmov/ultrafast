@@ -548,6 +548,12 @@ pub struct Settings {
     /// An average bitrate instead of constant quality.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<Bitrate>,
+    /// A limit on the bits per second (H.264 and HEVC), with constant
+    /// quality or an average bitrate. The film's average stays within 5% of
+    /// it; one second can go up to a third over. The same as `bitrate`: a
+    /// file that holds to it. Without it an average may run to twice itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bitrate: Option<Bitrate>,
     /// Default hq, or 4444 with alpha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prores_profile: Option<ProresProfile>,
@@ -594,6 +600,8 @@ pub struct VideoTarget {
     pub alpha: bool,
     /// None for codecs without rate control (ProRes, GIF, PNG, EXR).
     pub rate: Option<Rate>,
+    /// The bits per second to stay at or under.
+    pub max_bitrate: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,6 +702,7 @@ impl Settings {
             quality: parsed(flag("--quality"))?,
             crf: num("--crf")?,
             bitrate: parsed(flag("--bitrate"))?,
+            max_bitrate: parsed(flag("--max-bitrate"))?,
             prores_profile: parsed(flag("--prores-profile"))?,
             alpha: has("--alpha").then_some(true),
             size: parsed(flag("--size"))?,
@@ -857,6 +866,16 @@ impl Settings {
             (None, None, Some(_)) => codec.crf(quality).map(Rate::Crf),
             (None, None, None) => None,
         };
+        let max_bitrate = match (self.max_bitrate, rate) {
+            (None, _) => None,
+            (Some(_), _) if !matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) => {
+                return Err(format!("max_bitrate is for h264 and hevc, not {}", codec.name()));
+            }
+            (Some(m), Some(Rate::Bitrate(b))) if m.0 < b => {
+                return Err("max_bitrate is below bitrate".into());
+            }
+            (Some(m), _) => Some(m.0),
+        };
         if self.loops.is_some() && container != Container::Gif {
             return Err("loops is for GIFs".into());
         }
@@ -919,6 +938,7 @@ impl Settings {
                 prores,
                 alpha,
                 rate,
+                max_bitrate,
             }),
             audio,
             quality,

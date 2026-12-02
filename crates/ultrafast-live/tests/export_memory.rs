@@ -115,3 +115,90 @@ fn workers_that_do_not_fit_leave_the_film_to_those_that_do() {
     assert!(e.contains("out of GPU memory"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 30 fps film's bitrate, and its busiest second's (Mbps).
+#[cfg(not(target_os = "macos"))]
+fn mbps(film: &std::path::Path) -> (f64, f64) {
+    let o = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v", "-show_entries", "packet=size"])
+        .args(["-of", "csv=p=0"])
+        .arg(film)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let sizes: Vec<f64> = text
+        .lines()
+        .map(|l| l.trim_end_matches(',').parse::<f64>().unwrap() * 8e-6)
+        .collect();
+    let sum = |v: &[f64]| v.iter().sum::<f64>();
+    let busiest = sizes.windows(30).map(sum).fold(0.0, f64::max);
+    (sum(&sizes) / (sizes.len() as f64 / 30.0), busiest)
+}
+
+/// `max_bitrate` holds a film to its bitrate where an average runs over.
+/// (Apple's encoder takes an average and no limit.)
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_bitrate_cap_holds() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let dir = scratch("bitrate");
+    // Noise that is new every frame: as many bits as it is allowed.
+    let doc = Document::from_json(
+        r##"{"version":1,"format":{"width":1280,"height":720,"fps":30,"duration":10},"output":"b","nodes":{
+        "a":{"op":"noise","params":{"scale":[6,6],"evolution":{"expr":"t*20"},"octaves":1}},
+        "b":{"op":"grain","inputs":{"source":"a"},"params":{"amount":0.3}}}}"##,
+    )
+    .unwrap();
+    let mut r = Renderer::new_on_demand(Device::new().unwrap()).unwrap();
+    for codec in ["h264", "hevc"] {
+        let settings = |extra: &str| -> Settings {
+            serde_json::from_str(&format!(
+                r#"{{"codec": "{codec}", "audio": false, "bitrate": "6M"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let export = |r: &mut Renderer, s: Settings| {
+            let out = dir.join("out.mp4");
+            let rep = export_video(r, &doc, &out, ExportOptions::with(s), |_, _| {}).unwrap();
+            assert_eq!(rep.bytes, std::fs::metadata(&out).unwrap().len());
+            mbps(&out)
+        };
+        let (average, _) = export(&mut r, settings(""));
+        let (held, busiest) = export(&mut r, settings(r#", "max_bitrate": "6M""#));
+        eprintln!("{codec}: 6 Mbps asked for: {average:.2} on average; held: {held:.2}, {busiest:.2} at most");
+        assert!(held <= 6.0 * 1.03, "{codec}: {held} Mbps held");
+        assert!(busiest <= 6.0 * 1.1, "{codec}: {busiest} Mbps in a second");
+        // In parts that are joined.
+        let device = Device::with_lanes(4).unwrap();
+        let (out, opts) = (
+            dir.join("out.mp4"),
+            ExportOptions::with(settings(r#", "max_bitrate": "6M""#)),
+        );
+        export_parallel(
+            &device,
+            &dir.join("film.json"),
+            &doc,
+            &out,
+            opts,
+            Workers::Exactly(3),
+            |_, _| {},
+        )
+        .unwrap();
+        let (held, busiest) = mbps(&out);
+        assert!(held <= 6.0 * 1.05, "{codec}: {held} Mbps held by three workers");
+        assert!(
+            busiest <= 6.0 * 1.35,
+            "{codec}: {busiest} Mbps in a second, by three workers"
+        );
+        // A cap over constant quality.
+        let quality = format!(r#"{{"codec": "{codec}", "audio": false, "crf": 12, "max_bitrate": "6M"}}"#);
+        let (_, busiest) = export(&mut r, serde_json::from_str(&quality).unwrap());
+        assert!(
+            busiest <= 6.0 * 1.1,
+            "{codec}: {busiest} Mbps in a second of constant quality"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

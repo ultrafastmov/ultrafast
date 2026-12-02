@@ -103,6 +103,7 @@ pub const EXPORT_KEYS: &[&str] = &[
     "quality",
     "crf",
     "bitrate",
+    "max_bitrate",
     "prores_profile",
     "alpha",
     "size",

@@ -724,6 +724,18 @@ impl Encoder {
                 cfg.rcParams.maxBitRate = bits(rate.bitrate * 2);
             }
         }
+        if let Some(cap) = rate.cap {
+            // Held over a quarter of a second, the first frames to half of
+            // that: a second then goes over the cap by a tenth, or by a
+            // third where the parts of two workers join.
+            cfg.rcParams.maxBitRate = bits(cap);
+            cfg.rcParams.vbvBufferSize = bits(cap / 4);
+            cfg.rcParams.vbvInitialDelay = bits(cap / 8);
+            // Asked to stay where the average already is: constant bitrate.
+            if rate.quality.is_none() && cap <= rate.bitrate {
+                cfg.rcParams.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
+            }
+        }
         if let Some(m) = multipass {
             cfg.rcParams.multiPass = m;
         }

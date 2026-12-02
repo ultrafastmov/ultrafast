@@ -83,6 +83,8 @@ pub struct ExportReport {
     pub peak_memory: u64,
     /// The most workers that rendered at once.
     pub workers: usize,
+    /// The size of the file written (0 for a sequence).
+    pub bytes: u64,
     /// What was written: container, codecs, size and frame rate.
     pub target: Target,
 }
@@ -229,7 +231,61 @@ pub fn export_target(
     opts: ExportOptions,
     progress: impl FnMut(u64, u64),
 ) -> Result<ExportReport, String> {
-    export_target_as(renderer, doc, path, target, opts, progress, Run::file(&opts))
+    let out = Partial::new(path, &target);
+    let mut report = export_target_as(renderer, doc, &out.file, target, opts, progress, Run::file(&opts))?;
+    report.bytes = out.finish()?;
+    Ok(report)
+}
+
+/// A file being written: under a name of its own (`film.partial.mp4`) until
+/// it is whole, then renamed, so a file by the name asked for is always a
+/// finished one, and one that was there stays until then. Taken away if it
+/// is never finished. Sequences are written in place, and so are outputs
+/// that aren't files (a pipe, /dev/null).
+struct Partial {
+    /// Where to write.
+    file: PathBuf,
+    /// Where it goes when it is whole (None: written in place).
+    to: Option<PathBuf>,
+    finished: bool,
+}
+
+impl Partial {
+    fn new(path: &Path, target: &Target) -> Partial {
+        let odd = path.metadata().is_ok_and(|m| !m.is_file());
+        if target.container.is_sequence() || odd {
+            return Partial {
+                file: path.to_path_buf(),
+                to: None,
+                finished: false,
+            };
+        }
+        let ext = path
+            .extension()
+            .map_or(target.container.name().into(), |e| e.to_string_lossy().into_owned());
+        Partial {
+            file: path.with_extension(format!("partial.{ext}")),
+            to: Some(path.to_path_buf()),
+            finished: false,
+        }
+    }
+
+    /// The file is whole: gives it its name. Returns its size (0 where it
+    /// isn't one file).
+    fn finish(mut self) -> Result<u64, String> {
+        self.finished = true;
+        let Some(to) = &self.to else { return Ok(0) };
+        std::fs::rename(&self.file, to).map_err(|e| format!("{}: {e}", to.display()))?;
+        Ok(to.metadata().map_or(0, |m| m.len()))
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.finished && self.to.is_some() {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
 }
 
 /// What an export writes: a whole file, or one run of a parallel export
@@ -351,9 +407,9 @@ fn export_frames(
     if nvenc::takes(&target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0") {
         match nvenc::export(renderer, doc, path, target, clock, progress, run) {
             Ok(r) => return Ok(r),
-            Err(nvenc::Error::Unavailable(e)) => {
-                eprintln!("ultrafast: NVENC unavailable ({e}); exporting through ffmpeg with readbacks")
-            }
+            Err(nvenc::Error::Unavailable(e)) => note(&format!(
+                "NVENC unavailable ({e}); exporting through ffmpeg with readbacks"
+            )),
             Err(nvenc::Error::Failed(e)) => return Err(e),
         }
     }
@@ -405,9 +461,19 @@ fn write_wav_f32(path: &Path, samples: &[f32]) -> std::io::Result<()> {
     std::fs::write(path, f)
 }
 
+/// ffmpeg, in a process group of its own: Ctrl-C is for the export, which
+/// then stops it (on its own it would finish a file cut short).
+fn ffmpeg_command() -> std::process::Command {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut c = std::process::Command::new("ffmpeg");
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    c
+}
+
 /// Runs ffmpeg with `args`, naming it in the error.
 fn run_ffmpeg(args: &[String], what: &str) -> Result<(), String> {
-    let status = std::process::Command::new("ffmpeg")
+    let status = ffmpeg_command()
         .args(args)
         .stdin(std::process::Stdio::null())
         .status()
@@ -476,6 +542,7 @@ fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Cloc
         timing: ExportTiming::default(),
         peak_memory: 0,
         workers: 0,
+        bytes: 0,
         target: t,
     })
 }
@@ -547,7 +614,7 @@ fn export_ffmpeg(
     }
     args.extend(ffmpeg::mux_args(&t, clock.first));
     args.push(out);
-    let mut child = std::process::Command::new("ffmpeg")
+    let mut child = ffmpeg_command()
         .args(&args)
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -584,6 +651,10 @@ fn export_ffmpeg(
         }
         Ok(())
     })();
+    if matches!(result, Err(Stop::Ours(_))) {
+        // Not a film to finish.
+        let _ = child.kill();
+    }
     drop(stdin);
     renderer.set_mode(prev_mode);
     renderer.set_sequential(false);
@@ -616,6 +687,7 @@ fn export_ffmpeg(
         timing,
         peak_memory: renderer.device().memory_peak(),
         workers: 1,
+        bytes: 0,
         target: t,
     })
 }
@@ -662,6 +734,8 @@ mod metal {
             Some(Rate::Bitrate(b)) => b,
             _ => ffmpeg::hardware_bitrate(&t),
         };
+        // Apple's encoder takes an average and no cap: it stays under it.
+        let bitrate = v.max_bitrate.map_or(bitrate, |m| bitrate.min(m));
         let total = clock.total;
         let prev_mode = renderer.mode();
         renderer.set_mode(Mode::Exact);
@@ -806,6 +880,7 @@ mod metal {
             timing,
             peak_memory: renderer.device().memory_peak(),
             workers: 1,
+            bytes: 0,
             target: t,
         })
     }
@@ -875,6 +950,7 @@ mod nvenc {
         EncodeRate {
             bitrate,
             quality,
+            cap: t.video.and_then(|v| v.max_bitrate),
             preset: [1, 4, 5, 7][t.quality as usize],
             multipass: t.quality == Quality::Master,
             b_frames: if whole == Whole::File {
@@ -951,7 +1027,7 @@ mod nvenc {
             args.extend(["-tag:v", "hvc1"].map(String::from));
         }
         args.push(path.to_string_lossy().into_owned());
-        let mut child = std::process::Command::new("ffmpeg")
+        let mut child = ffmpeg_command()
             .args(&args)
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -1078,6 +1154,10 @@ mod nvenc {
         renderer.set_mode(prev_mode);
         renderer.set_sequential(false);
         drop(write);
+        if result.is_err() {
+            // Not a film to finish.
+            let _ = child.kill();
+        }
         // Closing the pipe ends the stream; ffmpeg then finishes the file.
         let flushed = ts.flush().map_err(|e| format!("muxer: {e}"));
         drop(ts);
@@ -1103,6 +1183,7 @@ mod nvenc {
             timing,
             peak_memory: renderer.device().memory_peak(),
             workers: 1,
+            bytes: 0,
             target: t,
         })
     }
@@ -1240,8 +1321,10 @@ pub fn export_parallel(
     let sequence = target.container.is_sequence();
     let parts_dir = path.with_extension("parts");
     if !sequence {
-        std::fs::create_dir_all(&parts_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&parts_dir).map_err(|e| format!("{}: {e}", parts_dir.display()))?;
     }
+    let _parts = Scratch((!sequence).then(|| parts_dir.clone()));
+    let out = Partial::new(path, &target);
     let ranges = match workers {
         Workers::Exactly(_) => parts::split(clock.total, most),
         Workers::Auto => parts::split(clock.total, most.min(clock.total / AUTO_PART)),
@@ -1462,14 +1545,14 @@ pub fn export_parallel(
             args.extend(["-video_track_timescale".to_string(), mp4_clock(clock.fps).0.to_string()]);
         }
         args.extend(ffmpeg::mux_args(&target, clock.first));
-        args.push(path.to_string_lossy().into_owned());
+        args.push(out.file.to_string_lossy().into_owned());
         let r = run_ffmpeg(&args, "join the runs");
         if let Some(wav) = &wav {
             let _ = std::fs::remove_file(wav);
         }
         r?;
-        let _ = std::fs::remove_dir_all(&parts_dir);
     }
+    let bytes = out.finish()?;
     let seconds = start.elapsed().as_secs_f64();
     Ok(ExportReport {
         frames: clock.total,
@@ -1479,8 +1562,29 @@ pub fn export_parallel(
         timing,
         peak_memory: device.memory_peak(),
         workers: most_active,
+        bytes,
         target,
     })
+}
+
+/// The folder of an export's parts: they are taken away when it ends,
+/// however it does, and the folder with them when nothing else is in it.
+struct Scratch(Option<PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let Some(dir) = &self.0 else { return };
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = f.file_name();
+            let name = name.to_string_lossy();
+            if name == "parts.txt"
+                || (name.starts_with("part") && name.as_bytes().get(4).is_some_and(u8::is_ascii_digit))
+            {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// A line for whoever runs the export, on stderr (closed or not).

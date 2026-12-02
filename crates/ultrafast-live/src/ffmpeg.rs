@@ -271,12 +271,20 @@ pub fn video_args(t: &Target, encoder: &str) -> Vec<String> {
                     }
                 }
                 Rate::Bitrate(b) => {
-                    let (b, max, buf) = (b.to_string(), (b * 2).to_string(), (b * 4).to_string());
+                    let held = v.max_bitrate.is_some_and(|m| m <= b);
                     if nvenc {
-                        push(&["-rc", "vbr"]);
+                        push(&["-rc", if held { "cbr" } else { "vbr" }]);
                     }
-                    push(&["-b:v", &b, "-maxrate", &max, "-bufsize", &buf]);
+                    push(&["-b:v", &b.to_string()]);
+                    if v.max_bitrate.is_none() {
+                        push(&["-maxrate", &(b * 2).to_string(), "-bufsize", &(b * 4).to_string()]);
+                    }
                 }
+            }
+            if let Some(m) = v.max_bitrate {
+                // Held over a quarter of a second, as NVENC's own (see there).
+                push(&["-maxrate", &m.to_string(), "-bufsize", &(m / 4).to_string()]);
+                push(&["-rc_init_occupancy", &(m / 8).to_string()]);
             }
             let pix = if v.alpha { "yuva420p" } else { "yuv420p" };
             push(&["-pix_fmt", pix]);

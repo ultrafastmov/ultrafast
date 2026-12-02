@@ -61,6 +61,9 @@ pub struct Output {
     /// Bits per second (or `"8M"`), or null for the quality level's.
     #[serde(default)]
     pub bitrate: Option<Bitrate>,
+    /// A limit on the bits per second (H.264, HEVC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bitrate: Option<Bitrate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prores_profile: Option<ProresProfile>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -101,6 +104,7 @@ impl Default for Output {
             quality: None,
             crf: None,
             bitrate: None,
+            max_bitrate: None,
             prores_profile: None,
             alpha: false,
             size: None,
@@ -124,6 +128,7 @@ impl Output {
             quality: self.quality,
             crf: self.crf,
             bitrate: self.bitrate,
+            max_bitrate: self.max_bitrate,
             prores_profile: self.prores_profile,
             alpha: self.alpha.then_some(true),
             size: self.size,
@@ -144,6 +149,7 @@ impl Output {
             quality: s.quality,
             crf: s.crf,
             bitrate: s.bitrate,
+            max_bitrate: s.max_bitrate,
             prores_profile: s.prores_profile,
             alpha: s.alpha.unwrap_or(false),
             size: s.size,
