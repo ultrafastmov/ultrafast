@@ -13,7 +13,23 @@ impl Renderer {
         outer: ops::Affine,
         key: u64,
     ) -> Result<Arc<geom::Geometry>, RenderError> {
-        if let Some((k, _, _, g)) = self.geometry.get(id)
+        let g = self.geometry_as(id, id, doc, t, outer, key)?;
+        self.bounds.insert(id.to_string(), self.frame_bounds(g.bounds));
+        Ok(g)
+    }
+
+    /// The same, kept under the name `name` (one node drawn in several
+    /// places).
+    pub(crate) fn geometry_as(
+        &mut self,
+        name: &str,
+        id: &str,
+        doc: &Document,
+        t: f64,
+        outer: ops::Affine,
+        key: u64,
+    ) -> Result<Arc<geom::Geometry>, RenderError> {
+        if let Some((k, _, _, g)) = self.geometry.get(name)
             && *k == key
         {
             return Ok(g.clone());
@@ -25,7 +41,7 @@ impl Renderer {
         // animated case): map the geometry as last built instead of building
         // it again (curves flattened for its size stay as fine; grown, it is
         // built again).
-        if let Some((_, c, built_at, built)) = self.built.get(id)
+        if let Some((_, c, built_at, built)) = self.built.get(name)
             && *c == content
             && let Some(back) = built_at.inverse()
         {
@@ -41,8 +57,7 @@ impl Renderer {
                 } else {
                     built.transformed(m.0)
                 });
-                self.bounds.insert(id.to_string(), self.frame_bounds(g.bounds));
-                self.geometry.insert(id.to_string(), (key, content, full, g.clone()));
+                self.geometry.insert(name.to_string(), (key, content, full, g.clone()));
                 return Ok(g);
             }
         }
@@ -53,9 +68,8 @@ impl Renderer {
         if let Some(m) = reveal_falls_short(node, g.units) {
             self.diagnose(id, m);
         }
-        self.bounds.insert(id.to_string(), self.frame_bounds(g.bounds));
-        self.geometry.insert(id.to_string(), (key, content, full, g.clone()));
-        self.built.insert(id.to_string(), (key, content, full, g.clone()));
+        self.geometry.insert(name.to_string(), (key, content, full, g.clone()));
+        self.built.insert(name.to_string(), (key, content, full, g.clone()));
         Ok(g)
     }
 
@@ -126,7 +140,9 @@ impl Renderer {
     /// content placed outside may be moved in by later warps or shaders),
     /// and the texture size limit. Layers zoomed far past the frame then cost a frame plus what
     /// their readers reach, not nine.
-    pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>) -> [i64; 4] {
+    /// `past`: texels around the geometry that are drawn too (a limb's
+    /// light is cut by its other parts).
+    pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64) -> [i64; 4] {
         // In device texels: the geometry was built on the view's grid.
         let (fw, fh) = (self.view.w as i64, self.view.h as i64);
         let around = [-fw, -fh, 2 * fw, 2 * fh];
@@ -150,7 +166,15 @@ impl Renderer {
                 [x0, y0, x1, y1]
             }
         };
-        let b = geo.bounds;
+        let b = match past as f32 {
+            p if p > 0.0 => [
+                geo.bounds[0] - p,
+                geo.bounds[1] - p,
+                geo.bounds[2] + p,
+                geo.bounds[3] + p,
+            ],
+            _ => geo.bounds,
+        };
         let (x0, y0, mut x1, mut y1) = if geo.is_empty() || b[0] > b[2] {
             (0, 0, 1, 1)
         } else {
@@ -169,23 +193,9 @@ impl Renderer {
         [x0, y0, x1, y1]
     }
 
-    /// Rasterizes geometry into a texture covering `region` (device texels,
-    /// from [`Renderer::raster_region`]): clear the accumulator rows it
-    /// touches, deposit segment areas, prefix-sum rows into coverage times
-    /// color. Reuses `prev` when its size still fits.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_raster(
-        &mut self,
-        geo: &geom::Geometry,
-        prev: Option<Placed>,
-        image_opacity: f32,
-        region: [i64; 4],
-        doc: &Document,
-        t: f64,
-        list: &mut CommandList,
-    ) -> Result<Placed, RenderError> {
-        let [x0, y0, x1, y1] = region;
-        let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    /// A texture for a raster `rw` x `rh` texels big: `prev`'s when its size
+    /// still fits.
+    pub(crate) fn raster_texture(&mut self, prev: Option<Placed>, rw: usize, rh: usize) -> Result<Texture, GpuError> {
         let bucket = |v: usize| ((v as u32).div_ceil(RASTER_BUCKET) * RASTER_BUCKET).max(RASTER_BUCKET);
         let desc = TextureDesc {
             width: bucket(rw),
@@ -200,7 +210,7 @@ impl Renderer {
         // motion-blur sample; each replaced one stays alive until the frames
         // using it finish.
         let area = |d: TextureDesc| d.width as u64 * d.height as u64;
-        let tex = match prev {
+        Ok(match prev {
             Some(p)
                 if p.tex.desc().width >= desc.width
                     && p.tex.desc().height >= desc.height
@@ -226,17 +236,49 @@ impl Renderer {
                 self.pool.lease(&self.device, grown)?
             }
             None => self.pool.lease(&self.device, desc)?,
-        };
+        })
+    }
 
-        // One accumulator plane per color group (grown with room to spare:
-        // a replaced buffer also lives until in-flight frames finish).
-        let groups = geo.groups.len().max(1);
-        let bytes = (rw + 2) * rh * 4 * groups;
+    /// The coverage accumulator with room for `planes` of them, cleared
+    /// (grown with room to spare: a replaced buffer also lives until
+    /// in-flight frames finish).
+    pub(crate) fn accumulator(
+        &mut self,
+        rw: usize,
+        rh: usize,
+        planes: usize,
+        list: &mut CommandList,
+    ) -> Result<Buffer, GpuError> {
+        let bytes = (rw + 2) * rh * 4 * planes;
         if self.acc.as_ref().is_none_or(|b| b.len() < bytes) {
             self.acc = Some(self.device.create_private_buffer(bytes + bytes / 2)?);
         }
         let acc = self.acc.clone().unwrap();
         list.clear_buffer_range(&acc, 0, bytes);
+        Ok(acc)
+    }
+
+    /// Rasterizes geometry into a texture covering `region` (device texels,
+    /// from [`Renderer::raster_region`]): clear the accumulator rows it
+    /// touches, deposit segment areas, prefix-sum rows into coverage times
+    /// color. Reuses `prev` when its size still fits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_raster(
+        &mut self,
+        geo: &geom::Geometry,
+        prev: Option<Placed>,
+        image_opacity: f32,
+        region: [i64; 4],
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Result<Placed, RenderError> {
+        let [x0, y0, x1, y1] = region;
+        let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let tex = self.raster_texture(prev, rw, rh)?;
+        // One accumulator plane per color group.
+        let groups = geo.groups.len().max(1);
+        let acc = self.accumulator(rw, rh, groups, list)?;
 
         let hdr = header(doc, t, self.view);
         let n = geo.count();

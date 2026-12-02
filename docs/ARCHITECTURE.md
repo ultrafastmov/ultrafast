@@ -296,6 +296,28 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
   64 px buckets), not frame-sized. Every kernel input carries a frame origin,
   so consumers sample them transparently.
 
+### Flat light
+
+A `toon` node lights every path and shape under it: a base tone, a lit edge
+toward the light and a shaded edge away from it. The node draws nothing. Like
+a camera's transform, its light travels down to the paths (`light.rs`, before
+transforms are pushed down):
+
+- Each path is marked with its light and with the transforms between them. A
+  joint under the light turns the shape and not the light; a camera over the
+  light moves both. The nearest light wins. A layer seen lit and unlit is
+  copied.
+- A lit path's coverage stays in the accumulator (`k_toon_cover`). `k_toon`
+  then looks it up a little toward and away from the light: where the neighbor
+  toward the light is outside the shape, the pixel is lit. One raster and one
+  texture per shape, and a point light's direction is worked out per pixel, so
+  many shapes in one path each face it.
+- Paths with the same `limb` name cut their edges from one outline, the union
+  of them all (a second plane of the accumulator), so joints show no seams.
+- The light is read at the frame's own time, not per motion-blur sample: a
+  flickering light does not redraw a still layer six times.
+- A thin shape narrows its shade and keeps its lit edge.
+
 ### Bounds
 
 Every group tracks where its output can be non-transparent (computed on the

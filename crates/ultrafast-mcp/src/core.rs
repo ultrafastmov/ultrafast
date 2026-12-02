@@ -193,7 +193,8 @@ pub fn ops_index(vocab: &Value, lookup: &str) -> String {
         "# ultrafast ops\n\nEvery op, with its input ports and what it does. Before you write an op, \
          get its params with `{lookup}` (several at once).\n\n"
     );
-    for op in vocab.as_array().into_iter().flatten() {
+    // (A pack's are looked up by name.)
+    for op in vocab.as_array().into_iter().flatten().filter(|o| o["pack"].is_null()) {
         md += &format!("- `{}`: {}\n", op_heading(op), op["summary"].as_str().unwrap_or(""));
     }
     md
@@ -612,7 +613,9 @@ mod tests {
     #[test]
     fn ops_index_lists_every_op_on_one_line() {
         let vocab = ultrafast_render::schema::vocabulary();
-        let n = vocab.as_array().unwrap().len();
+        let listed = |o: &&Value| o["pack"].is_null();
+        let n = vocab.as_array().unwrap().iter().filter(listed).count();
+        assert!(n < vocab.as_array().unwrap().len());
         let r = ops(&json!({}));
         let md = r["content"][0]["text"].as_str().unwrap();
         assert_eq!(md.lines().filter(|l| l.starts_with("- `")).count(), n);
@@ -623,6 +626,7 @@ mod tests {
         assert!(md.len() * 4 < ops_markdown(&vocab).len());
         // Asking for every op gives the whole reference's sections.
         let names: Vec<Value> = vocab.as_array().unwrap().iter().map(|o| o["op"].clone()).collect();
+        let n = names.len();
         let full = ops(&json!({ "ops": names }));
         let full = full["content"][0]["text"].as_str().unwrap();
         assert_eq!(full.matches("\n## ").count(), n);

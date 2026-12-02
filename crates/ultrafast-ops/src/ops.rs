@@ -501,6 +501,16 @@ pub fn pack(
     Ok(())
 }
 
+/// A path's own `tones`: base, shade and lit (sRGB, 0..1).
+pub fn tones(s: &str) -> Option<[[f64; 4]; 3]> {
+    let c: Vec<[f64; 4]> = s
+        .split([' ', ',', '|'])
+        .filter(|p| !p.is_empty())
+        .map(parse_hex)
+        .collect::<Option<_>>()?;
+    c.try_into().ok()
+}
+
 /// Fades the premultiplied color just packed by `opacity`.
 fn fade(out: &mut [f32], opacity: f64) {
     let k = opacity.clamp(0.0, 1.0) as f32;

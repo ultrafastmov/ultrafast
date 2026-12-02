@@ -136,6 +136,7 @@ pub(crate) fn needs_flat(doc: &Document) -> bool {
         || builtins::used_by(doc)
         || PASSES.iter().any(|p| (p.used_by)(doc))
         || pushdown::wanted(doc)
+        || light::used_by(doc)
         || !doc.components.is_empty()
 }
 
@@ -223,6 +224,10 @@ impl Renderer {
         };
         self.report_cues(std::mem::take(&mut f.cue_problems));
         self.bake_audio_drivers(&mut f.doc);
+        if light::used_by(&f.doc) {
+            let problems = light::attach(&mut f);
+            self.report(problems);
+        }
         if pushdown::wanted(&f.doc) {
             pushdown::distribute(&mut f);
         }

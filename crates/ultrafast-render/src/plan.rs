@@ -14,6 +14,7 @@
 
 use crate::RenderError;
 use crate::codegen::{self, Child, SpecNode};
+use crate::light;
 use crate::ops::{self, Form, OpDef};
 use crate::pushdown;
 use std::collections::HashMap;
@@ -44,6 +45,8 @@ pub struct PlanNode {
     /// The transforms a blur was pushed through, innermost first, with their
     /// timing chains: how much more (or less) it blurs than its radius says.
     pub under: Vec<(NodeId, Vec<Timing>)>,
+    /// What lights it (a path under a `toon`).
+    pub lit: Option<light::Lit>,
 }
 
 impl PlanNode {
@@ -53,6 +56,9 @@ impl PlanNode {
         self.chain = of(&self.id);
         for (id, chain) in &mut self.under {
             *chain = of(id);
+        }
+        if let Some(lit) = &mut self.lit {
+            lit.retime(chains);
         }
     }
 }
@@ -208,6 +214,7 @@ pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
         // A reduced-resolution shader is its own group.
         ops::render_scale(n).is_some().hash(&mut h);
         gated(chains, id).hash(&mut h);
+        light::signature(n, &mut h);
     }
     h.finish()
 }
@@ -223,7 +230,12 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         let ports = ops::connected_ports(def, id, node)?;
         let inputs: Vec<usize> = ports.iter().map(|p| index[node.inputs[p].as_str()]).collect();
         let gated = gated(chains, id);
+        let mut lit = light::Lit::of(node);
+        if let Some(lit) = &mut lit {
+            lit.retime(chains);
+        }
         let is_static = !node.is_animated()
+            && lit.as_ref().is_none_or(|l| l.is_static(doc))
             && !ops::time_varying(def, node)
             && !gated
             && inputs.iter().all(|&i| nodes[i].is_static);
@@ -254,6 +266,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             variant,
             tables,
             under: pushdown::under(node).map(|id| (id.to_string(), Vec::new())).collect(),
+            lit,
         };
         pn.retime(chains);
         nodes.push(pn);

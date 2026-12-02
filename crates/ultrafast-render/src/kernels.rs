@@ -294,6 +294,20 @@ impl Kernels {
             .unwrap_or_else(|| panic!("utility kernel {name} missing"))
     }
 
+    /// The kernel `k_<name>` in `code` (over the library), compiled when
+    /// something first needs it (blocks until it is).
+    pub fn tool(&self, name: &str, code: &str) -> Result<Kernel, String> {
+        if let Some(k) = self.ready(name) {
+            return Ok(k);
+        }
+        self.request(vec![(name.to_string(), code.to_string())]);
+        match self.wait(name) {
+            KernelState::Ready(k) => Ok(k),
+            KernelState::Failed(e) => Err(format!("kernel {name} failed to build: {e}")),
+            KernelState::Pending => unreachable!("wait returns once a kernel is done"),
+        }
+    }
+
     pub fn pending(&self) -> usize {
         self.shared
             .map

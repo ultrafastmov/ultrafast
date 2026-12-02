@@ -1636,10 +1636,36 @@ fn preset_path(r: &Reader, kind: &str, fmt: &Format) -> Result<BezPath, GeomErro
     Ok(p)
 }
 
+/// The hidden param of a `shape` drawn as a path: its kind.
+pub const SHAPE: &str = "_shape";
+
+/// A `shape`'s outline (its stroke's center line, when it has one), where
+/// its own params put it.
+fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> BezPath {
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let c = r.vecn("center", &[w / 2.0, h / 2.0]);
+    let sc = r.vecn("scale", &[1.0, 1.0]);
+    let k = (sc[0].abs() + sc[1].abs()) / 2.0;
+    let size = r.vecn("size", &[w / 4.0, w / 4.0]);
+    // A stroke is inside the outline.
+    let inset = r.num("stroke", 0.0).max(0.0) * k / 2.0;
+    let half = [size[0] * sc[0].abs() / 2.0, size[1] * sc[1].abs() / 2.0].map(|v| (v - inset).max(0.0));
+    let path = if kind == "rect" {
+        let most = half[0].min(half[1]);
+        let radius = (r.num("radius", 0.0) * k - inset).clamp(0.0, most);
+        kurbo::RoundedRect::new(-half[0], -half[1], half[0], half[1], radius).to_path(0.01)
+    } else {
+        kurbo::Ellipse::new((0.0, 0.0), (half[0], half[1]), 0.0).to_path(0.01)
+    };
+    let turn = Affine::translate(c[0], c[1]).mul(Affine::rotate(r.num("rotation", 0.0).to_radians()));
+    to_kurbo(turn) * path
+}
+
 /// Builds the geometry of a `path` node under `outer` (absorbed transforms).
 pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Result<Geometry, GeomError> {
     let r = Reader { id, node, t };
     let local = match (r.text("d"), r.text("kind")) {
+        _ if r.text(SHAPE).is_some() => shape_path(&r, r.text(SHAPE).unwrap_or_default(), fmt),
         (Some(d), _) => BezPath::from_svg(d).map_err(|e| r.bad("d", format!("invalid SVG path data: {e}")))?,
         (None, Some(kind)) => preset_path(&r, kind, fmt)?,
         (None, None) => return Err(r.bad("d", "path needs `d` (SVG path data) or `kind`")),
@@ -1669,7 +1695,7 @@ pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Resul
         None => local,
     };
     let local = trim(&local, r.num("trim_start", 0.0), r.num("trim_end", 1.0));
-    let xf = outer.mul(placement(&r, [0.0, 0.0]));
+    let xf = outer.mul(placement_affine(node, t));
     let mut g = Geometry::empty();
     match stroke_style(&r)? {
         Some(style) => {
@@ -2879,6 +2905,10 @@ pub fn text_node(
 /// The node's own placement affine at `t` (position, anchor, scale,
 /// rotation), as text and path geometry apply it.
 pub fn placement_affine(node: &Node, t: f64) -> Affine {
+    // (A shape's are in its outline.)
+    if node.params.contains_key(SHAPE) {
+        return Affine::IDENTITY;
+    }
     placement(&Reader { id: "", node, t }, [0.0, 0.0])
 }
 

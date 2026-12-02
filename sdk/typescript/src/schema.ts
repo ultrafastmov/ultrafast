@@ -252,6 +252,7 @@ export type OpName =
   | "captions"
   | "svg"
   | "audio"
+  | "toon"
   | "drop_shadow"
   | "glow"
   | "vignette"
@@ -325,6 +326,7 @@ export const OPS: readonly OpName[] = [
   "captions",
   "svg",
   "audio",
+  "toon",
   "drop_shadow",
   "glow",
   "vignette",
@@ -400,6 +402,10 @@ export interface ShapeParams {
   color?: Param<Color>;
   /** shape. Default: rect. */
   kind?: Param<"rect" | "ellipse" | "circle">;
+  /** under `toon`: paths with one name are shaded as one outline, so joints show no seams */
+  limb?: Param<string>;
+  /** under `toon`: width of its lit edge px. Default: the light's. */
+  lit_width?: Param<number>;
   /** 0..1, fades the shape. Default: 1. */
   opacity?: Param<number>;
   /** corner radius px. Default: 0. */
@@ -408,12 +414,18 @@ export interface ShapeParams {
   rotation?: Param<number>;
   /** scale about the center (size, corners and stroke). Default: 1. */
   scale?: Param<number | [number, number]>;
+  /** under `toon`: width of its shaded edge px. Default: the light's. */
+  shade_width?: Param<number>;
   /** width and height px. Default: [w/4,w/4]. */
   size?: Param<number | [number, number]>;
   /** edge softness in output pixels. Default: 1. */
   softness?: Param<number>;
   /** outline width px; 0 fills. Default: 0. */
   stroke?: Param<number>;
+  /** under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e" */
+  tones?: Param<string>;
+  /** false: no light falls on it. Default: true. */
+  toon?: Param<boolean>;
 }
 
 /** A `shape` node. */
@@ -541,6 +553,10 @@ export interface PathParams {
   join?: Param<"miter" | "round" | "bevel">;
   /** preset instead of d */
   kind?: Param<"star" | "polygon" | "circle" | "line" | "polyline" | "polygon_points">;
+  /** under `toon`: paths with one name are shaded as one outline, so joints show no seams */
+  limb?: Param<string>;
+  /** under `toon`: width of its lit edge px. Default: the light's. */
+  lit_width?: Param<number>;
   /** 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it. Default: 0. */
   morph?: Param<number>;
   /** 0..1, fades the whole node (animate for fades). Default: 1. */
@@ -555,12 +571,18 @@ export interface PathParams {
   rotation?: Param<number>;
   /** scale around the anchor. Default: [1,1]. */
   scale?: Param<number | [number, number]>;
+  /** under `toon`: width of its shaded edge px. Default: the light's. */
+  shade_width?: Param<number>;
   /** star points / polygon sides. Default: 5 / 6. */
   sides?: Param<number>;
   /** stroke width px; 0 fills. Default: 0. */
   stroke?: Param<number>;
   /** SVG path data to morph toward; several separated by | to morph through each in turn */
   to?: Param<string>;
+  /** under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e" */
+  tones?: Param<string>;
+  /** false: no light falls on it. Default: true. */
+  toon?: Param<boolean>;
   /** 0..1 of length (animate for draw-on). Default: 1. */
   trim_end?: Param<number>;
   /** 0..1 of length. Default: 0. */
@@ -1837,6 +1859,43 @@ export interface AudioNode {
   timing?: Timing;
 }
 
+/** Params of `toon`. */
+export interface ToonParams {
+  /** direction: where the light comes from, degrees (-90 above, 0 right). Default: -120. */
+  angle?: Param<number>;
+  /** 0..1, how much the lit edges waver. Default: 0. */
+  flicker?: Param<number>;
+  /** light from far away, or from a point. Default: direction. */
+  kind?: Param<"direction" | "point">;
+  /** point: where the light is, px. Default: frame center. */
+  light?: Param<number | [number, number]>;
+  /** 0..1, strength of the lit edges. Default: 1. */
+  lit?: Param<number>;
+  /** width of lit edges px, in each shape's own space. Default: 6.5. */
+  lit_width?: Param<number>;
+  /** how a color splits into base, lit and shade. Default: day. */
+  mood?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
+  /** the mood `mood_mix` blends toward. Default: day. */
+  mood_b?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
+  /** 0 = mood, 1 = mood_b; animate it to relight. Default: 0. */
+  mood_mix?: Param<number>;
+  /** point: the lit edges fade out by this far from it, px; 0 = never. Default: 0. */
+  reach?: Param<number>;
+  /** 0..1, strength of the shaded edges. Default: 1. */
+  shade?: Param<number>;
+  /** width of shaded edges px. Default: 12. */
+  shade_width?: Param<number>;
+}
+
+/** A `toon` node. */
+export interface ToonNode {
+  op: "toon";
+  params?: ToonParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { source?: string };
+  timing?: Timing;
+}
+
 /** Params of `drop_shadow`. */
 export interface DropShadowParams {
   /** Default: #000000. */
@@ -2337,6 +2396,7 @@ export type Node =
   | CaptionsNode
   | SvgNode
   | AudioNode
+  | ToonNode
   | DropShadowNode
   | GlowNode
   | VignetteNode
@@ -2410,6 +2470,7 @@ export interface OpParams {
   captions: CaptionsParams;
   svg: SvgParams;
   audio: AudioParams;
+  toon: ToonParams;
   drop_shadow: DropShadowParams;
   glow: GlowParams;
   vignette: VignetteParams;

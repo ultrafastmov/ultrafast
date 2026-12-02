@@ -392,15 +392,17 @@ fn eval(a: &Ast, t: f64) -> f64 {
                 }
                 "noise" => noise(a0, v.get(1).copied().unwrap_or(0.0)),
                 "hash" => hash(a0, v.get(1).copied().unwrap_or(0.0)),
-                "wiggle" => {
-                    let seed = v.get(2).copied().unwrap_or(0.0);
-                    let x = t * a0;
-                    v[1] * (noise(x, seed) * 0.7 + noise(x * 2.1, seed + 9.0) * 0.3)
-                }
+                "wiggle" => wiggle(t, a0, v[1], v.get(2).copied().unwrap_or(0.0)),
                 _ => 0.0,
             }
         }
     }
+}
+
+/// `wiggle(freq, amp, seed)` at `t`.
+pub fn wiggle(t: f64, freq: f64, amp: f64, seed: f64) -> f64 {
+    let x = t * freq;
+    amp * (noise(x, seed) * 0.7 + noise(x * 2.1, seed + 9.0) * 0.3)
 }
 
 #[cfg(test)]

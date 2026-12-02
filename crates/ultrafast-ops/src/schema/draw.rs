@@ -1,5 +1,6 @@
 //! Layers drawn from nothing: fills, footage, vector shapes, text, shaders.
 
+use super::light::UNDER_LIGHT;
 use super::{GRADIENT, OpSchema, PLACEMENT, STROKE};
 
 pub(super) const OPS: &[OpSchema] = &[
@@ -40,7 +41,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("stroke", "number", "0", "outline width px; 0 fills"),
             ("softness", "number", "1", "edge softness in output pixels"),
         ],
-        extra: &[],
+        extra: &[UNDER_LIGHT],
         items: &[],
     },
     OpSchema {
@@ -194,7 +195,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ("trim_start", "number", "0", "0..1 of length"),
             ("trim_end", "number", "1", "0..1 of length (animate for draw-on)"),
         ],
-        extra: &[STROKE, PLACEMENT],
+        extra: &[STROKE, PLACEMENT, UNDER_LIGHT],
         items: &[],
     },
     OpSchema {

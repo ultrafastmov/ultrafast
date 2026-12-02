@@ -31,6 +31,11 @@ analytic rectangle / rounded rect / ellipse (SDF, antialiased)
 - `opacity`: number = 1 - 0..1, fades the shape
 - `stroke`: number = 0 - outline width px; 0 fills
 - `softness`: number = 1 - edge softness in output pixels
+- `tones`: text - under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+- `toon`: bool = true - false: no light falls on it
+- `limb`: text - under `toon`: paths with one name are shaded as one outline, so joints show no seams
+- `lit_width`: number = the light's - under `toon`: width of its lit edge px
+- `shade_width`: number = the light's - under `toon`: width of its shaded edge px
 
 ## checker
 checkerboard
@@ -94,6 +99,11 @@ vector path (SVG data or preset), GPU exact-coverage raster
 - `anchor`: vec2 = [0,0] - pivot in the node's own space, px
 - `scale`: vec2|number = [1,1] - scale around the anchor
 - `rotation`: number = 0 - degrees, clockwise
+- `tones`: text - under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+- `toon`: bool = true - false: no light falls on it
+- `limb`: text - under `toon`: paths with one name are shaded as one outline, so joints show no seams
+- `lit_width`: number = the light's - under `toon`: width of its lit edge px
+- `shade_width`: number = the light's - under `toon`: width of its shaded edge px
 
 ## text
 shaped text, GPU exact-coverage raster

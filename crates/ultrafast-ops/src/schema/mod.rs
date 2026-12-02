@@ -5,6 +5,7 @@
 mod build;
 mod combine;
 mod draw;
+mod light;
 mod simulate;
 mod three;
 
@@ -67,8 +68,22 @@ const GRADIENT: &[P] = &[
 /// Every op, by family, in the order agents read them.
 const FAMILIES: &[&[OpSchema]] = &[draw::OPS, combine::OPS, three::OPS, simulate::OPS, build::OPS];
 
+/// Ops only some films use, by pack: known like any other, and left out of
+/// the list agents read first.
+const PACKS: &[(&str, &[OpSchema])] = &[("illustrated", light::OPS)];
+
 fn schemas() -> impl Iterator<Item = &'static OpSchema> {
-    FAMILIES.iter().copied().flatten()
+    FAMILIES
+        .iter()
+        .copied()
+        .chain(PACKS.iter().map(|(_, ops)| *ops))
+        .flatten()
+}
+
+/// The pack `op` is in.
+fn pack_of(op: &str) -> Option<&'static str> {
+    let in_pack = |ops: &[OpSchema]| ops.iter().any(|s| s.name == op);
+    PACKS.iter().find(|(_, ops)| in_pack(ops)).map(|(name, _)| *name)
 }
 
 fn find(op: &str) -> Option<&'static OpSchema> {
@@ -210,6 +225,9 @@ pub fn vocabulary() -> Value {
             });
             if !s.items.is_empty() {
                 op["items"] = s.items.iter().map(param).collect();
+            }
+            if let Some(pack) = pack_of(s.name) {
+                op["pack"] = json!(pack);
             }
             op
         })
@@ -378,6 +396,19 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 issue(&path, "error", format!("unknown op `{}`", node.op));
                 continue;
             };
+            if let Some(Param::Text(s)) = node.params.get("tones")
+                && node.op == "path"
+                && !s.starts_with('$')
+                && crate::ops::tones(s).is_none()
+            {
+                issue(
+                    &path,
+                    "error",
+                    format!(
+                        "param `tones`: `{s}` is not three colors (base, shade, lit), as \"#a5543d #62304a #ffaa6e\""
+                    ),
+                );
+            }
             for (k, v) in &node.params {
                 if prefix.is_empty() || !matches!(v, Param::Text(s) if s.starts_with('$')) {
                     match op_param(schema, k) {

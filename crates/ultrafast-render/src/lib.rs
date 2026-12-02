@@ -33,6 +33,7 @@ mod glyph_atlas;
 pub mod images;
 pub mod kernels;
 pub mod layout;
+pub mod light;
 pub mod lottie;
 pub mod particles;
 pub mod plan;
@@ -3184,6 +3185,14 @@ impl Renderer {
                 };
                 (rc.node, outer, key, lt, on)
             });
+            let lit = match (&g.raster, raster_geo) {
+                (Some(rc), Some((rn, _, _, _, true))) if plan.nodes[rn].lit.is_some() => {
+                    let d = 1.0 / px as f64;
+                    let color = [4, 5, 6, 7].map(|i| self.scratch[i]);
+                    light::Paint::of(plan, doc, rn, &rc.transforms, ops::Affine::scale(d, d), when, color)
+                }
+                _ => None,
+            };
             // Where a raster group's output is read now (see `reach`).
             let need = match self.no_framed {
                 true => None,
@@ -3223,6 +3232,7 @@ impl Renderer {
                 }
                 if let Some((_, _, key, _, _)) = raster_geo {
                     ids.push(key as usize);
+                    ids.push(lit.as_ref().map_or(0, |l| l.key) as usize);
                     // Read further past the frame than it was drawn.
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3287,7 +3297,16 @@ impl Renderer {
                     } else {
                         Arc::new(geom::Geometry::default())
                     };
-                    let region = self.raster_region(&geo, need);
+                    // A lit edge is cut by coverage a little past it.
+                    let need = need.map(|r| match &lit {
+                        Some(l) => {
+                            let m = l.margin(px as f64);
+                            [r[0] - m, r[1] - m, r[2] + m, r[3] + m]
+                        }
+                        None => r,
+                    });
+                    let past = lit.as_ref().map_or(0.0, light::Paint::past);
+                    let region = self.raster_region(&geo, need, past);
                     // The same geometry in the same paint over the same
                     // region as last time: its texture still holds it (text
                     // that has settled, shapes between keys, motion-blur
@@ -3295,7 +3314,7 @@ impl Renderer {
                     let paint = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
-                        (key, on, region).hash(&mut h);
+                        (key, on, region, lit.as_ref().map_or(0, |l| l.key)).hash(&mut h);
                         for v in &self.scratch[4..9] {
                             v.to_bits().hash(&mut h);
                         }
@@ -3320,7 +3339,13 @@ impl Renderer {
                         .and_then(|v| v.first().copied())
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0) as f32;
-                    let placed = self.encode_raster(&geo, prev, opacity, region, doc, t, list)?;
+                    let placed = match &lit {
+                        Some(l) => {
+                            let id = &plan.nodes[rn].id;
+                            self.encode_lit(id, &geo, l, prev, region, doc, t, list)?
+                        }
+                        None => self.encode_raster(&geo, prev, opacity, region, doc, t, list)?,
+                    };
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
                     report.kernels_run += 2;

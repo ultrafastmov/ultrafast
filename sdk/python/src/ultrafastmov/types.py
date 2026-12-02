@@ -208,13 +208,18 @@ class ShapeParams(TypedDict, total=False):
     center: Union[float, Vec2, Animated, ComponentParam]  # center px. Default: frame center.
     color: Union[Color, Animated, ComponentParam]  # fill (or stroke) color. Default: #ffffff.
     kind: Union[Literal['rect', 'ellipse', 'circle'], Animated, ComponentParam]  # shape. Default: rect.
+    limb: Union[str, Animated, ComponentParam]  # under `toon`: paths with one name are shaded as one outline, so joints show no seams
+    lit_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its lit edge px. Default: the light's.
     opacity: Union[float, Animated, ComponentParam]  # 0..1, fades the shape. Default: 1.
     radius: Union[float, Animated, ComponentParam]  # corner radius px. Default: 0.
     rotation: Union[float, Animated, ComponentParam]  # degrees. Default: 0.
     scale: Union[float, Vec2, Animated, ComponentParam]  # scale about the center (size, corners and stroke). Default: 1.
+    shade_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its shaded edge px. Default: the light's.
     size: Union[float, Vec2, Animated, ComponentParam]  # width and height px. Default: [w/4,w/4].
     softness: Union[float, Animated, ComponentParam]  # edge softness in output pixels. Default: 1.
     stroke: Union[float, Animated, ComponentParam]  # outline width px; 0 fills. Default: 0.
+    tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+    toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
 
 
 class CheckerParams(TypedDict, total=False):
@@ -271,6 +276,8 @@ class PathParams(TypedDict, total=False):
     inner_radius: Union[float, Animated, ComponentParam]  # star inner radius. Default: 0.45 r.
     join: Union[Literal['miter', 'round', 'bevel'], Animated, ComponentParam]  # stroke joins. Default: miter.
     kind: Union[Literal['star', 'polygon', 'circle', 'line', 'polyline', 'polygon_points'], Animated, ComponentParam]  # preset instead of d
+    limb: Union[str, Animated, ComponentParam]  # under `toon`: paths with one name are shaded as one outline, so joints show no seams
+    lit_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its lit edge px. Default: the light's.
     morph: Union[float, Animated, ComponentParam]  # 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it. Default: 0.
     opacity: Union[float, Animated, ComponentParam]  # 0..1, fades the whole node (animate for fades). Default: 1.
     points: Union[Numbers, Animated, ComponentParam]  # flat [x0,y0,x1,y1,...] for line/polyline/polygon_points
@@ -278,9 +285,12 @@ class PathParams(TypedDict, total=False):
     radius: Union[float, Animated, ComponentParam]  # preset radius. Default: h/4.
     rotation: Union[float, Animated, ComponentParam]  # degrees, clockwise. Default: 0.
     scale: Union[float, Vec2, Animated, ComponentParam]  # scale around the anchor. Default: [1,1].
+    shade_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its shaded edge px. Default: the light's.
     sides: Union[float, Animated, ComponentParam]  # star points / polygon sides. Default: 5 / 6.
     stroke: Union[float, Animated, ComponentParam]  # stroke width px; 0 fills. Default: 0.
     to: Union[str, Animated, ComponentParam]  # SVG path data to morph toward; several separated by | to morph through each in turn
+    tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+    toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
     trim_end: Union[float, Animated, ComponentParam]  # 0..1 of length (animate for draw-on). Default: 1.
     trim_start: Union[float, Animated, ComponentParam]  # 0..1 of length. Default: 0.
 
@@ -828,6 +838,22 @@ AudioParams = TypedDict(
 )
 
 
+class ToonParams(TypedDict, total=False):
+    """Params of a `toon` node."""
+    angle: Union[float, Animated, ComponentParam]  # direction: where the light comes from, degrees (-90 above, 0 right). Default: -120.
+    flicker: Union[float, Animated, ComponentParam]  # 0..1, how much the lit edges waver. Default: 0.
+    kind: Union[Literal['direction', 'point'], Animated, ComponentParam]  # light from far away, or from a point. Default: direction.
+    light: Union[float, Vec2, Animated, ComponentParam]  # point: where the light is, px. Default: frame center.
+    lit: Union[float, Animated, ComponentParam]  # 0..1, strength of the lit edges. Default: 1.
+    lit_width: Union[float, Animated, ComponentParam]  # width of lit edges px, in each shape's own space. Default: 6.5.
+    mood: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # how a color splits into base, lit and shade. Default: day.
+    mood_b: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood `mood_mix` blends toward. Default: day.
+    mood_mix: Union[float, Animated, ComponentParam]  # 0 = mood, 1 = mood_b; animate it to relight. Default: 0.
+    reach: Union[float, Animated, ComponentParam]  # point: the lit edges fade out by this far from it, px; 0 = never. Default: 0.
+    shade: Union[float, Animated, ComponentParam]  # 0..1, strength of the shaded edges. Default: 1.
+    shade_width: Union[float, Animated, ComponentParam]  # width of shaded edges px. Default: 12.
+
+
 class DropShadowParams(TypedDict, total=False):
     """Params of a `drop_shadow` node."""
     color: Union[Color, Animated, ComponentParam]  # Default: #000000.
@@ -1053,6 +1079,7 @@ Op = Literal[
     'captions',
     'svg',
     'audio',
+    'toon',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1125,6 +1152,7 @@ OPS: Tuple[str, ...] = (
     'captions',
     'svg',
     'audio',
+    'toon',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1199,6 +1227,7 @@ PARAMS: Dict[str, Any] = {
     'captions': CaptionsParams,
     'svg': SvgParams,
     'audio': AudioParams,
+    'toon': ToonParams,
     'drop_shadow': DropShadowParams,
     'glow': GlowParams,
     'vignette': VignetteParams,
@@ -1273,6 +1302,7 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     'captions': (),
     'svg': (),
     'audio': (),
+    'toon': ('source',),
     'drop_shadow': ('source',),
     'glow': ('source',),
     'vignette': ('source',),
@@ -1377,6 +1407,7 @@ __all__ = [
     'CaptionsParams',
     'SvgParams',
     'AudioParams',
+    'ToonParams',
     'DropShadowParams',
     'GlowParams',
     'VignetteParams',
