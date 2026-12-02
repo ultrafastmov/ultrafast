@@ -76,6 +76,10 @@ pub struct ExportReport {
     pub fps: f64,
     pub readbacks: u64,
     pub timing: ExportTiming,
+    /// The most GPU memory it held at once (bytes; textures and buffers).
+    pub peak_memory: u64,
+    /// The most workers that rendered at once.
+    pub workers: usize,
     /// What was written: container, codecs, size and frame rate.
     pub target: Target,
 }
@@ -243,10 +247,13 @@ struct Run<'a> {
     whole: Whole,
     deadline: Option<Instant>,
     cancel: Option<&'static AtomicBool>,
-    /// Set when another part has failed.
-    stop: Option<&'a AtomicBool>,
+    /// The board it is a part on, and the frame it starts at there.
+    board: Option<(&'a Board, u64)>,
     /// The document already has the quality level's motion blur.
     tuned: bool,
+    /// Where to count the GPU time of finished frames (microseconds).
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    gpu_us: Option<&'a AtomicU64>,
 }
 
 impl<'a> Run<'a> {
@@ -255,21 +262,24 @@ impl<'a> Run<'a> {
             whole: Whole::File,
             deadline: opts.deadline,
             cancel: opts.cancel,
-            stop: None,
+            board: None,
             tuned: false,
+            gpu_us: None,
         }
     }
 
-    /// Whether to go on (checked before every frame).
-    fn check(&self) -> Result<(), String> {
+    /// Whether to render the run's frame `i`, or it ends there. Asked before
+    /// every frame.
+    fn go_on(&self, i: u64) -> Result<bool, String> {
         let set = |f: Option<&AtomicBool>| f.is_some_and(|f| f.load(Ordering::Relaxed));
-        if set(self.cancel) || set(self.stop) {
+        if set(self.cancel) || set(self.board.map(|(b, _)| &b.stop)) {
             return Err(CANCELLED.into());
         }
         match self.deadline {
-            Some(d) if Instant::now() >= d => Err(DEADLINE_PASSED.into()),
-            _ => Ok(()),
+            Some(d) if Instant::now() >= d => return Err(DEADLINE_PASSED.into()),
+            _ => {}
         }
+        Ok(self.board.is_none_or(|(b, start)| b.reach(start, start + i)))
     }
 }
 
@@ -309,6 +319,9 @@ fn export_target_as(
     let own_size = renderer.output_size();
     let size = (!target.native_size(&fmt)).then_some((target.width, target.height));
     renderer.set_output_size(size);
+    if run.whole == Whole::File {
+        renderer.device().reset_peak();
+    }
     let result = export_frames(renderer, doc, path, target, clock, opts, &mut progress, run);
     renderer.set_output_size(own_size);
     result
@@ -328,7 +341,7 @@ fn export_frames(
 ) -> Result<ExportReport, String> {
     #[cfg(all(target_os = "macos", not(feature = "vulkan")))]
     if metal::takes(&target, &opts.settings) {
-        return metal::export(renderer, doc, path, target, clock, opts, progress, run);
+        return metal::export(renderer, doc, path, target, clock, progress, run);
     }
     #[cfg(any(target_os = "linux", windows))]
     if nvenc::takes(&target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0") {
@@ -457,6 +470,8 @@ fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Cloc
         fps: 0.0,
         readbacks: 0,
         timing: ExportTiming::default(),
+        peak_memory: 0,
+        workers: 0,
         target: t,
     })
 }
@@ -550,7 +565,9 @@ fn export_ffmpeg(
     }
     let result = (|| -> Result<(), Stop> {
         for i in 0..clock.total {
-            run.check().map_err(Stop::Ours)?;
+            if !run.go_on(i).map_err(Stop::Ours)? {
+                break;
+            }
             let c0 = Instant::now();
             let (px, _) = renderer
                 .render_readback(doc, clock.time(i), readback, !v.alpha)
@@ -593,6 +610,8 @@ fn export_ffmpeg(
         fps: clock.total as f64 / seconds.max(1e-9),
         readbacks: stats.readbacks,
         timing,
+        peak_memory: renderer.device().memory_peak(),
+        workers: 1,
         target: t,
     })
 }
@@ -627,7 +646,6 @@ mod metal {
         path: &Path,
         t: Target,
         clock: Clock,
-        opts: ExportOptions,
         mut progress: impl FnMut(u64, u64),
         run: Run,
     ) -> Result<ExportReport, String> {
@@ -721,7 +739,9 @@ mod metal {
         };
         let result = (|| -> Result<(), String> {
             for i in 0..total {
-                run.check()?;
+                if !run.go_on(i)? {
+                    break;
+                }
                 let frame = writer.frame().map_err(|e| e.to_string())?;
                 let c0 = Instant::now();
                 let (sub, _) = renderer
@@ -780,6 +800,8 @@ mod metal {
             fps: total as f64 / seconds.max(1e-9),
             readbacks: stats.readbacks,
             timing,
+            peak_memory: renderer.device().memory_peak(),
+            workers: 1,
             target: t,
         })
     }
@@ -988,7 +1010,11 @@ mod nvenc {
              -> Result<bool, String> {
                 let (sub, slot) = inflight.pop_front().unwrap();
                 let w0 = Instant::now();
-                timing.gpu += sub.wait().map_err(|e| e.to_string())?.gpu_ms / 1000.0;
+                let gpu_ms = sub.wait().map_err(|e| e.to_string())?.gpu_ms;
+                timing.gpu += gpu_ms / 1000.0;
+                if let Some(total) = run.gpu_us {
+                    total.fetch_add((gpu_ms * 1000.0) as u64, Ordering::Relaxed);
+                }
                 timing.gpu_wait += w0.elapsed().as_secs_f64();
                 let q0 = Instant::now();
                 let sent = tx.send(slot).is_ok();
@@ -997,7 +1023,9 @@ mod nvenc {
             };
             let rendered = (|| -> Result<(), String> {
                 for i in 0..total {
-                    run.check()?;
+                    if !run.go_on(i)? {
+                        break;
+                    }
                     while inflight.len() >= in_flight {
                         if !hand_over(&mut inflight, &mut timing)? {
                             return Ok(());
@@ -1069,8 +1097,94 @@ mod nvenc {
             fps: total as f64 / seconds.max(1e-9),
             readbacks: stats.readbacks,
             timing,
+            peak_memory: renderer.device().memory_peak(),
+            workers: 1,
             target: t,
         })
+    }
+}
+
+/// How many workers an export runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workers {
+    Exactly(usize),
+    /// One, then more while GPU memory has room for them and they make it
+    /// faster.
+    Auto,
+}
+
+impl std::str::FromStr for Workers {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Workers::Auto),
+            n => match n.parse() {
+                Ok(n) if n >= 1 => Ok(Workers::Exactly(n)),
+                _ => Err(format!("--workers takes a number or `auto`, not `{n}`")),
+            },
+        }
+    }
+}
+
+/// The fewest frames a part has with [`Workers::Auto`].
+const AUTO_PART: u64 = 120;
+
+/// When [`Workers::Auto`] adds a worker.
+struct Ramp {
+    most: usize,
+    /// Seconds into the export, frames done and GPU seconds used when the
+    /// workers last changed.
+    since: f64,
+    frames: u64,
+    gpu: f64,
+}
+
+impl Ramp {
+    /// How long workers get to show what they take, in seconds and frames
+    /// each.
+    const SETTLE: f64 = 3.0;
+    const FRAMES: u64 = 10;
+    /// GPU seconds a second the workers may already use for another to be
+    /// worth it. (Frames overlap on the GPU: each one's time counts the
+    /// others' too, so this passes 1 where they compete.)
+    const BUSY: f64 = 1.2;
+
+    fn new(most: usize) -> Ramp {
+        Ramp {
+            most,
+            since: 0.0,
+            frames: 0,
+            gpu: 0.0,
+        }
+    }
+
+    /// Whether to add a worker at `now` seconds, with `frames` done in `gpu`
+    /// seconds of GPU time: the ones there have settled, none has stopped
+    /// for lack of memory, the GPU has time and there is `room`.
+    fn another(
+        &mut self,
+        now: f64,
+        frames: u64,
+        gpu: f64,
+        active: usize,
+        started: usize,
+        room: impl Fn() -> bool,
+    ) -> bool {
+        if active < started {
+            self.most = started;
+        }
+        let t = now - self.since;
+        if started >= self.most || t < Self::SETTLE || frames < self.frames + Self::FRAMES * active as u64 {
+            return false;
+        }
+        let busy = (gpu - self.gpu) / t;
+        if busy > Self::BUSY || !room() {
+            // Asked again as the film changes.
+            (self.since, self.frames, self.gpu) = (now, frames, gpu);
+            return false;
+        }
+        (self.since, self.frames, self.gpu) = (now, frames, gpu);
+        true
     }
 }
 
@@ -1092,7 +1206,7 @@ pub fn export_parallel(
     doc: &Document,
     path: &Path,
     opts: ExportOptions,
-    workers: usize,
+    workers: Workers,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<ExportReport, String> {
     let target = opts.settings.resolve(Some(path), &doc.format)?;
@@ -1100,8 +1214,21 @@ pub fn export_parallel(
     let end = opts.end.unwrap_or(fmt.duration).min(fmt.duration);
     let clock = Clock::new(target.fps, opts.start, end);
     let base = doc_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let workers = (workers as u64).clamp(1, clock.total.max(1));
-    if workers == 1 || target.video.is_none() || target.container == Container::Gif {
+    // A short film is done before more workers would have warmed up.
+    let most = match workers {
+        Workers::Exactly(n) => n,
+        Workers::Auto if clock.total < 2 * AUTO_PART => 1,
+        Workers::Auto => {
+            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+            (cpus / 2).clamp(1, crate::estimate::MAX_WORKERS)
+        }
+    };
+    let workers_at_first = match workers {
+        Workers::Auto => 1,
+        Workers::Exactly(_) => most,
+    };
+    let most = (most as u64).clamp(1, clock.total.max(1));
+    if most == 1 || target.video.is_none() || target.container == Container::Gif {
         let mut r = Renderer::new_on_demand(device.fork().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         r.set_base_dir(&base);
         return export_target(&mut r, doc, path, target, opts, progress);
@@ -1111,23 +1238,33 @@ pub fn export_parallel(
     if !sequence {
         std::fs::create_dir_all(&parts_dir).map_err(|e| e.to_string())?;
     }
-    let ranges = parts::split(clock.total, workers);
-    let files: Vec<PathBuf> = (0..ranges.len())
-        .map(|i| match sequence {
-            true => path.to_path_buf(),
-            false => parts_dir.join(format!("part{i:04}.{}", target.container.name())),
-        })
-        .collect();
+    let ranges = match workers {
+        Workers::Exactly(_) => parts::split(clock.total, most),
+        Workers::Auto => parts::split(clock.total, most.min(clock.total / AUTO_PART)),
+    };
+    let file_of = |start: u64| match sequence {
+        true => path.to_path_buf(),
+        false => parts_dir.join(format!("part{start:07}.{}", target.container.name())),
+    };
     let own = tuned(doc, &target);
     let film = own.as_ref().unwrap_or(doc);
-    let budget = device.memory_bytes() / 3 / workers;
+    let budget = device.memory_bytes() / 3 / most;
     // Forks share the device's counters: one delta counts every worker.
     let before = device.stats();
     let start = Instant::now();
-    let board = Board::new(&vec![false; ranges.len()]);
+    // Starting a part in the middle of a simulation replays it from its
+    // start: those films keep to the parts they were cut into.
+    let simulated = film
+        .nodes
+        .values()
+        .any(|n| matches!(n.op.as_str(), "fluid" | "feedback"));
+    let board = Board::new(&ranges, &[], !simulated);
+    let gpu_us = AtomicU64::new(0);
     // Frames in finished parts, and in the part each worker is on.
     let finished = AtomicU64::new(0);
-    let current: Vec<AtomicU64> = (0..workers).map(|_| AtomicU64::new(0)).collect();
+    let current: Vec<AtomicU64> = (0..most).map(|_| AtomicU64::new(0)).collect();
+    device.reset_peak();
+    let empty = device.memory_live();
     let part_options = |range: &std::ops::Range<u64>| ExportOptions {
         start: (clock.first + range.start) as f64 / clock.fps,
         end: Some((clock.first + range.end) as f64 / clock.fps),
@@ -1143,8 +1280,9 @@ pub fn export_parallel(
         whole: Whole::Run,
         deadline: opts.deadline,
         cancel: opts.cancel,
-        stop: Some(&board.stop),
+        board: None,
         tuned: true,
+        gpu_us: Some(&gpu_us),
     };
     // A worker's own queue and renderer.
     let renderer_for = || -> Result<Renderer, String> {
@@ -1159,7 +1297,7 @@ pub fn export_parallel(
         let mut timing = ExportTiming::default();
         let (mut renderer, mut last) = (None, None);
         while let Some(taken) = board.take(last) {
-            let range = &ranges[taken.part];
+            let start = taken.frames.start;
             let made = match renderer.take() {
                 Some(r) => Ok(r),
                 None => renderer_for(),
@@ -1168,11 +1306,14 @@ pub fn export_parallel(
                 let report = export_target_as(
                     &mut r,
                     film,
-                    &files[taken.part],
+                    &file_of(start),
                     part_target,
-                    part_options(range),
+                    part_options(&taken.frames),
                     |d, _| current.store(d, Ordering::Relaxed),
-                    run,
+                    Run {
+                        board: Some((&board, start)),
+                        ..run
+                    },
                 )?;
                 renderer = Some(r);
                 Ok(report)
@@ -1181,12 +1322,12 @@ pub fn export_parallel(
             match result {
                 Ok(report) => {
                     timing.add(&report.timing);
-                    finished.fetch_add(range.end - range.start, Ordering::Relaxed);
-                    board.done(taken.part);
-                    last = Some(taken.part);
+                    let frames = board.done(start);
+                    finished.fetch_add(frames.end - frames.start, Ordering::Relaxed);
+                    last = Some(frames.end);
                 }
                 // The renderer and what it held are gone by now.
-                Err(e) if is_out_of_memory(&e) => match board.short_of_memory(taken) {
+                Err(e) if is_out_of_memory(&e) => match board.short_of_memory(&taken) {
                     Short::Stop(left) => {
                         note(&format!(
                             "{e}\n  going on with {left} worker{}",
@@ -1210,6 +1351,7 @@ pub fn export_parallel(
         timing
     };
     let mut timing = ExportTiming::default();
+    let mut most_active = 0;
     std::thread::scope(|scope| {
         // Leaving early (a panic in `progress`) stops the workers.
         struct StopOnDrop<'a>(&'a AtomicBool);
@@ -1219,25 +1361,46 @@ pub fn export_parallel(
             }
         }
         let _stop = StopOnDrop(&board.stop);
-        let threads: Vec<_> = current
-            .iter()
-            .map(|current| {
-                board.join();
-                let (work, board) = (&work, &board);
-                scope.spawn(move || {
-                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(current)));
-                    done.unwrap_or_else(|p| {
-                        board.fail(format!("a worker stopped: {}", panic_text(&p)));
-                        ExportTiming::default()
-                    })
+        let start_worker = |current| {
+            board.join();
+            let (work, board) = (&work, &board);
+            scope.spawn(move || {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(current)));
+                done.unwrap_or_else(|p| {
+                    board.fail(format!("a worker stopped: {}", panic_text(&p)));
+                    ExportTiming::default()
                 })
             })
-            .collect();
+        };
+        let mut threads: Vec<_> = current.iter().take(workers_at_first).map(start_worker).collect();
+        let mut ramp = Ramp::new(most as usize);
         while threads.iter().any(|t| !t.is_finished()) {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let on: u64 = current.iter().map(|d| d.load(Ordering::Relaxed)).sum();
-            progress(finished.load(Ordering::Relaxed) + on, clock.total);
+            let frames = finished.load(Ordering::Relaxed) + on;
+            progress(frames, clock.total);
+            if workers == Workers::Auto
+                && threads.len() < current.len()
+                && board.has_work()
+                && ramp.another(
+                    start.elapsed().as_secs_f64(),
+                    frames,
+                    gpu_us.load(Ordering::Relaxed) as f64 / 1e6,
+                    board.active(),
+                    threads.len(),
+                    || {
+                        let m = device.memory_state();
+                        let each = device.memory_peak().saturating_sub(empty) / board.active().max(1) as u64;
+                        // Room for one more of what these take, and then some:
+                        // heavier frames may come.
+                        m.free() > each / 4 * 5 + m.total / 16
+                    },
+                )
+            {
+                threads.push(start_worker(&current[threads.len()]));
+            }
         }
+        most_active = threads.len();
         for t in threads {
             timing.add(&t.join().unwrap_or_default());
         }
@@ -1254,9 +1417,10 @@ pub fn export_parallel(
     } else {
         // Join the runs as they are and add the soundtrack.
         let list = parts_dir.join("parts.txt");
-        let entries: String = files
+        let entries: String = board
+            .finished()
             .iter()
-            .map(|p| format!("file '{}'\n", p.file_name().unwrap().to_string_lossy()))
+            .map(|r| format!("file '{}'\n", file_of(r.start).file_name().unwrap().to_string_lossy()))
             .collect();
         std::fs::write(&list, entries).map_err(|e| e.to_string())?;
         let wav = if target.audio.is_some() {
@@ -1303,6 +1467,8 @@ pub fn export_parallel(
         fps: clock.total as f64 / seconds.max(1e-9),
         readbacks,
         timing,
+        peak_memory: device.memory_peak(),
+        workers: most_active,
         target,
     })
 }
@@ -1324,6 +1490,28 @@ fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_are_added_while_the_gpu_has_time_and_room() {
+        let mut r = Ramp::new(4);
+        let room = || true;
+        // Not before the first has settled.
+        assert!(!r.another(1.0, 100, 0.1, 1, 1, room));
+        assert!(r.another(3.0, 300, 0.3, 1, 1, room));
+        // The new one settles too, in frames where they are slow.
+        assert!(!r.another(6.5, 310, 0.5, 2, 2, room));
+        assert!(r.another(9.0, 320, 0.8, 2, 2, room));
+        // A busy GPU, or no room: not now, but asked again later.
+        assert!(!r.another(12.0, 400, 6.0, 3, 3, room));
+        assert!(!r.another(15.0, 500, 6.5, 3, 3, || false));
+        assert!(r.another(18.0, 600, 7.0, 3, 3, room));
+        // No more than the most.
+        assert!(!r.another(30.0, 900, 8.0, 4, 4, room));
+        // Once one has stopped for lack of memory, none are added.
+        let mut r = Ramp::new(8);
+        assert!(!r.another(10.0, 900, 1.0, 2, 3, room));
+        assert!(!r.another(20.0, 1900, 2.0, 3, 3, room));
+    }
 
     #[test]
     fn clocks() {

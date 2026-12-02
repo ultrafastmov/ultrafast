@@ -1189,7 +1189,7 @@ impl Engine {
         }
         let rendered = self.with_document(&req.document, None, Some(0.0), grants, |r, m| {
             let mut found = Vec::new();
-            if let Err(e) = r.render_rgba8(&m.doc, 0.0) {
+            if let Err(e) = r.try_small(&m.doc) {
                 found.push(serde_json::json!({"node": "", "severity": "error", "message": e.to_string()}));
             }
             for d in r.diagnostics() {

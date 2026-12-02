@@ -195,5 +195,16 @@ texture of the part of it on screen (8 bytes a pixel, so 66 MB for one that
 fills a 4K frame). Layers read directly by a blur keep its radius more on
 each side; layers read directly by a shader node, `corner_pin`, `wave`,
 `twirl`, `tile` or a mesh keep up to nine frames, so lay them over a
-composite first when only the frame matters. `ULTRAFAST_DEBUG_MEM=2` prints
-where memory goes every 2 frames, and `--workers N` needs N times as much.
+composite first when only the frame matters. A layer faded out entirely
+(opacity 0) is not drawn and takes nothing.
+
+Before a long export, `ultrafast estimate film.json --size 4k --memory` finds
+the heaviest frame (every shot is looked at), names the layers holding most on
+it, and says how many workers fit in what is free now; `--workers N` needs N
+times as much. `--workers auto` starts with one and adds workers while the GPU
+has memory and time for them. A worker that runs out frees what it holds and
+leaves its frames to the others; an export fails for lack of memory only when
+a frame doesn't fit with the GPU to itself, and the error names the frame, the
+layer and the bytes. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the
+first frame and every Nth after it, each frame's peak and largest layers
+included; `ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates.

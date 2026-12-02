@@ -279,6 +279,8 @@ struct Inner {
     /// since [`Device::reset_peak`].
     live_bytes: std::sync::atomic::AtomicU64,
     peak_bytes: std::sync::atomic::AtomicU64,
+    /// The same since [`Device::take_frame_peak`].
+    frame_peak: std::sync::atomic::AtomicU64,
     /// The most device-local memory this process may allocate (0: whatever
     /// the GPU has).
     limit: std::sync::atomic::AtomicU64,
@@ -350,6 +352,14 @@ enum Pending {
     Init(Arc<TexInner>),
     /// Copy tightly packed rows from a staging buffer (after its Init).
     Upload(Arc<TexInner>, Arc<BufInner>),
+}
+
+impl Pending {
+    fn texture(&self) -> &Arc<TexInner> {
+        match self {
+            Pending::Init(t) | Pending::Upload(t, _) => t,
+        }
+    }
 }
 
 impl Lane {
@@ -767,6 +777,7 @@ impl Inner {
     fn count_live(&self, bytes: u64) {
         let live = self.live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
         self.peak_bytes.fetch_max(live, Ordering::Relaxed);
+        self.frame_peak.fetch_max(live, Ordering::Relaxed);
     }
 
     fn free(&self, a: Allocation) {
@@ -1208,6 +1219,7 @@ impl Device {
             allocator: Mutex::new(ManuallyDrop::new(allocator)),
             live_bytes: Default::default(),
             peak_bytes: Default::default(),
+            frame_peak: Default::default(),
             limit: std::sync::atomic::AtomicU64::new(
                 std::env::var("ULTRAFAST_GPU_MEMORY_MB")
                     .ok()
@@ -1286,6 +1298,12 @@ impl Device {
     pub fn reset_peak(&self) {
         let live = self.inner.live_bytes.load(Ordering::Relaxed);
         self.inner.peak_bytes.store(live, Ordering::Relaxed);
+    }
+
+    /// The most device memory live at once since the last call.
+    pub fn take_frame_peak(&self) -> u64 {
+        let live = self.inner.live_bytes.load(Ordering::Relaxed);
+        self.inner.frame_peak.swap(live, Ordering::Relaxed).max(live)
     }
 
     /// The largest groups of live allocations by label, for debugging.
@@ -1380,6 +1398,16 @@ impl Device {
     /// their ring slot is reused; under memory pressure that delay is
     /// several frames' worth of replaced textures.
     pub fn reclaim(&self) {
+        // Textures let go of before any list used them: only their own
+        // setup holds them.
+        {
+            let mut pending = self.lane.pending.lock().unwrap();
+            let mut held: std::collections::HashMap<*const TexInner, usize> = Default::default();
+            for p in pending.iter() {
+                *held.entry(Arc::as_ptr(p.texture())).or_default() += 1;
+            }
+            pending.retain(|p| Arc::strong_count(p.texture()) > held[&Arc::as_ptr(p.texture())]);
+        }
         let mut ring = self.lane.ring.lock().unwrap();
         let d = &self.inner.device;
         for s in ring.1.iter_mut().filter(|s| !s.recording) {

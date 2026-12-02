@@ -72,6 +72,7 @@ struct Inner {
     /// and the most it has held since [`Device::reset_peak`].
     limit: AtomicU64,
     peak_bytes: AtomicU64,
+    frame_peak: AtomicU64,
 }
 
 /// Handle to the GPU. Cheap to clone and safe to share across threads.
@@ -203,6 +204,7 @@ impl Device {
                         .map_or(0, |mb| mb << 20),
                 ),
                 peak_bytes: AtomicU64::new(0),
+                frame_peak: AtomicU64::new(0),
             }),
         })
     }
@@ -298,6 +300,12 @@ impl Device {
         self.inner.peak_bytes.store(self.memory_in_use(), Ordering::Relaxed);
     }
 
+    /// The most memory allocated at once since the last call.
+    pub fn take_frame_peak(&self) -> u64 {
+        let held = self.memory_in_use();
+        self.inner.frame_peak.swap(held, Ordering::Relaxed).max(held)
+    }
+
     pub fn stats(&self) -> TransferStats {
         self.inner.counters.snapshot()
     }
@@ -362,7 +370,9 @@ impl Device {
             self.inner.device.newTextureWithDescriptor(&d)
         };
         let raw = raw.ok_or_else(shortage)?;
-        self.inner.peak_bytes.fetch_max(self.memory_in_use(), Ordering::Relaxed);
+        let held = self.memory_in_use();
+        self.inner.peak_bytes.fetch_max(held, Ordering::Relaxed);
+        self.inner.frame_peak.fetch_max(held, Ordering::Relaxed);
         Counters::add(&self.inner.counters.textures_created, 1);
         Ok(Texture {
             raw: Arc::new(Shared(raw)),

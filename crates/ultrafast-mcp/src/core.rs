@@ -243,9 +243,12 @@ pub fn render_exact(r: &mut Renderer, doc: &Document, t: f64) -> Result<Vec<u8>,
 /// reports (shader compiles, missing files and fonts).
 pub fn check(r: &mut Renderer, doc: &Document) -> Value {
     let mut issues = issues_json(doc);
-    if let Err(e) = render_exact(r, doc, 0.0) {
-        issues.push(json!({ "node": "", "severity": "error", "message": e }));
+    let mode = r.mode();
+    r.set_mode(Mode::Exact);
+    if let Err(e) = r.try_small(doc) {
+        issues.push(json!({ "node": "", "severity": "error", "message": e.to_string() }));
     }
+    r.set_mode(mode);
     for d in r.diagnostics() {
         issues.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
     }

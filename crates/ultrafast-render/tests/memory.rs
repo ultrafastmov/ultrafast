@@ -28,7 +28,8 @@ fn film(motion_blur: bool) -> Document {
         n[format!("{shot}_disc")] =
             json!({"op": "path", "params": {"kind": "circle", "center": [150, 140], "radius": 90, "color": color}});
         n[format!("{shot}_move")] = json!({"op": "transform", "inputs": {"source": format!("{shot}_disc")},
-            "params": {"x": {"keys": [{"t": 0, "v": -200}, {"t": 4, "v": 400}]}}});
+            "params": {"anchor": [0, 0],
+            "position": {"keys": [{"t": 0, "v": [-200, 0]}, {"t": 4, "v": [400, 0]}]}}});
         n[format!("{shot}_soft")] =
             json!({"op": "blur", "inputs": {"source": format!("{shot}_move")}, "params": {"radius": 9}});
         n[format!("{shot}_lay")] =
@@ -177,4 +178,120 @@ fn kept_textures_make_room_for_a_frame() {
     let (px, report) = r.render_rgba8(&d, 3.5).unwrap();
     assert!(px == want);
     assert!(report.retried, "the frame was meant to run out of memory at first");
+}
+
+/// A picture with eight frame-sized layers over it, each faded by what
+/// `fade` gives for it, and a title whose own opacity fades.
+fn faded(fade: impl Fn(usize) -> Value, title: Value, motion_blur: bool) -> Document {
+    let mut n = json!({
+        "paper": {"op": "gradient", "params": {}},
+        "title": {"op": "path", "params": {"kind": "circle", "center": [300, 120], "radius": 60, "color": "#ffffff", "opacity": title}},
+        "titled": {"op": "over", "inputs": {"fg": "title", "bg": "paper"}}
+    });
+    let mut below = "titled".to_string();
+    for i in 0..8 {
+        let id = |k: &str| format!("{k}{i}");
+        n[id("hill")] = json!({"op": "path", "params": {"color": "#40a060",
+            "d": format!("M -100 {} L 700 {} L 700 400 L -100 400 Z", 40 + 20 * i, 90 + 10 * i)}});
+        n[id("move")] = json!({"op": "transform", "inputs": {"source": id("hill")},
+            "params": {"anchor": [0, 0],
+            "position": {"keys": [{"t": 0, "v": [-60, 0]}, {"t": 4, "v": [60 + i, 0]}]}}});
+        n[id("soft")] = json!({"op": "blur", "inputs": {"source": id("move")}, "params": {"radius": 3}});
+        // The three ways to fade a layer.
+        match i % 3 {
+            0 => {
+                n[id("lay")] =
+                    json!({"op": "over", "inputs": {"fg": id("soft"), "bg": below}, "params": {"opacity": fade(i)}})
+            }
+            1 => {
+                n[id("lay")] = json!({"op": "blend", "inputs": {"fg": id("soft"), "bg": below}, "params": {"mode": "multiply", "opacity": fade(i)}})
+            }
+            _ => {
+                n[id("dim")] =
+                    json!({"op": "opacity", "inputs": {"source": id("soft")}, "params": {"opacity": fade(i)}});
+                n[id("lay")] = json!({"op": "over", "inputs": {"fg": id("dim"), "bg": below}});
+            }
+        }
+        below = id("lay");
+    }
+    doc(n, &below, motion_blur)
+}
+
+#[test]
+fn layers_faded_out_take_no_memory() {
+    let hidden = faded(|_| json!(0), json!(0), false);
+    let shown = faded(|_| json!(1), json!(1), false);
+    let bytes = |d: &Document, skip: bool| {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        r.set_skip_redundant(skip);
+        let px = r.render_rgba8(d, 1.0).unwrap().0;
+        (r.raster_bytes(), px)
+    };
+    let (none, px) = bytes(&hidden, true);
+    let (all, reference) = bytes(&hidden, false);
+    assert!(px == reference);
+    assert_eq!(none, 0);
+    assert!(all > 8 * 200 * 288 * 8, "{all}");
+    assert_eq!(bytes(&shown, true).0, all);
+}
+
+/// Fading in and out, one after another, with and without motion blur:
+/// every frame is as if nothing were skipped, whichever came before it.
+#[test]
+fn layers_fade_as_if_nothing_were_skipped() {
+    let fade = |i: usize| {
+        let at = i as f64 * 0.2;
+        json!({"keys": [{"t": at, "v": 0}, {"t": at + 0.3, "v": 1}, {"t": at + 0.8, "v": 1}, {"t": at + 1.0, "v": 0}]})
+    };
+    let title = json!({"keys": [{"t": 0.5, "v": 0}, {"t": 0.6, "v": 1}, {"t": 1.5, "v": 1}, {"t": 1.6, "v": 0}]});
+    for motion_blur in [false, true] {
+        let d = faded(fade, title.clone(), motion_blur);
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        let mut reference = Renderer::new(Device::new().unwrap()).unwrap();
+        reference.set_skip_redundant(false);
+        // In order, then jumping about.
+        let mut frames: Vec<u64> = (0..78).collect();
+        frames.extend([60, 3, 17, 77, 0, 48, 12]);
+        for f in frames {
+            let t = f as f64 / 30.0;
+            let a = r.render_rgba8(&d, t).unwrap().0;
+            let b = reference.render_rgba8(&d, t).unwrap().0;
+            let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            assert!(worst <= 1, "frame {f}: off by {worst} (motion blur {motion_blur})");
+        }
+    }
+}
+
+/// A fade that starts inside the shutter shows in the samples after it.
+#[test]
+fn a_fade_starting_inside_the_shutter_is_not_skipped() {
+    // Ten moving layers laid straight over one another: drawn at every
+    // sample of the shutter, each at its own opacity there.
+    let mut n = json!({"paper": {"op": "solid", "params": {"color": "#101010"}}});
+    let mut below = "paper".to_string();
+    for i in 0..10 {
+        let id = |k: &str| format!("{k}{i}");
+        n[id("disc")] = json!({"op": "path", "params": {"kind": "circle", "center": [40 + 45 * i, 140], "radius": 60, "color": "#80c0ff"}});
+        n[id("move")] = json!({"op": "transform", "inputs": {"source": id("disc")},
+            "params": {"anchor": [0, 0],
+            "position": {"keys": [{"t": 0, "v": [-60, 0]}, {"t": 4, "v": [500, 0]}]}}});
+        n[id("lay")] = json!({"op": "over", "inputs": {"fg": id("move"), "bg": below},
+            "params": {"opacity": {"keys": [{"t": 1.0, "v": 0}, {"t": 1.01, "v": 1}]}}});
+        below = id("lay");
+    }
+    let d = doc(n, &below, true);
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut reference = Renderer::new(Device::new().unwrap()).unwrap();
+    reference.set_skip_redundant(false);
+    let mut lit = Vec::new();
+    for f in [29u64, 30, 31] {
+        let t = f as f64 / 30.0;
+        let a = r.render_rgba8(&d, t).unwrap().0;
+        let b = reference.render_rgba8(&d, t).unwrap().0;
+        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert!(worst <= 1, "frame {f}: off by {worst}");
+        lit.push(b.chunks_exact(4).any(|p| p[2] > 40));
+    }
+    // The frame the fade starts in shows it: the case is the one meant.
+    assert_eq!(lit, [false, true, true]);
 }

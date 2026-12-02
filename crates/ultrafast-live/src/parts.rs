@@ -1,7 +1,9 @@
 //! The parts a long export is rendered in: contiguous runs of frames that
-//! several workers take one after another. A worker that runs out of GPU
-//! memory hands its part back and stops, and the others go on; only the
-//! last one, alone with the GPU, fails the export.
+//! several workers take one after another. A worker with nothing left takes
+//! the second half of the part another is furthest from finishing (a film's
+//! one heavy shot). A worker that runs out of GPU memory hands its part back
+//! and stops, and the others go on; only the last one, alone with the GPU,
+//! fails the export.
 
 use std::ops::Range;
 use std::sync::Mutex;
@@ -10,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Frames in a part of a long export: two of the encoder's key-frame
 /// intervals, so parts cost next to no extra key frames.
 pub const PART_FRAMES: u64 = 500;
+
+/// The fewest frames each half of a split part has.
+pub const SPLIT_FRAMES: u64 = 30;
 
 /// `total` frames as even parts: one a worker for a short export, parts of
 /// about [`PART_FRAMES`] for a long one.
@@ -25,8 +30,27 @@ enum State {
     Done,
 }
 
+#[derive(Debug, Clone)]
+struct Part {
+    frames: Range<u64>,
+    state: State,
+    /// The frame its worker is on.
+    at: u64,
+}
+
+impl Part {
+    /// Where to split it so each half is long enough (None: too short).
+    fn middle(&self) -> Option<u64> {
+        let left = self.at.max(self.frames.start)..self.frames.end;
+        let mid = left.start + left.end.saturating_sub(left.start) / 2;
+        (self.state == State::Taken && mid >= left.start + SPLIT_FRAMES && mid + SPLIT_FRAMES <= left.end)
+            .then_some(mid)
+    }
+}
+
 struct Inner {
-    parts: Vec<State>,
+    /// In the film's order.
+    parts: Vec<Part>,
     /// Workers rendering.
     active: usize,
     /// How many workers have stopped for lack of memory: what they held
@@ -38,15 +62,20 @@ struct Inner {
 /// Which parts are waiting, being rendered and done; shared by the workers.
 pub struct Board {
     inner: Mutex<Inner>,
+    /// Whether a part being rendered may be split (not where starting in
+    /// the middle means replaying a simulation).
+    splits: bool,
     /// Set when the export has failed or was given up: workers stop at
     /// their next frame.
     pub stop: AtomicBool,
 }
 
 /// A part a worker has taken, and how things stood when it did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taken {
-    pub part: usize,
+    /// Its frames. Its end may come closer while it is rendered (see
+    /// [`Board::reach`]); its start is what it goes by.
+    pub frames: Range<u64>,
     alone: bool,
     retired: usize,
 }
@@ -64,16 +93,25 @@ pub enum Short {
 }
 
 impl Board {
-    /// `done`: parts that need no rendering.
-    pub fn new(done: &[bool]) -> Board {
-        let state = |d: &bool| if *d { State::Done } else { State::Waiting };
+    /// `done`: runs of frames that need no rendering, in order; `parts` the
+    /// rest.
+    pub fn new(parts: &[Range<u64>], done: &[Range<u64>], splits: bool) -> Board {
+        let part = |frames: &Range<u64>, state| Part {
+            frames: frames.clone(),
+            state,
+            at: frames.start,
+        };
+        let mut all: Vec<Part> = parts.iter().map(|f| part(f, State::Waiting)).collect();
+        all.extend(done.iter().map(|f| part(f, State::Done)));
+        all.sort_by_key(|p| p.frames.start);
         Board {
             inner: Mutex::new(Inner {
-                parts: done.iter().map(state).collect(),
+                parts: all,
                 active: 0,
                 retired: 0,
                 failed: None,
             }),
+            splits,
             stop: AtomicBool::new(false),
         }
     }
@@ -96,56 +134,111 @@ impl Board {
         self.lock().active
     }
 
-    /// Parts nobody has taken yet.
-    pub fn waiting(&self) -> usize {
-        self.lock().parts.iter().filter(|s| **s == State::Waiting).count()
+    /// Whether another worker would find something to render.
+    pub fn has_work(&self) -> bool {
+        let b = self.lock();
+        b.parts
+            .iter()
+            .any(|p| p.state == State::Waiting || (self.splits && p.middle().is_some()))
     }
 
-    /// The next part for a worker whose last was `last`: the one after it,
-    /// so its caches and simulations carry on; else from the longest run
-    /// waiting, its middle where the worker before it will reach its start.
-    pub fn take(&self, last: Option<usize>) -> Option<Taken> {
+    /// The next part for a worker that last did the one ending at `after`:
+    /// the one that follows, so its caches and simulations carry on; else
+    /// from the longest run waiting, its middle where the worker before it
+    /// will reach its start; else half of what another worker has left.
+    pub fn take(&self, after: Option<u64>) -> Option<Taken> {
         let mut b = self.lock();
         if self.stop.load(Ordering::Relaxed) {
             return None;
         }
-        let waits = |b: &Inner, i: usize| b.parts.get(i) == Some(&State::Waiting);
-        let part = match last.map(|l| l + 1).filter(|&i| waits(&b, i)) {
-            Some(i) => i,
-            None => {
-                let (mut at, mut best) = (0, 0..0);
-                while at < b.parts.len() {
-                    let end = (at..b.parts.len()).find(|&i| !waits(&b, i)).unwrap_or(b.parts.len());
-                    if end - at > best.len() {
-                        best = at..end;
-                    }
-                    at = end + 1;
+        let waits = |p: &Part| p.state == State::Waiting;
+        let follows = b.parts.iter().position(|p| waits(p) && Some(p.frames.start) == after);
+        let part = follows.or_else(|| {
+            let (mut at, mut best) = (0, 0..0);
+            while at < b.parts.len() {
+                let end = (at..b.parts.len())
+                    .find(|&i| !waits(&b.parts[i]))
+                    .unwrap_or(b.parts.len());
+                if end - at > best.len() {
+                    best = at..end;
                 }
-                if best.is_empty() {
-                    return None;
-                }
-                let owned = best.start > 0 && b.parts[best.start - 1] == State::Taken;
-                if owned { best.start + best.len() / 2 } else { best.start }
+                at = end + 1;
             }
+            let owned = best.start > 0 && !best.is_empty() && b.parts[best.start - 1].state == State::Taken;
+            match best.len() {
+                0 => None,
+                n if owned => Some(best.start + n / 2),
+                _ => Some(best.start),
+            }
+        });
+        let part = match part {
+            Some(i) => i,
+            None if self.splits => {
+                // The one with most left.
+                let (i, mid) = b
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| Some((i, p.middle()?)))
+                    .max_by_key(|&(i, mid)| b.parts[i].frames.end - mid)?;
+                let end = std::mem::replace(&mut b.parts[i].frames.end, mid);
+                b.parts.insert(
+                    i + 1,
+                    Part {
+                        frames: mid..end,
+                        state: State::Waiting,
+                        at: mid,
+                    },
+                );
+                i + 1
+            }
+            None => return None,
         };
-        b.parts[part] = State::Taken;
+        let p = &mut b.parts[part];
+        p.state = State::Taken;
+        p.at = p.frames.start;
+        let frames = p.frames.clone();
         Some(Taken {
-            part,
+            frames,
             alone: b.active == 1,
             retired: b.retired,
         })
     }
 
-    pub fn done(&self, part: usize) {
-        self.lock().parts[part] = State::Done;
+    fn part(b: &mut Inner, start: u64) -> &mut Part {
+        let i = b
+            .parts
+            .binary_search_by_key(&start, |p| p.frames.start)
+            .expect("a part of this export");
+        &mut b.parts[i]
+    }
+
+    /// The worker on the part starting at `start` is about to render its
+    /// frame `frame` (of the export). False where the part now ends.
+    pub fn reach(&self, start: u64, frame: u64) -> bool {
+        let mut b = self.lock();
+        let p = Board::part(&mut b, start);
+        if frame >= p.frames.end {
+            return false;
+        }
+        p.at = frame;
+        true
+    }
+
+    /// The part starting at `start` is rendered; its frames, as it ended up.
+    pub fn done(&self, start: u64) -> Range<u64> {
+        let mut b = self.lock();
+        let p = Board::part(&mut b, start);
+        p.state = State::Done;
+        p.frames.clone()
     }
 
     /// The worker rendering `taken` ran out of GPU memory. Its part waits
     /// again; unless it is told [`Short::Again`], the worker is no longer
     /// active.
-    pub fn short_of_memory(&self, taken: Taken) -> Short {
+    pub fn short_of_memory(&self, taken: &Taken) -> Short {
         let mut b = self.lock();
-        b.parts[taken.part] = State::Waiting;
+        Board::part(&mut b, taken.frames.start).state = State::Waiting;
         if b.active > 1 {
             b.active -= 1;
             b.retired += 1;
@@ -168,14 +261,25 @@ impl Board {
         self.lock().failed.clone()
     }
 
-    pub fn all_done(&self) -> bool {
-        self.lock().parts.iter().all(|s| *s == State::Done)
+    /// The runs of frames done, in the film's order.
+    pub fn finished(&self) -> Vec<Range<u64>> {
+        let b = self.lock();
+        b.parts
+            .iter()
+            .filter(|p| p.state == State::Done)
+            .map(|p| p.frames.clone())
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `n` parts of 100 frames.
+    fn hundreds(n: u64) -> Vec<Range<u64>> {
+        (0..n).map(|i| i * 100..(i + 1) * 100).collect()
+    }
 
     #[test]
     fn parts_cover_every_frame_once() {
@@ -197,59 +301,82 @@ mod tests {
 
     #[test]
     fn workers_keep_to_runs_of_their_own() {
-        let b = Board::new(&[false; 8]);
+        let b = Board::new(&hundreds(8), &[], false);
         b.join();
         b.join();
-        let one = b.take(None).unwrap().part;
-        let two = b.take(None).unwrap().part;
         // The second starts in the middle of what the first will reach.
-        assert_eq!((one, two), (0, 4));
+        assert_eq!(b.take(None).unwrap().frames, 0..100);
+        assert_eq!(b.take(None).unwrap().frames, 400..500);
         b.done(0);
-        assert_eq!(b.take(Some(0)).unwrap().part, 1);
-        b.done(4);
-        assert_eq!(b.take(Some(4)).unwrap().part, 5);
+        assert_eq!(b.take(Some(100)).unwrap().frames, 100..200);
+        b.done(400);
+        assert_eq!(b.take(Some(500)).unwrap().frames, 500..600);
         // The first reaches the second's start: it helps with what is left.
-        for p in [1, 2, 3] {
+        for p in [100, 200, 300] {
             b.done(p);
-            if p < 3 {
-                assert_eq!(b.take(Some(p)).unwrap().part, p + 1);
+            if p < 300 {
+                assert_eq!(b.take(Some(p + 100)).unwrap().frames.start, p + 100);
             }
         }
-        // 6 and 7 wait, and the second (on 5) will reach 6: take the middle.
-        assert_eq!(b.take(Some(3)).unwrap().part, 7);
+        // 600 and 700 wait, and the second (on 500) will reach 600.
+        assert_eq!(b.take(Some(400)).unwrap().frames, 700..800);
+    }
+
+    #[test]
+    fn a_free_worker_takes_half_of_what_another_has_left() {
+        let b = Board::new(&hundreds(2), &[], true);
+        b.join();
+        b.join();
+        assert_eq!(b.take(None).unwrap().frames, 0..100);
+        assert_eq!(b.take(None).unwrap().frames, 100..200);
+        assert!(b.reach(100, 119));
+        b.done(0);
+        // The other is on frame 119 of 100..200.
+        assert!(b.has_work());
+        assert_eq!(b.take(Some(100)).unwrap().frames, 159..200);
+        assert!(
+            b.reach(100, 158) && !b.reach(100, 159),
+            "it ends where the other starts"
+        );
+        assert_eq!(b.done(100), 100..159);
+        // What is left is too short to share.
+        assert!(b.reach(159, 170));
+        assert!(!b.has_work() && b.take(Some(159)).is_none());
+        b.done(159);
+        assert_eq!(b.finished(), [0..100, 100..159, 159..200]);
     }
 
     #[test]
     fn parts_already_done_are_not_taken() {
-        let b = Board::new(&[true, false, true, false]);
+        let b = Board::new(&[100..200, 300..400], &[0..100, 200..300], true);
         b.join();
-        assert_eq!(b.take(None).unwrap().part, 1);
-        b.done(1);
-        assert_eq!(b.take(Some(1)).unwrap().part, 3);
-        b.done(3);
-        assert!(b.take(Some(3)).is_none() && b.all_done());
+        assert_eq!(b.take(None).unwrap().frames, 100..200);
+        b.done(100);
+        assert_eq!(b.take(Some(200)).unwrap().frames, 300..400);
+        b.done(300);
+        assert!(b.take(Some(400)).is_none());
+        assert_eq!(b.finished(), hundreds(4));
     }
 
     #[test]
     fn running_out_of_memory_steps_the_workers_down_to_one() {
-        let b = Board::new(&[false; 4]);
+        let b = Board::new(&hundreds(4), &[], true);
         for _ in 0..3 {
             b.join();
         }
         let t: Vec<Taken> = (0..3).map(|_| b.take(None).unwrap()).collect();
-        assert_eq!(b.short_of_memory(t[0]), Short::Stop(2));
-        assert_eq!(b.short_of_memory(t[1]), Short::Stop(1));
+        assert_eq!(b.short_of_memory(&t[0]), Short::Stop(2));
+        assert_eq!(b.short_of_memory(&t[1]), Short::Stop(1));
         // The last one failed while the others still held memory.
-        assert_eq!(b.short_of_memory(t[2]), Short::Again);
-        assert_eq!(b.waiting(), 4);
+        assert_eq!(b.short_of_memory(&t[2]), Short::Again);
         let again = b.take(None).unwrap();
-        assert_eq!(b.short_of_memory(again), Short::Fail);
+        assert_eq!(b.short_of_memory(&again), Short::Fail);
         assert_eq!(b.active(), 0);
     }
 
     #[test]
     fn a_failed_export_hands_out_nothing_more() {
-        let b = Board::new(&[false; 4]);
+        let b = Board::new(&hundreds(4), &[], true);
         b.join();
         b.fail("first".into());
         b.fail("second".into());

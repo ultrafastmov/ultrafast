@@ -71,21 +71,23 @@ usage:
                                              --point, the topmost element there
   ultrafast profile <doc.json> [--frames N] [--from T] [--json]
                                              GPU time per render group (which nodes cost what)
-  ultrafast estimate <doc.json> [--from S] [--to S] [--samples N] [--json] [export flags: --size, --quality, --fps...]
+  ultrafast estimate <doc.json> [--from S] [--to S] [--samples N] [--memory] [--json] [export flags: --size, --quality, --fps...]
                                              what exporting it costs: rendered minutes (at the output
                                              size), GPU seconds (timed on sampled frames on this GPU,
                                              with the quality level's motion blur) and the time to the
-                                             first frame
+                                             first frame; --memory: the GPU memory a worker needs on the
+                                             heaviest frame found, and how many workers fit now
   ultrafast bench  <doc.json> [--frames N] [--live-edits]
                                              GPU throughput, no readback
   ultrafast export <doc.json> <out> [--quality draft|standard|high|master] [--size 720p|1080p|4k|WxH | --scale S]
                [--fps N] [--format F] [--codec h264|hevc|av1|vp9|prores] [--prores-profile P] [--alpha]
                [--crf N | --bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
-               [--from S] [--to S] [--workers N]
+               [--from S] [--to S] [--workers N|auto]
                                              encode the composition; the format follows <out>: .mp4 .mov .mkv
                                              .webm .gif, a folder/ or frames/{frame:05}.png|.exr for a
                                              sequence, .wav .mp3 .m4a .flac .opus for sound alone. H.264 and
-                                             HEVC hardware-encode with zero readback
+                                             HEVC hardware-encode with zero readback. --workers auto adds
+                                             workers while GPU memory has room and they make it faster
   ultrafast serve  [--port 8080] [--host ::]
                                              the self-hosted render service on this machine: the
                                              v1 HTTP API (render, uploads, frames, sheets, check,
@@ -201,6 +203,7 @@ fn main() -> Result<()> {
             "--alpha",
             "--json",
             "--cloud",
+            "--memory",
         ];
         let mut v = Vec::new();
         let mut i = 0;
@@ -665,6 +668,7 @@ fn main() -> Result<()> {
                 from: flag("--from").map(|s| s.parse()).transpose()?,
                 to: flag("--to").map(|s| s.parse()).transpose()?,
                 samples: flag("--samples").map(|s| s.parse()).transpose()?.unwrap_or(64),
+                memory: has("--memory"),
                 // Priced and timed as `export` with the same flags renders.
                 target: Some(
                     export_settings(&flag, &has)?
@@ -719,7 +723,12 @@ fn main() -> Result<()> {
             if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            let workers: usize = flag("--workers").map(|s| s.parse()).transpose()?.unwrap_or(1);
+            use ultrafast_live::export::Workers;
+            let workers: Workers = flag("--workers")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or(Workers::Exactly(1));
             let mut last = Instant::now();
             let mut tick = |done: u64, total: u64| {
                 if last.elapsed().as_secs_f64() > 1.0 || done == total {
@@ -727,17 +736,23 @@ fn main() -> Result<()> {
                     eprintln!("  {done}/{total} frames");
                 }
             };
-            if workers > 1 {
+            if workers != Workers::Exactly(1) {
                 // A queue for each worker's fork, besides this handle's own.
-                let device = Device::with_lanes(workers + 1)?;
+                let device = Device::with_lanes(match workers {
+                    Workers::Exactly(n) => n + 1,
+                    Workers::Auto => ultrafast_live::estimate::MAX_WORKERS + 1,
+                })?;
                 let rep = ultrafast_live::export::export_parallel(&device, &path, &doc, &out, opts, workers, tick)
                     .map_err(anyhow::Error::msg)?;
                 println!(
-                    "exported {} with {workers} workers, {} readbacks -> {}",
+                    "exported {} with {} worker{}, {} readbacks -> {}",
                     export_summary(&rep),
+                    rep.workers,
+                    if rep.workers == 1 { "" } else { "s" },
                     rep.readbacks,
                     out.display()
                 );
+                print_memory(&rep);
                 println!("  {} (summed over workers)", rep.timing.summary(rep.frames));
                 print_pipelines(&device);
                 return Ok(());
@@ -752,6 +767,7 @@ fn main() -> Result<()> {
                 out.display()
             );
             if rep.frames > 0 {
+                print_memory(&rep);
                 println!("  {}", rep.timing.summary(rep.frames));
             }
             report_diagnostics(&r);
@@ -1491,6 +1507,11 @@ fn export_summary(rep: &ultrafast_live::export::ExportReport) -> String {
         rep.seconds,
         rep.fps
     )
+}
+
+/// The GPU memory an export took at its most.
+fn print_memory(rep: &ultrafast_live::export::ExportReport) {
+    println!("  peak GPU memory {}", ultrafast_gpu::human_bytes(rep.peak_memory));
 }
 
 fn report_diagnostics(r: &Renderer) {

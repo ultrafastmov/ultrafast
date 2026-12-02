@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
-use ultrafast_live::export::{ExportOptions, export_parallel, export_video};
+use ultrafast_live::export::{ExportOptions, Workers, export_parallel, export_video};
 use ultrafast_live::output::Settings;
 use ultrafast_render::Renderer;
 
@@ -81,7 +81,16 @@ fn workers_that_do_not_fit_leave_the_film_to_those_that_do() {
     let device = Device::with_lanes(4).unwrap();
     device.set_memory_limit(device.memory_live() + needs + needs / 2);
     let mut last = 0;
-    let rep = export_parallel(&device, &doc_path, &doc, &many, silent(), 3, |d, _| last = d).unwrap();
+    let rep = export_parallel(
+        &device,
+        &doc_path,
+        &doc,
+        &many,
+        silent(),
+        Workers::Exactly(3),
+        |d, _| last = d,
+    )
+    .unwrap();
     assert_eq!((rep.frames, last), (90, 90));
     let got = levels(&many);
     assert_eq!(got.len(), want.len());
@@ -93,7 +102,16 @@ fn workers_that_do_not_fit_leave_the_film_to_those_that_do() {
     let none = dir.join("none.mp4");
     let device = Device::with_lanes(4).unwrap();
     device.set_memory_limit(device.memory_live() + needs / 4);
-    let e = export_parallel(&device, &doc_path, &doc, &none, silent(), 3, |_, _| {}).unwrap_err();
+    let e = export_parallel(
+        &device,
+        &doc_path,
+        &doc,
+        &none,
+        silent(),
+        Workers::Exactly(3),
+        |_, _| {},
+    )
+    .unwrap_err();
     assert!(e.contains("out of GPU memory"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

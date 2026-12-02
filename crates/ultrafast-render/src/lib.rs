@@ -820,6 +820,19 @@ impl Renderer {
         self.pool.max_free_bytes = (bytes / 8).min(1 << 30);
     }
 
+    /// Keeps as little as possible from frame to frame (what the next one
+    /// reuses), so a frame's peak is what it needs, not what there was room
+    /// to keep.
+    pub fn set_frugal(&mut self) {
+        self.slot_budget = 0;
+        self.pool.max_free_bytes = 1 << 30;
+    }
+
+    /// Bytes the caches may use (see [`Renderer::set_slot_budget`]).
+    pub fn slot_budget(&self) -> u64 {
+        self.slot_budget
+    }
+
     /// Declares that frames will be rendered once each, in order (an
     /// export), so state kept only for seeking back can be skipped.
     pub fn set_sequential(&mut self, on: bool) {
@@ -2070,11 +2083,14 @@ impl Renderer {
         let k = (SIDE / w.max(h)).min(1.0);
         let size = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
         let (own, off) = (self.out_size.replace(size), std::mem::replace(&mut self.mb_off, true));
+        // Layers faded out at first are drawn too: their mistakes show.
+        let skip = std::mem::replace(&mut self.no_skip, true);
         let drawn = self
             .submit_frame(doc, 0.0, false)
             .and_then(|(sub, _)| sub.wait().map_err(Into::into));
         self.out_size = own;
         self.mb_off = off;
+        self.no_skip = skip;
         drawn.map(|_| ())
     }
 
@@ -2100,12 +2116,16 @@ impl Renderer {
         // Under memory pressure (zooming layers replace big textures every
         // frame), finish the frames in flight and let go of what they and
         // the pool hold before starting another.
-        if self.device.memory_in_use() > self.device.memory_bytes() / 10 * 7 {
+        // Other programs' share of the GPU counts as much as this one's.
+        let m = self.device.memory_state();
+        if m.used > m.total / 10 * 7 || (m.free() < m.total / 10 && self.pool.free_bytes > 0) {
             self.pool.clear();
             self.device.reclaim();
         }
         let mut list = self.device.begin()?;
-        match self.encode_into(doc, t, &mut list, report) {
+        let encoded = self.encode_into(doc, t, &mut list, report);
+        self.debug_memory(t);
+        match encoded {
             Ok(output) => match list.failed() {
                 Some(e) => Err(e.clone().into()),
                 None => Ok((list, output)),
@@ -2175,6 +2195,25 @@ impl Renderer {
         RenderError::OutOfMemory { what, t, shortage }
     }
 
+    /// Lets go of the textures kept from earlier frames, and keeps the plan
+    /// and everything else: the next frame holds only what it draws.
+    pub fn drop_kept(&mut self) {
+        self.device.reclaim();
+        self.mb_release.clear();
+        if let Some(a) = self.active.as_mut() {
+            a.slots.fill(self.placeholder.clone());
+            a.resident.fill(false);
+            a.cache.fill(None);
+            a.raster.fill(None);
+            a.borrowed.fill(false);
+            a.drawn.fill(0);
+            a.alias.fill(None);
+        }
+        self.accum = None;
+        self.acc = None;
+        self.pool.clear();
+    }
+
     /// Lets go of everything on the GPU that can be made again: frames in
     /// flight are waited for, then the document's textures, caches and
     /// decoders, and the 3D and particle passes' own go.
@@ -2224,10 +2263,11 @@ impl Renderer {
         })
     }
 
-    /// Keeps frame-to-frame GPU memory under the budget: while resident
-    /// slots and kept raster textures exceed it, the ones no frame needed
-    /// lately are given back, oldest first. Their groups' caches are dropped,
-    /// so they render again when next needed.
+    /// Keeps frame-to-frame GPU memory under the budget, and a sixteenth of
+    /// the GPU free for the frames and programs that come next: while
+    /// resident slots and kept raster textures exceed it, the ones no frame
+    /// needed lately are given back, oldest first. Their groups' caches are
+    /// dropped, so they render again when next needed.
     fn trim_slots(&mut self, active: &mut Active) {
         let slot_bytes = tex_bytes(active.slot_desc);
         // (last used, slot or group, bytes)
@@ -2250,43 +2290,15 @@ impl Renderer {
                 }
             }
         }
-        if std::env::var_os("ULTRAFAST_DEBUG_MEM").is_some()
-            && self.frame_no
-                % std::env::var("ULTRAFAST_DEBUG_MEM")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .filter(|&n: &u64| n > 1)
-                    .unwrap_or(30)
-                == 0
-        {
-            eprintln!(
-                "mem: frame {}: slots+rasters {} MiB (budget {} MiB, {} cold), pool {} MiB, acc {} MiB, sims {}, images {} MiB, allocated {}/{} MiB, device {} MiB, rss {} MiB",
-                self.frame_no,
-                held >> 20,
-                self.slot_budget >> 20,
-                cold.len(),
-                self.pool.free_bytes >> 20,
-                self.acc.as_ref().map_or(0, |b| b.len()) >> 20,
-                self.sims.len(),
-                self.images.bytes() >> 20,
-                self.device.memory_allocated().0 >> 20,
-                self.device.memory_allocated().1 >> 20,
-                self.device.memory_in_use() >> 20,
-                std::fs::read_to_string("/proc/self/statm")
-                    .ok()
-                    .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-                    .map_or(0, |pages| pages * 4096 >> 20)
-            );
-            if self.frame_no % 10 == 0 {
-                eprintln!("mem:   {}", self.device.memory_breakdown(8));
-            }
-        }
-        if held <= self.slot_budget {
+        let m = self.device.memory_state();
+        let short = (m.total / 16).saturating_sub(m.free());
+        let budget = self.slot_budget.min(held.saturating_sub(short));
+        if held <= budget {
             return;
         }
         cold.sort_by_key(|c| c.0);
         for (_, which, bytes) in cold {
-            if held <= self.slot_budget {
+            if held <= budget {
                 break;
             }
             held -= bytes;
@@ -2306,6 +2318,71 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// What the layers drawn now hold of GPU memory: (node or nodes, bytes),
+    /// largest first. Frame-sized outputs go to the last group that wrote
+    /// them.
+    pub fn memory_by_layer(&self) -> Vec<(String, u64)> {
+        let Some(a) = &self.active else { return Vec::new() };
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for (g, gr) in a.plan.groups.iter().enumerate() {
+            if let (Some(p), false) = (&a.raster[g], a.borrowed[g]) {
+                out.push((group_label(&a.plan, gr), tex_bytes(p.tex.desc())));
+            }
+        }
+        for (s, groups) in a.slot_groups.iter().enumerate() {
+            if let (true, Some(&g)) = (a.resident[s], groups.iter().max_by_key(|&&g| a.group_used[g])) {
+                out.push((group_label(&a.plan, &a.plan.groups[g]), tex_bytes(a.slot_desc)));
+            }
+        }
+        out.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        out
+    }
+
+    /// ULTRAFAST_DEBUG_MEM=N: where GPU memory goes, on the first frame and
+    /// every Nth after it, once it is recorded (its own peak included).
+    fn debug_memory(&self, t: f64) {
+        let Some(every) = std::env::var("ULTRAFAST_DEBUG_MEM")
+            .ok()
+            .map(|v| v.parse::<u64>().unwrap_or(1).max(1))
+        else {
+            return;
+        };
+        let peak = self.device.take_frame_peak();
+        if !(self.frame_no - 1).is_multiple_of(every) {
+            return;
+        }
+        let layers = self.memory_by_layer();
+        let held: u64 = layers.iter().map(|l| l.1).sum();
+        let m = self.device.memory_state();
+        eprintln!(
+            "mem: frame {} t={t:.3}: peak {} MiB, slots+rasters {} MiB in {} (budget {} MiB), pool {} MiB, acc {} MiB, sims {}, images {} MiB, allocated {}/{} MiB, device {} MiB, free {} MiB, rss {} MiB",
+            self.frame_no,
+            peak >> 20,
+            held >> 20,
+            layers.len(),
+            self.slot_budget >> 20,
+            self.pool.free_bytes >> 20,
+            self.acc.as_ref().map_or(0, |b| b.len()) >> 20,
+            self.sims.len(),
+            self.images.bytes() >> 20,
+            self.device.memory_allocated().0 >> 20,
+            self.device.memory_allocated().1 >> 20,
+            m.used >> 20,
+            m.free() >> 20,
+            std::fs::read_to_string("/proc/self/statm")
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .map_or(0, |pages| pages * 4096 >> 20)
+        );
+        let top: Vec<String> = layers
+            .iter()
+            .take(6)
+            .map(|(what, b)| format!("{what} {}", ultrafast_gpu::human_bytes(*b)))
+            .collect();
+        eprintln!("mem:   largest: {}", top.join(", "));
+        eprintln!("mem:   {}", self.device.memory_breakdown(8));
     }
 
     /// Uploads newly decoded images and converts them to the working space.
@@ -2530,7 +2607,13 @@ impl Renderer {
         let ng = plan.groups.len();
         // What reaches the output this frame (every sample shares the
         // frame's windows).
-        let live = live_groups(plan, t);
+        let at: Vec<f64> = (0..n)
+            .map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64)
+            .collect();
+        let live = match self.no_skip {
+            true => live_groups(plan, t),
+            false => live_shown(plan, doc, t, &at),
+        };
         let mut here: Vec<bool> = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| moving[m])).collect();
         // A composite of several moving layers (a camera move pushed down
         // onto every vector layer) is sampled with them: an average of
@@ -3212,7 +3295,8 @@ impl Renderer {
         // windows, and everything only they use) is skipped.
         let live = match only {
             Some(m) => m.to_vec(),
-            None => live_groups(plan, when),
+            None if self.no_skip => live_groups(plan, when),
+            None => live_shown(plan, doc, when.frame, &[when.t]),
         };
         let last = target.unwrap_or(plan.groups.len() - 1);
         // Live groups' slots get textures before anything reads them.
@@ -3278,6 +3362,13 @@ impl Renderer {
             let mut res_info: HashMap<&str, ResourceInfo> = HashMap::new();
             for ts in &g.textures {
                 match ts {
+                    // Not drawn this frame (faded out, out of its window):
+                    // nothing, whatever its texture last held.
+                    TexSource::Group(s) if group_used[*s] != self.frame_no => inputs.push(Placed {
+                        tex: self.placeholder.clone(),
+                        origin: [0.0, 0.0],
+                        scale: px,
+                    }),
                     TexSource::Group(s) => inputs.push(placed_of(raster, alias, *s)),
                     TexSource::Resource(src) => {
                         let user = g.nodes.iter().map(|&n| &plan.nodes[n]).find(|n| n.variant == *src);
@@ -5728,9 +5819,21 @@ fn live_groups(plan: &Plan, t: impl Into<At>) -> Vec<bool> {
 }
 
 /// What a group draws, for people: "node `hill`", or "nodes `a`, `b` and 5
-/// more".
+/// more". Document nodes: a vector layer alone, whatever was pushed down
+/// onto it, and a copy by what it is a copy of.
 fn group_label(plan: &Plan, g: &plan::Group) -> String {
-    let ids: Vec<String> = g.nodes.iter().map(|&n| format!("`{}`", plan.nodes[n].id)).collect();
+    let nodes = match &g.raster {
+        Some(rc) => std::slice::from_ref(&rc.node),
+        None => &g.nodes[..],
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for &n in nodes {
+        let id = &plan.nodes[n].id;
+        let own = format!("`{}`", id.split(['/', '~']).next().unwrap_or(id));
+        if !ids.contains(&own) {
+            ids.push(own);
+        }
+    }
     match &ids[..] {
         [] => "the frame".into(),
         [one] => format!("node {one}"),
@@ -5741,7 +5844,41 @@ fn group_label(plan: &Plan, g: &plan::Group) -> String {
 
 /// Groups needed to evaluate `roots` (node indices) at time `t`.
 fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize]) -> Vec<bool> {
-    let t = t.into();
+    live_unless(plan, t.into(), roots, |_| false)
+}
+
+/// Like [`live_groups`], without the layers faded out entirely: what an
+/// `over`, a `blend` or an `opacity` shows at opacity 0, and vector layers
+/// whose own opacity is 0, over the whole shutter (`times`, with `t`). Films
+/// that run simulations keep them all: a simulation goes on unseen.
+fn live_shown(plan: &Plan, doc: &Document, t: f64, times: &[f64]) -> Vec<bool> {
+    let simulated = plan.groups.iter().any(|g| g.kind == GroupKind::Sim);
+    let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
+    live_unless(plan, t.into(), &roots, |i| {
+        if simulated {
+            return false;
+        }
+        let pn = &plan.nodes[i];
+        if !matches!(pn.def.name, "over" | "blend" | "opacity" | "path" | "text") {
+            return false;
+        }
+        let Some(opacity) = doc.nodes.get(&pn.id).and_then(|n| n.params.get("opacity")) else {
+            return false;
+        };
+        let none = |at: f64| {
+            let (lt, _) = local_time(pn, At { t: at, frame: t });
+            opacity
+                .eval(lt)
+                .and_then(|v| v.first().copied())
+                .is_some_and(|v| v == 0.0)
+        };
+        none(t) && times.iter().all(|&at| none(at))
+    })
+}
+
+/// Groups needed to evaluate `roots`, where a node that is `faded` shows
+/// nothing of its own (a composite shows its background).
+fn live_unless(plan: &Plan, t: At, roots: &[usize], faded: impl Fn(usize) -> bool) -> Vec<bool> {
     let n = plan.nodes.len();
     let mut live = vec![false; n];
     let mut stack: Vec<usize> = roots.to_vec();
@@ -5749,14 +5886,36 @@ fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize]) -> Vec<bool> {
         if live[i] {
             continue;
         }
-        live[i] = true;
         let pn = &plan.nodes[i];
         if pn.gated && !local_time(pn, t).1 {
+            live[i] = true;
             if let Some(k) = ops::passthrough(pn.def, pn.inputs.len()) {
                 stack.push(pn.inputs[k]);
             }
             continue;
         }
+        if faded(i) {
+            match pn.def.name {
+                // A vector layer: nothing to draw at all (unless it is what
+                // was asked for).
+                "path" | "text" => {
+                    live[i] = roots.contains(&i);
+                    continue;
+                }
+                // Its foreground doesn't show; the background does.
+                "over" | "blend" if pn.inputs.len() == 2 => {
+                    live[i] = true;
+                    stack.push(pn.inputs[1]);
+                    continue;
+                }
+                "opacity" => {
+                    live[i] = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        live[i] = true;
         stack.extend(pn.inputs.iter().copied());
     }
     plan.groups.iter().map(|g| g.nodes.iter().any(|&m| live[m])).collect()
