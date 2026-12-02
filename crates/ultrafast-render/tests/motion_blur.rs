@@ -295,3 +295,147 @@ fn a_blurred_layer_leaves_the_others_sampled() {
         assert_eq!((ra.mb_samples, ra.mb_once), (12, 1), "t={t}");
     }
 }
+
+/// Two shots that each hold something moving, cut at 1 s: a window on an
+/// `over`, on a component's instance, or on the solid itself.
+fn cut_doc(kind: &str) -> Document {
+    let dot = json!({"op": "shape", "params": {"kind": "rect", "color": "#ffffff", "size": [20, 20],
+        "center": {"keys": [{"t": 0, "v": [20, 20], "ease": "linear"}, {"t": 2, "v": [300, 20]}]}}});
+    let mut d = json!({"version": 1, "output": "cut",
+        "format": {"width": 320, "height": 180, "fps": 30, "duration": 2, "motion_blur": {"samples": 8, "shutter": 0.5}},
+        "nodes": {
+            "a": {"op": "solid", "params": {"color": "#ff0000"}},
+            "b": {"op": "solid", "params": {"color": "#0000ff"}},
+            "dot": dot,
+            "bshot": {"op": "over", "inputs": {"fg": "dot", "bg": "b"}},
+            "cut": {"op": "over", "inputs": {"fg": "bshot", "bg": "a"}, "timing": {"in": 1.0}}}});
+    match kind {
+        "over" => {}
+        "component" => {
+            let mut nodes = json!({});
+            for n in ["b", "dot", "bshot"] {
+                nodes[n] = d["nodes"][n].clone();
+                d["nodes"].as_object_mut().unwrap().remove(n);
+            }
+            d["components"] = json!({"shot": {"output": "bshot", "nodes": nodes}});
+            d["nodes"]["shot"] = json!({"op": "shot", "timing": {"in": 1.0, "offset": 1.0}});
+            d["nodes"]["cut"] = json!({"op": "over", "inputs": {"fg": "shot", "bg": "a"}});
+        }
+        "generator" => {
+            d["nodes"]["b"]["timing"] = json!({"in": 1.0});
+            d["nodes"]["dot"]["timing"] = json!({"in": 1.0});
+            d["nodes"]["cut"].as_object_mut().unwrap().remove("timing");
+        }
+        "out" => {
+            // The first shot lies over the second and closes at the cut.
+            d["nodes"]["ashot"] = json!({"op": "over", "inputs": {"fg": "dot", "bg": "a"}});
+            d["nodes"]["cut"] =
+                json!({"op": "over", "inputs": {"fg": "ashot", "bg": "b"}, "timing": {"in": 0.0, "out": 1.0}});
+        }
+        _ => unreachable!(),
+    }
+    Document::from_json(&d.to_string()).unwrap()
+}
+
+/// A hard cut is between frames, so no frame blends the two shots, though
+/// its shutter opens before the cut: the windows of every sample are the
+/// frame's. What moves in the new shot still blurs.
+#[test]
+fn a_hard_cut_never_blends_two_shots() {
+    for kind in ["over", "component", "generator", "out"] {
+        let d = cut_doc(kind);
+        for full in [false, true] {
+            let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+            r.set_full_motion_blur(full);
+            let mut at = |t: f64| {
+                let (px, _) = r.render_rgba8(&d, t).unwrap();
+                let i = (150 * 320 + 160) * 4;
+                [px[i], px[i + 1], px[i + 2]]
+            };
+            let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+            assert_eq!(
+                at(29.0 / 30.0),
+                red,
+                "{kind} full={full}: the last frame of the first shot"
+            );
+            assert_eq!(at(1.0), blue, "{kind} full={full}: the first frame of the second");
+            assert_eq!(at(31.0 / 30.0), blue, "{kind} full={full}");
+        }
+    }
+}
+
+/// A window that opens at 0 shows the document's first frame in full (half
+/// of its shutter is before time zero).
+#[test]
+fn a_window_that_opens_at_zero_shows_the_first_frame_in_full() {
+    let d = cut_doc("out");
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let (first, _) = r.render_rgba8(&d, 0.0).unwrap();
+    let i = (150 * 320 + 160) * 4;
+    assert_eq!(first[i..i + 3], [255, 0, 0]);
+}
+
+/// On the first frame of a shot, a layer that moves is blurred along its
+/// path as if the shot had always been there.
+#[test]
+fn motion_in_the_first_frame_of_a_shot_is_blurred_as_in_any_other() {
+    let doc = |windowed: bool| {
+        let mut d = json!({"version": 1, "output": "cut",
+            "format": {"width": 320, "height": 90, "fps": 30, "duration": 2, "motion_blur": {"samples": 8, "shutter": 1.0}},
+            "nodes": {
+                "a": {"op": "solid", "params": {"color": "#400000"}},
+                "b": {"op": "solid", "params": {"color": "#000040"}},
+                "bar": {"op": "path", "params": {"d": "M -20 -20 L 20 -20 L 20 20 L -20 20 Z", "color": "#ffffff"}},
+                "move": {"op": "transform", "inputs": {"source": "bar"}, "params": {"anchor": [0, 0], "position":
+                    {"keys": [{"t": 0.5, "v": [-240, 45], "ease": "linear"}, {"t": 1.5, "v": [560, 45]}]}}},
+                "bshot": {"op": "over", "inputs": {"fg": "move", "bg": "b"}},
+                "cut": {"op": "over", "inputs": {"fg": "bshot", "bg": "a"}}}});
+        if windowed {
+            d["nodes"]["cut"]["timing"] = json!({"in": 1.0, "out": 1.2});
+        }
+        Document::from_json(&d.to_string()).unwrap()
+    };
+    let (cut, always) = (doc(true), doc(false));
+    for t in [1.0, 1.0 + 5.0 / 30.0] {
+        let mut a = Renderer::new(Device::new().unwrap()).unwrap();
+        let mut b = Renderer::new(Device::new().unwrap()).unwrap();
+        let (pa, ra) = a.render_rgba8(&cut, t).unwrap();
+        let (pb, rb) = b.render_rgba8(&always, t).unwrap();
+        assert_eq!((ra.mb_samples, rb.mb_samples), (8, 8));
+        let worst = pa.iter().zip(&pb).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert!(worst <= 1, "t={t}: differs by {worst}");
+        // Soft at both ends of the bar, which moves 27 px over the shutter.
+        let row: Vec<u8> = (0..320).map(|x| pa[(45 * 320 + x) * 4]).collect();
+        let soft = row.iter().filter(|v| (20..235).contains(*v)).count();
+        assert!((35..60).contains(&soft), "t={t}: {soft} soft pixels {row:?}");
+    }
+}
+
+/// A 3D scene in a timed shot: all there on its first frame, not mixed with
+/// the frames before it.
+#[test]
+fn a_timed_mesh_is_all_there_on_its_first_frame() {
+    let doc = |timing: serde_json::Value| {
+        Document::from_json(
+            &json!({"version": 1, "output": "r",
+                "format": {"width": 160, "height": 90, "fps": 30, "duration": 2, "motion_blur": {"samples": 8, "shutter": 1.0}},
+                "nodes": {
+                    "box": {"op": "mesh", "params": {"kind": "box", "color": "#ffffff",
+                        "rotation": {"keys": [{"t": 0, "v": [0, 0, 0], "ease": "linear"}, {"t": 2, "v": [0, 720, 0]}]}},
+                        "timing": timing},
+                    "r": {"op": "render3d", "params": {"background": "#000000", "ambient": 1.0}, "inputs": {"in0": "box"}}}})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let frame = |d: &Document| {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        // Once to build the mesh, then the measured frame.
+        r.render_rgba8(d, 1.0).unwrap();
+        r.render_rgba8(d, 1.0).unwrap().0
+    };
+    let (a, b) = (frame(&doc(json!({"in": 1.0}))), frame(&doc(json!({}))));
+    let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+    assert!(worst <= 2, "differs by {worst}");
+    assert!(b[(45 * 160 + 80) * 4] > 40, "the box is in the picture");
+}

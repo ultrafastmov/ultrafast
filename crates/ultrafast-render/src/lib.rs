@@ -1893,6 +1893,11 @@ impl Renderer {
         self.out_size
     }
 
+    /// The instant `t` of the frame being rendered.
+    pub(crate) fn at(&self, t: f64) -> At {
+        At { t, frame: self.frame_t }
+    }
+
     /// The size frames of `doc` render at, in device pixels.
     pub fn frame_size(&self, doc: &Document) -> (u32, u32) {
         let v = View::sized(doc, self.out_size);
@@ -2345,15 +2350,9 @@ impl Renderer {
         };
         let plan = &active.plan;
         let ng = plan.groups.len();
-        // What reaches the output at any time in the shutter (a cut inside
-        // it shows the shot before it in the first samples).
-        let mut live = live_groups(plan, t);
-        for s in 0..n {
-            let ts = t - span / 2.0 + span * (s as f64 + 0.5) / n as f64;
-            for (l, m) in live.iter_mut().zip(live_groups(plan, ts)) {
-                *l |= m;
-            }
-        }
+        // What reaches the output this frame (every sample shares the
+        // frame's windows).
+        let live = live_groups(plan, t);
         let mut here: Vec<bool> = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| moving[m])).collect();
         // A composite of several moving layers (a camera move pushed down
         // onto every vector layer) is sampled with them: an average of
@@ -2422,7 +2421,7 @@ impl Renderer {
         let times: Vec<f64> = std::iter::once(t)
             .chain((0..n).map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64))
             .collect();
-        self.needs = reach::needs(plan, doc, &times, self.view.px as f64);
+        self.needs = reach::needs(plan, doc, &times, self.frame_t, self.view.px as f64);
         let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); ng];
         for (c, gr) in plan.groups.iter().enumerate() {
             for ts in &gr.textures {
@@ -2546,10 +2545,6 @@ impl Renderer {
                     self.mb_acc[g] = Some(MbAccum::default());
                 }
             }
-            // Every sample renders the wave's groups, including those not
-            // reaching the output at that instant (a cut in the shutter): an
-            // average is of the layer itself, and what reads it shows or
-            // hides it in its own samples.
             let only: Vec<bool> = (0..ng).map(|g| phase[g] == p && live[g]).collect();
             for s in 0..n {
                 let ts = t - span / 2.0 + span * (s as f64 + 0.5) / n as f64;
@@ -2723,7 +2718,7 @@ impl Renderer {
         let n = plan.nodes.len();
         let affine_of = |i: usize, t: f64| {
             let pn = &plan.nodes[i];
-            ops::transform_affine(&doc.nodes[&pn.id], &doc.format, local_time(pn, t).0)
+            ops::transform_affine(&doc.nodes[&pn.id], &doc.format, local_time(pn, self.at(t)).0)
         };
         // Where each node's output lands in the frame: the transforms after
         // it (along its last consumer), at the frame's time.
@@ -2785,7 +2780,7 @@ impl Renderer {
                     .transforms
                     .iter()
                     .fold(ops::Affine::IDENTITY, |acc, &ti| affine_of(ti, t).mul(acc));
-                outer.mul(geom::placement_affine(node, local_time(rn, t).0))
+                outer.mul(geom::placement_affine(node, local_time(rn, self.at(t)).0))
             };
             let (f0, fm, f1) = (full(t0), full(tm), full(t1));
             // (A layer at zero scale is nowhere: its growth shows in the
@@ -2817,7 +2812,7 @@ impl Renderer {
             if !moving[i] || chained[i] || !matches!(pn.def.name, "transform" | "shape" | "wave") {
                 continue;
             }
-            let (l0, lm, l1) = (local_time(pn, t0).0, local_time(pn, tm).0, local_time(pn, t1).0);
+            let [l0, lm, l1] = [t0, tm, t1].map(|t| local_time(pn, self.at(t)).0);
             let node = &doc.nodes[&pn.id];
             let b = pn.inputs.first().map(|&s| local[s]).unwrap_or(ops::UNBOUNDED);
             if pn.def.name == "transform" && b[0] > -1e8 && b[2] < 1e8 {
@@ -2848,8 +2843,9 @@ impl Renderer {
     }
 
     /// Plan nodes whose image moves during [t0, t1], which motion blur
-    /// samples: params animating to different values, appearing or
-    /// vanishing, particles and simulations. Time-driven content holds at
+    /// samples: params animating to different values, particles and
+    /// simulations. (What appears or vanishes in the shutter is on screen
+    /// for all of the frame or none of it: see [`At`].) Time-driven content holds at
     /// the frame's time instead (footage and image-sequence frames, shader
     /// clocks: a camera already blurred its footage, and flicker or noise
     /// would average away), and so do changes that move nothing on screen
@@ -2868,13 +2864,9 @@ impl Renderer {
                 moving[i] = true;
                 continue;
             }
-            let (l0, on0) = local_time(pn, t0);
-            let (l1, on1) = local_time(pn, t1);
-            if on0 != on1 {
-                moving[i] = true;
-                continue;
-            }
-            if !on0 {
+            let (l0, on) = local_time(pn, self.at(t0));
+            let l1 = local_time(pn, self.at(t1)).0;
+            if !on {
                 continue;
             }
             // A particle system blurs itself along its particles' paths
@@ -2889,7 +2881,7 @@ impl Renderer {
             let node = &doc.nodes[&pn.id];
             // Also the middle of the shutter: what turns back within it (a
             // key at the frame's time) ends where it began.
-            let lm = local_time(pn, (t0 + t1) / 2.0).0;
+            let lm = local_time(pn, self.at((t0 + t1) / 2.0)).0;
             let varies = |p: &ultrafast_graph::Param| {
                 p.is_animated() && {
                     let v0 = p.eval(l0);
@@ -2962,7 +2954,7 @@ impl Renderer {
         list: &mut CommandList,
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
-        self.needs = reach::needs(&active.plan, doc, &[t], self.view.px as f64);
+        self.needs = reach::needs(&active.plan, doc, &[t], self.frame_t, self.view.px as f64);
         self.encode_groups_masked(active, doc, t, list, report, Pass::default())
     }
 
@@ -2983,6 +2975,7 @@ impl Renderer {
             changed,
             keep_bounds,
         } = pass;
+        let when = self.at(t);
         let Active {
             plan,
             slots,
@@ -3010,7 +3003,7 @@ impl Renderer {
         // windows, and everything only they use) is skipped.
         let live = match only {
             Some(m) => m.to_vec(),
-            None => live_groups(plan, t),
+            None => live_groups(plan, when),
         };
         // Live groups' slots get textures before anything reads them.
         for (gi, g) in plan.groups.iter().enumerate() {
@@ -3083,7 +3076,7 @@ impl Renderer {
                             _ => t,
                         };
                         let (user_id, user_t, user_on) = match user {
-                            Some(n) => (n.id.clone(), local_time(n, at).0, local_time(n, t).1),
+                            Some(n) => (n.id.clone(), local_time(n, self.at(at)).0, local_time(n, when).1),
                             None => (String::new(), at, true),
                         };
                         // A media node outside its window in a fused group
@@ -3125,7 +3118,7 @@ impl Renderer {
                         } else {
                             None
                         };
-                        let (lt, on) = local_time(pn, t);
+                        let (lt, on) = local_time(pn, when);
                         // A static group is time-invariant: pack it at one
                         // fixed time so its params compare equal from frame
                         // to frame (a shader that never reads time() still
@@ -3145,7 +3138,7 @@ impl Renderer {
                             self.scratch.push(on as u8 as f32);
                         }
                         if ops::guarded(pn.def) {
-                            let b = subtree_bounds(plan, g, pn.inputs[0], doc, t, &inputs, &res_info, &content);
+                            let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &inputs, &res_info, &content);
                             self.scratch.extend(b.map(|v| v as f32));
                         }
                         if let Some(tables) = &pn.tables {
@@ -3172,13 +3165,13 @@ impl Renderer {
                 let mut shown = 0;
                 for (kind, ci, layer) in &run.layers {
                     let pn = &plan.nodes[*ci];
-                    let (lt, on) = local_time(pn, t);
+                    let (lt, on) = local_time(pn, when);
                     // Out of its window, or nothing to lay: the background
                     // shows through, as it would without the layer.
                     if !on {
                         continue;
                     }
-                    let b = subtree_bounds(plan, g, pn.inputs[0], doc, t, &inputs, &res_info, &content);
+                    let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &inputs, &res_info, &content);
                     if b[0] >= b[2] || b[1] >= b[3] {
                         continue;
                     }
@@ -3203,7 +3196,7 @@ impl Renderer {
                         }
                         codegen::LayerRef::Gen(gi) => {
                             let gn = &plan.nodes[*gi];
-                            let (glt, _) = local_time(gn, t);
+                            let (glt, _) = local_time(gn, when);
                             let glt = if g.is_static { 0.0 } else { glt };
                             ops::pack(
                                 gn.def,
@@ -3226,7 +3219,7 @@ impl Renderer {
             match g.kind {
                 GroupKind::Fused => {
                     content[gi] = intersect(
-                        subtree_bounds(plan, g, g.root, doc, t, &inputs, &res_info, &content),
+                        subtree_bounds(plan, g, g.root, doc, when, &inputs, &res_info, &content),
                         frame_rect,
                     )
                 }
@@ -3240,29 +3233,30 @@ impl Renderer {
             alias[gi] = None;
             if g.kind == GroupKind::Fused && gi != last && !self.no_skip {
                 let crossing = self.mb_frame.as_ref().is_some_and(|f| f.crosses[gi]);
-                alias[gi] = passthrough_group(plan, g, g.root, doc, t, &inputs, &res_info, &content).filter(|&src| {
-                    // Only while nothing reuses the source's slot before the
-                    // last group that reads this one (with motion blur, a
-                    // later phase reads it: only a texture of its own).
-                    let mut f = src;
-                    while let Some(n) = alias[f] {
-                        f = n;
-                    }
-                    if let Some(p) = &raster[f] {
-                        // A blur kept at reduced resolution is only for its own
-                        // readers' kernels.
-                        return p.scale == px;
-                    }
-                    if crossing {
-                        return false;
-                    }
-                    let slot = plan.groups[f].output;
-                    let last_use = (gi + 1..plan.groups.len())
-                        .filter(|&k| plan.groups[k].textures.contains(&TexSource::Group(gi)))
-                        .max()
-                        .unwrap_or(gi);
-                    !(gi + 1..=last_use).any(|k| plan.groups[k].output == slot)
-                });
+                alias[gi] =
+                    passthrough_group(plan, g, g.root, doc, when, &inputs, &res_info, &content).filter(|&src| {
+                        // Only while nothing reuses the source's slot before the
+                        // last group that reads this one (with motion blur, a
+                        // later phase reads it: only a texture of its own).
+                        let mut f = src;
+                        while let Some(n) = alias[f] {
+                            f = n;
+                        }
+                        if let Some(p) = &raster[f] {
+                            // A blur kept at reduced resolution is only for its own
+                            // readers' kernels.
+                            return p.scale == px;
+                        }
+                        if crossing {
+                            return false;
+                        }
+                        let slot = plan.groups[f].output;
+                        let last_use = (gi + 1..plan.groups.len())
+                            .filter(|&k| plan.groups[k].textures.contains(&TexSource::Group(gi)))
+                            .max()
+                            .unwrap_or(gi);
+                        !(gi + 1..=last_use).any(|k| plan.groups[k].output == slot)
+                    });
                 if let Some(src) = alias[gi] {
                     if std::env::var_os("ULTRAFAST_DEBUG_ALIAS").is_some() {
                         eprintln!("t={t:.3} g{gi} -> g{src} (last g{last})");
@@ -3283,9 +3277,9 @@ impl Renderer {
                 // transforms the raster absorbed (curves flattened and glyphs
                 // drawn for that size).
                 let d = 1.0 / px as f64;
-                let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, t));
+                let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
                 let rn = &plan.nodes[rc.node];
-                let (lt, on) = local_time(rn, t);
+                let (lt, on) = local_time(rn, when);
                 let key = if on {
                     geom::geometry_key(&doc.nodes[&rn.id], lt, &outer)
                 } else {
@@ -3314,7 +3308,7 @@ impl Renderer {
                     ids.push(h.finish() as usize);
                 }
                 if g.kind == GroupKind::Render3D {
-                    ids.push(scene_key(plan, g, doc, t) as usize);
+                    ids.push(scene_key(plan, g, doc, when) as usize);
                 }
                 let upstream_ran = g
                     .textures
@@ -3466,7 +3460,7 @@ impl Renderer {
                     let prev = raster[gi]
                         .take()
                         .filter(|_| !std::mem::replace(&mut borrowed[gi], false));
-                    if local_time(&plan.nodes[g.root], t).1 {
+                    if local_time(&plan.nodes[g.root], when).1 {
                         // Kept at its reduced resolution when every reader can
                         // sample it there and has its kernel (not while motion
                         // blur averages it, nor for a fallback reader).
@@ -3637,7 +3631,7 @@ impl Renderer {
             let (mut fov, mut near, mut far) = (45.0f32, 0.1f32, 1000.0f32);
             for &o in &g.nodes[..g.nodes.len() - 1] {
                 let pn = &plan.nodes[o];
-                let (lt, on) = local_time(pn, t);
+                let (lt, on) = local_time(pn, self.at(t));
                 if pn.def.name != "camera" || !on {
                     continue;
                 }
@@ -3667,10 +3661,8 @@ impl Renderer {
                 if pn.def.name != "mesh" {
                     continue;
                 }
-                let (lt, on) = local_time(pn, t);
+                let (lt, on) = local_time(pn, self.at(t));
                 if !on {
-                    // Appearing or vanishing within the shutter is motion.
-                    pts.push([-1e6, -1e6]);
                     continue;
                 }
                 let node = &doc.nodes[&pn.id];
@@ -3731,6 +3723,7 @@ impl Renderer {
         list: &mut CommandList,
     ) -> Result<(), RenderError> {
         use scene3d::{Mat4, Params};
+        let when = self.at(t);
         const SAMPLES: u32 = 4;
         const SHADOW: u32 = 2048;
         let (fw, fh) = (doc.format.width, doc.format.height);
@@ -3822,7 +3815,7 @@ impl Renderer {
         }
 
         let root = &plan.nodes[g.root];
-        let (root_t, active) = local_time(root, t);
+        let (root_t, active) = local_time(root, when);
         let rp = Params {
             node: &doc.nodes[&root.id],
             t: root_t,
@@ -3889,7 +3882,7 @@ impl Renderer {
         let mut meshes: Vec<usize> = Vec::new();
         for &o in &g.nodes[..g.nodes.len() - 1] {
             let pn = &plan.nodes[o];
-            let (lt, on) = local_time(pn, t);
+            let (lt, on) = local_time(pn, when);
             if !on || !active {
                 continue;
             }
@@ -4004,7 +3997,7 @@ impl Renderer {
             }
             let p = Params {
                 node,
-                t: local_time(pn, t).0,
+                t: local_time(pn, when).0,
             };
             let model = p.model();
             // World bounds for fitting the shadow camera.
@@ -4500,7 +4493,7 @@ impl Renderer {
         list: &mut CommandList,
     ) -> Result<Placed, RenderError> {
         let pn = &plan.nodes[g.root];
-        let (lt, on) = local_time(pn, t);
+        let (lt, on) = local_time(pn, self.at(t));
         let node = &doc.nodes[&pn.id];
         let sys = if on && node.op == "swarm" {
             swarm::evaluate(&pn.id, node, lt, &mut self.fonts, &self.base_dir, &mut self.swarm_homes)?
@@ -5024,7 +5017,7 @@ impl Renderer {
             } else {
                 None
             };
-            let (lt, on) = local_time(pn, t);
+            let (lt, on) = local_time(pn, self.at(t));
             ops::pack(pn.def, &pn.id, &doc.nodes[&pn.id], &doc.format, lt, info, &mut p)?;
             if ops::guarded(pn.def) {
                 p.extend(ops::UNBOUNDED.map(|v| v as f32));
@@ -5376,13 +5369,14 @@ fn audio_envelope(pcm: &ultrafast_media::audio::Pcm, band: &str, release: f64) -
 
 /// Which groups can affect the output at time `t`: walk back from the
 /// output; an inactive gated node keeps only its passthrough input alive.
-fn live_groups(plan: &Plan, t: f64) -> Vec<bool> {
+fn live_groups(plan: &Plan, t: impl Into<At>) -> Vec<bool> {
     let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
     live_from(plan, t, &roots)
 }
 
 /// Groups needed to evaluate `roots` (node indices) at time `t`.
-fn live_from(plan: &Plan, t: f64, roots: &[usize]) -> Vec<bool> {
+fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize]) -> Vec<bool> {
+    let t = t.into();
     let n = plan.nodes.len();
     let mut live = vec![false; n];
     let mut stack: Vec<usize> = roots.to_vec();
@@ -5403,8 +5397,6 @@ fn live_from(plan: &Plan, t: f64, roots: &[usize]) -> Vec<bool> {
     plan.groups.iter().map(|g| g.nodes.iter().any(|&m| live[m])).collect()
 }
 
-/// Local time of a node at composition time `t`, and whether it is active
-/// (inside every visibility window of its timing chain).
 /// Per blur group, the fused groups reading it when every reader samples
 /// its inputs where it needs them (fused groups outside their loops, which
 /// read layer textures texel for texel, and other blurs): such a blur can
@@ -5480,7 +5472,8 @@ fn transform_motion_px(node: &ultrafast_graph::Node, fmt: &ultrafast_graph::Form
 /// The absorbed transforms of a raster chain as one affine at time `t`. A
 /// timed transform outside its window passes its source through, so it adds
 /// nothing.
-pub(crate) fn absorbed(plan: &Plan, doc: &Document, transforms: &[usize], t: f64) -> ops::Affine {
+pub(crate) fn absorbed(plan: &Plan, doc: &Document, transforms: &[usize], t: impl Into<At>) -> ops::Affine {
+    let t = t.into();
     transforms.iter().fold(ops::Affine::IDENTITY, |acc, &ti| {
         let tn = &plan.nodes[ti];
         match local_time(tn, t) {
@@ -5508,8 +5501,27 @@ pub(crate) fn opaque_rects(plan: &Plan, doc: &Document, t: f64) -> Vec<ops::Rect
     out
 }
 
-fn local_time(n: &plan::PlanNode, t: f64) -> (f64, bool) {
-    match ultrafast_graph::resolve_chain(&n.chain, t) {
+/// The instant something is drawn at: params are read at `t`, and windows
+/// (`timing.in` and `out`) at `frame`, the frame's own time. The two differ
+/// only in a motion-blur sample. A cut falls on a frame, not inside one: a
+/// layer is on screen for the whole shutter or not at all.
+#[derive(Clone, Copy)]
+pub(crate) struct At {
+    t: f64,
+    frame: f64,
+}
+
+impl From<f64> for At {
+    fn from(t: f64) -> Self {
+        Self { t, frame: t }
+    }
+}
+
+/// Local time of a node at composition time `t`, and whether it is active
+/// (inside every visibility window of its timing chain).
+fn local_time(n: &plan::PlanNode, at: impl Into<At>) -> (f64, bool) {
+    let At { t, frame } = at.into();
+    match ultrafast_graph::resolve_chain_at(&n.chain, t, frame) {
         Some(lt) => (lt, true),
         None => (t, false),
     }
@@ -5528,7 +5540,7 @@ fn u32_bytes(v: &[u32]) -> &[u8] {
 }
 
 /// Hash of every parameter a 3D pass depends on, for static caching.
-fn scene_key(plan: &Plan, g: &plan::Group, doc: &Document, t: f64) -> u64 {
+fn scene_key(plan: &Plan, g: &plan::Group, doc: &Document, t: At) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for &m in &g.nodes {
@@ -5548,7 +5560,7 @@ fn subtree_bounds(
     g: &plan::Group,
     ni: usize,
     doc: &Document,
-    t: f64,
+    t: At,
     inputs: &[Placed],
     res_info: &HashMap<&str, ResourceInfo>,
     content: &[ops::Rect],
@@ -5599,7 +5611,7 @@ fn passthrough_group(
     g: &plan::Group,
     ni: usize,
     doc: &Document,
-    t: f64,
+    t: At,
     inputs: &[Placed],
     res_info: &HashMap<&str, ResourceInfo>,
     content: &[ops::Rect],

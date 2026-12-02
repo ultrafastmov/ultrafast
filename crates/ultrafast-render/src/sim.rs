@@ -10,7 +10,7 @@
 //! frames per displayed frame instead of stalling it.
 
 use crate::plan::{GroupKind, Plan};
-use crate::{Active, FrameReport, Mode, Placed, RenderError, Renderer, header, local_time};
+use crate::{Active, At, FrameReport, Mode, Placed, RenderError, Renderer, header, local_time};
 use ultrafast_gpu::{CommandList, PixelFormat, Texture, TextureDesc};
 use ultrafast_graph::{Document, Node};
 
@@ -265,7 +265,7 @@ impl Renderer {
                 }
                 continue;
             }
-            let mask = crate::live_from(&active.plan, ts, &roots);
+            let mask = crate::live_from(&active.plan, At { t: ts, frame: tf }, &roots);
             self.frame_t = tf;
             self.encode_groups_masked(
                 active,
@@ -310,7 +310,7 @@ impl Renderer {
             st.key = key;
             st.exact = false;
         }
-        let (lt, on) = local_time(pn, t);
+        let (lt, on) = local_time(pn, self.at(t));
         if st.frame == frame - 1 {
             let start = num(node, "start", lt, 0.0);
             if !on || lt < start {

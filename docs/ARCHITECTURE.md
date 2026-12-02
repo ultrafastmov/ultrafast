@@ -211,8 +211,10 @@ renders spread over the shutter, centered on the frame time. Only what moves
 is sampled:
 
 - Each frame, the renderer finds the plan nodes whose image moves over the
-  shutter: params animating to other values, layers appearing or vanishing,
-  particles and simulations. Changes that move nothing on screen (colors,
+  shutter: params animating to other values, particles and simulations.
+  Timing windows are judged once, at the frame's own time, and every sample
+  shares them: a cut falls between two frames, so the first frame of a shot
+  never holds the shot before it. Changes that move nothing on screen (colors,
   opacities, grades; a transform or shape moving under 1.5 px) count as
   still, and time-driven content holds at the frame's time: footage and
   image-sequence frames (a camera already blurred them) and shader clocks,

@@ -10,7 +10,7 @@
 //! simulations, non-affine warps) may look anywhere.
 
 use crate::plan::{GroupKind, Plan};
-use crate::{local_time, transitions};
+use crate::{At, local_time, transitions};
 use ultrafast_graph::{Document, Format, Node};
 use ultrafast_ops::ops::{self, Form, Rect};
 
@@ -102,13 +102,14 @@ fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt
 }
 
 /// Per group: the rect (frame px) its output may be read in at any of
-/// `times`, or `None` when it may be read anywhere or is not read. `px`:
-/// frame px per device texel.
-pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], px: f64) -> Vec<Option<Rect>> {
+/// `times` (instants of the frame at `frame_t`), or `None` when it may be read
+/// anywhere or is not read. `px`: frame px per device texel.
+pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64) -> Vec<Option<Rect>> {
     let n = plan.nodes.len();
     let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
     let mut all = vec![Need::Unread; n];
     for &t in times {
+        let t = At { t, frame: frame_t };
         let mut need = vec![Need::Unread; n];
         if let Some(last) = n.checked_sub(1) {
             need[last] = Need::Rect(frame);

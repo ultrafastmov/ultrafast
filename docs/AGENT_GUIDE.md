@@ -142,6 +142,8 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
   sample per 2 px its fastest layer moves over the shutter (at least
   `samples`, at most `max_samples`), so fast motion blurs smooth instead
   of in steps and slow frames stay cheap.
+- Cuts stay clean under motion blur: a timing window opens and closes
+  between frames, so the first frame of a shot holds only that shot.
 
 ## Gotchas
 

@@ -18,7 +18,7 @@ pub use canonical::canonical_json;
 pub use curve::{Ease, Key};
 pub use edit::{Change, Edit, EditError};
 pub use flatten::{Component, Flat};
-pub use timing::{Timing, resolve_chain};
+pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
 use serde::{Deserialize, Serialize};
