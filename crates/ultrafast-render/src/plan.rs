@@ -112,7 +112,7 @@ pub enum ParamSlot {
     Value(f32),
     /// Zeros.
     Pad(usize),
-    /// Two floats per texture binding.
+    /// Three floats for the output, then three per texture binding.
     Origins,
 }
 

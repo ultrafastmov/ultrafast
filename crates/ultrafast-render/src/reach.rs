@@ -1,8 +1,9 @@
 //! Where each group's output is read this frame, so a vector layer is
 //! rasterized only as far past the frame as something can see.
 //!
-//! Fused groups draw into frame-sized slots, so whatever they read is seen
-//! at the frame's pixels, moved by the warps they evaluate inline. A blur
+//! Fused groups draw the frame, so whatever they read is seen at the frame's
+//! pixels, moved by the warps they evaluate inline; but one that a camera
+//! reads elsewhere is drawn there (see [`Reach::regions`]). A blur
 //! sees as far past what it is asked for as its kernel reaches, a
 //! transition as far as its kind moves the shots (and only while it runs),
 //! a camera (`transform`) over the area it maps into the frame. Anything
@@ -121,36 +122,101 @@ fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt
     }
 }
 
-/// Per group: the rect (frame px) its output may be read in at any of
-/// `times` (instants of the frame at `frame_t`), or `None` when it may be read
-/// anywhere or is not read. `px`: frame px per device texel.
-pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64) -> Vec<Option<Rect>> {
+/// Where a fused group is drawn when `core` of it is read outside the frame:
+/// wherever it is read (`ask`, with what blurs spread into there), up to
+/// four frames' area.
+fn elsewhere(ask: Need, core: Need, fmt: &Format) -> Option<Rect> {
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let (Need::Rect(r), Need::Rect(c)) = (ask, core) else {
+        return None;
+    };
+    // (Reads on the frame's very edge, and what resampling takes there.)
+    let slack = 2.0 + 0.002 * w.max(h);
+    if c[0] >= -slack && c[1] >= -slack && c[2] <= w + slack && c[3] <= h + slack {
+        return None;
+    }
+    let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
+    if rw <= 3.0 * w && rh <= 3.0 * h && rw * rh <= 4.0 * w * h {
+        return Some(r);
+    }
+    let near = [
+        r[0].max(-0.5 * w),
+        r[1].max(-0.5 * h),
+        r[2].min(1.5 * w),
+        r[3].min(1.5 * h),
+    ];
+    (near[0] < near[2] && near[1] < near[3]).then_some(near)
+}
+
+/// What is read of each group at a frame.
+#[derive(Default)]
+pub(crate) struct Reach {
+    /// The rect (frame px) its output may be read in, or `None` when it may
+    /// be read anywhere or is not read.
+    pub needs: Vec<Option<Rect>>,
+    /// Where a fused group draws instead of the frame: a camera over it, or
+    /// a warp, reads it out there. (What a blur spreads in from past the
+    /// frame is left out, as ever, unless the blur was pushed under a
+    /// camera: then the frame cuts through what it blurs.)
+    pub regions: Vec<Option<Rect>>,
+}
+
+impl Reach {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Where group `g` may be read ([`Reach::needs`]).
+    pub fn get(&self, g: usize) -> Option<&Option<Rect>> {
+        self.needs.get(g)
+    }
+
+    /// Where fused group `g` draws instead of the frame, if it does.
+    pub fn region(&self, g: usize) -> Option<Rect> {
+        self.regions.get(g).copied().flatten()
+    }
+}
+
+/// Where each group's output may be read at any of `times` (instants of the
+/// frame at `frame_t`). `px`: frame px per device texel.
+pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64) -> Reach {
     let n = plan.nodes.len();
     let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
     let mut all = vec![Need::Unread; n];
+    let mut all_core = vec![Need::Unread; n];
     for &t in times {
         let t = At { t, frame: frame_t };
+        // Everything read of a node, and what is read for itself rather
+        // than to be spread by a blur.
         let mut need = vec![Need::Unread; n];
+        let mut cores = vec![Need::Unread; n];
         if let Some(last) = n.checked_sub(1) {
             need[last] = Need::Rect(frame);
+            cores[last] = Need::Rect(frame);
         }
         for i in (0..n).rev() {
-            let ask = need[i];
+            let (ask, core) = (need[i], cores[i]);
             if ask == Need::Unread {
                 continue;
             }
             all[i].join(ask);
+            all_core[i].join(core);
             let pn = &plan.nodes[i];
             let Some(node) = doc.nodes.get(&pn.id) else {
                 continue;
             };
             let (lt, on) = local_time(pn, t);
             let spread = (pn.def.form == Form::Blur).then(|| Spread::of(pn, doc, t, num(node, "radius", lt, 8.0)));
-            // Where the node is evaluated: a fused group fills its frame
-            // slot; a blur draws at most its reach past the frame.
+            // Where the node is evaluated: a fused group fills the frame, or
+            // where it is read; a blur draws as far past the frame as it
+            // spreads.
             let root = plan.group_of.get(i).copied().filter(|&g| g < plan.groups.len());
-            let at = match root.map(|g| plan.groups[g].kind) {
-                Some(GroupKind::Fused) => Need::Rect(frame),
+            let fused = root.is_some_and(|g| plan.groups[g].kind == GroupKind::Fused);
+            let (at, at_core) = match root.map(|g| plan.groups[g].kind) {
+                Some(GroupKind::Fused) => match elsewhere(ask, core, &doc.format) {
+                    Some(r) => (Need::Rect(r), Need::Rect(r)),
+                    None => (Need::Rect(frame), Need::Rect(frame)),
+                },
                 // (Out of its window it shows its source as it is.)
                 Some(GroupKind::Blur) if on => {
                     let ask = match ask {
@@ -158,14 +224,14 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                         _ => None,
                     };
                     let reach = spread.expect("blur").reach();
-                    Need::Rect(window(ask, reach, &doc.format))
+                    (Need::Rect(window(ask, reach, &doc.format)), core)
                 }
-                _ => ask,
+                _ => (ask, core),
             };
             // A fused group that only passes an input through now (a layer
             // out of its window, an `over` with nothing to lay) is that
             // input's texture as it is, past the frame too.
-            if at == Need::Rect(frame) && root.is_some_and(|g| plan.groups[g].kind == GroupKind::Fused) {
+            if fused {
                 let mut cur = i;
                 loop {
                     let c = &plan.nodes[cur];
@@ -178,6 +244,7 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     cur = c.inputs[k];
                     if plan.group_of[cur] < plan.groups.len() {
                         need[cur].join(ask);
+                        cores[cur].join(core);
                         break;
                     }
                 }
@@ -190,33 +257,62 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 {
                     continue;
                 }
-                let want = match (through, at) {
-                    (Some(_), a) => a,
-                    (None, Need::Rect(r)) => match spread {
-                        Some(s) => {
-                            let far = blur_reach(s.reach() / 3.0, px);
-                            Need::Rect(grow(r, far, far))
-                        }
-                        None => asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format),
-                    },
-                    (None, a) => a,
+                let (want, want_core) = match (through, spread) {
+                    (Some(_), _) => (at, at_core),
+                    (None, Some(s)) => {
+                        let far = blur_reach(s.reach() / 3.0, px);
+                        let spread = |n: Need| match n {
+                            Need::Rect(r) => Need::Rect(grow(r, far, far)),
+                            n => n,
+                        };
+                        let core = if pn.under.is_empty() { at_core } else { spread(at_core) };
+                        (spread(at), core)
+                    }
+                    (None, None) => {
+                        let of = |n: Need| match n {
+                            Need::Rect(r) => asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format),
+                            n => n,
+                        };
+                        // A shader's own spread (a transition's streaks, say)
+                        // is cut off at the frame.
+                        let core = match (pn.def.form, of(at_core)) {
+                            (Form::Custom, Need::Rect(_)) => at_core,
+                            (_, n) => n,
+                        };
+                        (of(at), core)
+                    }
                 };
                 need[src].join(want);
+                cores[src].join(want_core);
             }
         }
     }
-    let out: Vec<Option<Rect>> = plan
-        .groups
-        .iter()
-        .map(|g| match all[g.root] {
-            Need::Rect(r) => Some(r),
-            _ => None,
-        })
-        .collect();
+    let rect = |n: Need| match n {
+        Need::Rect(r) => Some(r),
+        _ => None,
+    };
+    let out = Reach {
+        needs: plan.groups.iter().map(|g| rect(all[g.root])).collect(),
+        regions: plan
+            .groups
+            .iter()
+            .map(|g| match g.kind {
+                GroupKind::Fused => elsewhere(all[g.root], all_core[g.root], &doc.format),
+                _ => None,
+            })
+            .collect(),
+    };
     if std::env::var_os("ULTRAFAST_DEBUG_REACH").is_some() {
         for (gi, g) in plan.groups.iter().enumerate() {
-            if g.kind == GroupKind::Raster {
-                eprintln!("t={:.3} g{gi} {}: {:?}", times[0], plan.nodes[g.root].id, all[g.root]);
+            if g.kind == GroupKind::Raster || out.regions[gi].is_some() {
+                eprintln!(
+                    "t={:.3} g{gi} {:?} {}: {:?}{}",
+                    times[0],
+                    g.kind,
+                    plan.nodes[g.root].id,
+                    all[g.root],
+                    if out.regions[gi].is_some() { " drawn there" } else { "" }
+                );
             }
         }
     }

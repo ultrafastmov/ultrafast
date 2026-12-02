@@ -108,6 +108,63 @@ fn a_crop_cuts_where_it_did_under_a_camera() {
     }
 }
 
+/// A blur radius that could change (so a camera goes through the blur).
+fn held(r: f64) -> Value {
+    json!({"keys": [{"t": 0, "v": [r]}, {"t": 4, "v": [r]}]})
+}
+
+/// What a camera's frame cuts through is still blurred with what lies past
+/// the cut: no fading at the frame's edges.
+#[test]
+fn a_blur_under_a_zoom_does_not_fade_at_the_frames_edges() {
+    let nodes = |apart: bool| {
+        let mut n = json!({
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "wall": {"op": "path", "params": {"d": "M -400 -400 L 800 -400 L 800 800 L -400 800 Z", "color": "#f0e0c0"}},
+            "a": {"op": "path", "params": {"d": "M 60 20 l 40 0 l 0 150 l -40 0 Z", "color": "#4060a0"}},
+            "b": {"op": "path", "params": {"d": "M 40 110 l 240 10 l 0 30 l -240 0 Z", "color": "#a04040"}},
+            "ab": over("a", "wall"),
+            "both": over("b", "ab"),
+            "soft": {"op": "blur", "inputs": {"source": "both"}, "params": {"radius": held(6.0)}},
+            // (A `twirl` by nothing keeps the blur apart from the camera.)
+            "same": {"op": "twirl", "inputs": {"source": "soft"}, "params": {"angle": 0}},
+            "cam": {"op": "transform", "inputs": {"source": "soft"}, "params": {
+                "anchor": [160, 90], "position": [160, 90], "scale": {"keys": [{"t": 0, "v": [2]}, {"t": 4, "v": [2]}]}}},
+            "out": over("cam", "bg"),
+        });
+        if apart {
+            n["cam"]["inputs"]["source"] = json!("same");
+        }
+        n
+    };
+    for mb in [None, Some(4)] {
+        let draw = |apart| {
+            let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+            let (px, _) = r.render_rgba8(&doc_with(nodes(apart), "out", mb), 1.0).unwrap();
+            let under = |n: &ultrafast_render::plan::PlanNode| n.def.name == "blur" && !n.under.is_empty();
+            assert_eq!(r.plan().unwrap().nodes.iter().any(under), !apart);
+            px
+        };
+        let (a, b) = (draw(false), draw(true));
+        assert!(worst(&a, &b) <= 4, "motion blur {mb:?}: differs by {}", worst(&a, &b));
+    }
+}
+
+/// A wide blur hides that it was resampled, so a camera moving over one does
+/// not draw it again every frame.
+#[test]
+fn a_camera_leaves_wide_blurs_as_they_are() {
+    let mut nodes = zoomed(json!({"op": "drop_shadow", "inputs": {"source": "word"}, "params": {"radius": 12}}));
+    nodes["cam"]["params"]["scale"] = json!({"keys": [{"t": 0, "v": [1]}, {"t": 4, "v": [2]}]});
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.render_rgba8(&doc_with(nodes, "out", Some(4)), 1.0).unwrap();
+    let plan = r.plan().unwrap();
+    assert!(plan.nodes.iter().all(|n| n.under.is_empty()));
+    // The word moved, and the word its shadow is made of.
+    let rasters = plan.groups.iter().filter(|g| g.raster.is_some()).count();
+    assert_eq!(rasters, 2, "{}", plan.describe());
+}
+
 /// Blurred, then moved: the same as moved, then blurred by as much as it
 /// was scaled; and where it is stretched, as blurred and then stretched.
 #[test]
@@ -127,7 +184,7 @@ fn a_blur_under_a_camera_is_scaled_and_stretched_with_it() {
             "mark": {"op": "path", "params": {"d": "M 130 70 l 60 0 l 0 12 l -24 0 l 0 30 l -36 0 Z", "color": "#ffffff"}},
             "dot": {"op": "path", "params": {"d": "M 180 100 l 10 0 l 0 10 l -10 0 Z", "color": "#40c0ff"}},
             "both": over("dot", "mark"),
-            "soft": {"op": "blur", "inputs": {"source": "both"}, "params": {"radius": 5}},
+            "soft": {"op": "blur", "inputs": {"source": "both"}, "params": {"radius": held(5.0)}},
             "same": {"op": "twirl", "inputs": {"source": "soft"}, "params": {"angle": 0}},
             "cam": {"op": "transform", "inputs": {"source": "soft"}, "params": {
                 "anchor": [160, 90], "position": [150, 96], "scale": [2.0, 0.6], "rotation": 35, "skew": 20}},

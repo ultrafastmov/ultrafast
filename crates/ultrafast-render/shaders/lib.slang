@@ -68,6 +68,20 @@ Ctx root_ctx(uint2 gid) {
     return c;
 }
 
+// The same, of a pixel of the frame's grid (a kernel drawing somewhere else
+// than the frame: its pixels are offset).
+Ctx ctx_at(int2 pix) {
+    Ctx c;
+    c.pos = (float2(pix) + 0.5) * P[1];
+    c.px = P[1];
+    return c;
+}
+bool outside_output(uint2 gid) {
+    uint w, h;
+    OUT.GetDimensions(w, h);
+    return gid.x >= w || gid.y >= h;
+}
+
 bool outside_frame(uint2 gid) {
     return float(gid.x) * P[1] >= P[2] || float(gid.y) * P[1] >= P[3];
 }
@@ -95,12 +109,16 @@ float4 sample_o(Texture2D<float4> t, float2 pos, uint o) {
 // texel): the output's, or more for a blur kept at the resolution it was
 // computed at, which is sampled where a texel of the output's would be
 // loaded.
-float4 load_t(Texture2D<float4> t, uint2 gid, uint o) {
+float4 load_t(Texture2D<float4> t, int2 pix, uint o) {
     float s = P[o + 2];
-    if (s == P[1]) return load_o(t, gid, o);
     uint w, h;
     t.GetDimensions(w, h);
-    return t.SampleLevel(S, ((float2(gid) + 0.5) * P[1] - pf2(o)) / (float2(w, h) * s), 0);
+    if (s == P[1]) {
+        int2 p = pix - int2(round(pf2(o) / P[1]));
+        if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) return float4(0.0);
+        return t.Load(int3(p, 0));
+    }
+    return t.SampleLevel(S, ((float2(pix) + 0.5) * P[1] - pf2(o)) / (float2(w, h) * s), 0);
 }
 float4 sample_t(Texture2D<float4> t, float2 pos, uint o) {
     uint w, h;

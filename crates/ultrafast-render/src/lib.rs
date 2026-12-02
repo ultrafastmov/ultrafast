@@ -453,8 +453,11 @@ struct MbFrame {
 
 /// One sampled group's average across a frame's samples.
 struct MbAccum {
-    /// Running sum (newest, spare) of frame-sized outputs.
+    /// Running sum (newest, spare) of frame-sized outputs, or of outputs
+    /// drawn elsewhere than the frame.
     sum: Option<(Texture, Texture)>,
+    /// Where the sum sits (frame px).
+    origin: [f32; 2],
     /// Copies of bounds-sized outputs, summed over their union at the end.
     stash: Vec<Placed>,
     /// Union of the samples' content bounds.
@@ -467,6 +470,7 @@ impl Default for MbAccum {
             sum: None,
             stash: Vec::new(),
             bounds: ops::EMPTY,
+            origin: [0.0, 0.0],
         }
     }
 }
@@ -511,7 +515,7 @@ pub struct Renderer {
     /// Per group, this frame: where its output may be read (frame px; see
     /// [`reach::needs`]), or None for anywhere. Empty until the frame's
     /// times are known.
-    needs: Vec<Option<ops::Rect>>,
+    needs: reach::Reach,
     /// Exact renders wait for a group's fused kernel (default); without,
     /// groups whose ops all have tier-0 kernels render op by op while it
     /// compiles (a new look starts at once; see `set_wait_for_fused`).
@@ -690,7 +694,7 @@ impl Renderer {
             profile: None,
             no_skip: std::env::var_os("ULTRAFAST_NO_SKIP").is_some(),
             no_framed: std::env::var_os("ULTRAFAST_NO_FRAMED").is_some(),
-            needs: Vec::new(),
+            needs: Default::default(),
             wait_fused: true,
             fonts: geom::Fonts::new(),
             base_dir: PathBuf::from("."),
@@ -2130,6 +2134,7 @@ impl Renderer {
                 Err(g) => {
                     drop(active.raster[g].take());
                     active.drawn[g] = 0;
+                    active.cache[g] = None;
                 }
             }
         }
@@ -2600,7 +2605,24 @@ impl Renderer {
         // over their union at the end.
         let d = out.tex.desc();
         let large = d.width as u64 * d.height as u64 * 4 >= frame.width as u64 * frame.height as u64;
-        if acc.sum.is_some() || (large && acc.stash.is_empty()) {
+        // Drawn elsewhere than the frame (each sample in the same place): a
+        // sum on its own grid.
+        let apart = self.needs.region(gi).is_some() && (d.width, d.height) != (frame.width, frame.height);
+        if acc.sum.is_some() && acc.stash.is_empty() && (apart || acc.origin != [0.0, 0.0]) || (apart && large) {
+            let first = acc.sum.is_none();
+            let (sum, spare) = acc
+                .sum
+                .take()
+                .unwrap_or_else(|| (self.pool.lease(&self.device, d), self.pool.lease(&self.device, d)));
+            if first {
+                acc.origin = out.origin;
+            }
+            let mut p = whole(&sum, t).to_vec();
+            let off = |k: usize| ((out.origin[k] - acc.origin[k]) / self.view.px).round();
+            p.extend([off(0), off(1), 1.0 / n as f32, first as u8 as f32]);
+            list.dispatch(&self.kernels.utility("k_accumulate"), &spare, &[&out.tex, &sum], &p);
+            acc.sum = Some((spare, sum));
+        } else if acc.sum.is_some() || (large && acc.stash.is_empty()) {
             let first = acc.sum.is_none();
             let (sum, spare) = acc.sum.take().unwrap_or_else(|| {
                 (
@@ -2648,7 +2670,7 @@ impl Renderer {
             }
             Placed {
                 tex: sum,
-                origin: [0.0, 0.0],
+                origin: acc.origin,
                 scale: self.view.px,
             }
         } else if !acc.stash.is_empty() {
@@ -3011,6 +3033,7 @@ impl Renderer {
             Some(m) => m.to_vec(),
             None => live_groups(plan, when),
         };
+        let last = target.unwrap_or(plan.groups.len() - 1);
         // Live groups' slots get textures before anything reads them.
         for (gi, g) in plan.groups.iter().enumerate() {
             if !live[gi] {
@@ -3018,7 +3041,9 @@ impl Renderer {
             }
             group_used[gi] = self.frame_no;
             let s = g.output;
-            if s >= slots.len() {
+            // (Drawn elsewhere than the frame: into a texture of its own.)
+            let apart = g.coarse.is_none() && gi != last && self.needs.region(gi).is_some();
+            if s >= slots.len() || apart {
                 continue;
             }
             slot_used[s] = self.frame_no;
@@ -3044,8 +3069,6 @@ impl Renderer {
                 },
             }
         };
-        let last = target.unwrap_or(plan.groups.len() - 1);
-
         let frame_rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
         // Where each group's output can be non-transparent (frame px).
         if !keep_bounds || bounds.len() != plan.groups.len() {
@@ -3109,6 +3132,23 @@ impl Renderer {
                 }
             }
 
+            // Where a fused group draws, when that is not the frame: only
+            // where it has content, unless motion blur averages it (its
+            // samples then share one region).
+            let region = match self.needs.region(gi) {
+                Some(r) if g.kind == GroupKind::Fused && g.coarse.is_none() && gi != last => {
+                    let r = match self.mb_frame {
+                        Some(_) => r,
+                        None => intersect(
+                            r,
+                            subtree_bounds(plan, g, g.root, doc, when, &inputs, &res_info, &content),
+                        ),
+                    };
+                    Some(Region::on_grid(r, px))
+                }
+                _ => None,
+            };
+
             // Pack params: header, then the group's layout (node blocks,
             // literal values, padding, texture origins), then the blocks of
             // the run layers showing now.
@@ -3158,6 +3198,7 @@ impl Renderer {
                     plan::ParamSlot::Value(v) => self.scratch.push(*v),
                     plan::ParamSlot::Pad(n) => self.scratch.extend(std::iter::repeat_n(0.0, *n)),
                     plan::ParamSlot::Origins => {
+                        self.scratch.extend(Region::params(region.as_ref()));
                         for p in &inputs {
                             self.scratch.extend(p.origin);
                             self.scratch.push(p.scale);
@@ -3226,7 +3267,7 @@ impl Renderer {
                 GroupKind::Fused => {
                     content[gi] = intersect(
                         subtree_bounds(plan, g, g.root, doc, when, &inputs, &res_info, &content),
-                        frame_rect,
+                        region.map_or(frame_rect, |r| r.rect(px)),
                     )
                 }
                 GroupKind::Render3D | GroupKind::Sim => content[gi] = frame_rect,
@@ -3321,6 +3362,9 @@ impl Renderer {
             });
             if g.is_static {
                 let mut ids: Vec<usize> = inputs.iter().map(|p| p.tex.id()).collect();
+                if let Some(r) = region {
+                    ids.extend([r.x as usize, r.y as usize, r.w as usize, r.h as usize]);
+                }
                 if let Some((_, r, _)) = spread {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3545,8 +3589,32 @@ impl Renderer {
                     }
                 }
                 GroupKind::Fused => {
-                    // A fused group pinned for this frame (motion blur) renders
-                    // into its own texture instead of its shared slot.
+                    // A fused group pinned for this frame (motion blur), or
+                    // drawn elsewhere than the frame, renders into its own
+                    // texture instead of its shared slot.
+                    let held = raster[gi].take();
+                    let keep = match region {
+                        Some(r) => held.as_ref().is_some_and(|p| p.tex.desc() == r.desc()),
+                        None => held
+                            .as_ref()
+                            .is_some_and(|p| p.origin == [0.0, 0.0] && p.tex.desc() == *slot_desc),
+                    };
+                    let held = if keep {
+                        held
+                    } else {
+                        self.mb_release.extend(held.map(|p| p.tex));
+                        None
+                    };
+                    raster[gi] = match (region, held) {
+                        (Some(r), held) => Some(Placed {
+                            tex: held
+                                .map(|p| p.tex)
+                                .unwrap_or_else(|| self.pool.lease(&self.device, r.desc())),
+                            origin: r.origin(px),
+                            scale: px,
+                        }),
+                        (None, held) => held,
+                    };
                     let out = &match &raster[gi] {
                         Some(p) => p.tex.clone(),
                         None => slots[g.output].clone(),
@@ -3588,14 +3656,14 @@ impl Renderer {
                             report.kernels_run += 1;
                         }
                         KernelState::Pending => {
-                            self.encode_fallback(plan, gi, &inputs, out, doc, t, list, &res_info)?;
+                            self.encode_fallback(plan, gi, &inputs, out, region, doc, t, list, &res_info)?;
                             report.groups_fallback += 1;
                             // A fallback result is not final: never cache it.
                             cache[gi] = None;
                         }
                         KernelState::Failed(e) => {
                             self.diagnose(&plan.nodes[g.root].id.clone(), e);
-                            list.dispatch(&self.kernels.utility("k_clear"), out, &[], &header(doc, t, self.view));
+                            list.dispatch(&self.kernels.utility("k_clear"), out, &[], &whole(out, t));
                         }
                     }
                 }
@@ -4684,7 +4752,8 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         let k = self.kernels.tier0_kernel("opacity").map_err(RenderError::Setup)?;
         let mut p = header(doc, t, self.view).to_vec();
-        p.extend([1.0, src.origin[0], src.origin[1], src.scale]);
+        // (Opacity 1, over all of `dst`, whatever it covers.)
+        p.extend([1.0, 0.0, 0.0, 1.0, src.origin[0], src.origin[1], src.scale]);
         list.dispatch(&k, dst, &[&src.tex], &p);
         Ok(())
     }
@@ -5000,6 +5069,7 @@ impl Renderer {
         gi: usize,
         inputs: &[Placed],
         out: &Texture,
+        region: Option<Region>,
         doc: &Document,
         t: f64,
         list: &mut CommandList,
@@ -5007,6 +5077,8 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         let g = &plan.groups[gi];
         let desc = out.desc();
+        // Temporaries sit where the output does.
+        let origin = region.map_or([0.0, 0.0], |r| r.origin(self.view.px));
         let mut value: HashMap<usize, Placed> = HashMap::new();
         let mut leased = Vec::new();
         let external =
@@ -5050,14 +5122,19 @@ impl Renderer {
             // transparent if they have none.
             if !on {
                 match ops::passthrough(pn.def, port_tex.len()) {
-                    Some(i) => self.copy_placed(&port_tex[i], &target, doc, t, list)?,
-                    None => list.dispatch(&self.kernels.utility("k_clear"), &target, &[], &p),
+                    Some(i) => {
+                        // (In the target's own grid.)
+                        let mut src = port_tex[i].clone();
+                        src.origin = [src.origin[0] - origin[0], src.origin[1] - origin[1]];
+                        self.copy_placed(&src, &target, doc, t, list)?
+                    }
+                    None => list.dispatch(&self.kernels.utility("k_clear"), &target, &[], &whole(&target, t)),
                 }
                 value.insert(
                     ni,
                     Placed {
                         tex: target,
-                        origin: [0.0, 0.0],
+                        origin,
                         scale: self.view.px,
                     },
                 );
@@ -5081,6 +5158,7 @@ impl Renderer {
                             }
                         })
                         .collect();
+                    p.extend(Region::params(region.as_ref()));
                     for b in &bound {
                         p.extend(b.origin);
                         p.push(b.scale);
@@ -5088,13 +5166,13 @@ impl Renderer {
                     let refs: Vec<&Texture> = bound.iter().map(|b| &b.tex).collect();
                     list.dispatch(&k, &target, &refs, &p);
                 }
-                None => list.dispatch(&self.kernels.utility("k_clear"), &target, &[], &p),
+                None => list.dispatch(&self.kernels.utility("k_clear"), &target, &[], &whole(&target, t)),
             }
             value.insert(
                 ni,
                 Placed {
                     tex: target,
-                    origin: [0.0, 0.0],
+                    origin,
                     scale: self.view.px,
                 },
             );
@@ -5341,6 +5419,69 @@ fn needs_flat(doc: &Document) -> bool {
         || transitions::used_by(doc)
         || pushdown::wanted(doc)
         || !doc.components.is_empty()
+}
+
+/// A kernel header for a utility that fills all of `out`, whatever it covers.
+fn whole(out: &Texture, t: f64) -> [f32; 4] {
+    let d = out.desc();
+    [t as f32, 1.0, d.width as f32, d.height as f32]
+}
+
+/// A part of the frame's plane, on the grid of device texels.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    x: i64,
+    y: i64,
+    w: u32,
+    h: u32,
+}
+
+impl Region {
+    /// The texels covering `r` (frame px; `px` a texel).
+    fn on_grid(r: ops::Rect, px: f32) -> Self {
+        let px = px as f64;
+        if r[0] >= r[2] || r[1] >= r[3] {
+            return Self {
+                x: 0,
+                y: 0,
+                w: RASTER_BUCKET,
+                h: RASTER_BUCKET,
+            };
+        }
+        let (x, y) = ((r[0] / px).floor() as i64, (r[1] / px).floor() as i64);
+        let size =
+            |a: f64, o: i64| ((((a / px).ceil() as i64 - o).max(1)) as u32).div_ceil(RASTER_BUCKET) * RASTER_BUCKET;
+        Self {
+            x,
+            y,
+            w: size(r[2], x),
+            h: size(r[3], y),
+        }
+    }
+
+    fn origin(&self, px: f32) -> [f32; 2] {
+        [self.x as f32 * px, self.y as f32 * px]
+    }
+
+    fn rect(&self, px: f32) -> ops::Rect {
+        let p = px as f64;
+        let (x, y) = (self.x as f64 * p, self.y as f64 * p);
+        [x, y, x + self.w as f64 * p, y + self.h as f64 * p]
+    }
+
+    fn desc(&self) -> TextureDesc {
+        TextureDesc {
+            width: self.w,
+            height: self.h,
+            format: PixelFormat::Rgba16Float,
+            cpu_readable: false,
+        }
+    }
+
+    /// What a fused kernel reads of where it draws ([`codegen::Slot::Origins`]).
+    fn params(r: Option<&Self>) -> [f32; 3] {
+        r.map_or([0.0; 3], |r| [r.x as f32, r.y as f32, 1.0])
+    }
 }
 
 /// Kernel header: time, output texel size in frame pixels (the view's: 1

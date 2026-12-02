@@ -14,13 +14,14 @@
 //! - `wave` and `displace`: T(W(x)) = T(W(T^-1(T(x)))). The kernel works out
 //!   where the displaced pixel reads in the layer's own space, as before,
 //!   and reads the moved layer there.
-//! - `blur`: the moved layers blurred by as much as the transform scales
-//!   (the transforms it went through are named in [`UNDER`]). A wide blur of
-//!   one text or path alone stays as it is (see [`FINE_BLUR`]).
+//! - `blur`, when it may be too fine to hide that its source was resampled
+//!   (see [`FINE_BLUR`]): the moved layers blurred by as much as the
+//!   transform scales (the transforms it went through are named in
+//!   [`UNDER`]).
 //!
-//! Other warps, shaders that read a layer, footage and other images stop the
-//! descent: those keep the transform over them, which resamples them as
-//! before. (Shaders and other generators that read nothing are evaluated
+//! Wide blurs, other warps, shaders that read a layer, footage and other
+//! images stop the descent: those keep the transform over them, which
+//! resamples them as before. (Shaders and other generators that read nothing are evaluated
 //! where the transform puts each pixel, so they stay sharp.)
 //!
 //! What a transform moves must not be drawn before it moves: a kernel's
@@ -59,9 +60,8 @@ fn distributes(op: &str) -> bool {
     )
 }
 
-/// A blur this wide (px) hides that what it blurs was resampled. Of one text
-/// or path it is then cheaper kept as it is while a camera moves over it
-/// (those are drawn wherever they are read, inside the frame or not).
+/// A blur this wide (px) hides that what it blurs was resampled, and is
+/// cheaper kept as it is while a camera moves over it.
 const FINE_BLUR: f64 = 3.0;
 
 /// The hidden param of a `blur` that transforms were pushed through: their
@@ -71,13 +71,13 @@ pub const UNDER: &str = "_under";
 pub use ultrafast_ops::ops::INVERSE;
 
 /// Whether a transform over `n` can move its inputs instead.
-fn passes(nodes: &BTreeMap<NodeId, Node>, n: &Node) -> bool {
+fn passes(n: &Node) -> bool {
     match n.op.as_str() {
         "crop" | "wave" | "displace" => true,
         "blur" => {
             let fine =
                 |p: &Param| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|r| *r < FINE_BLUR));
-            n.params.get("radius").is_some_and(fine) || !n.inputs.get("source").is_some_and(|s| drawn(nodes, s))
+            n.params.get("radius").is_some_and(fine)
         }
         op => distributes(op),
     }
@@ -164,7 +164,7 @@ fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
         );
     let b = Below {
         vector: raster || n.op == "shape" || (move_or_mix && ins.iter().any(|b| b.vector)),
-        raster: raster || ((move_or_mix || passes(nodes, n)) && ins.iter().any(|b| b.raster)),
+        raster: raster || ((move_or_mix || passes(n)) && ins.iter().any(|b| b.raster)),
         textures: if in_kernel {
             ins.iter().map(|b| b.textures).sum::<usize>() + reads_texture as usize
         } else {
@@ -183,7 +183,7 @@ fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
 /// each pixel anyway.
 fn worth_moving(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> bool {
     let Some(n) = nodes.get(id) else { return false };
-    if !passes(nodes, n) {
+    if !passes(n) {
         return false;
     }
     let b = below(nodes, id, known);
@@ -426,7 +426,7 @@ pub fn wanted(doc: &Document) -> bool {
     let mut over: HashMap<&str, usize> = HashMap::new();
     for n in doc.nodes.values().filter(|n| n.op == "transform") {
         let Some(s) = n.inputs.get("source") else { continue };
-        if doc.nodes.get(s).is_some_and(|n| passes(&doc.nodes, n)) {
+        if doc.nodes.get(s).is_some_and(passes) {
             return true;
         }
         over.insert(s, 0);

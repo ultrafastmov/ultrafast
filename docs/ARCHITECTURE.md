@@ -148,9 +148,12 @@ result's structure changes):
    color ops), so a camera zooming over a scene keeps its type and vectors
    sharp. It goes through `crop` (the moved layers, masked by the moved crop),
    `wave` and `displace` (which read the moved layers through the inverse of
-   the transform) and `blur` (of the moved layers, its radius scaled). `twirl`,
-   `tile`, `corner_pin`, shaders that read a layer, 3D, footage and other
-   images stop the descent and keep the transform over them.
+   the transform) and a `blur` under 3 px or one that changes (of the moved
+   layers, its radius scaled). Wider blurs (which hide that they were
+   resampled), `twirl`, `tile`, `corner_pin`, shaders that read a layer, 3D,
+   footage and other images stop the descent and keep the transform over
+   them. What a camera or warp then reads outside the frame is drawn there:
+   such a group renders that region instead of the frame.
 
 ### Ops
 
