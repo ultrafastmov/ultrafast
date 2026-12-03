@@ -28,6 +28,12 @@ pub(crate) fn hash(seed: u32, i: u32, k: u32) -> f64 {
     x as f64 / 4_294_967_296.0
 }
 
+/// How often a rate that changes is read, s.
+const STEP: f64 = 1.0 / 240.0;
+/// Multiples of it less their whole parts are spread evenly.
+const GOLDEN: f64 = 0.618_033_988_749_895;
+
+#[derive(Clone, Copy)]
 struct R<'a> {
     node: &'a Node,
     t: f64,
@@ -389,15 +395,31 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
         count: 0,
         bounds: [0.0; 4],
     };
-    if rate <= 0.0 {
+    // Births since the oldest that may be alive: which, and when.
+    let changes = node.params.get("rate").is_some_and(Param::is_animated);
+    let per_s = if changes { 1.0 / STEP } else { rate };
+    if per_s <= 0.0 {
         return Ok(none);
     }
-    let first = (((t - max_life - after - emit_start) * rate).floor().max(0.0)) as u64;
-    let last_emitted = ((t.min(emit_end) - emit_start) * rate).floor();
-    if last_emitted < 0.0 {
+    let first = (((t - max_life - after - emit_start) * per_s).floor().max(0.0)) as u64;
+    let last = ((t.min(emit_end) - emit_start) * per_s).floor();
+    if last < 0.0 {
         return Ok(none);
     }
-    let last = last_emitted as u64;
+    let last = last as u64;
+    let when = move |n: u64, ii: u32| (ii, emit_start + (n as f64 + hash(seed, ii, 0)) / per_s);
+    let births: Box<dyn Iterator<Item = (u32, f64)>> = match changes {
+        false => Box::new((first..=last).map(move |i| when(i, i as u32))),
+        // As many a step as the rate says then, whatever it says later.
+        true => Box::new((first..=last).flat_map(move |k| {
+            let t = emit_start + (k as f64 + 0.5) * STEP;
+            let due = R { node, t }.n("rate", 60.0).max(0.0) * STEP;
+            // (Parts of one come evenly.)
+            let part = (hash(seed, 0, 12) + k as f64 * GOLDEN).fract();
+            let n = (due + part).floor().min(max as f64) as u32;
+            (0..n).map(move |j| when(k, (k as u32).wrapping_mul(8191).wrapping_add(j)))
+        })),
+    };
     let mut add = |p: [f64; 2], v: [f64; 2], s: f64, rot: f64, col: [f64; 4]| {
         let half = (s / 2.0).max(0.05);
         let alpha = col[3].clamp(0.0, 1.0);
@@ -429,13 +451,11 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
         out.count
     };
     let mut count = 0;
-    for i in first..=last {
+    for (ii, spawn) in births {
         if count >= max {
             break;
         }
-        let ii = i as u32;
         let h = |k: u32| hash(seed, ii, k);
-        let spawn = emit_start + (i as f64 + h(0)) / rate;
         let lifetime = life[0] + (life[1] - life[0]) * h(1);
         let age = t - spawn;
         if age < 0.0 || age >= lifetime + after || spawn > emit_end {
@@ -545,6 +565,43 @@ mod tests {
         );
         // Born over the last second: from where the emitter was, to where it is.
         assert!((50.0..56.0).contains(&lo) && (144.0..=150.0).contains(&hi), "{lo} {hi}");
+    }
+
+    /// A burst flies on after it: what the rate is now says nothing of what
+    /// was thrown before.
+    #[test]
+    fn a_rate_that_changes_leaves_what_was_thrown_alone() {
+        let rest = r#""emitter_size":[1000,1000],"life":[1,1],"speed":[0,0],"gravity":[0,0]"#;
+        let burst = node(&format!(
+            r#""rate":{{"keys":[[0,0,"hold"],[1,400,"hold"],[1.1,0]]}},{rest}"#
+        ));
+        let count = |t: f64| places(&burst, t).len();
+        assert_eq!(count(0.9), 0);
+        assert!((18..=22).contains(&count(1.05)), "{}", count(1.05));
+        assert!((39..=41).contains(&count(1.5)), "{}", count(1.5));
+        assert_eq!(count(2.2), 0);
+        // All the while each stays where it was born, whether fewer follow or
+        // more, and however the rate is said.
+        for rate in [
+            r#"{"keys":[[0,40],[2,400],[4,10]]}"#,
+            r#"{"keys":[[0,0,"hold"],[0.3,300,"hold"],[0.4,0,"hold"],[0.5,0]],"repeat":"cycle"}"#,
+            r#"{"expr":"100 + 90 * sin(t * 5)"}"#,
+        ] {
+            let n = node(&format!(r#""rate":{rate},{rest}"#));
+            for k in 60..200 {
+                let t = k as f64 / 60.0;
+                let (now, next) = (places(&n, t), places(&n, t + 1.0 / 60.0));
+                // (Those older than a life by then are gone.)
+                let left = now.iter().filter(|p| !next.contains(p)).count();
+                assert!(left <= 9, "{rate} at {t}: {left} of {} are elsewhere", now.len());
+            }
+        }
+        // As many as it says, evenly: a steady one by any other name.
+        let steady = node(&format!(r#""rate":{{"expr":"100 + 0 * t"}},{rest}"#));
+        for k in 0..50 {
+            let n = places(&steady, 2.0 + k as f64 * 0.037).len();
+            assert!((98..=102).contains(&n), "{n}");
+        }
     }
 
     #[test]
