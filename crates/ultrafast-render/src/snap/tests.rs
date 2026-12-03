@@ -939,6 +939,68 @@ fn what_is_held_can_be_held_on_to_through_a_part() {
     }
 }
 
+/// In a part, a line of a group or a shot may name what the part is given,
+/// wherever the part shows that.
+#[test]
+fn a_group_in_a_part_knows_what_the_part_is_given() {
+    let all = |layers: &[&str], more: Json| with(more, json!({"all": over(layers)}));
+    let alone = json!({"g": group("lamp_at", 0.3)});
+    for (shown, to, lamp) in [
+        // Beside it, by a point of it too.
+        (all(&["sky", "$thing", "g"], alone.clone()), "$thing", "part/g/in/lamp"),
+        (all(&["sky", "$thing", "g"], alone), "$thing.top", "part/g/in/lamp"),
+        // With it.
+        (
+            all(
+                &["sky", "g"],
+                json!({"pic": over(&["$thing", "lamp_at"]), "g": group("pic", 0.3)}),
+            ),
+            "$thing",
+            "part/g/in/lamp",
+        ),
+        // In a group in a group, and in a shot.
+        (
+            all(
+                &["$thing", "g"],
+                json!({"h": group("lamp_at", 0.3), "pic": over(&["sky", "h"]), "g": group("pic", 0.1)}),
+            ),
+            "$thing",
+            "part/g/in/h/in/lamp",
+        ),
+        (
+            all(
+                &["sky", "s"],
+                json!({"pic": over(&["$thing", "lamp_at"]), "s": shots(&[("x", "pic")])}),
+            ),
+            "$thing.top",
+            "part/s/x/lamp",
+        ),
+    ] {
+        let parts = |list: Json| {
+            let nodes = json!({"sky": art(), "lamp": art(), "lamp_at": {"op": "transform", "inputs": {"source": "lamp"},
+                "params": {"anchor": [0, 0], "position": [5, 9]}}, "list": list});
+            json!({"cups": {"output": "cup", "points": {"top": [0, -10]}, "nodes": two(json!({}))},
+                "part": {"output": "all", "inputs": ["thing"], "nodes": with(nodes, shown.clone())}})
+        };
+        let nodes = json!({"given": {"op": "cups"}, "stood": {"op": "transform", "inputs": {"source": "given"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [40, 20]], [6, [300, 60]]]}}},
+            "part": {"op": "part", "inputs": {"thing": "stood"}}, "back": art(), "out": over(&["back", "part"])});
+        let held = parts(snap(json!([{"what": "lamp_at", "to": to}])));
+        assert_eq!(said(nodes.clone(), held.clone()), Vec::<String>::new(), "{shown}");
+        let flat = laid(&film(nodes.clone(), held));
+        for t in [0.4, 2.9] {
+            let thing = match to {
+                "$thing" => lands(&flat, "given/cup", [0.0, 0.0], t),
+                _ => lands(&flat, "given/cup_art", [0.0, -10.0], t),
+            };
+            let at = lands(&flat, lamp, [0.0, 0.0], t);
+            assert!(far(at, thing) < 1e-6, "{shown} at {t}: {at:?} {thing:?}");
+        }
+        let free = said(nodes, parts(touch(json!([{"what": "lamp_at", "to": to}]))));
+        one(&free, &[&format!("`lamp_at` misses `{to}` by up to ")]);
+    }
+}
+
 /// What waits for itself stops, is named, and the rest goes on.
 #[test]
 fn a_ring_is_named_and_stops() {

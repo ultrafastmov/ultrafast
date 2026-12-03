@@ -80,6 +80,7 @@ impl Document {
                 problems: Vec::new(),
             },
             main: self.output.clone(),
+            given: Vec::new(),
         };
         let mut d = self.clone();
         x.graph(&mut d.nodes, "", Some(&[]), 0);
@@ -87,6 +88,12 @@ impl Document {
         // in it wait for them.)
         for (name, c) in d.components.iter_mut() {
             if uses(&c.nodes) {
+                x.given = c
+                    .inputs
+                    .iter()
+                    .filter(|p| !c.params.contains_key(*p))
+                    .cloned()
+                    .collect();
                 x.graph(&mut c.nodes, &format!("{name}/"), None, 0);
             }
         }
@@ -119,6 +126,8 @@ struct Expander<'a> {
     reader: Reader<'a>,
     /// The node whose shots are the film's.
     main: NodeId,
+    /// What the component it is in is given.
+    given: Vec<String>,
 }
 
 /// A shot as it is placed.
@@ -294,8 +303,13 @@ impl Expander<'_> {
             for n in inside.values() {
                 ports.extend(n.sources().filter_map(|s| s.strip_prefix('$')).map(String::from));
                 n.params.values().for_each(|p| refer(p, &mut params));
-                let items = n.items.iter().flat_map(|i| i.params.values());
-                items.for_each(|p| refer(p, &mut params));
+                for p in n.items.iter().flat_map(|i| i.params.values()) {
+                    // (A line may name what the component is given.)
+                    match self.given(p).filter(|_| snap::is_list(n)) {
+                        Some(port) => ports.extend([port.to_string()]),
+                        None => refer(p, &mut params),
+                    }
+                }
             }
         }
         let own: Option<Vec<Timing>> = chain.map(|c| c.iter().copied().chain([clock]).collect());
@@ -330,6 +344,13 @@ impl Expander<'_> {
                 ..Default::default()
             },
         );
+    }
+
+    /// The port a text names (`$cup.rim`) of the component it is in.
+    fn given<'a>(&self, p: &'a Param) -> Option<&'a str> {
+        let Param::Text(s) = p else { return None };
+        let port = s.strip_prefix('$')?.split(['.', '#']).next()?;
+        self.given.iter().any(|x| x == port).then_some(port)
     }
 
     /// Reads a node's cues on the clock `chain`.
