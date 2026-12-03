@@ -1148,6 +1148,14 @@ mod tests {
         assert!(d.borrowed().contains("toys:ball"));
         let flat = d.flatten().unwrap();
         assert_eq!(flat.doc.nodes["x/dot"].params["scale"], Param::Number(0.5));
+        // Another version of its file uses none: as edits, it is a film without.
+        let mut other = doc(&format!(r#"{{"toys": "{reference}"}}"#), "toys:pair");
+        other.load_packs(f.store());
+        let without = doc("{}", "solid");
+        for (to, with) in [(&without, false), (&d, true), (&without, false)] {
+            other.apply(&other.diff(to)).unwrap();
+            assert!(other == *to && other.holds_packs() == with && other.components.is_empty() != with);
+        }
         // Frozen, it needs no pack.
         assert_eq!(d.freeze().unwrap(), 1);
         let again = Document::from_json(&d.to_json()).unwrap();
