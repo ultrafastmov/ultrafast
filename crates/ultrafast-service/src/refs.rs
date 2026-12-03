@@ -278,7 +278,8 @@ fn input_slots(doc: &mut Value, f: &mut dyn FnMut(&mut Value)) {
             let Some(params) = node.get_mut("params").and_then(Value::as_object_mut) else {
                 continue;
             };
-            if components.contains(&op) {
+            // (A part of a pack is a component too.)
+            if components.contains(&op) || ultrafast_graph::pack::split(&op).is_some() {
                 params.values_mut().for_each(&mut *f);
             } else {
                 for (k, v) in params.iter_mut() {
@@ -374,45 +375,13 @@ pub fn rewrite(doc: &mut Value, map: &std::collections::HashMap<String, String>)
     });
 }
 
-/// `(op, param)` pairs that name files the renderer reads.
-pub const FILE_PARAMS: &[(&str, &str)] = &[
-    ("image", "src"),
-    ("video", "src"),
-    ("audio", "src"),
-    ("svg", "src"),
-    ("lottie", "src"),
-    ("lut", "src"),
-    ("mesh", "src"),
-    ("captions", "src"),
-    ("clip_camera", "src"),
-    ("clip_camera", "faces"),
-    ("block", "logo"),
-    ("text", "font"),
-    ("text", "em_font"),
-    ("block", "display_font"),
-    ("block", "text_font"),
-    ("block", "mono_font"),
-    ("mesh", "font"),
-    ("swarm", "font"),
-    ("code", "font"),
-    ("captions", "font"),
-];
+/// `(op, param)` pairs that name files the renderer reads, and whether a
+/// font param's value is a family name rather than a file.
+pub use ultrafast_ops::packs::{FILE_PARAMS, is_family_name};
 
 /// Font params take family names as well as files.
 pub fn is_font_param(param: &str) -> bool {
     param.ends_with("font")
-}
-
-/// Whether a font param value is a family name rather than a file.
-pub fn is_family_name(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    !s.contains('/')
-        && !s.contains('\\')
-        && !s.starts_with('.')
-        && !s.starts_with('~')
-        && ![".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".dfont"]
-            .iter()
-            .any(|e| lower.ends_with(e))
 }
 
 /// What a file slot takes besides a path: a font slot also takes a family
@@ -679,6 +648,10 @@ mod tests {
         driven["nodes"]["t"]["params"]["size"] =
             serde_json::json!({"audio": {"src": "asset://AAAAAAAAAAAAAAAAAAAAAA", "band": "low"}});
         assert!(collect(&driven).contains("asset://AAAAAAAAAAAAAAAAAAAAAA"));
+        // So is any param of a part of a pack: its meaning is the part's.
+        let mut framed = doc.clone();
+        framed["nodes"]["f"] = serde_json::json!({"op": "story:frame", "params": {"photo": "gs://b/p.png#7"}});
+        assert!(collect(&framed).contains("gs://b/p.png#7"));
         let map = [("gs://b/v.mp4#1".to_string(), "/x/v.mp4".to_string())].into();
         rewrite(&mut doc, &map);
         assert_eq!(doc["nodes"]["v"]["params"]["src"], "/x/v.mp4");
