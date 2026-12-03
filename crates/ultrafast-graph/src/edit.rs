@@ -100,6 +100,10 @@ pub enum Edit {
         name: String,
         component: Option<Component>,
     },
+    /// Sets the packs it uses, all of them: name to version.
+    SetPacks {
+        packs: std::collections::BTreeMap<String, String>,
+    },
 }
 
 /// What an applied batch changed. Drives how much work the renderer redoes.
@@ -148,6 +152,7 @@ pub fn parse_edits(v: &serde_json::Value) -> Result<Vec<Edit>, String> {
                     "set_cues" => "{cues}",
                     "set_mix" => "{mix}",
                     "set_component" => "{name, component}",
+                    "set_packs" => "{packs}",
                     _ => "",
                 };
                 let takes = if takes.is_empty() {
@@ -185,6 +190,10 @@ impl Document {
             change = change.max(c);
         }
         if change == Change::Structure {
+            // (Other parts may be used now, or other versions of them.)
+            if next.packs_read() && next.uses_packs() {
+                next.borrow_parts();
+            }
             next.validate()?;
             if next.needs_flatten() {
                 next.flatten()?;
@@ -328,13 +337,26 @@ impl Document {
                 }
             }
             Edit::SetComponent { name, component } => {
+                // (What was a pack's is its own from here.)
+                let borrowed = self.borrowed.remove(name);
                 let prev = match component {
                     Some(c) => self.components.insert(name.clone(), c.clone()),
                     None => self.components.remove(name),
                 };
-                if prev.as_ref() == component.as_ref() {
+                if prev.as_ref() == component.as_ref() && !borrowed {
                     Change::None
                 } else {
+                    Change::Structure
+                }
+            }
+            Edit::SetPacks { packs } => {
+                if self.packs == *packs {
+                    Change::None
+                } else {
+                    self.packs = packs.clone();
+                    if self.packs_read() {
+                        self.borrow_parts();
+                    }
                     Change::Structure
                 }
             }
@@ -366,15 +388,22 @@ impl Document {
         if self.mix != to.mix {
             out.push(Edit::SetMix { mix: to.mix.clone() });
         }
-        for (name, c) in &to.components {
-            if self.components.get(name) != Some(c) {
+        if self.packs != to.packs {
+            out.push(Edit::SetPacks {
+                packs: to.packs.clone(),
+            });
+        }
+        // (What they have from packs is no difference between them.)
+        let own = |d: &Document, name: &str| !d.borrowed.contains(name) && d.components.contains_key(name);
+        for (name, c) in to.own_components() {
+            if !own(self, name) || self.components.get(name) != Some(c) {
                 out.push(Edit::SetComponent {
                     name: name.clone(),
                     component: Some(c.clone()),
                 });
             }
         }
-        for name in self.components.keys().filter(|n| !to.components.contains_key(*n)) {
+        for (name, _) in self.own_components().filter(|(n, _)| !own(to, n)) {
             out.push(Edit::SetComponent {
                 name: name.clone(),
                 component: None,

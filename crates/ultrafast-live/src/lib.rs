@@ -514,7 +514,13 @@ impl Session {
             "get" => Ok(json!({ "doc": serde_json::to_value(&self.doc).unwrap(), "revision": self.doc.revision })),
             "set" => {
                 let v = req.get("doc").ok_or("`set` needs `doc`")?;
-                let doc = Document::from_json(&v.to_string()).map_err(|e| e.to_string())?;
+                let mut doc = Document::from_json(&v.to_string()).map_err(|e| e.to_string())?;
+                doc.load_packs(match self.doc.store() {
+                    Some(s) => s.clone(),
+                    None => std::sync::Arc::new(ultrafast_graph::pack::Store::beside(
+                        self.path.as_deref().and_then(Path::parent).unwrap_or(Path::new(".")),
+                    )),
+                });
                 self.replace(doc);
                 Ok(json!({ "revision": self.doc.revision }))
             }
@@ -973,8 +979,10 @@ pub fn ops_vocabulary() -> Vec<Value> {
 pub fn read_doc(path: &Path) -> Result<Document, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut doc = Document::from_json(&s).map_err(|e| format!("{}: {e}", path.display()))?;
-    // (What can't be read is reported where its cues are used.)
-    let _ = doc.load_cues(path.parent().unwrap_or(Path::new(".")));
+    // (What can't be read is reported where it is used.)
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _ = doc.load_cues(dir);
+    doc.load_packs(std::sync::Arc::new(ultrafast_graph::pack::Store::beside(dir)));
     Ok(doc)
 }
 

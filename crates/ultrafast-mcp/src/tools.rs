@@ -176,7 +176,7 @@ fn with_settings(mut props: Value, full: bool) -> Value {
     props
 }
 
-const OPS: &str = "The op vocabulary: every op ultrafast knows (generators, footage, type, shapes, 3D, particles, compositing, filters, captions, charts, blocks, looks). With no arguments: each op on one line, with its input ports and what it does. With `ops`: those ops' params in full (type, default, what each does). With `pack`: the extra ops of one kind of film (illustrated: flat light, weather, rigs). Look up every op you write before writing it, several in one call.";
+const OPS: &str = "The op vocabulary: every op ultrafast knows (generators, footage, type, shapes, 3D, particles, compositing, filters, captions, charts, blocks, looks). With no arguments: each op on one line, with its input ports and what it does. With `ops`: those ops' params in full (type, default, what each does). With `pack`: what a pack adds, with pictures of its parts (illustrated comes with ultrafast: flat light, weather, rigs; others are finished drawings, used as {\"op\": \"pack:part\"}). Look up every op you write before writing it, several in one call.";
 
 const NEW: &str = "Templates to start from: `vertical` (1080x1920 editorial), `title` (1920x1080 title over a shader world), `square` (1080x1080 risograph), `promo` (1080x1920, 13 s: title, stat, quote and end card blocks joined by transitions), `explainer` (1920x1080 on paper: chapter, key idea with a lower third, stat), `product` (a product reveal).";
 
@@ -194,7 +194,7 @@ const PROFILE: &str = "Where the document's GPU time goes: renders some frames w
 
 const BEATS: &str = "The rhythm of a soundtrack: tempo (`bpm`), every beat, downbeats and onsets with their strengths, in seconds. Use it to put cuts, transitions and entrances on the beat.";
 
-const EDITS: &str = "Edits, applied in order and all or nothing. Each is an object with `edit` and its fields: set_param {node, param, value}, remove_param {node, param}, add_node {id, node}, add_layer {id, node} (adds the node over the current output: the quickest way to put something on screen), remove_node {id}, connect {node, port, source}, disconnect {node, port}, set_inputs {node, inputs: a map of port to id, or an over's layers as a list}, set_output {node}, set_format {format: the whole format}, set_timing {node, timing (null clears)}, add_item {node, item, at}, set_item {node, item: its id or place, set: the keys to change (null removes one)}, remove_item {node, item}, move_item {node, item, to}, set_items {node, items}, set_cues {cues}, set_mix {mix}, set_component {name, component}. Examples: {\"edit\":\"set_param\",\"node\":\"title\",\"param\":\"color\",\"value\":\"#ff3366\"}; {\"edit\":\"add_layer\",\"id\":\"who\",\"node\":{\"op\":\"block\",\"params\":{\"kind\":\"lower_third\",\"name\":\"Mira Chen\",\"role\":\"PRODUCER\"},\"timing\":{\"offset\":1}}}; {\"edit\":\"remove_node\",\"id\":\"old_logo\"}.";
+const EDITS: &str = "Edits, applied in order and all or nothing. Each is an object with `edit` and its fields: set_param {node, param, value}, remove_param {node, param}, add_node {id, node}, add_layer {id, node} (adds the node over the current output: the quickest way to put something on screen), remove_node {id}, connect {node, port, source}, disconnect {node, port}, set_inputs {node, inputs: a map of port to id, or an over's layers as a list}, set_output {node}, set_format {format: the whole format}, set_timing {node, timing (null clears)}, add_item {node, item, at}, set_item {node, item: its id or place, set: the keys to change (null removes one)}, remove_item {node, item}, move_item {node, item, to}, set_items {node, items}, set_cues {cues}, set_mix {mix}, set_component {name, component}, set_packs {packs: name to version}. Examples: {\"edit\":\"set_param\",\"node\":\"title\",\"param\":\"color\",\"value\":\"#ff3366\"}; {\"edit\":\"add_layer\",\"id\":\"who\",\"node\":{\"op\":\"block\",\"params\":{\"kind\":\"lower_third\",\"name\":\"Mira Chen\",\"role\":\"PRODUCER\"},\"timing\":{\"offset\":1}}}; {\"edit\":\"remove_node\",\"id\":\"old_logo\"}.";
 
 const ESTIMATE: &str = "What exporting the document will cost before it runs: rendered minutes (1080p minutes; 720p counts half, 4K three), GPU seconds measured by rendering a sample of frames on this GPU, and the time to the first frame. Pass the settings you will export with (size, quality, fps...; `ultrafast_export` describes them in full): minutes are counted at the output size and frames timed with the quality level's motion blur. Nothing is encoded or stored.";
 
@@ -219,7 +219,7 @@ fn ops_tool() -> Value {
         "Op reference",
         OPS,
         object(
-            json!({ "ops": { "type": "array", "items": { "type": "string" }, "description": "Op names to return with all their params, e.g. [\"text\", \"captions\"]" }, "pack": { "type": "string", "enum": ["illustrated"], "description": "List the ops of a pack instead of the main list" } }),
+            json!({ "ops": { "type": "array", "items": { "type": "string" }, "description": "Op names to return with all their params, e.g. [\"text\", \"captions\"]" }, "pack": { "type": "string", "description": "List a pack instead of the main list: illustrated, or one the main list names" } }),
             &[],
         ),
         READ,

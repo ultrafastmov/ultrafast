@@ -15,9 +15,11 @@ pub mod expr;
 mod flatten;
 mod items;
 pub mod mix;
+pub mod pack;
 pub mod points;
 pub mod rig;
 pub mod sequence;
+pub mod settings;
 pub mod snap;
 mod timing;
 mod vals;
@@ -35,7 +37,7 @@ pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type NodeId = String;
 
@@ -180,11 +182,44 @@ impl Param {
         match self {
             Param::Animated { keys, .. } => keys.iter().any(|k| k.cue.is_some()),
             Param::Text(s) => cues::TIME_PARAMS.contains(&name) && cues::is_cue(s),
-            Param::Expr { expr } => expr.cues().next().is_some(),
+            Param::Expr { expr } => expr.uses_cues(),
             Param::Wiggle { wiggle } => wiggle.base.as_ref().is_some_and(|b| b.uses_cues("")),
             Param::Oscillate { oscillate } => oscillate.base.as_ref().is_some_and(|b| b.uses_cues("")),
             _ => false,
         }
+    }
+
+    /// Calls `f` on it and on every value in it: a motion's base, and in an
+    /// expression the values of settings.
+    pub fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Param)) {
+        f(self);
+        match self {
+            Param::Expr { expr } => expr.held(&mut |p| p.each(f)),
+            Param::Wiggle { wiggle } => wiggle.base.iter().for_each(|b| b.each(f)),
+            Param::Oscillate { oscillate } => oscillate.base.iter().for_each(|b| b.each(f)),
+            _ => {}
+        }
+    }
+
+    pub fn each_mut(&mut self, f: &mut dyn FnMut(&mut Param)) {
+        f(self);
+        match self {
+            Param::Expr { expr } => expr.held_mut(&mut |p| p.each_mut(f)),
+            Param::Wiggle { wiggle } => wiggle.base.iter_mut().for_each(|b| b.each_mut(f)),
+            Param::Oscillate { oscillate } => oscillate.base.iter_mut().for_each(|b| b.each_mut(f)),
+            _ => {}
+        }
+    }
+
+    /// The sounds it follows, itself or in a value it holds.
+    pub fn sounds(&self) -> Vec<&driver::AudioDriver> {
+        let mut out = Vec::new();
+        self.each(&mut |p| {
+            if let Param::Audio { audio } = p {
+                out.push(audio);
+            }
+        });
+        out
     }
 
     /// The param with its cues as seconds, by `time` (which is given each
@@ -443,21 +478,36 @@ impl Serialize for Node {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Document {
     pub version: u32,
     pub format: Format,
     pub output: NodeId,
     pub nodes: BTreeMap<NodeId, Node>,
+    /// The packs it uses parts of, each by version and fingerprint (see
+    /// [`pack`]).
+    #[serde(default)]
+    pub packs: BTreeMap<String, String>,
     /// Reusable sub-graphs; a node whose `op` names one is an instance.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// (With them, once its packs are read, the parts it uses: those are
+    /// never written back.)
+    #[serde(default)]
     pub components: BTreeMap<String, Component>,
     /// Where its word cues look (see [`cues`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub cues: Option<Cues>,
     /// How its sounds are mixed (see [`mix`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub mix: Option<Mix>,
+    /// Where its packs are looked for, once they were.
+    #[serde(skip)]
+    pub(crate) store: Option<std::sync::Arc<pack::Store>>,
+    /// The components it has from packs.
+    #[serde(skip)]
+    pub(crate) borrowed: BTreeSet<String>,
+    /// What is wrong with its packs.
+    #[serde(skip)]
+    pub(crate) troubles: Vec<pack::Trouble>,
     /// Bumped on every applied edit batch. Not serialized.
     #[serde(skip)]
     pub revision: u64,
@@ -479,6 +529,43 @@ pub struct Document {
     /// [`Document::to_json`] writes its keys that way too. Not content.
     #[serde(skip)]
     pub short_keys: bool,
+}
+
+/// Writes a document as it was read: without what it has from packs.
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let own: BTreeMap<&String, &Component> = self.own_components().collect();
+        let fields = 4
+            + usize::from(!self.packs.is_empty())
+            + usize::from(!own.is_empty())
+            + usize::from(self.cues.is_some())
+            + usize::from(self.mix.is_some());
+        let mut st = s.serialize_struct("Document", fields)?;
+        st.serialize_field("version", &self.version)?;
+        st.serialize_field("format", &self.format)?;
+        st.serialize_field("output", &self.output)?;
+        st.serialize_field("nodes", &self.nodes)?;
+        if self.packs.is_empty() {
+            st.skip_field("packs")?;
+        } else {
+            st.serialize_field("packs", &self.packs)?;
+        }
+        if own.is_empty() {
+            st.skip_field("components")?;
+        } else {
+            st.serialize_field("components", &own)?;
+        }
+        match &self.cues {
+            Some(c) => st.serialize_field("cues", c)?,
+            None => st.skip_field("cues")?,
+        }
+        match &self.mix {
+            Some(m) => st.serialize_field("mix", m)?,
+            None => st.skip_field("mix")?,
+        }
+        st.end()
+    }
 }
 
 thread_local! {
@@ -613,15 +700,17 @@ pub fn unread_in_edits(edits: &serde_json::Value) -> Vec<UnreadKey> {
     out
 }
 
-/// Content equality: version, format, output and nodes. Revisions and
-/// instance identity are bookkeeping and do not take part.
+/// Content equality: version, format, output, nodes, packs and its own
+/// components. Revisions and instance identity are bookkeeping and do not
+/// take part.
 impl PartialEq for Document {
     fn eq(&self, o: &Self) -> bool {
         self.version == o.version
             && self.format == o.format
             && self.output == o.output
             && self.nodes == o.nodes
-            && self.components == o.components
+            && self.packs == o.packs
+            && self.own_components().eq(o.own_components())
             && self.cues == o.cues
             && self.mix == o.mix
     }
@@ -811,9 +900,13 @@ impl Document {
             format,
             output,
             nodes,
+            packs: BTreeMap::new(),
             components: BTreeMap::new(),
             cues: None,
             mix: None,
+            store: None,
+            borrowed: BTreeSet::new(),
+            troubles: Vec::new(),
             revision: 0,
             structure_revision: 0,
             instance: 0,

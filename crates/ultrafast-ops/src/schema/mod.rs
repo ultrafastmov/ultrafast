@@ -15,7 +15,7 @@ mod snap;
 mod three;
 
 use serde_json::{Value, json};
-use ultrafast_graph::{Document, Param};
+use ultrafast_graph::{Component, Document, Node, Param};
 
 /// (name, type, default, description)
 type P = (&'static str, &'static str, &'static str, &'static str);
@@ -237,17 +237,25 @@ pub fn unknown_param(doc: &Document, op: &str, k: &str) -> Option<String> {
     if let Some(c) = component(doc, op) {
         // Declared, or used as `$k` inside: every param an instance sets
         // reaches its nodes.
-        let used = c.nodes.values().any(|n| {
-            n.params
-                .values()
-                .any(|v| matches!(v, Param::Text(s) if s.strip_prefix('$') == Some(k)))
-        });
-        return (!c.params.contains_key(k) && !used).then(|| {
-            format!(
-                "component `{op}` has no param `{k}`{}",
-                hint(&mut c.params.keys().map(String::as_str))
-            )
-        });
+        if c.params.contains_key(k)
+            || (k == ultrafast_graph::settings::PRESET && !c.presets.is_empty())
+            || c.reads().contains(k)
+        {
+            return None;
+        }
+        // Or taken by the node the rest goes to.
+        let rest = c.rest.as_ref().and_then(|r| c.nodes.get(r));
+        if let Some(n) = rest.filter(|n| n.op != op) {
+            unknown_param(doc, &n.op, k)?;
+        }
+        let of_rest = rest.and_then(|n| find(&n.op));
+        let of_rest = of_rest
+            .into_iter()
+            .flat_map(|s| all_params(s).map(|p| p.0.trim_end_matches('*')));
+        return Some(format!(
+            "component `{op}` has no param `{k}`{}",
+            hint(&mut c.params.keys().map(String::as_str).chain(of_rest))
+        ));
     }
     let s = find(op)?;
     op_param(s, k)
@@ -369,6 +377,52 @@ pub fn unread_message(doc: &Document, u: &ultrafast_graph::UnreadKey) -> String 
     format!("a node has no `{k}`{hint}; it is ignored. A node has `op`, `params`, `inputs`, `items` and `timing`")
 }
 
+/// The node that takes what `c` lists no setting for, through the components
+/// in between.
+fn rest_node<'a>(doc: &'a Document, c: &'a Component) -> Option<&'a Node> {
+    let mut node = c.nodes.get(c.rest.as_ref()?)?;
+    for _ in 0..32 {
+        let Some(inner) = component(doc, &node.op) else {
+            return Some(node);
+        };
+        node = inner.nodes.get(inner.rest.as_ref()?)?;
+    }
+    None
+}
+
+/// What is wrong with the items an instance gives its component: they are
+/// things a figure does, and poses.
+fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, String)> {
+    if node.items.is_empty() {
+        return Vec::new();
+    }
+    let Some(to) = rest_node(doc, c).filter(|to| find(&to.op).is_some_and(|s| !s.items.is_empty())) else {
+        return vec![(String::new(), format!("`{}` takes no `items`; they are ignored", node.op))];
+    };
+    let mut out = Vec::new();
+    for (place, item) in node.items.iter().enumerate() {
+        let does = item.params.contains_key("do") || item.params.contains_key("pose");
+        if item.sources().next().is_some() || !does {
+            out.push((
+                format!("#{}", item.name(place)),
+                format!("an item of `{}` says what it does (`do`) or a `pose`, and shows no node", node.op),
+            ));
+        }
+    }
+    if to.op == "rig" && out.is_empty() {
+        // What its bones have to say about them, besides what they say anyway.
+        let mut with = to.clone();
+        with.items.extend(node.items.iter().cloned());
+        let before: Vec<String> = ultrafast_graph::rig::Rig::of(to).1.into_iter().map(|w| w.why).collect();
+        for w in ultrafast_graph::rig::Rig::of(&with).1 {
+            if !before.contains(&w.why) {
+                out.push((String::new(), w.why));
+            }
+        }
+    }
+    out
+}
+
 /// Static checks agents can run before rendering: unknown ops, misspelled
 /// params (with suggestions), wrong value shapes, missing inputs, unused
 /// nodes, and keys of a node or its timing that reading it dropped.
@@ -407,6 +461,13 @@ pub fn check(doc: &Document) -> Vec<Issue> {
             message: unread_message(doc, u),
         });
     }
+    for t in doc.pack_troubles() {
+        out.push(Issue {
+            node: t.node.clone(),
+            severity: if t.error { "error" } else { "info" },
+            message: t.message.clone(),
+        });
+    }
     let mut issue = |node: &str, severity: &'static str, message: String| {
         out.push(Issue {
             node: node.to_string(),
@@ -416,8 +477,15 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     };
     let mut graphs: Vec<(String, &std::collections::BTreeMap<String, ultrafast_graph::Node>)> =
         vec![(String::new(), &doc.nodes)];
-    for (name, c) in &doc.components {
+    // (What it has from packs is checked when a pack is built.)
+    for (name, c) in doc.own_components() {
         graphs.push((format!("{name}/"), &c.nodes));
+        for (point, why) in c.point_problems(&|op| component(doc, op)) {
+            issue(name, "error", format!("point `{point}`: {why}"));
+        }
+        if let Some(r) = c.rest.as_ref().filter(|r| !c.nodes.contains_key(*r)) {
+            issue(name, "error", format!("`rest`: no node `{r}` in the component"));
+        }
     }
     for (prefix, nodes) in graphs {
         for (id, node) in nodes {
@@ -439,13 +507,36 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 }
                 for p in node.inputs.keys() {
                     if !c.inputs.contains(p) {
-                        issue(&path, "warning", format!("component `{}` has no input `{p}`", node.op));
+                        let have = match c.inputs.is_empty() {
+                            true => "it takes none".to_string(),
+                            false => format!("it takes {}", c.inputs.join(", ")),
+                        };
+                        issue(
+                            &path,
+                            "warning",
+                            format!("component `{}` has no input `{p}` ({have})", node.op),
+                        );
                     }
+                }
+                if let Err(why) = c.given(&node.params) {
+                    issue(&path, "error", why);
+                }
+                for (at, why) in given_items(doc, c, node) {
+                    issue(&format!("{path}{at}"), "warning", why);
                 }
                 continue;
             }
             let Some(schema) = find(&node.op) else {
-                issue(&path, "error", format!("unknown op `{}`", node.op));
+                match ultrafast_graph::pack::split(&node.op) {
+                    // (What is wrong with a pack that was looked for is said.)
+                    Some(_) if doc.packs_read() => {}
+                    Some((pack, _)) => issue(
+                        &path,
+                        "error",
+                        format!("`{}`: pack `{pack}` was not looked for here", node.op),
+                    ),
+                    None => issue(&path, "error", format!("unknown op `{}`", node.op)),
+                }
                 continue;
             };
             if let Some(Param::Text(s)) = node.params.get("tones")
@@ -472,6 +563,16 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                             if let Param::Expr { expr } = v {
                                 for e in expr.errors() {
                                     issue(&path, "error", format!("param `{k}`: {e}"));
+                                }
+                                for name in expr.settings().into_iter().filter(|_| prefix.is_empty()) {
+                                    issue(
+                                        &path,
+                                        "error",
+                                        format!(
+                                            "param `{k}`: `${name}` is a component's setting: the document's own nodes \
+                                             have none"
+                                        ),
+                                    );
                                 }
                             }
                             // What expands before its instance's clock is known.
@@ -578,7 +679,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
         }
     }
     let mut unlit = lights_on_nothing(doc, &doc.nodes, "");
-    for (name, c) in &doc.components {
+    for (name, c) in doc.own_components() {
         unlit.extend(lights_on_nothing(doc, &c.nodes, &format!("{name}/")));
     }
     for id in unlit {
@@ -589,7 +690,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
         );
     }
     let mut idle = idle_clocks(doc, &doc.nodes, "");
-    for (name, c) in &doc.components {
+    for (name, c) in doc.own_components() {
         idle.extend(idle_clocks(doc, &c.nodes, &format!("{name}/")));
     }
     // (A film that stamps a clock, or an ease, on everything would say it

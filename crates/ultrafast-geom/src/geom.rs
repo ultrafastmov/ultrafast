@@ -1569,6 +1569,27 @@ fn stroke_style(r: &Reader) -> Result<Option<kurbo::Stroke>, GeomError> {
     Ok(Some(s))
 }
 
+/// More dashes along one path than this are a line.
+const MOST_DASHES: f64 = 100_000.0;
+
+/// What a path outlined in `style` fills.
+fn outlined(path: &BezPath, style: &kurbo::Stroke) -> BezPath {
+    let opts = kurbo::StrokeOpts::default();
+    let draw = |style: &kurbo::Stroke| kurbo::stroke(path.iter(), style, &opts, TOLERANCE * 0.25);
+    let dash = &style.dash_pattern;
+    if dash.is_empty() {
+        return draw(style);
+    }
+    let long: f64 = path.segments().map(|s| s.arclen(1.0)).sum();
+    let count = long / dash.iter().sum::<f64>() * dash.len() as f64;
+    if dash.iter().all(|d| d.is_finite() && *d >= 0.0) && count < MOST_DASHES {
+        return draw(style);
+    }
+    let mut plain = style.clone();
+    plain.dash_pattern.clear();
+    draw(&plain)
+}
+
 /// Keeps the part of `path` between fractions `a` and `b` of its length.
 fn trim(path: &BezPath, a: f64, b: f64) -> BezPath {
     let (a, b) = (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
@@ -1692,8 +1713,7 @@ pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Resul
     match stroke_style(&r)? {
         Some(style) => {
             // Stroke in local space so width scales with the transform.
-            let outline = kurbo::stroke(local.iter(), &style, &kurbo::StrokeOpts::default(), TOLERANCE * 0.25);
-            flatten_closed(&(to_kurbo(xf) * outline), 1.0, 0, &mut g);
+            flatten_closed(&(to_kurbo(xf) * outlined(&local, &style)), 1.0, 0, &mut g);
         }
         None => flatten_closed(&(to_kurbo(xf) * local), 1.0, 0, &mut g),
     }
@@ -2664,12 +2684,7 @@ fn layout_text(
             }
             match &style {
                 Some(s) => {
-                    let unit = kurbo::stroke(
-                        (to_kurbo(local) * (*outline).clone()).iter(),
-                        s,
-                        &kurbo::StrokeOpts::default(),
-                        TOLERANCE * 0.25,
-                    );
+                    let unit = outlined(&(to_kurbo(local) * (*outline).clone()), s);
                     let place = xf.mul(Affine::translate(ox, oy));
                     front.push((to_kurbo(place) * unit, w as f32, st.color));
                 }
