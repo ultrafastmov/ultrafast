@@ -135,11 +135,28 @@ const POINTS: &[&str] = &[
     "position", "center", "origin", "sun", "pole", "start", "end", "look", "light", "foot", "seat",
 ];
 
-/// Whether param `k` of `op` is a point: it may name one (`"cup.handle"`) in
-/// place of its numbers.
+/// Whether param `k` of `op` is a point.
 pub fn is_point(op: &str, k: &str) -> bool {
     let reaches = k.starts_with("reach_") && !k.starts_with("reach_mix_") && !k.starts_with("reach_at_");
     (POINTS.contains(&k) || reaches) && find(op).and_then(|s| op_param(s, k)).is_some_and(|p| p.1 == "vec2")
+}
+
+/// Points read only once, as the film is laid out.
+const READ_ONCE: &[(&str, &str)] = &[
+    ("block", "position"),
+    ("captions", "position"),
+    ("code", "position"),
+    ("lightning", "start"),
+    ("lightning", "end"),
+    ("splashes", "start"),
+    ("splashes", "end"),
+    ("stack", "position"),
+    ("transition", "center"),
+];
+
+/// Whether point `k` of `op` can follow another.
+pub fn can_follow(op: &str, k: &str) -> bool {
+    is_point(op, k) && !READ_ONCE.contains(&(op, k))
 }
 
 /// Whether a text could be a point's name.
@@ -592,11 +609,16 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                             }
                             // (A cue inside a component is a time of its instances.)
                             // (A point's name is looked up with the rest of the film.)
-                            let named = matches!(v, Param::Text(s) if may_name(s)) && is_point(&node.op, k);
+                            let named = matches!(v, Param::Text(s) if may_name(s)) && can_follow(&node.op, k);
                             if !v.uses_cues(k)
                                 && !named
-                                && let Some((severity, msg)) = type_mismatch(p, v)
+                                && let Some((severity, mut msg)) = type_mismatch(p, v)
                             {
+                                if matches!(v, Param::Text(s) if may_name(s)) && is_point(&node.op, k) {
+                                    msg.push_str(&format!(
+                                        "; it is read once, so it can't follow a point: a `snap` line with `what`: \"{id}\" moves all of it"
+                                    ));
+                                }
                                 issue(&path, severity, format!("param `{k}`: {msg}"));
                             }
                             if k == "size"
@@ -1549,6 +1571,39 @@ mod tests {
             assert_eq!(severity, "error", "{params}: {message}");
             assert!(message.contains(says), "{params}: {message}");
         }
+    }
+
+    #[test]
+    fn points_can_be_named_where_they_are_followed() {
+        let issues = |op: &str, param: &str| {
+            let doc = Document::from_json(&format!(
+                r##"{{"version":1,"format":{{"width":64,"height":64,"fps":30,"duration":1}},"output":"a",
+                "nodes":{{"a":{{"op":"{op}","params":{{"{param}":"cup.handle"}}}}}}}}"##
+            ))
+            .unwrap();
+            let of = check(&doc)
+                .into_iter()
+                .filter(|i| i.message.contains(&format!("`{param}`")));
+            of.map(|i| i.message).collect::<Vec<_>>()
+        };
+        for (op, param) in [
+            ("smoke", "position"),
+            ("transform", "position"),
+            ("sky", "sun"),
+            ("camera2d", "look"),
+        ] {
+            assert!(can_follow(op, param) && issues(op, param).is_empty(), "{op} {param}");
+        }
+        for (op, param) in READ_ONCE {
+            assert!(is_point(op, param) && !can_follow(op, param), "{op} {param}");
+            let said = issues(op, param);
+            assert!(
+                said.len() == 1 && said[0].contains("it is read once") && said[0].contains("`what`: \"a\""),
+                "{op} {param}: {said:?}"
+            );
+        }
+        // Numbers that are no point take no name at all.
+        assert!(!is_point("shape", "size") && !is_point("smoke", "seed"));
     }
 
     #[test]

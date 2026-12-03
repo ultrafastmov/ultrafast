@@ -293,6 +293,47 @@ fn params_take_the_place_of_points() {
     assert!((0.2..0.8).contains(&mid(4.5)), "{}", mid(4.5));
 }
 
+/// What is asked for while the film is laid out (an effect counts its numbers
+/// at 0 s) is not taken for what it is then.
+#[test]
+fn an_effect_is_on_its_point_from_the_first_frame() {
+    let nodes = json!({
+        "house": art(),
+        "house_at": {"op": "transform", "inputs": {"source": "house"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [400, 700]], [6, [1000, 730]]]}}},
+        "smoke": {"op": "smoke", "params": {"position": "house_at"}},
+        "out": {"op": "over", "inputs": ["house_at", "smoke"]}});
+    assert_eq!(said(nodes.clone(), json!({})), Vec::<String>::new());
+    let flat = laid(&film(nodes, json!({})));
+    let rises = |t: f64| {
+        let u = |k: &str| flat.doc.nodes["smoke"].params[k].eval(t).unwrap()[0];
+        [u("u0"), u("u1")]
+    };
+    for t in [0.0, 1.0, 0.0, 5.9] {
+        let foot = lands(&flat, "house", [0.0, 0.0], t);
+        assert!(far(rises(t), foot) < 1e-6, "at {t}: {:?} {foot:?}", rises(t));
+    }
+}
+
+/// A point that is read once moves all of what it is on.
+#[test]
+fn what_is_read_once_is_moved_whole() {
+    let nodes = json!({
+        "tree": art(),
+        "tree_at": {"op": "transform", "inputs": {"source": "tree"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [400, 700]], [6, [1000, 730]]]}}},
+        "bolt": {"op": "lightning", "params": {"start": [900, 0], "end": [960, 700], "at": 1}},
+        "out": {"op": "over", "inputs": ["tree_at", "bolt"]},
+        "holds": snap(json!([{"what": "bolt.end", "to": "tree_at", "from": 1, "until": 2}]))});
+    let flat = laid(&film(nodes.clone(), json!({})));
+    assert_eq!(said(nodes, json!({})), Vec::<String>::new());
+    let bolt = flat.doc.nodes["bolt/__held"].inputs["source"].clone();
+    for t in [1.0, 1.6] {
+        let top = lands(&flat, "tree", [0.0, 0.0], t);
+        assert!(far(lands(&flat, &bolt, [960.0, 700.0], t), top) < 1e-6, "at {t}");
+    }
+}
+
 /// A camera keeps its eye on a hoof, whatever layer that is on.
 #[test]
 fn a_camera_looks_at_a_point() {

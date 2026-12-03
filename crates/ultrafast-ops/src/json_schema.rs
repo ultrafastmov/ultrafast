@@ -69,7 +69,7 @@ pub fn json_schema() -> Value {
             {
                 forms.push(json!({ "$ref": "#/$defs/cue" }));
             }
-            if crate::schema::is_point(o["op"].as_str().unwrap_or(""), &name.replace('*', "any"))
+            if crate::schema::can_follow(o["op"].as_str().unwrap_or(""), &name.replace('*', "any"))
                 && let Some(forms) = s["anyOf"].as_array_mut()
             {
                 forms.push(json!({ "$ref": "#/$defs/point_name" }));
