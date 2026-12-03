@@ -258,6 +258,31 @@ fn each_camera_sees_it_held() {
     }
 }
 
+/// A thing let go before its shot comes on stays where the camera that would
+/// have been on has it, wherever the cut is.
+#[test]
+fn where_the_cut_is_moves_nothing() {
+    let place = |cut: f64, first: &str, second: &str| {
+        let held = snap(json!([{"what": "cup_at", "to": "man.hand_near", "from": 0.5, "until": 1.5}]));
+        let nodes = with(
+            scene(held, json!({})),
+            json!({
+                // (Whichever is named first is found first.)
+                first: {"op": "camera2d", "inputs": {"scene": "world"}, "timing": {"out": 2}, "params": {"zoom": 1.2}},
+                second: {"op": "camera2d", "inputs": {"scene": "world"}, "timing": {"in": 2}, "params": {"zoom": 3, "look": [900, 700]}},
+                "shot": {"op": "over", "inputs": [first, second]},
+                "paper": {"op": "solid", "params": {"color": "#202020"}},
+                "out": {"op": "over", "inputs": {"fg": "shot", "bg": "paper"}, "timing": {"in": cut, "out": 6}}}),
+        );
+        let flat = laid(&film(nodes, json!({})));
+        lands_by(&flat, "cup", &format!("{second}/"), [0.0, 0.0], 4.0)
+    };
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let (on, off) = (place(1.0, first, second), place(3.0, first, second));
+        assert!(far(on, off) < 1e-9, "{first}: {on:?} {off:?}");
+    }
+}
+
 /// Points that are a param: a light, a shadow's foot, a glow's middle.
 #[test]
 fn params_take_the_place_of_points() {
