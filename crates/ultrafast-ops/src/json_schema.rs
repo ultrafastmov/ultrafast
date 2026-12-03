@@ -69,6 +69,11 @@ pub fn json_schema() -> Value {
             {
                 forms.push(json!({ "$ref": "#/$defs/cue" }));
             }
+            if crate::schema::is_point(o["op"].as_str().unwrap_or(""), &name.replace('*', "any"))
+                && let Some(forms) = s["anyOf"].as_array_mut()
+            {
+                forms.push(json!({ "$ref": "#/$defs/point_name" }));
+            }
             if !desc.is_empty() {
                 s["description"] = json!(desc);
             }
@@ -370,6 +375,10 @@ pub fn json_schema() -> Value {
     });
     // Outside the literal above, which is at the macro's recursion limit.
     schema["$defs"]["key_tuple"] = key_tuple;
+    schema["$defs"]["point_name"] = json!({
+        "type": "string",
+        "description": "a point to stay at: a thing, a point of it (cup.handle) or a bone (man#hand_near)",
+    });
     schema["$defs"]["cue"] = json!({
         "type": "string",
         "pattern": "^@[A-Za-z0-9_/]",

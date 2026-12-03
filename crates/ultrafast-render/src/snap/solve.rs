@@ -1,0 +1,643 @@
+//! What holds work out at a moment. Everything here is plain numbers: which
+//! hold counts, then transforms multiplied in a known order.
+
+use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
+use crate::ops::Affine;
+use std::sync::{Arc, OnceLock};
+use ultrafast_graph::computed::{Motion, Shared};
+use ultrafast_graph::rig::Rig;
+use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
+use ultrafast_graph::{Computed, Format, Param, Timing};
+
+/// Seconds an arm or leg takes to get to what it is told to hold, and to let
+/// go, when its hold doesn't say.
+const LIMB: f64 = 0.3;
+
+/// What holds move.
+pub(crate) enum Moves {
+    /// A drawing: a transform over it. Numbers: x, y, rotation, skew, scale.
+    Drawing,
+    /// An arm or leg. Numbers: where it reaches, how much, and on each bone
+    /// a line names the point that gets there (no number: that bone doesn't
+    /// count now).
+    Limb {
+        rig: Arc<Rig>,
+        bones: Vec<Touching>,
+        chain: Vec<Timing>,
+    },
+    /// A param that is a point. Numbers: the point.
+    Param,
+    /// A camera's `look`: where the frame's middle is, and the depth of the
+    /// layer its point is on, a hold.
+    Look { home: P, depths: Vec<Option<Spot>> },
+}
+
+/// A bone lines stick by a point of it.
+pub(crate) struct Touching {
+    pub bone: usize,
+    /// Where on it, without a hold.
+    pub own: Option<Param>,
+}
+
+impl Moves {
+    /// The numbers of something nothing holds.
+    fn rest(&self) -> Vec<f64> {
+        match self {
+            Moves::Drawing => numbers(Affine::IDENTITY),
+            Moves::Limb { bones, .. } => {
+                let mut v = vec![0.0; 3];
+                v.extend(bones.iter().flat_map(|_| [f64::NAN; 2]));
+                v
+            }
+            Moves::Param => vec![0.0; 2],
+            Moves::Look { home, .. } => home.to_vec(),
+        }
+    }
+}
+
+/// A hold, with where its two ends are.
+pub(crate) struct Held {
+    pub hold: Hold,
+    /// How what it is stuck to is seen beside it, by each of [`Solved::ways`].
+    pub beside: Vec<Beside>,
+    /// The point of what it is stuck to (a place: in what is moved is in).
+    pub to: Point,
+    /// The point that is stuck, from what is moved.
+    pub by: Point,
+    /// Where it has what it moves when it lets go.
+    left: OnceLock<Affine>,
+    /// What is drawn at the size it had when it was taken: that size, over
+    /// the size of where it is stuck then.
+    size: OnceLock<f64>,
+}
+
+impl Held {
+    pub fn new(hold: Hold, beside: Vec<Beside>, to: Point, by: Point) -> Held {
+        Held {
+            hold,
+            beside,
+            to,
+            by,
+            left: OnceLock::new(),
+            size: OnceLock::new(),
+        }
+    }
+
+    /// Everything that moves one of its ends against the other.
+    fn steps(&self) -> impl Iterator<Item = &Vec<Step>> {
+        let sides = self.beside.iter().flat_map(|b| [&b.mine, &b.theirs]);
+        sides.chain([&self.to.steps, &self.by.steps])
+    }
+
+    /// What can't be followed on the way between its ends.
+    pub fn lost(&self) -> Option<(&ultrafast_graph::NodeId, &str)> {
+        self.steps().find_map(|s| places::lost(s))
+    }
+
+    /// Whether anything about where it puts things changes with time.
+    fn changes(&self) -> bool {
+        let h = &self.hold;
+        let moves = |p: &Option<Param>| p.as_ref().is_some_and(Param::is_animated);
+        self.steps().any(|s| places::any_moves(s))
+            || self.to.at.moves()
+            || self.by.at.moves()
+            || moves(&h.offset)
+            || moves(&h.along)
+            || matches!(&h.turn, Some(Turn::With(d)) if d.is_animated())
+    }
+}
+
+/// A value worked out once. (Working it out may ask for it: a thing that
+/// waits for itself goes round and stops elsewhere.)
+fn kept<T: Copy>(cell: &OnceLock<T>, work: impl FnOnce() -> T) -> T {
+    if let Some(v) = cell.get() {
+        return *v;
+    }
+    let v = work();
+    let _ = cell.set(v);
+    v
+}
+
+/// Clocks whose windows must all be open, for any of a few.
+pub(crate) type Windows = Vec<Vec<Vec<Timing>>>;
+
+/// Something holds move, all worked out.
+pub(crate) struct Solved {
+    pub moves: Moves,
+    pub fmt: Format,
+    /// The clock of what reads it.
+    pub reader: Vec<Timing>,
+    /// The clock of its lists.
+    pub list: Vec<Timing>,
+    /// The ways it is seen that are not alike (two cameras on one scene): the
+    /// clocks whose windows must be open for each.
+    pub ways: Vec<Windows>,
+    /// By when they begin, as `spans`.
+    pub holds: Vec<Held>,
+    pub spans: Vec<Span>,
+    /// What it was told without a hold (a place to reach or a point, and how
+    /// much), on its node's clock.
+    pub own: Option<(Param, Option<Param>)>,
+}
+
+impl Solved {
+    pub fn when(&self, t: f64) -> When {
+        When::of(film_time(&self.reader, t), self.fmt.fps.max(1e-6))
+    }
+
+    /// The ways it is seen at a moment.
+    pub fn seen_by(&self, when: When) -> impl Iterator<Item = usize> {
+        let open = move |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
+        let seen = move |w: &&Windows| w.iter().any(|clocks| clocks.iter().all(open));
+        (0..self.ways.len()).filter(move |k| seen(&&self.ways[*k]))
+    }
+
+    /// The way that counts at a moment.
+    fn way(&self, when: When) -> usize {
+        match self.ways.len() {
+            0 | 1 => 0,
+            _ => self.seen_by(when).next().unwrap_or(0),
+        }
+    }
+
+    fn now(&self, when: When) -> Now {
+        let (t, frame) = (local(&self.list, when.t), local(&self.list, when.frame));
+        match self.moves {
+            Moves::Drawing => snap::now(&self.spans, t, frame, true, 0.0),
+            Moves::Limb { .. } => snap::now(&self.spans, t, frame, false, LIMB),
+            Moves::Param | Moves::Look { .. } => snap::now(&self.spans, t, frame, false, 0.0),
+        }
+    }
+
+    /// The moment a hold lets go.
+    fn end(&self, i: usize) -> When {
+        let t = film_time(&self.list, self.spans[i].until);
+        When { t, frame: t }
+    }
+
+    fn eval(&self, p: &Option<Param>, when: When) -> Option<Vec<f64>> {
+        p.as_ref()?.eval(local(&self.list, when.t))
+    }
+
+    /// From what hold `i` is stuck to, to what is moved: both as they are
+    /// shown, side by side.
+    fn across(&self, i: usize, when: When) -> Affine {
+        let b = &self.holds[i].beside[self.way(when)];
+        let mine = product(&b.mine, &self.fmt, when);
+        let theirs = product(&b.theirs, &self.fmt, when);
+        // (Shown at no size it is nowhere.)
+        match mine.inverse() {
+            Some(back) => back.mul(theirs),
+            None => Affine::scale(0.0, 0.0),
+        }
+    }
+
+    /// From what hold `i` is on to what is moved: the px its point is in.
+    fn onto(&self, i: usize, when: When) -> Affine {
+        self.across(i, when)
+            .mul(product(&self.holds[i].to.steps, &self.fmt, when))
+    }
+
+    /// The point that is stuck, where it is without this hold: in what is
+    /// moved is in.
+    fn free(&self, i: usize, when: When) -> P {
+        let by = &self.holds[i].by;
+        let at = by.at.at(when);
+        match (&self.moves, &by.bone) {
+            (Moves::Limb { rig, chain, .. }, Some(b)) => {
+                apply(Affine(rig.bone_posed(b.bone, local(chain, when.t))), at)
+            }
+            _ => apply(product(&by.steps, &self.fmt, when), at),
+        }
+    }
+
+    /// The place hold `i` puts the point that is stuck.
+    fn spot(&self, i: usize, when: When) -> P {
+        let h = &self.holds[i];
+        let onto = self.onto(i, when);
+        let at = match &h.to.line {
+            None => h.to.at.at(when),
+            Some(line) => match self.eval(&h.hold.along, when) {
+                Some(f) => places::along(line, f[0]),
+                None => {
+                    let here = onto.inverse().map(|back| apply(back, self.free(i, when)));
+                    here.map_or(line[0], |p| places::nearest(line, p))
+                }
+            },
+        };
+        let q = apply(onto, at);
+        match self.eval(&h.hold.offset, when).as_deref() {
+            Some([x, y, ..]) => {
+                let s = self.size(i, when);
+                [q[0] + x * s, q[1] + y * s]
+            }
+            _ => q,
+        }
+    }
+
+    /// How large hold `i` has what it moves. It has the size it was taken
+    /// at, and from then on grows and shrinks with where it is stuck: a
+    /// nearer layer under a closing camera, a figure walking away.
+    fn size(&self, i: usize, when: When) -> f64 {
+        let there = |when| self.across(i, when).det().abs().sqrt();
+        if self.holds[i].hold.size {
+            return self.onto(i, when).det().abs().sqrt();
+        }
+        let base = kept(&self.holds[i].size, || {
+            let from = self.spans[i].from;
+            let when = When::at(film_time(&self.list, if from.is_finite() { from } else { 0.0 }));
+            // (As large as the hold before it, or its end, left it.)
+            let before = (0..i)
+                .rev()
+                .find(|k| self.spans[*k].from < from)
+                .filter(|k| self.spans[*k].then == Then::Stay && self.holds[*k].hold.size == self.holds[i].hold.size);
+            let was = before.map_or(1.0, |k| {
+                let until = self.spans[k].until.min(from);
+                let end = When::at(film_time(&self.list, until));
+                self.size(k, end) * self.since(k, end, when).det().abs().sqrt()
+            });
+            match there(when) {
+                s if s > 1e-4 => was / s,
+                _ => was,
+            }
+        });
+        base * there(when)
+    }
+
+    /// How a thing that hold `i` let go at one moment has moved by another:
+    /// not with what held it, but it stays at the depth it was left at.
+    fn since(&self, i: usize, from: When, to: When) -> Affine {
+        let there = |when| {
+            let b = &self.holds[i].beside[self.way(when)];
+            let mine = product(&b.mine, &self.fmt, when);
+            let theirs = product(&b.theirs[..b.depth], &self.fmt, when);
+            Some(mine.inverse()?.mul(theirs))
+        };
+        if self.holds[i].beside.iter().all(|b| b.depth == 0) {
+            return Affine::IDENTITY;
+        }
+        let back = there(from).and_then(|m| m.inverse());
+        back.zip(there(to))
+            .map_or(Affine::IDENTITY, |(back, there)| there.mul(back))
+    }
+
+    /// Whether hold `i` turns what it moves.
+    fn turns(&self, i: usize) -> bool {
+        let h = &self.holds[i];
+        match &h.hold.turn {
+            Some(t) => *t != Turn::No,
+            None => h.to.angle.is_some() && h.by.angle.is_some(),
+        }
+    }
+
+    /// Where hold `i` has a drawing, as a transform over it.
+    fn put(&self, i: usize, when: When) -> Affine {
+        let h = &self.holds[i];
+        let own = product(&h.by.steps, &self.fmt, when);
+        let mut turn = Affine::IDENTITY;
+        if self.turns(i) {
+            let extra = match &h.hold.turn {
+                Some(Turn::With(d)) => d.eval(local(&self.list, when.t)).and_then(|v| v.first().copied()),
+                _ => None,
+            };
+            let way = |m: Affine, deg: f64| {
+                let (s, c) = deg.to_radians().sin_cos();
+                let d = apply(turns(m), [c, s]);
+                d[1].atan2(d[0])
+            };
+            // As if it were drawn on it: turned, and mirrored, with it.
+            let onto = self.onto(i, when);
+            let flip = if onto.det() < 0.0 { -1.0 } else { 1.0 };
+            let (to, from) = match h.to.angle.zip(h.by.angle) {
+                Some((to, by)) => (way(onto, to), way(own, by)),
+                None => (way(onto, 0.0), 0.0),
+            };
+            turn = Affine::rotate(to + flip * extra.unwrap_or(0.0).to_radians())
+                .mul(Affine::scale(1.0, flip))
+                .mul(Affine::rotate(-from));
+        }
+        let (q, s) = (self.spot(i, when), self.size(i, when));
+        let by = apply(own, h.by.at.at(when));
+        Affine::translate(q[0], q[1])
+            .mul(turn)
+            .mul(Affine::scale(s, s))
+            .mul(Affine::translate(-by[0], -by[1]))
+    }
+
+    /// The transform over a drawing that puts it where it stands.
+    fn drawn(&self, s: Stand, when: When) -> Affine {
+        let i = match s {
+            Stand::Free => return Affine::IDENTITY,
+            Stand::On(i) => return self.put(i, when),
+            Stand::Left(i) => i,
+        };
+        // It stays there, whatever moves there by.
+        let left = kept(&self.holds[i].left, || self.let_go(i));
+        let by = {
+            let end = self.end(i);
+            apply(
+                product(&self.holds[i].by.steps, &self.fmt, end),
+                self.holds[i].by.at.at(end),
+            )
+        };
+        let moved = self.since(i, self.end(i), when);
+        if self.turns(i) {
+            return moved.mul(left);
+        }
+        let (was, q) = (apply(left, by), apply(moved.mul(left), by));
+        let s = moved.det().abs().sqrt();
+        Affine::translate(q[0], q[1])
+            .mul(Affine::scale(s, s))
+            .mul(Affine::translate(-was[0], -was[1]))
+            .mul(left)
+    }
+
+    /// Where hold `i` lets go.
+    fn let_go(&self, i: usize) -> Affine {
+        let end = self.end(i);
+        match self.moves {
+            Moves::Drawing => self.put(i, end),
+            _ => {
+                let q = self.spot(i, end);
+                Affine::translate(q[0], q[1])
+            }
+        }
+    }
+
+    /// A point and how much it counts: where a limb or a param is to be.
+    fn point(&self, s: Stand, when: When, at: f64) -> Option<(P, f64)> {
+        match s {
+            Stand::Free => {
+                let (p, w) = self.own.as_ref()?;
+                let v = p.eval(at)?;
+                let w = w.as_ref().and_then(|w| w.eval(at)).map_or(1.0, |v| v[0]);
+                Some(([*v.first()?, *v.get(1)?], w.clamp(0.0, 1.0)))
+            }
+            Stand::On(i) => Some((self.spot(i, when), 1.0)),
+            Stand::Left(i) => {
+                let left = kept(&self.holds[i].left, || self.let_go(i));
+                let moved = self.since(i, self.end(i), when);
+                Some((apply(moved.mul(left), [0.0; 2]), 1.0))
+            }
+        }
+    }
+
+    /// The numbers at `t` on the clock of what reads them.
+    pub fn at(&self, t: f64) -> Vec<f64> {
+        let when = self.when(t);
+        let now = self.now(when);
+        match &self.moves {
+            Moves::Drawing => numbers(self.moved(now, when)),
+            Moves::Limb { bones, .. } => {
+                let (a, b) = (self.point(now.from, when, t), self.point(now.to, when, t));
+                let w = |p: &Option<(P, f64)>| p.map_or(0.0, |p| p.1);
+                let much = w(&a) + (w(&b) - w(&a)) * now.u;
+                let p = self.between(a, b, &now);
+                let mut v = vec![p[0], p[1], much];
+                let held = match (now.to, now.from) {
+                    (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(&self.holds[i].by),
+                    _ => None,
+                };
+                for k in bones {
+                    let at = match held {
+                        None => k.own.as_ref().and_then(|p| match p.eval(t)?.as_slice() {
+                            [x, y, ..] => Some([*x, *y]),
+                            _ => None,
+                        }),
+                        Some(by) => by.bone.as_ref().filter(|b| b.bone == k.bone).map(|_| by.at.at(when)),
+                    };
+                    v.extend(at.unwrap_or([f64::NAN; 2]));
+                }
+                v
+            }
+            Moves::Param => self.value(now, when, t).to_vec(),
+            Moves::Look { home, depths } => {
+                let i = match (now.to, now.from) {
+                    (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(i),
+                    _ => None,
+                };
+                let depth = i.and_then(|i| depths[i].as_ref()).map_or(1.0, |d| d.num(when));
+                let p = self.value(now, when, t);
+                // The middle of the frame looks at `home + depth (look - home)`
+                // of a layer.
+                let of = |k: usize| home[k] + (p[k] - home[k]) / if depth.abs() > 1e-6 { depth } else { 1.0 };
+                vec![of(0), of(1)]
+            }
+        }
+    }
+
+    /// Between two points, on its way.
+    fn between(&self, a: Option<(P, f64)>, b: Option<(P, f64)>, now: &Now) -> P {
+        let p = match (a, b) {
+            (Some((a, wa)), Some((b, wb))) if wa > 0.0 && wb > 0.0 => {
+                [a[0] + (b[0] - a[0]) * now.u, a[1] + (b[1] - a[1]) * now.u]
+            }
+            (Some((a, w)), other) if w > 0.0 || other.is_none() => a,
+            (_, Some((b, _))) => b,
+            _ => [0.0; 2],
+        };
+        [p[0], p[1] - now.arc * 4.0 * now.u * (1.0 - now.u)]
+    }
+
+    fn value(&self, now: Now, when: When, t: f64) -> P {
+        // A param nothing else sets is always held.
+        let of = |s: Stand| {
+            self.point(s, when, t).or_else(|| {
+                (!self.holds.is_empty())
+                    .then(|| self.point(Stand::On(0), when, t))
+                    .flatten()
+            })
+        };
+        self.between(of(now.from), of(now.to), &now)
+    }
+
+    /// The transform over a drawing.
+    fn moved(&self, now: Now, when: When) -> Affine {
+        let b = self.drawn(now.to, when);
+        if now.from == now.to || now.u >= 1.0 {
+            return b;
+        }
+        let a = self.drawn(now.from, when);
+        let i = match (now.to, now.from) {
+            (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => i,
+            _ => return b,
+        };
+        // Its point goes straight there (or over the top), turning as it does.
+        let q = self.free(i, when);
+        let (pa, pb) = (apply(a, q), apply(b, q));
+        let p = self.between(Some((pa, 1.0)), Some((pb, 1.0)), &now);
+        let turn = turned_between(turns(a), turns(b), now.u);
+        Affine::translate(p[0], p[1])
+            .mul(turn)
+            .mul(Affine::translate(-q[0], -q[1]))
+    }
+
+    /// Whether its numbers ever change.
+    pub fn changes(&self) -> bool {
+        match self.holds.as_slice() {
+            [h] => {
+                self.spans[0]
+                    != Span {
+                        arc: self.spans[0].arc,
+                        ..Span::ALWAYS
+                    }
+                    || h.changes()
+            }
+            _ => true,
+        }
+    }
+
+    /// Which hold counts at a moment.
+    pub fn holding(&self, when: When) -> Stand {
+        self.now(when).to
+    }
+}
+
+/// From one turn (and stretch) to another.
+fn turned_between(a: Affine, b: Affine, u: f64) -> Affine {
+    let (a, b) = (numbers(a), numbers(b));
+    let turn = (b[2] - a[2] + 180.0).rem_euclid(360.0) - 180.0;
+    let size = |x: f64, y: f64| match x * y > 0.0 {
+        true => x * (y / x).powf(u),
+        false => x + (y - x) * u,
+    };
+    Affine::rotate((a[2] + turn * u).to_radians())
+        .mul(Affine::skew_x((a[3] + (b[3] - a[3]) * u).to_radians()))
+        .mul(Affine::scale(size(a[4], b[4]), size(a[5], b[5])))
+}
+
+/// A transform as a `transform` node says it, about (0, 0): its place, its
+/// rotation and skew (degrees), and its scale.
+pub(crate) fn numbers(m: Affine) -> Vec<f64> {
+    let [a, b, c, d, e, f] = m.0;
+    let sx = a.hypot(b);
+    let (cos, sin) = if sx > 1e-12 { (a / sx, b / sx) } else { (1.0, 0.0) };
+    let (x, sy) = (cos * c + sin * d, cos * d - sin * c);
+    let skew = if sy.abs() > 1e-12 { (x / sy).atan() } else { 0.0 };
+    vec![e, f, sin.atan2(cos).to_degrees(), skew.to_degrees(), sx, sy]
+}
+
+/// Numbers holds give, known once the film is laid out.
+pub(crate) struct Cell {
+    /// What messages call it.
+    pub name: String,
+    pub solved: OnceLock<Solved>,
+    /// What it is until then.
+    rest: Vec<f64>,
+}
+
+struct Late(Arc<Cell>);
+
+impl Motion for Late {
+    fn at(&self, t: f64) -> Vec<f64> {
+        match self.0.solved.get() {
+            Some(s) => s.at(t),
+            None => self.0.rest.clone(),
+        }
+    }
+
+    fn rest(&self, _: f64) -> Vec<f64> {
+        match self.0.solved.get() {
+            Some(s) => s.moves.rest(),
+            None => self.0.rest.clone(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+}
+
+/// Numbers to be, and the params that are them.
+pub(crate) struct Numbers {
+    pub cell: Arc<Cell>,
+    pub shared: Arc<Shared>,
+}
+
+impl Numbers {
+    pub fn new(name: &str, rest: Vec<f64>) -> Numbers {
+        let cell = Arc::new(Cell {
+            name: name.to_string(),
+            solved: OnceLock::new(),
+            rest,
+        });
+        Numbers {
+            shared: Shared::new(Late(cell.clone())),
+            cell,
+        }
+    }
+
+    pub fn param(&self, from: usize, len: usize) -> Param {
+        Param::Computed(Computed {
+            of: self.shared.clone(),
+            from,
+            len,
+        })
+    }
+}
+
+/// A place: a point with nothing over it.
+pub(crate) fn place(p: &Param, clock: &[Timing]) -> Point {
+    Point {
+        steps: Vec::new(),
+        at: Spot::new(p, clock),
+        angle: None,
+        line: None,
+        bone: None,
+    }
+}
+
+/// Stuck to a place: nothing is between.
+pub(crate) fn here(shared: Vec<Step>) -> Beside {
+    Beside {
+        shared,
+        mine: Vec::new(),
+        theirs: Vec::new(),
+        depth: 0,
+        way: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_transform_is_a_transform_node() {
+        let fmt = Format {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            duration: 1.0,
+            motion_blur: None,
+        };
+        for m in [
+            Affine([1.0, 0.0, 0.0, 1.0, 30.0, -20.0]),
+            Affine([0.5, 0.2, -0.3, 1.4, 3.0, 4.0]),
+            Affine([-1.2, 0.0, 0.4, 0.7, 0.0, 9.0]),
+            Affine([0.0, 2.0, 2.0, 0.0, 1.0, 1.0]),
+            Affine([0.0, -1.0, 1.0, 0.3, 5.0, 5.0]),
+        ] {
+            let v = numbers(m);
+            let pair = |k: usize| Param::Vector(vec![v[k], v[k + 1]]);
+            let n = crate::looks::node(
+                "transform",
+                [
+                    ("anchor", Param::Vector(vec![0.0, 0.0])),
+                    ("position", pair(0)),
+                    ("rotation", Param::Number(v[2])),
+                    ("skew", Param::Number(v[3])),
+                    ("scale", pair(4)),
+                ],
+                [],
+            );
+            let back = crate::ops::transform_affine(&n, &fmt, 0.0);
+            for k in 0..6 {
+                assert!((back.0[k] - m.0[k]).abs() < 1e-9, "{:?} {:?}", back.0, m.0);
+            }
+        }
+        // Half way between two turns is half the turn.
+        let half = numbers(turned_between(Affine::rotate(3.0), Affine::rotate(-3.0), 0.5));
+        assert!((half[2].abs() - 180.0).abs() < 1e-6, "{half:?}");
+    }
+}

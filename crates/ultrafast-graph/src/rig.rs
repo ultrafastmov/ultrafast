@@ -234,6 +234,18 @@ pub struct Rig {
     seed: f64,
 }
 
+/// An arm or leg that reaches for something.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reaching {
+    /// Its top bone.
+    pub limb: usize,
+    /// Where the point it brings is, and where that is to be, in the scene.
+    pub is: P,
+    pub to: P,
+    /// How much it reaches, 0..1.
+    pub much: f64,
+}
+
 /// What is wrong with a rig: the item or param, why, and whether it stops it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wrong {
@@ -623,6 +635,37 @@ impl Rig {
         [s[0], 0.0, 0.0, s[1], at[0], at[1]]
     }
 
+    /// The arms and legs that reach for something at `t`.
+    pub fn reaching(&self, t: f64) -> Vec<Reaching> {
+        let how = How {
+            reach: true,
+            ..Default::default()
+        };
+        let (mut placed, turn) = (None, self.posed(t).0);
+        let (at, s) = self.root(t);
+        let mut out = Vec::new();
+        for (b, bone) in self.bones.iter().enumerate() {
+            let Some((to, mix)) = &bone.reach else { continue };
+            let much = mix.as_ref().and_then(|m| m.eval(t)).map_or(1.0, |v| v[0]);
+            let to = to.eval(t);
+            let (Some([x, y, ..]), true) = (to.as_deref(), much > 0.0) else {
+                continue;
+            };
+            let Some((low, end)) = self.brings(b, &turn, t) else {
+                continue;
+            };
+            let p = placed.get_or_insert_with(|| self.solve(t, true, how))[low];
+            let end = add(p.at, turned(sub(end, self.bones[low].pivot), p.turn));
+            out.push(Reaching {
+                limb: b,
+                is: [at[0] + s[0] * end[0], at[1] + s[1] * end[1]],
+                to: [*x, *y],
+                much: much.min(1.0),
+            });
+        }
+        out
+    }
+
     /// Whether anything about it changes with time.
     pub fn moves(&self) -> bool {
         let animated = |p: &Option<Param>| p.as_ref().is_some_and(Param::is_animated);
@@ -679,6 +722,13 @@ impl Rig {
         ]
     }
 
+    /// The last bone of the arm or leg whose top is `b`: its hand or foot, or
+    /// its lower bone.
+    pub fn last(&self, b: usize) -> Option<usize> {
+        let low = self.child[b]?;
+        Some(self.child[low].unwrap_or(low))
+    }
+
     /// The end of the lower bone of an arm or leg whose top is `b`: that
     /// bone, and its end at rest.
     fn lower(&self, b: usize) -> Option<(usize, P)> {
@@ -695,8 +745,9 @@ impl Rig {
     /// bone and the point, as the lower bone carries it at rest.
     fn brings(&self, b: usize, turn: &[f64], t: f64) -> Option<(usize, P)> {
         let (low, end) = self.lower(b)?;
+        // (No number: it doesn't count now.)
         let of = |b: usize| match self.bones[b].reach_at.as_ref()?.eval(t)?.as_slice() {
-            [x, y, ..] => Some([*x, *y]),
+            [x, y, ..] if x.is_finite() && y.is_finite() => Some([*x, *y]),
             _ => None,
         };
         // Told by the limb, it is on its last bone; else on the one named.

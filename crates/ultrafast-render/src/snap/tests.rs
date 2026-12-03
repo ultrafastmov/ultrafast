@@ -1,0 +1,746 @@
+//! Scenes with things stuck in them, laid out without a GPU. Where a point
+//! lands is worked out here from the transforms that are drawn, on their own.
+
+use super::*;
+use crate::ops::Affine;
+use serde_json::{Value as Json, json};
+use std::path::Path;
+
+/// A film of `nodes` (and `components`), 1920x1080 at 60 frames a second.
+fn film(nodes: Json, components: Json) -> Document {
+    let text = json!({"version": 1, "format": {"width": 1920, "height": 1080, "fps": 60, "duration": 6},
+        "output": "out", "nodes": nodes, "components": components});
+    Document::from_json(&text.to_string()).unwrap()
+}
+
+/// Laid out, with everything that was wrong.
+fn lay(doc: &Document) -> (Flat, Vec<String>) {
+    let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
+    let mut x = crate::expand::Expander {
+        device: None,
+        base_dir: Path::new("."),
+        fonts: &mut fonts,
+        kept: &mut kept,
+        diagnostics: &mut diagnostics,
+        inspect: false,
+    };
+    let (flat, _) = x.laid_out(doc).unwrap();
+    let bad = diagnostics.iter().map(|d| format!("{}: {}", d.node, d.message));
+    (flat, bad.collect())
+}
+
+fn laid(doc: &Document) -> Flat {
+    let (flat, bad) = lay(doc);
+    assert!(bad.is_empty(), "{bad:?}");
+    flat
+}
+
+/// Where the px `p` of what the node `id` draws lands in the frame at `t`:
+/// the transforms over it, by the way to the output that goes through
+/// `through`.
+fn lands_by(flat: &Flat, id: &str, through: &str, p: P, t: f64) -> P {
+    let doc = &flat.doc;
+    // From the node up.
+    fn up<'a>(doc: &'a Document, at: &str, through: &str, seen: bool) -> Option<Vec<&'a NodeId>> {
+        let seen = seen || at.contains(through);
+        if at == doc.output && seen {
+            return Some(Vec::new());
+        }
+        doc.nodes
+            .iter()
+            .filter(|(_, n)| n.inputs.values().any(|s| s == at))
+            .find_map(|(r, _)| {
+                let mut way = up(doc, r, through, seen)?;
+                way.push(r);
+                Some(way)
+            })
+    }
+    assert!(doc.nodes.contains_key(id), "no {id} in {:?}", doc.nodes.keys());
+    let way = up(doc, id, through, false).unwrap_or_else(|| panic!("no way from {id} through {through}"));
+    let frame = (t * doc.format.fps).round() / doc.format.fps;
+    let m = way.iter().fold(Affine::IDENTITY, |m, r| {
+        let n = &doc.nodes[*r];
+        let chain = flat.chains.get(*r).map_or(&[][..], |c| c);
+        match (n.op.as_str(), ultrafast_graph::resolve_chain_at(chain, t, frame)) {
+            ("transform", Some(l)) => m.mul(crate::ops::transform_affine(n, &doc.format, l)),
+            _ => m,
+        }
+    });
+    let (x, y) = m.apply(p[0], p[1]);
+    [x, y]
+}
+
+fn lands(flat: &Flat, id: &str, p: P, t: f64) -> P {
+    lands_by(flat, id, "", p, t)
+}
+
+fn far(a: P, b: P) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+use super::places::P;
+
+/// A man whose near arm is 120 px long, standing at (0, 0); his hand's art
+/// is `hand` (drawn at rest, its palm at (40, -200)).
+fn man() -> Json {
+    json!({"op": "rig", "items": [
+        {"id": "torso", "source": "body", "pivot": [0, -120]},
+        {"id": "head", "parent": "torso", "source": "body", "pivot": [0, -260]},
+        {"id": "arm_near", "parent": "torso", "source": "arm", "pivot": [40, -320]},
+        {"id": "fore_near", "parent": "arm_near", "source": "arm", "pivot": [40, -260]},
+        {"id": "hand_near", "parent": "fore_near", "source": "hand", "pivot": [40, -200], "tip": [40, -190]}]})
+}
+
+fn art() -> Json {
+    json!({"op": "path", "params": {"d": "M-10 -10L10 -10L10 10L-10 10Z", "fill": "#804020"}})
+}
+
+fn with(mut a: Json, more: Json) -> Json {
+    let a_map = a.as_object_mut().unwrap();
+    for (k, v) in more.as_object().unwrap() {
+        a_map.insert(k.clone(), v.clone());
+    }
+    a
+}
+
+/// A man at (700, 900) waving, a cup on a nearer layer, a camera that zooms,
+/// pans and rolls over both.
+fn scene(holds: Json, more: Json) -> Json {
+    with(
+        json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": man(),
+            "stood": {"op": "transform", "inputs": {"source": "man"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [700, 900]], [6, [1100, 880]]]}, "scale": 1.2}},
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+                "anchor": [0, 0], "position": [1300, 800], "rotation": 10}},
+            "world": {"op": "scene2d", "items": [
+                {"id": "mid", "source": "stood"}, {"id": "near", "source": "cup_at", "parallax": 1.3}]},
+            "out": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {
+                "look": {"keys": [[0, [960, 540]], [6, [1200, 640]]]}, "zoom": {"keys": [[0, 1], [6, 2.2]]},
+                "roll": {"keys": [[0, 0], [6, 9]]}}},
+            "holds": holds,
+        }),
+        more,
+    )
+}
+
+fn snap(items: Json) -> Json {
+    json!({"op": "snap", "items": items})
+}
+
+/// The palm, where it is drawn: the tip of the hand's bone.
+fn palm(flat: &Flat, t: f64) -> P {
+    lands(flat, "hand", [40.0, -190.0], t)
+}
+
+#[test]
+fn a_cup_stays_in_a_hand_through_camera_and_depth() {
+    let held = snap(json!([{"what": "cup_at", "at": [0, -8], "to": "man.hand_near"}]));
+    let nodes = scene(held, json!({}));
+    let nodes = with(
+        nodes,
+        json!({"man": with(man(), json!({"params": {"turn_arm_near": {"keys": [[0, -40], [2, 60], [6, -30]]}}}))}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    for k in 0..360 {
+        let t = k as f64 / 60.0;
+        assert!(
+            far(lands(&flat, "cup", [0.0, -8.0], t), palm(&flat, t)) < 1e-6,
+            "at {t}"
+        );
+    }
+    // It keeps its own turn, and is not drawn larger by its nearer layer.
+    let side = |t: f64| far(lands(&flat, "cup", [0.0, 0.0], t), lands(&flat, "cup", [10.0, 0.0], t));
+    let zoom = |t: f64| 2.2f64.powf(t / 6.0);
+    for t in [0.0, 3.0, 5.0] {
+        assert!((side(t) / (10.0 * zoom(t)) - 1.0).abs() < 1e-6, "{} at {t}", side(t));
+    }
+}
+
+#[test]
+fn a_hand_reaches_a_cup_on_another_layer() {
+    let held = snap(json!([{"what": "man.hand_near", "to": "cup_at", "to_at": [0, -8], "from": 1, "until": 4}]));
+    let nodes = with(
+        scene(held, json!({})),
+        json!({"cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [820, 620]], [6, [1130, 600]]]}}}}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    let miss = |t: f64| far(lands(&flat, "cup", [0.0, -8.0], t), palm(&flat, t));
+    for k in 60..240 {
+        let t = k as f64 / 60.0;
+        assert!(miss(t) < 1e-6, "{} at {t}", miss(t));
+    }
+    assert!(miss(0.5) > 20.0 && miss(5.0) > 20.0);
+    // It gets there over 0.3 s and lets go as slowly.
+    for k in 0..359 {
+        let (a, b) = (k as f64 / 60.0, (k + 1) as f64 / 60.0);
+        assert!(far(palm(&flat, a), palm(&flat, b)) < 40.0, "at {a}");
+    }
+}
+
+/// Once picked up a thing keeps its size, and puts up with the figure that
+/// holds it being drawn larger.
+#[test]
+fn nothing_jumps_in_size_when_it_is_taken() {
+    let held = snap(json!([
+        {"what": "cup_at", "to": "man.hand_near", "from": 1, "until": 3, "before": 0.5},
+        {"what": "cup_at", "to": "other.hand_near", "from": 3, "until": 5},
+        {"what": "cup_at", "to": [400, 300], "from": 5.5, "before": 0.3}]));
+    let nodes = with(
+        scene(held, json!({})),
+        json!({
+            "man": with(man(), json!({"params": {"turn_arm_near": {"keys": [[0, -40], [2, 60], [6, -30]]}}})),
+            "other": man(),
+            "other_at": {"op": "transform", "inputs": {"source": "other"}, "params": {
+                "anchor": [0, 0], "position": [1500, 950], "scale": {"keys": [[0, 0.6], [6, 0.3]]}}},
+            "world": {"op": "scene2d", "items": [
+                {"id": "far", "source": "other_at", "parallax": 0.6},
+                {"id": "mid", "source": "stood"}, {"id": "near", "source": "cup_at", "parallax": 1.3}]}}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    let side = |t: f64| far(lands(&flat, "cup", [0.0, 0.0], t), lands(&flat, "cup", [10.0, 0.0], t));
+    let mut was = side(0.0);
+    for k in 1..360 {
+        let t = k as f64 / 60.0;
+        let is = side(t);
+        assert!((is / was - 1.0).abs() < 0.02, "{was} to {is} at {t}");
+        was = is;
+    }
+    // In the second hand it shrinks as that figure does, on its far layer.
+    let zoom = |t: f64| 2.2f64.powf(t / 6.0 * 0.6);
+    let figure = |t: f64| 0.6 - 0.05 * t;
+    let grown = side(4.5) / side(3.5);
+    assert!((grown / (zoom(4.5) / zoom(3.5) * figure(4.5) / figure(3.5)) - 1.0).abs() < 1e-6);
+    // Let go, it stays where it was left.
+    let (a, b) = (
+        lands(&flat, "cup", [0.0, 0.0], 5.0),
+        lands(&flat, "hand", [40.0, -190.0], 5.0),
+    );
+    assert!(far(a, b) > 1.0);
+}
+
+/// Two cameras on one scene, one after the other: each sees the cup in the
+/// hand, though both stand at different depths.
+#[test]
+fn each_camera_sees_it_held() {
+    let held = snap(json!([{"what": "cup_at", "to": "man.hand_near", "from": 0.5, "until": 5}]));
+    let nodes = with(
+        scene(held, json!({})),
+        json!({
+            "wide": {"op": "camera2d", "inputs": {"scene": "world"}, "timing": {"out": 3}, "params": {
+                "look": {"keys": [[0, [960, 540]], [6, [1200, 640]]]}, "zoom": {"keys": [[0, 1], [6, 2.2]]}}},
+            "close": {"op": "camera2d", "inputs": {"scene": "world"}, "timing": {"in": 3}, "params": {
+                "look": [900, 700], "zoom": {"keys": [[3, 3], [6, 2]]}, "roll": 4}},
+            "out": {"op": "over", "inputs": ["wide", "close"]}}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    for k in 30..300 {
+        let t = k as f64 / 60.0;
+        let by = if t < 3.0 { "wide/" } else { "close/" };
+        let cup = lands_by(&flat, "cup", by, [0.0, 0.0], t);
+        let palm = lands_by(&flat, "hand", by, [40.0, -190.0], t);
+        assert!(far(cup, palm) < 1e-6, "{cup:?} {palm:?} at {t}");
+    }
+    // Let go, it stays where it was in the world, at the depth of the hand
+    // (that is on the layer the man walks on), while he walks on.
+    let was = lands_by(&flat, "hand", "close/", [40.0, -190.0], 5.0);
+    let layer = |t: f64| crate::ops::transform_affine(&flat.doc.nodes["close/mid"], &flat.doc.format, t);
+    let world = layer(5.0).inverse().unwrap().apply(was[0], was[1]);
+    for k in 300..360 {
+        let t = k as f64 / 60.0;
+        let (x, y) = layer(t).apply(world.0, world.1);
+        let cup = lands_by(&flat, "cup", "close/", [0.0, 0.0], t);
+        assert!(far(cup, [x, y]) < 1e-6, "{cup:?} {x} {y} at {t}");
+        assert!(t < 5.2 || far(cup, lands_by(&flat, "hand", "close/", [40.0, -190.0], t)) > 5.0);
+    }
+}
+
+/// Points that are a param: a light, a shadow's foot, a glow's middle.
+#[test]
+fn params_take_the_place_of_points() {
+    let lit = json!({
+        "lamp": {"op": "lantern"},
+        "lamp_at": {"op": "transform", "inputs": {"source": "lamp"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [300, 400]], [6, [900, 500]]]}, "rotation": {"keys": [[0, 0], [6, 90]]}}},
+        "glow": {"op": "shape", "params": {"center": "lamp_at.flame", "size": [80, 80]}},
+        "wash": {"op": "gradient", "params": {"center": [10, 20]}},
+        "world": {"op": "scene2d", "items": [
+            {"id": "far", "source": "lamp_at", "parallax": 0.5}, {"id": "near", "source": "glow"}, {"id": "w", "source": "wash"}]},
+        "list": snap(json!([{"what": "wash.center", "to": "lamp_at.flame", "from": 2, "until": 4, "before": 1, "after": 1}]))});
+    let nodes = with(scene(snap(json!([])), json!({})), lit);
+    let lamp = json!({"lantern": {"output": "wick", "nodes": {"wick": art()}, "points": {"flame": [0, -30]}}});
+    let flat = laid(&film(nodes, lamp));
+    let at = |id: &str, t: f64| {
+        let v = flat.doc.nodes[id].params["center"].eval(t).unwrap();
+        lands(&flat, id, [v[0], v[1]], t)
+    };
+    let flame = |t: f64| lands(&flat, "lamp/wick", [0.0, -30.0], t);
+    for k in 0..360 {
+        let t = k as f64 / 60.0;
+        assert!(far(at("glow", t), flame(t)) < 1e-6, "at {t}");
+    }
+    // In its window only; before, it is where it was told to be.
+    let told = |t: f64| lands(&flat, "wash", [10.0, 20.0], t);
+    assert!(far(at("wash", 0.9), told(0.9)) < 1e-6 && far(at("wash", 5.1), told(5.1)) < 1e-6);
+    for t in [2.0, 3.0, 3.9] {
+        assert!(far(at("wash", t), flame(t)) < 1e-6, "at {t}");
+    }
+    let mid = |t: f64| far(at("wash", t), flame(t)) / far(told(t), flame(t));
+    assert!((mid(1.5) - 0.5).abs() < 1e-6, "{}", mid(1.5));
+    assert!((0.2..0.8).contains(&mid(4.5)), "{}", mid(4.5));
+}
+
+/// A camera keeps its eye on a hoof, whatever layer that is on.
+#[test]
+fn a_camera_looks_at_a_point() {
+    for depth in [1.0, 0.4, 1.5] {
+        let held = snap(json!([{"what": "out.look", "to": "man.hand_near"}]));
+        let nodes = with(
+            scene(held, json!({})),
+            json!({"world": {"op": "scene2d", "items": [
+                {"id": "near", "source": "cup_at", "parallax": 1.3}, {"id": "mid", "source": "stood", "parallax": depth}]}}),
+        );
+        let flat = laid(&film(nodes, json!({})));
+        for t in [0.0, 1.7, 4.0] {
+            assert!(far(palm(&flat, t), [960.0, 540.0]) < 1e-6, "{depth} at {t}");
+        }
+    }
+    // The same, named where the point goes.
+    let nodes = with(
+        scene(snap(json!([])), json!({})),
+        json!({"out": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": "man#hand_near", "zoom": 2}}}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    assert!(far(palm(&flat, 2.0), [960.0, 540.0]) < 1e-6);
+}
+
+/// In shots, each with its own clock, a list written once holds in all that
+/// show its things.
+#[test]
+fn lists_hold_in_shots() {
+    let held = snap(json!([
+        {"what": "cup_at", "to": "man.hand_near", "from": 1, "until": 4},
+        {"what": "cup_at", "to": [1500, 700], "from": 4}]));
+    let nodes = with(
+        scene(held, json!({})),
+        json!({
+            "wide": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 1.1}},
+            "close": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": [900, 700], "zoom": 3}},
+            "out": {"op": "sequence", "items": [
+                {"id": "a", "source": "wide", "duration": 2},
+                {"id": "b", "source": "close", "duration": 2, "from": 2},
+                {"id": "c", "source": "wide", "duration": 2, "from": 3.5, "speed": 0.5}]}}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    let miss = |shot: &str, t: f64| {
+        let cup = lands(&flat, &format!("out/{shot}/cup"), [0.0, 0.0], t);
+        far(cup, lands(&flat, &format!("out/{shot}/hand"), [40.0, -190.0], t))
+    };
+    assert!(miss("a", 0.9) > 5.0 && miss("a", 1.0) < 1e-6 && miss("a", 1.9) < 1e-6);
+    assert!(miss("b", 2.0) < 1e-6 && miss("b", 3.9) < 1e-6);
+    // Its clock goes at half speed from 3.5: at 5.0 it reads 4.
+    assert!(miss("c", 4.0) < 1e-6 && miss("c", 4.98) < 1e-6);
+    let put = |t: f64| lands(&flat, "out/c/cup_at", [1500.0, 700.0], t);
+    let near = crate::ops::transform_affine(&flat.doc.nodes["out/c/wide/near"], &flat.doc.format, 0.0);
+    let (x, y) = near.apply(1500.0, 700.0);
+    let cup = lands(&flat, "out/c/cup", [0.0, 0.0], 5.1);
+    assert!(far(cup, [x, y]) < 1e-6, "{cup:?} {x} {y} {:?}", put(5.1));
+}
+
+/// A part with things stuck in it, used twice; and a part told what to reach
+/// for by a name around it.
+#[test]
+fn parts_hold_in_themselves_and_reach_for_what_they_are_told() {
+    let waiter = json!({"output": "all", "params": {"swing": 0}, "points": {"cup": {"on": "cup_at", "at": [0, -8]}},
+        "nodes": {
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": {"turn_arm_near": "$swing"}})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [0, 0]}},
+            "all": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": snap(json!([{"what": "cup_at", "at": [0, -8], "to": "man.hand_near"}]))}});
+    let guest = json!({"output": "man", "params": {"reach": [0, 0]}, "nodes": {
+        "body": art(), "arm": art(), "hand": art(),
+        "man": with(man(), json!({"params": {"reach_arm_near": "$reach"}}))}});
+    let nodes = json!({
+        "left": {"op": "waiter", "params": {"swing": {"keys": [[0, -50], [6, 30]]}}},
+        "left_at": {"op": "transform", "inputs": {"source": "left"}, "params": {"anchor": [0, 0], "position": [500, 900]}},
+        "right": {"op": "waiter", "params": {"swing": 80}},
+        "right_at": {"op": "transform", "inputs": {"source": "right"}, "params": {
+            "anchor": [0, 0], "position": [1300, 900], "scale": [-1, 1]}},
+        "guest": {"op": "guest", "params": {"reach": "left.cup"}},
+        "guest_at": {"op": "transform", "inputs": {"source": "guest"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [520, 960]], [6, [540, 960]]]}, "scale": [0.9, 0.9]}},
+        "out": {"op": "over", "inputs": ["left_at", "right_at", "guest_at"]}});
+    let flat = laid(&film(nodes, json!({"waiter": waiter, "guest": guest})));
+    for t in [0.0, 2.5, 5.9] {
+        for side in ["left", "right"] {
+            let cup = lands(&flat, &format!("{side}/cup"), [0.0, -8.0], t);
+            let palm = lands(&flat, &format!("{side}/hand"), [40.0, -190.0], t);
+            assert!(far(cup, palm) < 1e-6, "{side} at {t}: {cup:?} {palm:?}");
+        }
+        let (cup, wrist) = (
+            lands(&flat, "left/cup", [0.0, -8.0], t),
+            lands(&flat, "guest/hand", [40.0, -200.0], t),
+        );
+        assert!(far(cup, wrist) < 1e-6, "at {t}: {cup:?} {wrist:?}");
+    }
+}
+
+/// A hand slides along a rope; both hands hold one; a spear turns with the
+/// hand that holds it, mirrored with a figure that faces left.
+#[test]
+fn lines_turns_and_mirrors() {
+    let rope = json!({"output": "line", "nodes": {"line": art()}, "points": {
+        "line": {"at": [0, 0], "along": "M0 -400 L0 0 L60 100"}, "end": {"at": [60, 100], "angle": 90}}});
+    let spear = json!({"output": "shaft", "nodes": {"shaft": art()}, "points": {"grip": {"at": [0, 0], "angle": 0}}});
+    let nodes = json!({
+        "body": art(), "arm": art(), "hand": art(),
+        "man": with(man(), json!({"params": {"position": [700, 900], "flip": true, "turn_hand_near": 35,
+            "turn_arm_near": {"keys": [[0, -20], [6, 70]]}}})),
+        "rope": {"op": "rope"},
+        "rope_at": {"op": "transform", "inputs": {"source": "rope"}, "params": {
+            "anchor": [0, 0], "position": [630, 640], "rotation": {"keys": [[0, -4], [6, 4]]}}},
+        "spear": {"op": "spear"},
+        "out": {"op": "over", "inputs": ["rope_at", "man", "spear"]},
+        "holds": snap(json!([
+            {"what": "man.hand_near", "to": "rope_at.line", "along": {"keys": [[0, 0.7], [6, 0.8]]}, "until": 3},
+            {"what": "spear.grip", "to": "man.hand_near", "from": 3, "turn": 10}]))});
+    let flat = laid(&film(nodes, json!({"rope": rope, "spear": spear})));
+    for k in 0..180 {
+        let t = k as f64 / 60.0;
+        // Up to 0.75 along: in the first stretch, 400 of 516.6 px long.
+        let f = 0.7 + 0.1 * t / 6.0;
+        let y = f * (400.0 + 60f64.hypot(100.0)) - 400.0;
+        let (held, palm) = (lands(&flat, "rope/line", [0.0, y], t), palm(&flat, t));
+        assert!(far(held, palm) < 1e-6, "at {t}: {held:?} {palm:?}");
+    }
+    for k in 180..360 {
+        let t = k as f64 / 60.0;
+        let (grip, palm) = (lands(&flat, "spear/shaft", [0.0, 0.0], t), palm(&flat, t));
+        assert!(far(grip, palm) < 1e-6, "at {t}");
+        // The way the hand points, 10 degrees on as it is drawn on it.
+        let hand = |p: P| lands(&flat, "hand", p, t);
+        let (a, b) = (hand([40.0, -200.0]), hand([40.0, -190.0]));
+        let way = (b[1] - a[1]).atan2(b[0] - a[0]);
+        let tip = lands(&flat, "spear/shaft", [100.0, 0.0], t);
+        let is = (tip[1] - grip[1]).atan2(tip[0] - grip[0]);
+        // (Mirrored, it turns the other way round.)
+        let off = (is - way).to_degrees().rem_euclid(360.0);
+        assert!((off - 350.0).abs() < 1e-6, "{off} at {t}");
+        assert!((far(tip, grip) - 100.0).abs() < 1e-6);
+    }
+}
+
+/// Wrong names say so, and what is nearest to them.
+#[test]
+fn wrong_lines_say_so() {
+    let cup = json!({"cup": {"output": "c", "nodes": {"c": art()}, "points": {"handle": [12, 0], "lip": [0, -20]}}});
+    for (line, why) in [
+        (
+            json!({"what": "cup.handel", "to": "man.hand_near"}),
+            "no point `handel` (did you mean `handle`?)",
+        ),
+        (
+            json!({"what": "cup.handle", "to": "man.hand_neer"}),
+            "no bone `hand_neer` (did you mean `hand_near`?)",
+        ),
+        (
+            json!({"what": "cub", "to": "man"}),
+            "there is no `cub` (did you mean `cup`?)",
+        ),
+        (json!({"what": "cup", "to": "nobody"}), "there is no `nobody`"),
+        (json!({"what": "cup", "to": "hidden"}), "`hidden` is not in the picture"),
+        (json!({"what": "cup", "to": "cup.lip"}), "can't be stuck to itself"),
+        (json!({"what": "cup"}), "`to`: say what it is stuck to"),
+        (json!({"what": "cup", "to": "body"}), ""),
+        (
+            json!({"what": "cup", "to": "body.middle"}),
+            "`body` is a `path`: it has no `middle`",
+        ),
+        (json!({"what": "sound", "to": "man"}), "that can't be stuck"),
+    ] {
+        let nodes = json!({
+            "body": art(), "arm": art(), "hand": art(), "man": man(), "cup": {"op": "cup"}, "hidden": art(),
+            "sound": {"op": "audio", "params": {"src": "none.wav"}},
+            "out": {"op": "over", "inputs": ["man", "cup", "body"]},
+            "holds": snap(json!([line]))});
+        let (_, bad) = lay(&film(nodes, cup.clone()));
+        match why {
+            "" => assert!(bad.is_empty(), "{line}: {bad:?}"),
+            why => assert!(bad.len() == 1 && bad[0].contains(why), "{line}: {bad:?}"),
+        }
+    }
+}
+
+/// What waits for itself stops, is named, and the rest goes on.
+#[test]
+fn a_ring_is_named_and_stops() {
+    let nodes = with(
+        scene(
+            snap(json!([
+                {"what": "cup_at", "to": "man.hand_near"},
+                {"what": "man.hand_near", "to": "cup_at"}])),
+            json!({}),
+        ),
+        json!({}),
+    );
+    let flat = laid(&film(nodes, json!({})));
+    let cup = lands(&flat, "cup", [0.0, 0.0], 1.0);
+    assert!(cup[0].is_finite() && cup[1].is_finite());
+}
+
+/// Each of two hands holds its own thing: one arm's reach doesn't wait for
+/// what the other holds.
+#[test]
+fn one_hand_takes_from_the_other() {
+    let two = json!({"op": "rig", "items": [
+        {"id": "torso", "source": "body", "pivot": [0, -120]},
+        {"id": "arm_near", "parent": "torso", "source": "arm", "pivot": [40, -320]},
+        {"id": "fore_near", "parent": "arm_near", "source": "arm", "pivot": [40, -260]},
+        {"id": "hand_near", "parent": "fore_near", "source": "hand", "pivot": [40, -200], "tip": [40, -190]},
+        {"id": "arm_far", "parent": "torso", "source": "arm", "pivot": [-40, -320]},
+        {"id": "fore_far", "parent": "arm_far", "source": "arm", "pivot": [-40, -260]},
+        {"id": "hand_far", "parent": "fore_far", "source": "hand2", "pivot": [-40, -200], "tip": [-40, -190]}],
+        "params": {"position": [900, 900], "turn_arm_near": {"keys": [[0, 30], [6, 45]]}, "turn_fore_near": 30}});
+    let nodes = json!({
+        "body": art(), "arm": art(), "hand": art(), "hand2": art(), "cup": art(), "man": two,
+        "out": {"op": "over", "inputs": ["man", "cup"]},
+        "holds": snap(json!([
+            {"what": "cup", "at": [0, 10], "to": "man.hand_near", "until": 3},
+            {"what": "cup", "at": [0, -10], "to": "man.hand_far", "from": 3},
+            {"what": "man.hand_far", "to": "cup", "to_at": [0, -10], "from": 2, "until": 3, "before": 0.5}]))});
+    let flat = laid(&film(nodes, json!({})));
+    let (near, other) = (
+        |t: f64| lands(&flat, "hand", [40.0, -190.0], t),
+        |t: f64| lands(&flat, "hand2", [-40.0, -190.0], t),
+    );
+    for k in 0..360 {
+        let t = k as f64 / 60.0;
+        let cup = |p: P| lands(&flat, "cup", p, t);
+        if t < 3.0 - 1e-9 {
+            assert!(far(cup([0.0, 10.0]), near(t)) < 1e-6, "at {t}");
+        }
+        if t >= 2.0 {
+            let d = far(cup([0.0, -10.0]), other(t));
+            assert!(d < 1e-6, "{d} at {t}");
+        }
+    }
+}
+
+fn said(nodes: Json, components: Json) -> Vec<String> {
+    let found = misses(&film(nodes, components), Path::new("."));
+    found.iter().map(|p| format!("{}: {}", p.node, p.message)).collect()
+}
+
+fn touch(items: Json) -> Json {
+    json!({"op": "touch", "items": items})
+}
+
+/// One message, with all of `parts` in it.
+fn one(said: &[String], parts: &[&str]) {
+    assert!(said.len() == 1 && parts.iter().all(|p| said[0].contains(p)), "{said:?}");
+}
+
+#[test]
+fn a_miss_is_named_with_its_px_and_times() {
+    // The cup is 30 px off the palm from 2 to 3 s, in the frame 2 times that.
+    let nodes = json!({
+        "body": art(), "arm": art(), "hand": art(), "cup": art(),
+        "man": with(man(), json!({"params": {"position": [700, 900]}})),
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [740, 710], "hold"], [2, [770, 710], "hold"], [3, [740, 710]]]}}},
+        "world": {"op": "scene2d", "items": [{"source": "man"}, {"source": "cup_at"}]},
+        "out": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": [740, 710], "zoom": 2}},
+        "meets": touch(json!([{"what": "man.hand_near", "to": "cup_at"}]))});
+    let found = said(nodes.clone(), json!({}));
+    one(
+        &found,
+        &[
+            "meets#0",
+            "`man.hand_near` misses `cup_at` by up to 60 px from 2.0 to 3.0 s",
+        ],
+    );
+    // Told that is near enough, or not to look then, it is silent.
+    let list = |line: Json| {
+        let nodes = with(nodes.clone(), json!({"meets": touch(json!([line]))}));
+        said(nodes, json!({}))
+    };
+    for quiet in [
+        json!({"what": "man.hand_near", "to": "cup_at", "within": 61}),
+        json!({"what": "man.hand_near", "to": "cup_at", "until": 2}),
+        json!({"what": "man.hand_near", "to": "cup_at", "from": 3}),
+    ] {
+        assert_eq!(list(quiet.clone()), Vec::<String>::new(), "{quiet}");
+    }
+    // A line that never counts says so.
+    one(
+        &list(json!({"what": "man.hand_near", "to": "cup_at", "from": 8})),
+        &["never seen at once"],
+    );
+    one(
+        &list(json!({"what": "man.hand_neer", "to": "cup_at"})),
+        &["did you mean `hand_near`?"],
+    );
+    // A film without lists has nothing to say.
+    assert!(said(with(nodes, json!({"meets": art()})), json!({})).is_empty());
+}
+
+/// What nobody sees doesn't count: before it fades in, in a closed window,
+/// off the frame.
+#[test]
+fn only_what_is_seen_counts() {
+    let nodes = |over: Json| {
+        with(
+            json!({
+                "cup": art(), "table": art(),
+                "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+                    "anchor": [0, 0], "position": {"keys": [[0, [300, 300]], [2, [900, 700]]]}}},
+                "shown": {"op": "opacity", "inputs": {"source": "cup_at"}, "params": {
+                    "opacity": {"keys": [[0, 0, "hold"], [2, 1]]}}},
+                "table_at": {"op": "transform", "inputs": {"source": "table"}, "params": {
+                    "anchor": [0, 0], "position": [900, 700]}},
+                "out": {"op": "over", "inputs": ["table_at", "shown"]},
+                "meets": touch(json!([{"what": "cup_at", "to": "table_at"}]))}),
+            over,
+        )
+    };
+    assert_eq!(said(nodes(json!({})), json!({})), Vec::<String>::new());
+    let opaque = json!({"shown": {"op": "opacity", "inputs": {"source": "cup_at"}, "params": {"opacity": 1}}});
+    one(&said(nodes(opaque), json!({})), &["from 0.0 to 2.0 s"]);
+    let timed = json!({"shown": {"op": "opacity", "inputs": {"source": "cup_at"}, "timing": {"in": 2}},
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "timing": {"in": 2}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [300, 300]], [2, [900, 700]]]}}}});
+    assert_eq!(said(nodes(timed), json!({})), Vec::<String>::new());
+    let gone = json!({"shown": {"op": "opacity", "inputs": {"source": "cup_at"}},
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [3000, 700]}},
+        "table_at": {"op": "transform", "inputs": {"source": "table"}, "params": {"anchor": [0, 0], "position": [4000, 700]}}});
+    one(&said(nodes(gone), json!({})), &["never seen at once"]);
+}
+
+#[test]
+fn an_arm_that_is_too_short_says_by_how_much() {
+    // Its cup is 60 px past where a 130 px arm ends, from 3 s on.
+    let nodes = |list: Json, reach: Json| {
+        json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": with(json!({"position": [700, 900]}), reach)})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [840, 580], "hold"], [3, [930, 580]]]}}},
+            "out": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": list})
+    };
+    let held = snap(json!([{"what": "man.hand_near", "to": "cup_at"}]));
+    let found = said(nodes(held, json!({})), json!({}));
+    one(
+        &found,
+        &[
+            "holds#0: `man.hand_near` can't reach `cup_at`: 6",
+            " px short from 3.0 to 6.0 s",
+        ],
+    );
+    // Told by its own param: the same.
+    let told = json!({"reach_arm_near": {"keys": [[0, [840, 580], "hold"], [3, [930, 580]]]}});
+    let found = said(nodes(snap(json!([])), told), json!({}));
+    one(
+        &found,
+        &[
+            "man: `arm_near` can't reach as far as it is told: 7",
+            " px short from 3.0 to 6.0 s",
+        ],
+    );
+    let near = json!({"reach_arm_near": {"keys": [[0, [840, 580], "hold"], [3, [820, 600]]]}});
+    assert_eq!(said(nodes(snap(json!([])), near), json!({})), Vec::<String>::new());
+}
+
+#[test]
+fn jumps_and_things_left_in_the_air_are_named() {
+    let nodes = |items: Json| {
+        json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": {"position": [700, 900], "turn_arm_near": {"keys": [[0, 0], [3, 0], [6, -80]]}}})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [820, 800]}},
+            "out": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": snap(items)})
+    };
+    // Taken from 120 px away, at once.
+    let found = said(
+        nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2}])),
+        json!({}),
+    );
+    one(
+        &found,
+        &[
+            "`cup_at` jumps 120 px as it is taken to `man.hand_near` at 2.0 s",
+            "`before`",
+        ],
+    );
+    let slow = json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5}]);
+    assert_eq!(said(nodes(slow), json!({})), Vec::<String>::new());
+    // Let go as the arm moves on.
+    let found = said(
+        nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5, "until": 3.5}])),
+        json!({}),
+    );
+    one(
+        &found,
+        &["`cup_at` is held by nothing after 3.5 s and stays in the air as `man.hand_near` goes on"],
+    );
+    for fine in [
+        json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5, "until": 3.5, "then": "stay"}]),
+        json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5, "until": 3.5},
+            {"what": "cup_at", "to": [740, 730], "from": 3.7, "before": 0.2}]),
+        // (Nothing moves on: it is as good as held.)
+        json!([{"what": "cup_at", "to": "man.hand_near", "from": 1, "before": 0.5, "until": 2.9, "then": "back", "after": 0.5}]),
+    ] {
+        assert_eq!(said(nodes(fine.clone()), json!({})), Vec::<String>::new(), "{fine}");
+    }
+}
+
+#[test]
+fn rings_and_two_cameras_are_named() {
+    let found = said(
+        scene(
+            snap(json!([
+                {"what": "cup_at", "to": "man.hand_near"},
+                {"what": "man.hand_near", "to": "cup_at"}])),
+            json!({}),
+        ),
+        json!({}),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|s| s.contains("`cup_at` and `man.hand_near` wait for each other")),
+        "{found:?}"
+    );
+    // Two cameras at once, the cup on a nearer layer than the hand.
+    let nodes = with(
+        scene(snap(json!([{"what": "cup_at", "to": "man.hand_near"}])), json!({})),
+        json!({
+            "wide": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 1.2}},
+            "close": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 3}},
+            "inset": {"op": "crop", "inputs": {"source": "close"}, "params": {"center": [300, 300], "size": [300, 300]}},
+            "out": {"op": "over", "inputs": ["wide", "inset"]}}),
+    );
+    let found = said(nodes, json!({}));
+    assert!(
+        found.iter().any(|s| s.contains("two cameras show `cup_at` at once")),
+        "{found:?}"
+    );
+}
+
+/// The scenes that hold exactly have nothing to say.
+#[test]
+fn what_holds_is_silent() {
+    let held = snap(json!([
+        {"what": "cup_at", "at": [0, -8], "to": "man.hand_near", "from": 1, "until": 4, "before": 0.6, "then": "stay"},
+        {"what": "out.look", "to": "man", "from": 4, "before": 1}]));
+    let nodes = scene(
+        held,
+        json!({"man": with(man(), json!({"params": {
+        "breathe": 1, "turn_arm_near": {"keys": [[0, -20], [3, 60], [6, -30]]}}}))}),
+    );
+    assert_eq!(said(nodes, json!({})), Vec::<String>::new());
+}

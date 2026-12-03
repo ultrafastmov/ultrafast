@@ -96,6 +96,8 @@ pub struct Hold {
     pub along: Option<Param>,
     /// Px a touch may be off.
     pub within: Option<f64>,
+    /// It says what happens once it is let go.
+    pub lands: bool,
 }
 
 /// Whether something turns with what it is stuck to.
@@ -169,6 +171,7 @@ impl Hold {
             offset: None,
             along: None,
             within: None,
+            lands: false,
         }
     }
 
@@ -229,6 +232,7 @@ impl Hold {
             offset: point("offset"),
             along: point("along"),
             within: num("within"),
+            lands: text("then").is_some(),
         })
     }
 }

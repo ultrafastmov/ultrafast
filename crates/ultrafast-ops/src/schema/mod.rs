@@ -11,6 +11,7 @@ mod keys;
 mod light;
 mod rig;
 mod simulate;
+mod snap;
 mod three;
 
 use serde_json::{Value, json};
@@ -80,6 +81,7 @@ const FAMILIES: &[&[OpSchema]] = &[
     draw::OPS,
     combine::OPS,
     film::OPS,
+    snap::OPS,
     three::OPS,
     simulate::OPS,
     effects::OPS,
@@ -138,6 +140,11 @@ const POINTS: &[&str] = &[
 pub fn is_point(op: &str, k: &str) -> bool {
     let reaches = k.starts_with("reach_") && !k.starts_with("reach_mix_") && !k.starts_with("reach_at_");
     (POINTS.contains(&k) || reaches) && find(op).and_then(|s| op_param(s, k)).is_some_and(|p| p.1 == "vec2")
+}
+
+/// Whether a text could be a point's name.
+pub fn may_name(s: &str) -> bool {
+    !s.is_empty() && s.len() < 200 && !s.starts_with(['$', '@', '#']) && !s.contains([' ', ','])
 }
 
 fn all_params(s: &OpSchema) -> impl Iterator<Item = &'static P> {
@@ -483,7 +490,10 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                                 );
                             }
                             // (A cue inside a component is a time of its instances.)
+                            // (A point's name is looked up with the rest of the film.)
+                            let named = matches!(v, Param::Text(s) if may_name(s)) && is_point(&node.op, k);
                             if !v.uses_cues(k)
+                                && !named
                                 && let Some((severity, msg)) = type_mismatch(p, v)
                             {
                                 issue(&path, severity, format!("param `{k}`: {msg}"));
@@ -598,7 +608,10 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     if let Ok(order) = doc.reachable_topo_order() {
         let reachable: std::collections::HashSet<&String> = order.iter().collect();
         for id in doc.nodes.keys() {
-            let used_elsewhere = doc.nodes.get(id).is_some_and(|n| n.op == "audio");
+            let used_elsewhere = doc
+                .nodes
+                .get(id)
+                .is_some_and(|n| n.op == "audio" || ultrafast_graph::snap::is_list(n));
             if !reachable.contains(id) && !used_elsewhere {
                 issue(id, "info", "not reachable from the output (not rendered)".into());
             }
@@ -1009,6 +1022,8 @@ fn type_mismatch(p: &P, v: &Param) -> Option<(&'static str, String)> {
         ("text", _) => (!matches!(v, Param::Text(_))).then_some("error"),
         ("text|number[]", _) => matches!(v, Param::Bool(_)).then_some("error"),
         ("bool", _) => (!matches!(v, Param::Bool(_))).then_some("error"),
+        ("bool|number", Param::Bool(_)) => None,
+        ("bool|number", _) => counted(len == Some(1)),
         (_, Param::Text(s)) if options.is_some() => {
             (!options.unwrap_or("").split('|').any(|o| o == s)).then_some("error")
         }

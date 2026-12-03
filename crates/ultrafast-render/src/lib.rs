@@ -50,6 +50,7 @@ pub mod review;
 mod rig;
 pub mod scene3d;
 mod sim;
+pub mod snap;
 mod specialize;
 pub mod svg;
 pub mod swarm;
@@ -597,9 +598,6 @@ pub struct Renderer {
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
     flat: Option<((u64, u64), Arc<ultrafast_graph::Flat>)>,
-    /// Loudness envelopes of soundtracks driving params (120 per second,
-    /// normalized), by file, band and release.
-    envelopes: HashMap<String, Option<Arc<Vec<f32>>>>,
     /// Where swarm particles settle, by the shape they form.
     swarm_homes: HashMap<u64, Arc<Vec<[f32; 2]>>>,
     three: Option<Three>,
@@ -627,15 +625,8 @@ pub struct Renderer {
     frame_no: u64,
     /// Simulation state by node.
     sims: HashMap<NodeId, sim::SimState>,
-    /// Built blocks by their params and frame size.
-    blocks: HashMap<String, Arc<ultrafast_graph::Component>>,
-    /// Built caption tracks by their params and transcript file time.
-    captions: HashMap<String, Arc<ultrafast_graph::Component>>,
-    /// Built face-follow cameras by their params, face file time and format.
-    follows: HashMap<String, Arc<ultrafast_graph::Component>>,
-    /// Imported SVG files by (src, size), with the file time they were read at.
-    svgs: HashMap<String, (Option<std::time::SystemTime>, Arc<svg::Imported>)>,
-    lotties: HashMap<String, (Option<std::time::SystemTime>, Arc<lottie::Imported>)>,
+    /// What laying documents out keeps.
+    kept: expand::Kept,
     /// The frame being rendered (motion-blur samples share it).
     frame_t: f64,
     /// While rendering motion-blur samples: (sample, samples, frame time,
@@ -778,7 +769,6 @@ impl Renderer {
             acc: None,
             videos: HashMap::new(),
             flat: None,
-            envelopes: HashMap::new(),
             swarm_homes: HashMap::new(),
             three: None,
             accum: None,
@@ -791,11 +781,7 @@ impl Renderer {
             image_wait: 0.0,
             frame_no: 0,
             sims: HashMap::new(),
-            svgs: HashMap::new(),
-            lotties: HashMap::new(),
-            captions: HashMap::new(),
-            follows: HashMap::new(),
-            blocks: HashMap::new(),
+            kept: Default::default(),
             frame_t: 0.0,
             mb_sample: None,
             mb_full: std::env::var("ULTRAFAST_MB_FULL").is_ok(),
@@ -938,7 +924,6 @@ impl Renderer {
         self.acc = None;
         self.videos.clear();
         self.flat = None;
-        self.envelopes.clear();
         self.swarm_homes.clear();
         if let Some(three) = self.three.as_mut() {
             three.attachments = None;
@@ -950,11 +935,7 @@ impl Renderer {
         self.diff_buf = None;
         self.retained.clear();
         self.sims.clear();
-        self.blocks.clear();
-        self.captions.clear();
-        self.follows.clear();
-        self.svgs.clear();
-        self.lotties.clear();
+        self.kept = Default::default();
         self.diagnostics.clear();
     }
 

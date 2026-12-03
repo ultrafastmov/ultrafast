@@ -6,11 +6,40 @@ use super::*;
 
 type UsedBy = fn(&Document) -> bool;
 
+/// Lays documents out. Needs no GPU (but to find faces in footage that were
+/// never tracked).
+pub(crate) struct Expander<'a> {
+    pub device: Option<&'a Device>,
+    pub base_dir: &'a Path,
+    pub fonts: &'a mut geom::Fonts,
+    pub kept: &'a mut Kept,
+    pub diagnostics: &'a mut Vec<Diagnostic>,
+    /// What is stuck is asked for, though nothing may be.
+    pub inspect: bool,
+}
+
+/// What is kept from one document to the next.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// Built blocks by their params and frame size.
+    blocks: HashMap<String, Arc<ultrafast_graph::Component>>,
+    /// Built caption tracks by their params and transcript file time.
+    captions: HashMap<String, Arc<ultrafast_graph::Component>>,
+    /// Built face-follow cameras by their params, face file time and format.
+    follows: HashMap<String, Arc<ultrafast_graph::Component>>,
+    /// Imported SVG files by (src, size), with the file time they were read at.
+    svgs: Imports<svg::Imported>,
+    lotties: Imports<lottie::Imported>,
+    /// Loudness envelopes of soundtracks driving params (120 per second,
+    /// normalized), by file, band and release.
+    envelopes: HashMap<String, Option<Arc<Vec<f32>>>>,
+}
+
 /// One kind of node that stands for others.
 struct ExpandPass {
     used_by: UsedBy,
     /// The document with those nodes turned into what they stand for.
-    run: fn(&mut Renderer, &Document) -> Document,
+    run: fn(&mut Expander, &Document) -> Document,
 }
 
 /// Every kind, in the order they run: what one makes, later ones may expand
@@ -18,59 +47,59 @@ struct ExpandPass {
 const PASSES: &[ExpandPass] = &[
     ExpandPass {
         used_by: |d| uses_op(d, &["block", "code"]),
-        run: Renderer::pass_blocks,
+        run: |x, d| x.pass_blocks(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, &["stack"]),
-        run: Renderer::pass_stacks,
+        run: |x, d| x.pass_stacks(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, &["raymarch"]),
-        run: Renderer::pass_raymarch,
+        run: |x, d| x.pass_raymarch(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, &["transition"]),
-        run: Renderer::pass_transitions,
+        run: |x, d| x.pass_transitions(d),
     },
     ExpandPass {
         used_by: |d| anywhere(d, flat3d::used_by),
-        run: Renderer::pass_pins,
+        run: |x, d| x.pass_pins(d),
     },
     ExpandPass {
         used_by: |d| anywhere(d, rig::used_by),
-        run: Renderer::pass_rigs,
+        run: |x, d| x.pass_rigs(d),
     },
     ExpandPass {
         used_by: |d| anywhere(d, effects::used_by),
-        run: Renderer::pass_effects,
+        run: |x, d| x.pass_effects(d),
     },
     ExpandPass {
         used_by: |d| anywhere(d, texture::used_by),
-        run: Renderer::pass_textures,
+        run: |x, d| x.pass_textures(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, looks::OPS),
-        run: Renderer::pass_looks,
+        run: |x, d| x.pass_looks(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, camera2d::OPS),
-        run: Renderer::pass_cameras,
+        run: |x, d| x.pass_cameras(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, &["captions"]),
-        run: Renderer::pass_captions,
+        run: |x, d| x.pass_captions(d),
     },
     ExpandPass {
         used_by: |d| uses_op(d, &["clip_camera"]),
-        run: Renderer::pass_follow,
+        run: |x, d| x.pass_follow(d),
     },
     ExpandPass {
         used_by: svg::used_by,
-        run: Renderer::pass_svgs,
+        run: |x, d| x.pass_svgs(d),
     },
     ExpandPass {
         used_by: lottie::used_by,
-        run: Renderer::pass_lotties,
+        run: |x, d| x.pass_lotties(d),
     },
 ];
 
@@ -190,6 +219,7 @@ pub(crate) fn needs_flat(doc: &Document) -> bool {
         || pushdown::wanted(doc)
         || light::used_by(doc)
         || instances::used_by(doc)
+        || snap::used_by(doc)
         || !doc.components.is_empty()
 }
 
@@ -244,12 +274,42 @@ impl Renderer {
         {
             return Ok(f.clone());
         }
+        let (mut f, _) = self.expander().laid_out(doc)?;
+        if light::used_by(&f.doc) {
+            let problems = light::attach(&mut f);
+            self.expander().report(problems);
+        }
+        if pushdown::wanted(&f.doc) {
+            pushdown::distribute(&mut f);
+        }
+        let f = Arc::new(f);
+        self.flat = Some((key, f.clone()));
+        Ok(f)
+    }
+
+    pub(crate) fn expander(&mut self) -> Expander<'_> {
+        Expander {
+            device: Some(&self.device),
+            base_dir: &self.base_dir,
+            fonts: &mut self.fonts,
+            kept: &mut self.kept,
+            diagnostics: &mut self.diagnostics,
+            inspect: false,
+        }
+    }
+}
+
+impl Expander<'_> {
+    /// The document with every node turned into what it stands for and every
+    /// component expanded, its transforms where they were written; and what
+    /// is stuck in it.
+    pub fn laid_out(&mut self, doc: &Document) -> Result<(ultrafast_graph::Flat, Option<snap::Holds>), RenderError> {
         // Shots come first: everything after works inside them.
         let shots;
         let mut doc = doc;
         if doc.uses_shots() {
             let mut d = doc.clone();
-            let failed = d.load_cues(&self.base_dir).err();
+            let failed = d.load_cues(self.base_dir).err();
             let x = d.with_shots();
             self.report(
                 x.problems
@@ -268,11 +328,13 @@ impl Renderer {
         // Components whose nodes expand from their params get a copy per
         // instance with the instance's values in, so those nodes expand
         // wherever they are.
-        let mut own = specialize::per_instance(doc, |op| PER_INSTANCE.contains(&op) || effects::is(op));
+        let mut own = specialize::per_instance(doc, &snap::Given::of(doc), |n| {
+            PER_INSTANCE.contains(&n.op.as_str()) || effects::is(&n.op) || snap::used_by_node(n)
+        });
         // Cues are read before nodes that expand from their times.
         if doc.uses_cues() {
             let mut d = own.unwrap_or_else(|| doc.clone());
-            let failed = d.load_cues(&self.base_dir).err();
+            let failed = d.load_cues(self.base_dir).err();
             let mut problems = d.read_cues();
             if let Some(message) = failed {
                 problems = vec![(
@@ -283,6 +345,12 @@ impl Renderer {
             self.report_cues(problems);
             own = Some(d);
         }
+        // What is stuck to other things gets numbers to be.
+        let mut holds = None;
+        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), self.inspect) {
+            own = Some(next);
+            holds = Some(h);
+        }
         for pass in PASSES {
             let d = own.as_ref().unwrap_or(doc);
             if (pass.used_by)(d) {
@@ -292,27 +360,32 @@ impl Renderer {
         }
         let doc = own.as_ref().unwrap_or(doc);
         let mut f = if builtins::used_by(doc) {
-            builtins::with_builtins(doc).flatten_in(&self.base_dir)?
+            builtins::with_builtins(doc).flatten_in(self.base_dir)?
         } else {
-            doc.flatten_in(&self.base_dir)?
+            doc.flatten_in(self.base_dir)?
         };
         self.report_cues(std::mem::take(&mut f.cue_problems));
         self.bake_audio_drivers(&mut f.doc);
+        if let Some(h) = &mut holds {
+            snap::attach(&mut f, h);
+            let bad = h.problems.iter().filter(|p| p.error);
+            self.report(bad.map(|p| (p.node.clone(), p.message.clone())).collect());
+        }
         if instances::used_by(&f.doc) {
-            let base = self.base_dir.clone();
-            let problems = instances::attach(&mut f, &mut self.fonts, &base);
+            let problems = instances::attach(&mut f, self.fonts, self.base_dir);
             self.report(problems);
         }
-        if light::used_by(&f.doc) {
-            let problems = light::attach(&mut f);
-            self.report(problems);
+        Ok((f, holds))
+    }
+
+    fn diagnose(&mut self, node: &str, message: String) {
+        let d = Diagnostic {
+            node: node.to_string(),
+            message,
+        };
+        if !self.diagnostics.contains(&d) {
+            self.diagnostics.push(d);
         }
-        if pushdown::wanted(&f.doc) {
-            pushdown::distribute(&mut f);
-        }
-        let f = Arc::new(f);
-        self.flat = Some((key, f.clone()));
-        Ok(f)
     }
 
     /// Reports what a pass found wrong.
@@ -332,16 +405,16 @@ impl Renderer {
     fn pass_blocks(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
         self.in_scopes(&mut d, Self::expand_blocks);
-        if self.blocks.len() > 64 {
-            self.blocks.clear();
+        if self.kept.blocks.len() > 64 {
+            self.kept.blocks.clear();
         }
         d
     }
 
     fn pass_stacks(&mut self, doc: &Document) -> Document {
-        let base = self.base_dir.clone();
+        let base = self.base_dir.to_path_buf();
         let (mut d, mut problems) = if layout::used_by(doc) {
-            layout::expand(doc, &mut self.fonts, &base)
+            layout::expand(doc, &mut *self.fonts, &base)
         } else {
             (doc.clone(), Vec::new())
         };
@@ -361,7 +434,7 @@ impl Renderer {
                 nodes.insert(port.clone(), clear_layer());
             }
             let scoped = Document::of_graph(d.version, d.format, c.output.clone(), nodes);
-            let (mut out, p) = layout::expand(&scoped, &mut self.fonts, &base);
+            let (mut out, p) = layout::expand(&scoped, &mut *self.fonts, &base);
             problems.extend(p.into_iter().map(|(n, m)| (format!("{name}/{n}"), m)));
             for port in &ports {
                 out.nodes.remove(port);
@@ -431,8 +504,8 @@ impl Renderer {
     fn pass_captions(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
         self.in_scopes(&mut d, Self::expand_captions);
-        if self.captions.len() > 32 {
-            self.captions.clear();
+        if self.kept.captions.len() > 32 {
+            self.kept.captions.clear();
         }
         d
     }
@@ -440,16 +513,16 @@ impl Renderer {
     fn pass_follow(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
         self.in_scopes(&mut d, Self::expand_follow);
-        if self.follows.len() > 32 {
-            self.follows.clear();
+        if self.kept.follows.len() > 32 {
+            self.kept.follows.clear();
         }
         d
     }
 
     fn pass_svgs(&mut self, doc: &Document) -> Document {
-        let base = self.base_dir.clone();
+        let base = self.base_dir.to_path_buf();
         let mut problems = Vec::new();
-        let svgs = &mut self.svgs;
+        let svgs = &mut self.kept.svgs;
         let d = svg::expand(
             doc,
             |_, node| imported(svgs, node, &base, |node| svg::import_node(node, &base)),
@@ -460,9 +533,9 @@ impl Renderer {
     }
 
     fn pass_lotties(&mut self, doc: &Document) -> Document {
-        let base = self.base_dir.clone();
+        let base = self.base_dir.to_path_buf();
         let mut problems = Vec::new();
-        let (cache, fonts) = (&mut self.lotties, &mut self.fonts);
+        let (cache, fonts) = (&mut self.kept.lotties, &mut *self.fonts);
         let d = lottie::expand(
             doc,
             |_, node| imported(cache, node, &base, |node| lottie::import_node(node, &base, fonts)),
@@ -509,7 +582,7 @@ impl Renderer {
         fmt: &ultrafast_graph::Format,
         scope: &str,
     ) {
-        let base = self.base_dir.clone();
+        let base = self.base_dir.to_path_buf();
         let ids: Vec<String> = nodes
             .iter()
             .filter(|(_, n)| n.op == "block" || n.op == "code")
@@ -518,15 +591,15 @@ impl Renderer {
         for id in ids {
             let node = nodes[&id].clone();
             let key = format!("{}|{:?}|{:?}", node.op, node.params, (fmt.width, fmt.height));
-            let built = match self.blocks.get(&key) {
+            let built = match self.kept.blocks.get(&key) {
                 Some(c) => Ok(c.clone()),
-                None if node.op == "code" => code::build(&node, fmt, &mut self.fonts, &base).map(Arc::new),
-                None => blocks::build(&node, fmt, &mut self.fonts, &base).map(Arc::new),
+                None if node.op == "code" => code::build(&node, fmt, &mut *self.fonts, &base).map(Arc::new),
+                None => blocks::build(&node, fmt, &mut *self.fonts, &base).map(Arc::new),
             };
             let n = nodes.get_mut(&id).unwrap();
             match built {
                 Ok(c) => {
-                    self.blocks.insert(key, c.clone());
+                    self.kept.blocks.insert(key, c.clone());
                     // A block costs nothing once it has exited: it
                     // gets a window over its own lifetime.
                     if n.op == "block"
@@ -560,7 +633,7 @@ impl Renderer {
         fmt: &ultrafast_graph::Format,
         scope: &str,
     ) {
-        let base = self.base_dir.clone();
+        let base = self.base_dir.to_path_buf();
         let ids: Vec<String> = nodes
             .iter()
             .filter(|(_, n)| n.op == "captions")
@@ -575,16 +648,16 @@ impl Renderer {
                 _ => None,
             };
             let key = format!("{:?}|{:?}|{:?}", node.params, src_time, (fmt.width, fmt.height));
-            let built = match self.captions.get(&key) {
+            let built = match self.kept.captions.get(&key) {
                 Some(c) => Ok(c.clone()),
                 None => captions::words_of(&node, &base)
-                    .and_then(|w| captions::build(&w, &node, fmt, &mut self.fonts, &base))
+                    .and_then(|w| captions::build(&w, &node, fmt, &mut *self.fonts, &base))
                     .map(Arc::new),
             };
             let n = nodes.get_mut(&id).unwrap();
             match built {
                 Ok(c) => {
-                    self.captions.insert(key, c.clone());
+                    self.kept.captions.insert(key, c.clone());
                     let name = format!("captions:{scope}{id}");
                     made.insert(name.clone(), (*c).clone());
                     n.op = name;
@@ -627,7 +700,10 @@ impl Renderer {
         } else {
             base.join(src)
         };
-        let faces = autofaces::track(&self.device, &path, start, start + duration)?;
+        let Some(device) = self.device else {
+            return Err("its faces are found with a GPU".into());
+        };
+        let faces = autofaces::track(device, &path, start, start + duration)?;
         let mut node = node.clone();
         node.params.insert("faces".into(), Param::Text(faces.to_string()));
         Ok(node)
@@ -641,7 +717,7 @@ impl Renderer {
         fmt: &ultrafast_graph::Format,
         scope: &str,
     ) {
-        let base = self.base_dir.clone();
+        let base = self.base_dir.to_path_buf();
         let ids: Vec<String> = nodes
             .iter()
             .filter(|(_, n)| n.op == "clip_camera")
@@ -655,7 +731,7 @@ impl Renderer {
                 follow::inputs_time(&node, &base),
                 (fmt.width, fmt.height, fmt.fps.to_bits(), fmt.duration.to_bits())
             );
-            let built = match self.follows.get(&key) {
+            let built = match self.kept.follows.get(&key) {
                 Some(c) => Ok(c.clone()),
                 None => self
                     .with_faces(&node, fmt, &base)
@@ -664,7 +740,7 @@ impl Renderer {
             let n = nodes.get_mut(&id).unwrap();
             match built {
                 Ok(c) => {
-                    self.follows.insert(key, c.clone());
+                    self.kept.follows.insert(key, c.clone());
                     let name = format!("clip_camera:{scope}{id}");
                     made.insert(name.clone(), (*c).clone());
                     n.op = name;
@@ -729,7 +805,7 @@ impl Renderer {
 
     pub(crate) fn envelope(&mut self, a: &ultrafast_graph::driver::AudioDriver) -> Option<Arc<Vec<f32>>> {
         let key = format!("{}|{}|{}", a.src, a.band, a.smooth);
-        if let Some(e) = self.envelopes.get(&key) {
+        if let Some(e) = self.kept.envelopes.get(&key) {
             return e.clone();
         }
         let path = media_path(&self.base_dir, &a.src);
@@ -744,7 +820,7 @@ impl Renderer {
                 None
             }
         };
-        self.envelopes.insert(key, env.clone());
+        self.kept.envelopes.insert(key, env.clone());
         env
     }
 }
