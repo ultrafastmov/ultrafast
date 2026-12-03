@@ -111,7 +111,8 @@ list is refused, so a setting that is added to ultrafast later is refused too, u
 
 A film may take at most 60,000 nodes, 100,000 copies, 20 million lines and curves and 500 effects from all its packs together (about twenty
 rich shots in one document). On Linux, while a film
-uses packs, the program stops before the computer runs out of memory, says so, and leaves nothing half-written. Films without packs run as
+uses packs, the program holds at most what it held and half of the memory that was free when it began (`ULTRAFAST_PACK_MEMORY_MB` says another
+amount). At more, or when the computer's memory is nearly full, it stops, says so, and leaves nothing half-written. Films without packs run as
 they always have.
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left

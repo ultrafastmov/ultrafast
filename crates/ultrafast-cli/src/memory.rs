@@ -1,65 +1,100 @@
-//! Stops the program before the computer runs out of memory while it works
-//! with packs: a stranger's pack may ask for more than there is, and a
-//! computer whose memory is full stands still and ends other programs first.
+//! Stops the program before it takes too much of the computer's memory while
+//! it works with packs: a stranger's pack may ask for more than there is, and
+//! a computer whose memory is full stands still and ends other programs first.
 //! Films without packs run as they always have: nothing is watched.
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use ultrafast_gpu::HostMemory;
 use ultrafast_graph::pack;
 
 /// Less than this share of the memory left is too little.
 const LEFT: u64 = 16;
-/// What this program must hold of it, at least, to be the one to stop.
+/// What this program must hold of it, at least, to be the one to stop then.
 const OWN: u64 = 8;
+/// What it may always take.
+const ENOUGH: u64 = 768 << 20;
+/// What it may take, in megabytes, said by whoever runs it.
+const MOST_VAR: &str = "ULTRAFAST_PACK_MEMORY_MB";
 
-/// Watches the computer's memory whenever the program works with packs.
+/// What it may hold while it works with packs.
+static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Watches this program's memory whenever it works with packs.
 pub fn for_packs() {
     pack::when_used(watch);
 }
 
+/// It begins to work with packs.
 fn watch() {
-    if ultrafast_gpu::host_memory().is_none() || std::env::var_os("ULTRAFAST_NO_MEMORY_WATCH").is_some() {
-        return;
-    }
+    let Some(m) = ultrafast_gpu::host_memory() else { return };
+    let own = ultrafast_gpu::held_memory().unwrap_or(0);
+    let said = std::env::var(MOST_VAR).ok().and_then(|v| v.trim().parse().ok());
+    MOST.store(most(m, own, said), Ordering::Relaxed);
+    look();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("memory".into()).spawn(watching);
     });
 }
 
-fn watching() {
-    loop {
-        // (Memory fills by a few GB a second at most.)
-        let mut pause = 200;
-        if pack::any_in_use() {
-            let Some(m) = ultrafast_gpu::host_memory() else { return };
-            let own = ultrafast_gpu::held_memory().unwrap_or(0);
-            if too_full(m, own) && pack::any_in_use() {
-                stop(m, own);
-            }
-            if m.free < m.total / 4 {
-                pause = 25;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(pause));
+/// What it may hold: what was said, or what it holds and half of what is free.
+fn most(m: HostMemory, own: u64, said: Option<u64>) -> u64 {
+    match said {
+        Some(mb) => mb << 20,
+        None => own + (m.free / 2).max(ENOUGH),
     }
 }
 
-/// Whether so little is left that a program holding `own` should stop.
-fn too_full(m: HostMemory, own: u64) -> bool {
-    m.free < m.total / LEFT && own > m.total / OWN
+fn watching() {
+    while let Some(close) = look() {
+        // (Memory fills by a few GB a second at most.)
+        std::thread::sleep(Duration::from_millis(if close { 20 } else { 100 }));
+    }
 }
 
-fn stop(m: HostMemory, own: u64) -> ! {
-    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+/// Stops if it must. Whether it is near that (None: not known here).
+fn look() -> Option<bool> {
+    if !pack::any_in_use() {
+        return Some(false);
+    }
+    let m = ultrafast_gpu::host_memory()?;
+    let own = ultrafast_gpu::held_memory().unwrap_or(0);
+    let most = MOST.load(Ordering::Relaxed);
+    if let Some(why) = too_much(m, own, most)
+        && pack::any_in_use()
+    {
+        stop(&why);
+    }
+    Some(own > most / 4 || m.free < m.total / 4)
+}
+
+/// Why a program that holds `own` should stop.
+fn too_much(m: HostMemory, own: u64, most: u64) -> Option<String> {
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    if own > most {
+        return Some(format!(
+            "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began; {MOST_VAR} \
+             says how many megabytes, if the film is meant to be this large)",
+            gb(own),
+            gb(most)
+        ));
+    }
+    (m.free < m.total / LEFT && own > m.total / OWN).then(|| {
+        format!(
+            "this program holds {}, and only {} of the computer's {} are left",
+            gb(own),
+            gb(m.free),
+            gb(m.total)
+        )
+    })
+}
+
+fn stop(why: &str) -> ! {
     let said = format!(
-        "stopped before the computer runs out of memory: this program holds {:.1} GB, and {:.1} of {:.1} GB are left. \
-         The film uses packs, and a pack's part can be larger than it looks: draw smaller (--size), with fewer --workers, \
-         or leave parts out to find the one. Nothing half-written is left behind",
-        gb(own),
-        gb(m.free),
-        gb(m.total)
+        "stopped before the computer runs out of memory: {why}. A pack's part can be larger than it looks: draw smaller (--size), with fewer \
+         --workers, or leave parts out to find the one. Nothing half-written is left behind"
     );
     // Programs this one started (ffmpeg) end with it: on their own they would
     // make a file of what they were given.
@@ -127,14 +162,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_large_program_stops_and_only_when_little_is_left() {
+    fn it_takes_half_of_what_is_free_and_leaves_the_computer_some() {
         let gb = |n: u64| n << 30;
         let m = |free: u64| HostMemory { total: gb(48), free };
-        assert!(too_full(m(gb(1)), gb(20)));
-        assert!(!too_full(m(gb(1)), gb(2)), "another program filled it");
-        assert!(!too_full(m(gb(4)), gb(40)), "there is room");
+        // What it holds and half of what is free, or what was said.
+        assert_eq!(most(m(gb(30)), gb(1), None), gb(16));
+        assert_eq!(most(m(0), gb(1), None), gb(1) + ENOUGH);
+        assert_eq!(most(m(gb(30)), gb(1), Some(200)), 200 << 20);
+        let stops = |free: u64, own: u64, most: u64| too_much(m(free), own, most);
+        assert_eq!(stops(gb(20), gb(15), gb(16)), None);
+        assert!(stops(gb(19), gb(17), gb(16)).unwrap().contains("it may hold 16.0 GB"));
+        // Others may have filled the rest since: it stops if it holds much.
+        assert!(stops(gb(2), gb(15), gb(16)).unwrap().contains("only 2.0 GB"));
+        assert_eq!(stops(gb(2), gb(3), gb(16)), None, "another program filled it");
         // A small computer, or a container.
         let small = HostMemory { total: gb(4), free: gb(4) / 20 };
-        assert!(too_full(small, gb(3)) && !too_full(small, gb(4) / 10));
+        assert!(too_much(small, gb(3), gb(8)).is_some() && too_much(small, gb(4) / 10, gb(8)).is_none());
     }
 }
