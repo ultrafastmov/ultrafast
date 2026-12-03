@@ -20,7 +20,10 @@ use ultrafast_live::{Session, memory};
 use ultrafast_mcp::core;
 use ultrafast_mcp::rpc::{Info, Roots, Toolbox, json_text, text};
 
-/// So much kept from films with packs makes no difference to the next one.
+/// What other films with packs may keep while one is worked on, so that they
+/// are quickly drawn again. (If it goes over for that, it is tried without.)
+const WARM: u64 = 2 << 30;
+/// So much of it makes no difference.
 const A_BIT: u64 = 64 << 20;
 
 struct Local {
@@ -126,7 +129,7 @@ impl Local {
         // What other films with packs keep would count as this one's: those
         // that were longest not worked on go first (they are read anew when
         // they are asked for).
-        while memory::much_is_kept()
+        while memory::more_is_kept_than(WARM)
             && let Some(i) = self.packed.iter().position(|p| *p != key)
         {
             let film = self.packed.remove(i);

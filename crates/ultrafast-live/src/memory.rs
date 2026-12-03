@@ -31,8 +31,8 @@ const ENOUGH: u64 = 768 << 20;
 const BASE: u64 = 2 << 30;
 const A_PIXEL: u64 = 3 << 10;
 const CEILING: u64 = 16 << 30;
-/// What films with packs that are done may keep of it, so that they are quickly
-/// drawn again, and at most this share of what packs may take.
+/// What films with packs that are done may keep in the renderer that draws the
+/// next one, and at most this share of what packs may take.
 const LITTLE: u64 = 1 << 30;
 const SHARE: u64 = 4;
 /// What the program may hold then, in megabytes, said by whoever runs it
@@ -98,10 +98,16 @@ pub fn theirs() -> u64 {
     }
 }
 
-/// Whether that is more than films that are done may keep.
-pub fn much_is_kept() -> bool {
+/// Whether that is more than `most`, or than films that are done may keep of
+/// what packs may take.
+pub fn more_is_kept_than(most: u64) -> bool {
     let for_packs = MOST.load(Ordering::SeqCst).saturating_sub(OTHER.load(Ordering::SeqCst));
-    theirs() > LITTLE.min(for_packs / SHARE)
+    theirs() > most.min(for_packs / SHARE)
+}
+
+/// Whether one renderer keeps too much for its next film.
+pub fn much_is_kept() -> bool {
+    more_is_kept_than(LITTLE)
 }
 
 /// Lets go of some of it, as `what` does.
