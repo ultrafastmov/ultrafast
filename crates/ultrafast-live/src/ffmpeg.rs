@@ -584,6 +584,8 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut stdin = child.stdin.take().unwrap();
+            // (Where ffmpeg stops early, what it says is the reason.)
+            let mut sent = Ok(());
             for f in 0..n {
                 let mut frame = Vec::new();
                 for y in 0..h {
@@ -595,14 +597,18 @@ mod tests {
                         }
                     }
                 }
-                stdin.write_all(&frame).unwrap();
+                sent = stdin.write_all(&frame);
+                if sent.is_err() {
+                    break;
+                }
             }
             drop(stdin);
             let res = child.wait_with_output().unwrap();
             assert!(
-                res.status.success(),
-                "{name} ({json}): ffmpeg {}\n{}",
+                res.status.success() && sent.is_ok(),
+                "{name} ({json}): ffmpeg {}\n{}, {sent:?}\n{}",
                 args.join(" "),
+                res.status,
                 String::from_utf8_lossy(&res.stderr)
             );
         }
