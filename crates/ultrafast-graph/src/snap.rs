@@ -13,6 +13,20 @@ pub fn is_list(n: &Node) -> bool {
     OPS.contains(&n.op.as_str())
 }
 
+/// Begins a text that names a point, with the graph it was written in: what a
+/// component is given names things around it, not in it.
+const SCOPED: char = '\u{2}';
+
+/// `name`, as it is written in the graph at `prefix`.
+pub fn scoped(prefix: &str, name: &str) -> String {
+    format!("{SCOPED}{prefix}{SCOPED}{name}")
+}
+
+/// Takes such a text apart: the prefix of its graph, and the name.
+pub fn unscoped(s: &str) -> Option<(&str, &str)> {
+    s.strip_prefix(SCOPED)?.split_once(SCOPED)
+}
+
 /// What of a thing a name means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Part {

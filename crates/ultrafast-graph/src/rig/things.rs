@@ -18,14 +18,18 @@ pub(super) const BEFORE: &str = "do_before";
 
 /// A thing in a hand, or on its way from one.
 struct Event<'a> {
+    /// The graph it is in.
+    graph: usize,
     rig: &'a str,
     act: &'a Act,
     /// The thing, as it is named.
     what: String,
-    thing: NodeId,
+    /// The same, whoever names it: its graph and its node.
+    thing: (String, NodeId),
     hand: Option<String>,
-    /// Seconds on the clock of the graph it is in.
+    /// Seconds on the clock of the graph it is in, and of the film.
     at: f64,
+    film: f64,
     until: f64,
     lands: f64,
     /// Px of the scene for one of the figure's.
@@ -41,6 +45,92 @@ fn outside(clock: &Option<Timing>, t: f64) -> f64 {
     }
 }
 
+/// The other way.
+fn within(clock: &Timing, t: f64) -> f64 {
+    (t - clock.offset) * if clock.speed == 0.0 { 1.0 } else { clock.speed }
+}
+
+/// The document's nodes, or a component's, and the clocks they are on.
+struct Graph<'a> {
+    nodes: &'a BTreeMap<NodeId, Node>,
+    component: Option<&'a String>,
+    /// What names written in it are marked with, and how its things are told
+    /// from another's: the prefix of its instance when there is one only.
+    prefix: String,
+    /// From the film down; None: it is shown more than once, or not at all.
+    clocks: Option<Vec<Timing>>,
+}
+
+impl Graph<'_> {
+    fn film(&self, t: f64) -> f64 {
+        let clocks = self.clocks.as_deref().unwrap_or_default();
+        clocks.iter().rev().fold(t, |t, c| outside(&Some(*c), t))
+    }
+
+    fn own(&self, film: f64) -> f64 {
+        let clocks = self.clocks.as_deref().unwrap_or_default();
+        clocks.iter().fold(film, |t, c| within(c, t))
+    }
+}
+
+/// Every graph of the document, with the one place each is shown at (where a
+/// component is shown twice, its figures only see one another's things).
+fn graphs(doc: &Document) -> Vec<Graph<'_>> {
+    /// Nesting deeper than this is left to flattening.
+    const DEPTH: usize = 32;
+    type Shown = BTreeMap<String, Vec<(String, Vec<Timing>)>>;
+    fn visit(doc: &Document, nodes: &BTreeMap<NodeId, Node>, at: &str, clocks: &[Timing], depth: usize, out: &mut Shown) {
+        for (id, n) in nodes.iter().filter(|(_, n)| doc.components.contains_key(&n.op)) {
+            let prefix = format!("{at}{id}/");
+            let mut here = clocks.to_vec();
+            here.extend(n.timing);
+            out.entry(n.op.clone()).or_default().push((prefix.clone(), here.clone()));
+            if depth < DEPTH {
+                visit(doc, &doc.components[&n.op].nodes, &prefix, &here, depth + 1, out);
+            }
+        }
+    }
+    let mut shown = Shown::new();
+    visit(doc, &doc.nodes, "", &[], 0, &mut shown);
+    let whole = Graph {
+        nodes: &doc.nodes,
+        component: None,
+        prefix: String::new(),
+        clocks: Some(Vec::new()),
+    };
+    let mut out = vec![whole];
+    for (name, c) in &doc.components {
+        let (prefix, clocks) = match shown.get(name).map(Vec::as_slice) {
+            Some([(prefix, clocks)]) => (prefix.clone(), Some(clocks.clone())),
+            _ => (format!("{name}\u{1}"), None),
+        };
+        out.push(Graph {
+            nodes: &c.nodes,
+            component: Some(name),
+            prefix,
+            clocks,
+        });
+    }
+    out
+}
+
+/// What a name in `graph` means: the graph it is in, and the node.
+fn thing(graph: &Graph, all: &[Graph], what: &str) -> Option<(String, NodeId)> {
+    match crate::snap::unscoped(what) {
+        None => Some((graph.prefix.clone(), Name::of(what, graph.nodes)?.node)),
+        Some((prefix, name)) => {
+            let there = all.iter().find(|g| g.prefix == prefix).map(|g| g.nodes);
+            let node = match there {
+                Some(nodes) => Name::of(name, nodes).map(|n| n.node),
+                None => None,
+            };
+            // (Named in full, whatever is there.)
+            let node = node.unwrap_or_else(|| name.split(['.', '#']).next().unwrap_or(name).to_string());
+            Some((prefix.to_string(), node))
+        }
+    }
+}
+
 /// `doc` with the holds that its figures' doings ask for. None when there are
 /// none.
 pub fn with_holds(doc: &Document) -> Option<Document> {
@@ -51,150 +141,187 @@ pub fn with_holds(doc: &Document) -> Option<Document> {
     if !says(&doc.nodes) && !doc.components.values().any(|c| says(&c.nodes)) {
         return None;
     }
-    let mut out = doc.clone();
     let fps = doc.format.fps.max(1e-6);
-    out.nodes.extend(of_graph(&doc.nodes, fps));
-    for (name, c) in &doc.components {
-        let more = of_graph(&c.nodes, fps);
-        if let Some(c) = out.components.get_mut(name) {
-            c.nodes.extend(more);
-        }
+    let graphs = graphs(doc);
+    let rigs: Vec<Rigs> = graphs.iter().map(|g| Rigs::of(g, fps)).collect();
+    let events: Vec<Event> = (0..graphs.len()).flat_map(|k| rigs[k].events(k, &graphs)).collect();
+    let mut out = doc.clone();
+    for (k, g) in graphs.iter().enumerate() {
+        let more = rigs[k].changed(g, k, &events);
+        let nodes = match g.component {
+            None => &mut out.nodes,
+            Some(name) => match out.components.get_mut(name) {
+                Some(c) => &mut c.nodes,
+                None => continue,
+            },
+        };
+        nodes.extend(more);
     }
     Some(out)
 }
 
-/// The nodes of a graph that change, and lists of holds.
-fn of_graph(nodes: &BTreeMap<NodeId, Node>, fps: f64) -> Vec<(NodeId, Node)> {
-    let rigs: Vec<(&NodeId, &Node, Rig)> = nodes
-        .iter()
-        .filter(|(_, n)| n.op == "rig" && n.items.iter().any(is_act))
-        .filter_map(|(id, n)| Some((id, n, Rig::of(n).0?)))
-        .collect();
-    let mut out = Vec::new();
-    let mut events: Vec<Event> = Vec::new();
-    for (id, n, rig) in &rigs {
-        let mut told = (*n).clone();
-        for a in &rig.acts {
-            // (The place it says itself comes first.)
-            let taken = a.what.as_ref().filter(|_| a.does == Does::PickUp && a.to.is_none());
-            if let Some(to) = a.named.as_ref().or(taken) {
-                told.params.insert(format!("{GOES}{}", a.name), Param::Text(to.clone()));
-            }
-        }
-        if told.params != n.params {
-            let speed = n.timing.map_or(1.0, |t| t.speed.abs());
-            told.params.insert(BEFORE.into(), Param::Number(0.51 * speed / fps));
-            out.push(((*id).clone(), told));
-        }
-        // What each hand has had last.
-        let mut has: [Option<(String, NodeId)>; 2] = [None, None];
-        for a in &rig.acts {
-            let takes = match a.does {
-                Does::PickUp => a.what.clone(),
-                Does::PutDown | Does::Throw => {
-                    let had = (0..2).filter(|s| a.arms[*s]).find_map(|s| has[s].as_ref());
-                    a.what.clone().or(had.map(|h| h.0.clone()))
-                }
-                _ => None,
-            };
-            let Some(what) = takes else { continue };
-            let Some(name) = Name::of(&what, nodes) else { continue };
-            if a.does == Does::PickUp {
-                for s in (0..2).filter(|s| a.arms[*s]) {
-                    has[s] = Some((what.clone(), name.node.clone()));
-                }
-            }
-            let side = if a.arms[0] { 0 } else { 1 };
-            let long = (a.lands.unwrap_or(a.at + 0.6) - a.at).max(0.05);
-            let at = outside(&n.timing, a.at);
-            events.push(Event {
-                rig: id.as_str(),
-                act: a,
-                what,
-                thing: name.node,
-                hand: rig.hand(side).map(|b| format!("{id}#{b}")),
-                at,
-                until: outside(&n.timing, a.until),
-                lands: outside(&n.timing, a.at + long).max(at),
-                scale: rig.num("scale", a.at, 1.0).abs() * (rig.parts.leg + rig.parts.ankle),
-            });
-        }
-    }
-    let mut lists: BTreeMap<String, Vec<Item>> = BTreeMap::new();
-    for e in &events {
-        // The next thing that happens to it.
-        let after = |o: &&Event| {
-            o.thing == e.thing && (o.at > e.at || o.at == e.at && !std::ptr::eq(*o, e) && o.act.does != Does::PickUp)
-        };
-        let next = events
+/// The figures of a graph that do something.
+struct Rigs<'a> {
+    of: Vec<(&'a NodeId, &'a Node, Rig)>,
+    /// Those that are told where what they do goes.
+    told: Vec<(NodeId, Node)>,
+}
+
+impl<'a> Rigs<'a> {
+    fn of(graph: &Graph<'a>, fps: f64) -> Rigs<'a> {
+        let of: Vec<(&'a NodeId, &'a Node, Rig)> = graph
+            .nodes
             .iter()
-            .filter(after)
-            .filter(|o| o.act.does == Does::PickUp || o.rig == e.rig)
-            .map(|o| o.at)
-            .fold(f64::INFINITY, f64::min);
-        let mut line = |id: String, to: Param, from: f64, until: f64, more: &[(&str, Param)]| {
-            let mut params: BTreeMap<String, Param> = [
-                ("what".to_string(), Param::Text(e.what.clone())),
-                ("to".to_string(), to),
-                ("from".to_string(), Param::Number(from)),
-            ]
-            .into();
-            if until.is_finite() {
-                params.insert("until".into(), Param::Number(until));
-            }
-            params.extend(more.iter().map(|(k, v)| (k.to_string(), v.clone())));
-            lists.entry(format!("{}{THINGS}", e.rig)).or_default().push(Item {
-                id: Some(id),
-                params,
-                ..Default::default()
-            });
-        };
-        let id = e.act.label();
-        match e.act.does {
-            Does::PickUp => {
-                if let Some(hand) = &e.hand {
-                    line(id, Param::Text(hand.clone()), e.at, next.min(e.until), &[]);
+            .filter(|(_, n)| n.op == "rig" && n.items.iter().any(is_act))
+            .filter_map(|(id, n)| Some((id, n, Rig::of(n).0?)))
+            .collect();
+        let mut told = Vec::new();
+        for (id, n, rig) in &of {
+            let mut tell = (*n).clone();
+            for a in &rig.acts {
+                // (The place it says itself comes first.)
+                let taken = a.what.as_ref().filter(|_| a.does == Does::PickUp && a.to.is_none());
+                if let Some(to) = a.named.as_ref().or(taken) {
+                    tell.params.insert(format!("{GOES}{}", a.name), Param::Text(to.clone()));
                 }
             }
-            Does::PutDown => {
-                // (Put down on a place, it stays where the hand left it.)
-                if let Some(on) = &e.act.named {
-                    line(id, Param::Text(on.clone()), e.at, next, &[]);
-                }
+            if tell.params != n.params {
+                let speed = n.timing.map_or(1.0, |t| t.speed.abs());
+                tell.params.insert(BEFORE.into(), Param::Number(0.51 * speed / fps));
+                told.push(((*id).clone(), tell));
             }
-            Does::Throw => {
-                let to = match (&e.act.named, &e.act.to) {
-                    (Some(s), _) => Param::Text(s.clone()),
-                    (None, Some(p)) => p.clone(),
-                    (None, None) => continue,
-                };
-                // Whoever takes it sooner has it by then.
-                let lands = e.lands.min(next).max(e.at + JUST);
-                let long = lands - e.at;
-                // As high as it falls in that time, for a figure 0.9 m to the
-                // hip.
-                let falls = 9.81 * e.scale / 0.9 * long * long / 8.0;
-                let arc = Param::Number(e.act.arc.unwrap_or(falls));
-                // (Taken just as it lands, it is there for a moment, or that
-                // would be a hold that ends as it begins.)
-                let until = match next <= lands + JUST {
-                    true => lands + JUST,
-                    false => next,
-                };
-                line(id, to, lands, until, &[("before", Param::Number(long)), ("arc", arc)]);
-            }
-            _ => {}
         }
+        Rigs { of, told }
     }
-    let list = |items: Vec<Item>| Node {
-        op: "snap".into(),
-        items,
-        ..Default::default()
-    };
-    let lists: Vec<(NodeId, Node)> = lists.into_iter().map(|(id, items)| (id, list(items))).collect();
-    grip(nodes, &lists, &mut out);
-    out.extend(lists);
-    out
+
+    /// What its figures do with things.
+    fn events(&'a self, k: usize, graphs: &[Graph]) -> Vec<Event<'a>> {
+        let graph = &graphs[k];
+        let mut events = Vec::new();
+        for (id, n, rig) in &self.of {
+            // What each hand has had last.
+            let mut has: [Option<String>; 2] = [None, None];
+            for a in &rig.acts {
+                let takes = match a.does {
+                    Does::PickUp => a.what.clone(),
+                    Does::PutDown | Does::Throw => {
+                        let had = (0..2).filter(|s| a.arms[*s]).find_map(|s| has[s].clone());
+                        a.what.clone().or(had)
+                    }
+                    _ => None,
+                };
+                let Some(what) = takes else { continue };
+                let Some(thing) = thing(graph, graphs, &what) else { continue };
+                if a.does == Does::PickUp {
+                    for s in (0..2).filter(|s| a.arms[*s]) {
+                        has[s] = Some(what.clone());
+                    }
+                }
+                let side = if a.arms[0] { 0 } else { 1 };
+                let long = (a.lands.unwrap_or(a.at + 0.6) - a.at).max(0.05);
+                let at = outside(&n.timing, a.at);
+                events.push(Event {
+                    graph: k,
+                    rig: id.as_str(),
+                    act: a,
+                    what,
+                    thing,
+                    hand: rig.hand(side).map(|b| format!("{id}#{b}")),
+                    at,
+                    film: graph.film(at),
+                    until: outside(&n.timing, a.until),
+                    lands: outside(&n.timing, a.at + long).max(at),
+                    scale: rig.num("scale", a.at, 1.0).abs() * (rig.parts.leg + rig.parts.ankle),
+                });
+            }
+        }
+        events
+    }
+
+    /// The nodes of its graph that change, and lists of holds. `all`: what
+    /// every figure of the film does.
+    fn changed(&self, graph: &Graph, k: usize, all: &[Event]) -> Vec<(NodeId, Node)> {
+        let mut lists: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+        for e in all.iter().filter(|e| e.graph == k) {
+            // The next thing that happens to it.
+            let after = |o: &&Event| {
+                o.thing == e.thing
+                    && (o.film > e.film || o.film == e.film && !std::ptr::eq(*o, e) && o.act.does != Does::PickUp)
+            };
+            let next = all
+                .iter()
+                .filter(after)
+                .filter(|o| o.act.does == Does::PickUp || (o.graph, o.rig) == (e.graph, e.rig))
+                .map(|o| match o.graph == k {
+                    true => o.at,
+                    false => graph.own(o.film),
+                })
+                .fold(f64::INFINITY, f64::min);
+            let mut line = |id: String, to: Param, from: f64, until: f64, more: &[(&str, Param)]| {
+                let mut params: BTreeMap<String, Param> = [
+                    ("what".to_string(), Param::Text(e.what.clone())),
+                    ("to".to_string(), to),
+                    ("from".to_string(), Param::Number(from)),
+                ]
+                .into();
+                if until.is_finite() {
+                    params.insert("until".into(), Param::Number(until));
+                }
+                params.extend(more.iter().map(|(k, v)| (k.to_string(), v.clone())));
+                lists.entry(format!("{}{THINGS}", e.rig)).or_default().push(Item {
+                    id: Some(id),
+                    params,
+                    ..Default::default()
+                });
+            };
+            let id = e.act.label();
+            match e.act.does {
+                Does::PickUp => {
+                    if let Some(hand) = &e.hand {
+                        line(id, Param::Text(hand.clone()), e.at, next.min(e.until), &[]);
+                    }
+                }
+                Does::PutDown => {
+                    // (Put down on a place, it stays where the hand left it.)
+                    if let Some(on) = &e.act.named {
+                        line(id, Param::Text(on.clone()), e.at, next, &[]);
+                    }
+                }
+                Does::Throw => {
+                    let to = match (&e.act.named, &e.act.to) {
+                        (Some(s), _) => Param::Text(s.clone()),
+                        (None, Some(p)) => p.clone(),
+                        (None, None) => continue,
+                    };
+                    // Whoever takes it sooner has it by then.
+                    let lands = e.lands.min(next).max(e.at + JUST);
+                    let long = lands - e.at;
+                    // As high as it falls in that time, for a figure 0.9 m to
+                    // the hip.
+                    let falls = 9.81 * e.scale / 0.9 * long * long / 8.0;
+                    let arc = Param::Number(e.act.arc.unwrap_or(falls));
+                    // (Taken just as it lands, it is there for a moment, or
+                    // that would be a hold that ends as it begins.)
+                    let until = match next <= lands + JUST {
+                        true => lands + JUST,
+                        false => next,
+                    };
+                    line(id, to, lands, until, &[("before", Param::Number(long)), ("arc", arc)]);
+                }
+                _ => {}
+            }
+        }
+        let list = |items: Vec<Item>| Node {
+            op: "snap".into(),
+            items,
+            ..Default::default()
+        };
+        let lists: Vec<(NodeId, Node)> = lists.into_iter().map(|(id, items)| (id, list(items))).collect();
+        let mut out = self.told.clone();
+        grip(graph.nodes, &lists, &mut out);
+        out.extend(lists);
+        out
+    }
 }
 
 /// Tells hands with art for it when something is stuck to them, or they to

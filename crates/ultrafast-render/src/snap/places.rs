@@ -203,6 +203,11 @@ impl Scene {
     /// What a name written in graph `g` means: the graph it is in, the node,
     /// and what of it.
     pub fn find(&self, g: usize, s: &str) -> Result<(usize, Name), String> {
+        // Written in another graph, and given to this one.
+        if let Some((prefix, name)) = ultrafast_graph::snap::unscoped(s) {
+            let at = self.graphs.iter().position(|x| x.prefix == prefix).unwrap_or(g);
+            return self.find(at, name);
+        }
         // What its instance is given on a port.
         if let Some(rest) = s.strip_prefix('$') {
             let (port, part) = match rest.find(['.', '#']) {

@@ -6,6 +6,7 @@
 
 use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
+use ultrafast_graph::rig::{mark_things, names_things};
 use ultrafast_graph::{Component, Document, Item, Node, Param};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
@@ -16,7 +17,13 @@ const DEPTH: usize = 32;
 /// own, named `component@instance/path`; None when there is none. Names of
 /// points an instance gives are noted as its graph's.
 pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool) -> Option<Document> {
-    let mut holds: BTreeSet<String> = BTreeSet::new();
+    // (What an instance has a figure do names what is around it: its copy
+    // says where that is.)
+    let nodes = doc.nodes.values().chain(doc.components.values().flat_map(|c| c.nodes.values()));
+    let mut holds: BTreeSet<String> = nodes
+        .filter(|n| names_things(&n.items))
+        .flat_map(|n| goes_through(doc, &n.op))
+        .collect();
     loop {
         let before = holds.len();
         for (name, c) in &doc.components {
@@ -42,7 +49,8 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
                 given,
                 holds: &holds,
             };
-            let items = given_items(doc, node);
+            let mut items = given_items(doc, node);
+            mark_things(&mut items, "");
             node.op = from.copy_for(&node.op, &node.params, &items, id, 0, &mut made);
         }
     }
@@ -52,6 +60,27 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
     }
     out.components.extend(made);
     Some(out)
+}
+
+/// The components that what an instance of `op` has a figure do goes through
+/// to it, itself first. None when it goes nowhere.
+fn goes_through(doc: &Document, op: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut at = op;
+    while let Some(c) = doc.components.get(at) {
+        if out.iter().any(|o| o == at) {
+            break;
+        }
+        out.push(at.to_string());
+        match c.rest.as_ref().and_then(|r| c.nodes.get(r)) {
+            Some(n) => at = &n.op,
+            None => break,
+        }
+    }
+    match doc.components.get(op).is_some_and(|c| c.rest.is_some()) {
+        true => out,
+        false => Vec::new(),
+    }
 }
 
 /// Takes the items an instance gives its component: the copy holds them.
@@ -103,7 +132,8 @@ impl Copied<'_> {
             if self.holds.contains(&n.op) {
                 let op = n.op.clone();
                 self.given.scope(&op, &mut n.params, &format!("{path}/"));
-                let items = given_items(self.doc, n);
+                let mut items = given_items(self.doc, n);
+                mark_things(&mut items, &format!("{path}/"));
                 n.op = self.copy_for(&op, &n.params, &items, &format!("{path}/{id}"), depth + 1, made);
             }
         }

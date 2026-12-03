@@ -874,6 +874,48 @@ fn a_figure_throws_what_it_holds_and_another_takes_it() {
     }
 }
 
+/// The same in a part that is drawn once: what an instance has its figure do
+/// names what is around it, and figures in two parts see one another's things.
+#[test]
+fn figures_in_parts_do_things_with_what_is_around_them() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let part = json!({"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}});
+    let nodes = json!({"dot": dot, "ball_at": dot,
+        "ball": {"op": "transform", "inputs": {"source": "ball_at"}, "params": {"anchor": [0, 0], "position": [560, 620]}},
+        "man": {"op": "person", "params": {"position": [500, 800]}, "items": [
+            {"do": "pick_up", "what": "ball", "at": 1},
+            {"do": "throw", "at": 3, "to": [1100, 560], "lands": 3.6, "how": "under"}]},
+        "wife": {"op": "person", "params": {"position": [1040, 800]}, "items": [{"do": "pick_up", "what": "ball", "at": 3.6}]},
+        "out": {"op": "over", "inputs": ["man", "wife", "ball"]}});
+    let f = laid(&film(nodes, json!({"person": part})));
+    let ball = |t: f64| lands(&f, "ball_at", [0.0, 0.0], t);
+    let hand = |who: &str, t: f64| lands_by(&f, &format!("{who}/dot"), &format!("{who}/figure/hand_near"), [0.0, -176.0], t);
+    for t in [1.0, 1.7, 2.5, 2.9] {
+        assert!(far(ball(t), hand("man", t)) < 0.1, "at {t}: {:?} {:?}", ball(t), hand("man", t));
+    }
+    let mid = ball(3.3);
+    assert!(mid[0] > 700.0 && mid[0] < 1000.0 && mid[1] < 560.0, "{mid:?}");
+    assert!(far(ball(3.6), [1100.0, 560.0]) < 1.0, "{:?}", ball(3.6));
+    for t in [3.6, 4.0, 5.5] {
+        assert!(far(ball(t), hand("wife", t)) < 0.1, "at {t}: {:?} {:?}", ball(t), hand("wife", t));
+    }
+    // Picked up and put on a thing in the same scene, whatever stands between.
+    let nodes = json!({"dot": dot, "log_at": dot, "top": dot,
+        "log": {"op": "transform", "inputs": {"source": "log_at"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+        "table": {"op": "transform", "inputs": {"source": "top"}, "params": {"anchor": [0, 0], "position": [640, 690]}},
+        "man": {"op": "person", "params": {"position": [500, 800]}, "items": [
+            {"do": "pick_up", "what": "log", "at": 2}, {"do": "put_down", "at": 4, "to": "table"}]},
+        "out": {"op": "over", "inputs": ["table", "man", "log"]}});
+    let f = laid(&film(nodes, json!({"person": part})));
+    let log = |t: f64| lands(&f, "log_at", [0.0, 0.0], t);
+    let hand = |t: f64| lands_by(&f, "man/dot", "man/figure/hand_near", [0.0, -176.0], t);
+    assert!(far(log(1.0), [590.0, 790.0]) < 1e-6, "{:?}", log(1.0));
+    assert!(far(log(3.0), hand(3.0)) < 0.1, "{:?} {:?}", log(3.0), hand(3.0));
+    assert!(far(log(4.5), [640.0, 690.0]) < 1.0, "{:?}", log(4.5));
+}
+
 /// The hand goes to the cup until the moment the cup is in the hand: neither
 /// waits for the other.
 #[test]
@@ -1042,8 +1084,8 @@ fn a_figure_in_a_part_is_told_names() {
         let flat = laid(&film(nodes, parts.clone()));
         for t in [0.0, 2.5, 5.9] {
             let cup = lands(&flat, "cup", [0.0, 0.0], t);
-            assert!(far(lands(&flat, inside, [40.0, -190.0], t), cup) < 1e-3, "{op} at {t}");
-            let other = lands(&flat, &inside.replace("who", "also"), [40.0, -190.0], t);
+            assert!(far(lands(&flat, inside, [40.0, -200.0], t), cup) < 1e-3, "{op} at {t}");
+            let other = lands(&flat, &inside.replace("who", "also"), [40.0, -200.0], t);
             assert!(far(other, [390.0, 660.0]) < 1e-3, "{op} at {t}: {other:?}");
         }
     }

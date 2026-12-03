@@ -318,6 +318,33 @@ fn is_act(i: &Item) -> bool {
     i.params.contains_key("do")
 }
 
+/// Params of what a figure does that may name a thing.
+const NAMES_THINGS: &[&str] = &["what", "to"];
+
+/// Whether what figures do names a thing.
+pub fn names_things(items: &[Item]) -> bool {
+    let named = |p: Option<&Param>| matches!(p, Some(Param::Text(s)) if !s.is_empty() && !s.starts_with('$'));
+    items
+        .iter()
+        .any(|i| is_act(i) && NAMES_THINGS.iter().any(|k| named(i.params.get(*k))))
+}
+
+/// Marks the things that what a figure does names with the graph they were
+/// written in, whose prefix this is.
+pub fn mark_things(items: &mut [Item], prefix: &str) {
+    for i in items.iter_mut().filter(|i| is_act(i)) {
+        for k in NAMES_THINGS {
+            if let Some(Param::Text(s)) = i.params.get_mut(*k)
+                && !s.is_empty()
+                && !s.starts_with('$')
+                && crate::snap::unscoped(s).is_none()
+            {
+                *s = crate::snap::scoped(prefix, s);
+            }
+        }
+    }
+}
+
 fn is_bone(i: &Item) -> bool {
     !is_pose(i) && !is_act(i)
 }
@@ -486,7 +513,9 @@ impl Rig {
             }
         }
         let gait = match text(&n.params, "gait") {
+            // (In a component: what an instance gives it isn't known here.)
             None => Gait::None,
+            Some(s) if s.starts_with('$') => Gait::None,
             Some(s) => named(Gait::NAMES, "gait", s).unwrap_or_else(|why| {
                 bad.push(wrong("", why, true));
                 Gait::None

@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::rig::Rig;
-use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To};
+use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To, unscoped};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
 /// What is wrong with a line.
@@ -50,15 +50,6 @@ impl Problem {
             false => "warning",
         }
     }
-}
-
-/// Begins a text that names a point, with the graph it was written in: what a
-/// component is given names things around it, not in it.
-const SCOPED: char = '\u{2}';
-
-/// Takes such a text apart: the prefix of its graph, and the name.
-fn unscoped(s: &str) -> Option<(&str, &str)> {
-    s.strip_prefix(SCOPED)?.split_once(SCOPED)
 }
 
 /// What a param written `"$name"` takes.
@@ -185,7 +176,7 @@ impl Given {
                 && unscoped(s).is_none()
                 && self.0.contains(&(component.to_string(), k.clone()))
             {
-                *s = format!("{SCOPED}{prefix}{SCOPED}{s}");
+                *s = snap::scoped(prefix, s);
             }
         }
     }
