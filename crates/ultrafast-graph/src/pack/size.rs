@@ -405,8 +405,8 @@ fn measure(d: &str) -> (u64, f64) {
         if c.is_ascii_alphabetic() {
             (command, rest) = (c, &rest[1..]);
             args.clear();
-            segments += 1;
             if c.eq_ignore_ascii_case(&'z') {
+                segments += 1;
                 length += (start[0] - at[0]).hypot(start[1] - at[1]);
                 at = start;
             }
@@ -487,10 +487,10 @@ mod tests {
 
     #[test]
     fn paths_are_measured() {
-        assert_eq!(measure("M0 0H100V50h-100z").0, 5 + 4);
+        assert_eq!(measure("M0 0H100V50h-100z").0, 5);
         assert!((measure("M0 0H100V50h-100z").1 - 300.0).abs() < 1e-9);
         let (n, l) = measure("M10,10 L20 10 30 10-5.5e1 10");
-        assert!(n >= 4 && (l - 105.0).abs() < 1e-9, "{n} {l}");
+        assert!(n == 4 && (l - 105.0).abs() < 1e-9, "{n} {l}");
         // Curves: along the points that bend them.
         assert!((measure("M0 0C0 10 10 10 10 0").1 - 30.0).abs() < 1e-9);
         assert!(measure("M0 0a50 50 0 1 1 100 0").1 > 100.0);
