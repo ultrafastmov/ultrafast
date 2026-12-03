@@ -2017,6 +2017,7 @@ fn export_parts(
     let work = |current: &AtomicU64| -> ExportTiming {
         let mut timing = ExportTiming::default();
         let (mut renderer, mut last) = (None, None);
+        // (None: it has left the board.)
         while let Some(taken) = board.take(last) {
             let start = taken.frames.start;
             let made = match renderer.take() {
@@ -2086,11 +2087,11 @@ fn export_parts(
                 },
                 Err(e) => {
                     board.fail(e);
-                    break;
+                    board.leave();
+                    return timing;
                 }
             }
         }
-        board.leave();
         timing
     };
     let mut timing = ExportTiming::default();

@@ -168,7 +168,7 @@ impl Board {
         self.lock().active += 1;
     }
 
-    /// A worker has nothing left to do.
+    /// A worker stops, with parts left (its export has failed).
     pub fn leave(&self) {
         self.lock().active -= 1;
     }
@@ -189,8 +189,19 @@ impl Board {
     /// the one that follows, so its caches and simulations carry on; else
     /// from the longest run waiting, its middle where the worker before it
     /// will reach its start; else half of what another worker has left.
+    ///
+    /// None: there is nothing for it, and it is no longer active. (Counted in
+    /// one go: one that runs short just then keeps its part, as the last.)
     pub fn take(&self, after: Option<u64>) -> Option<Taken> {
         let mut b = self.lock();
+        let taken = self.next(&mut b, after);
+        if taken.is_none() {
+            b.active -= 1;
+        }
+        taken
+    }
+
+    fn next(&self, b: &mut Inner, after: Option<u64>) -> Option<Taken> {
         if self.stop.load(Ordering::Relaxed) {
             return None;
         }
@@ -399,6 +410,7 @@ mod tests {
         // What is left is too short to share.
         assert!(b.reach(159, 170));
         assert!(!b.has_work() && b.take(Some(159)).is_none());
+        assert_eq!(b.active(), 1, "the one that found nothing has left");
         b.done(159);
         assert_eq!(b.finished(), [0..100, 100..159, 159..200]);
     }
@@ -445,6 +457,19 @@ mod tests {
         let again = b.take(None).unwrap();
         assert_eq!(b.short_of_memory(&again), Short::Fail);
         assert_eq!(b.active(), 0);
+    }
+
+    #[test]
+    fn the_last_worker_keeps_the_part_it_ran_short_on() {
+        let b = Board::new(&hundreds(1), &[], Splits::Never);
+        b.join();
+        b.join();
+        let t = b.take(None).unwrap();
+        // The other finds nothing, and is gone before the first runs short.
+        assert!(b.take(None).is_none());
+        assert_eq!(b.active(), 1);
+        assert_eq!(b.short_of_memory(&t), Short::Again);
+        assert_eq!(b.take(None).unwrap().frames, 0..100);
     }
 
     #[test]
