@@ -7,6 +7,7 @@ use crate::rpc::{Toolbox, json_text, text};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use ultrafast_graph::Document;
+use ultrafast_graph::pack::Store;
 use ultrafast_live::output::Settings;
 use ultrafast_render::Renderer;
 
@@ -78,7 +79,7 @@ impl Toolbox for Remote<'_> {
 
     fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
-            "ultrafast_ops" => Ok(core::ops(args)),
+            "ultrafast_ops" => Ok(core::ops(args, &Store::of_computer())),
             "ultrafast_new" => Ok(text(core::template(args)?)),
             "ultrafast_check" => {
                 // Static problems come back even when the inputs cannot be
