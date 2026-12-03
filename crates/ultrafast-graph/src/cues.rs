@@ -113,7 +113,7 @@ pub fn is_cue(s: &str) -> bool {
 
 /// Params that are times on a node's or item's clock: a cue there (text
 /// starting with `@`) is read as one.
-pub const TIME_PARAMS: &[&str] = &["at", "start", "end", "from"];
+pub const TIME_PARAMS: &[&str] = &["at", "start", "end", "from", "until"];
 
 /// A cue taken apart.
 #[derive(Debug, PartialEq)]

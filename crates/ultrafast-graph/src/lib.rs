@@ -18,6 +18,7 @@ pub mod mix;
 pub mod points;
 pub mod rig;
 pub mod sequence;
+pub mod snap;
 mod timing;
 mod vals;
 

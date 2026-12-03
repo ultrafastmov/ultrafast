@@ -12,6 +12,7 @@
 
 use crate::cues::CueProblem;
 use crate::flatten::{Component, Reader};
+use crate::snap::{self, Name};
 use crate::{Document, Item, Node, NodeId, Param, Timing};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -162,6 +163,17 @@ fn shown(top: &str, under: &str, start: f64, end: f64) -> Node {
     n
 }
 
+/// A list of holds with only the lines `keep` says, by the node each line
+/// moves (None: it names none of `nodes`). None when none is left.
+fn lines_of(list: &Node, nodes: &BTreeMap<NodeId, Node>, keep: impl Fn(Option<&NodeId>) -> bool) -> Option<Node> {
+    let mut list = list.clone();
+    list.items.retain(|i| {
+        let moved = text(i, "what").and_then(|s| Name::of(s, nodes));
+        keep(moved.as_ref().map(|n| &n.node))
+    });
+    (!list.items.is_empty()).then_some(list)
+}
+
 /// Everything `from` reads, itself included.
 fn under(nodes: &BTreeMap<NodeId, Node>, from: &[&NodeId]) -> BTreeSet<NodeId> {
     let mut seen = BTreeSet::new();
@@ -229,6 +241,15 @@ impl Expander<'_> {
                 .collect();
             let kept = under(nodes, &left);
             nodes.retain(|id, n| n.op == "audio" || kept.contains(id));
+            // What holds on to a shot's things went with them.
+            let lists: Vec<NodeId> = nodes.keys().filter(|id| snap::is_list(&nodes[*id])).cloned().collect();
+            for id in lists {
+                let stays = |n: Option<&NodeId>| n.is_none_or(|n| nodes.contains_key(n));
+                match lines_of(&nodes[&id], &written, stays) {
+                    Some(list) => nodes.insert(id, list),
+                    None => nodes.remove(&id),
+                };
+            }
         }
     }
 
@@ -253,6 +274,12 @@ impl Expander<'_> {
             .into_iter()
             .map(|id| (id.clone(), written[&id].clone()))
             .collect();
+        for (id, list) in written.iter().filter(|(_, n)| snap::is_list(n)) {
+            let here = |n: Option<&NodeId>| n.is_some_and(|n| inside.contains_key(n));
+            if let Some(list) = lines_of(list, written, here) {
+                inside.insert(id.clone(), list);
+            }
+        }
         // What the graph it is in is given, it is given too.
         let mut ports = BTreeSet::new();
         let mut params = BTreeSet::new();
@@ -793,6 +820,38 @@ mod tests {
         assert_eq!(on_top(&d, 60), "film/in/soft");
         assert_eq!(on_top(&d, 270), "film/empty");
         assert!((clock(&d, "film/in/dot", 90) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn holds_go_with_their_things() {
+        let d = doc(json!({
+            "cup": {"op": "solid"}, "table": {"op": "over", "inputs": ["cup", "top"]}, "top": {"op": "solid"},
+            "hat": {"op": "solid"}, "bird": {"op": "solid"},
+            "holds": {"op": "snap", "items": [
+                {"what": "cup.rim", "to": "top", "from": 1.5}, {"what": "hat", "to": "cup"}, {"what": "bird", "to": [3, 4]},
+                {"what": "cpu", "to": "top"}]},
+            "film": {"op": "sequence", "items": [{"id": "x", "source": "table"}, {"id": "y", "source": "hat", "start": 2},
+                {"id": "z", "source": "table", "start": 4}]},
+            "all": {"op": "over", "inputs": ["film", "bird"]}}));
+        let d = Document {
+            output: "all".into(),
+            ..d
+        };
+        let x = d.with_shots().doc;
+        let what = |nodes: &BTreeMap<NodeId, Node>| -> Vec<String> {
+            let lines = nodes.get("holds").map(|n| n.items.as_slice()).unwrap_or_default();
+            lines.iter().map(|i| text(i, "what").unwrap().to_string()).collect()
+        };
+        let shot = |name: &str| what(&x.components[&format!("sequence:film/{name}")].nodes);
+        assert_eq!(shot("x"), ["cup.rim"]);
+        assert_eq!(shot("y"), ["hat"]);
+        assert_eq!(shot("z"), ["cup.rim"]);
+        // What no shot shows keeps its own, and so does a name that is wrong.
+        assert_eq!(what(&x.nodes), ["bird", "cpu"]);
+        let mut d = d;
+        let again = r#"{"op": "opacity", "inputs": {"source": "cup"}}"#;
+        d.nodes.insert("again".into(), serde_json::from_str(again).unwrap());
+        assert_eq!(what(&d.with_shots().doc.nodes), ["cup.rim", "bird", "cpu"]);
     }
 
     #[test]
