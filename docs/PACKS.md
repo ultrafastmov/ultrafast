@@ -98,7 +98,7 @@ Adding a pack checks it and copies it. **Nothing in a pack is ever run.** A pack
 
 - runs shader code (`shader`, `feedback`, `raymarch`);
 - names a file, an address or a sound, or a font by its file;
-- uses a part of another pack, stands for more than 20,000 nodes, or stacks more than 300 effects;
+- uses a part of another pack, stands for more than 20,000 nodes, stacks more than 300 effects, or copies copies more than twice;
 - holds numbers, lists or texts far larger than a drawing needs;
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 

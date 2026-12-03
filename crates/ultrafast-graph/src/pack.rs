@@ -505,7 +505,7 @@ impl Pack {
             open.push(name.to_string());
             let total = Size::of(&part.component.nodes, &mut |op| match split(op) {
                 Some((_, inner)) => size(pack, inner, known, open),
-                None => Size::ONE,
+                None => Size::of_op(op),
             });
             open.pop();
             known.insert(name.to_string(), total);
@@ -519,18 +519,33 @@ impl Pack {
     }
 }
 
-/// What a part comes to, with every part it uses: how many nodes, and how
-/// many on top of one another.
+/// What a part comes to, with every part it uses: how many nodes, how many
+/// on top of one another, and how often copies are copied.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Size {
     pub nodes: u64,
     pub layers: u64,
+    pub copies: u64,
 }
 
 impl Size {
-    const ONE: Size = Size { nodes: 1, layers: 1 };
+    const ONE: Size = Size {
+        nodes: 1,
+        layers: 1,
+        copies: 0,
+    };
     /// That of a part that uses itself, or is beyond counting.
-    const ENDLESS: Size = Size { nodes: u64::MAX, layers: u64::MAX };
+    const ENDLESS: Size = Size {
+        nodes: u64::MAX,
+        layers: u64::MAX,
+        copies: u64::MAX,
+    };
+
+    /// That of one op that comes with ultrafast.
+    fn of_op(op: &str) -> Size {
+        let copies = (op == "instances") as u64;
+        Size { copies, ..Size::ONE }
+    }
 
     /// That of a graph, where `of` says what an op comes to.
     fn of(nodes: &BTreeMap<NodeId, Node>, of: &mut dyn FnMut(&str) -> Size) -> Size {
@@ -547,14 +562,16 @@ impl Size {
             }
         }
         let mut todo: Vec<&str> = waits.iter().filter(|(_, n)| **n == 0).map(|(id, _)| *id).collect();
-        let mut under: BTreeMap<&str, u64> = BTreeMap::new();
-        let mut layers = 0;
+        let mut under: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        let (mut layers, mut copies) = (0, 0);
         while let Some(id) = todo.pop() {
-            let here = under.get(id).copied().unwrap_or(0).saturating_add(own[id].layers);
-            layers = layers.max(here);
+            let (below, copied) = under.get(id).copied().unwrap_or_default();
+            let here = (below.saturating_add(own[id].layers), copied.saturating_add(own[id].copies));
+            layers = layers.max(here.0);
+            copies = copies.max(here.1);
             for r in readers.get(id).into_iter().flatten() {
-                let below = under.entry(r).or_default();
-                *below = here.max(*below);
+                let most = under.entry(r).or_default();
+                *most = (here.0.max(most.0), here.1.max(most.1));
                 let left = waits.entry(r).or_default();
                 *left -= 1;
                 if *left == 0 {
@@ -565,24 +582,24 @@ impl Size {
         Size {
             nodes: own.values().fold(0, |sum, s| sum.saturating_add(s.nodes)),
             layers,
+            copies,
         }
     }
 
     /// Why a part of this size can't be used.
     pub fn too_much(&self) -> Option<String> {
-        use rules::{DEEPEST, MAX_PART_LAYERS, MAX_PART_NODES};
-        match self {
-            Size { nodes: u64::MAX, .. } => {
-                Some(format!("it uses itself, or parts in parts more than {DEEPEST} deep"))
-            }
-            Size { nodes, .. } if *nodes > MAX_PART_NODES => {
-                Some(format!("it stands for {nodes} nodes (at most {MAX_PART_NODES})"))
-            }
-            Size { layers, .. } if *layers > MAX_PART_LAYERS => {
-                Some(format!("{layers} of its nodes are on top of one another (at most {MAX_PART_LAYERS})"))
-            }
-            _ => None,
+        use rules::{DEEPEST, MAX_PART_COPIES, MAX_PART_LAYERS, MAX_PART_NODES};
+        let Size { nodes, layers, copies } = *self;
+        if nodes == u64::MAX {
+            return Some(format!("it uses itself, or parts in parts more than {DEEPEST} deep"));
         }
+        if nodes > MAX_PART_NODES {
+            return Some(format!("it stands for {nodes} nodes (at most {MAX_PART_NODES})"));
+        }
+        if layers > MAX_PART_LAYERS {
+            return Some(format!("{layers} of its nodes are on top of one another (at most {MAX_PART_LAYERS})"));
+        }
+        (copies > MAX_PART_COPIES).then(|| format!("it copies copies {copies} times over (at most {MAX_PART_COPIES})"))
     }
 }
 
@@ -596,7 +613,7 @@ fn size_of(
     if let Some(s) = known.get(name) {
         return *s;
     }
-    let Some(c) = all.get(name) else { return Size::ONE };
+    let Some(c) = all.get(name) else { return Size::of_op(name) };
     if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
         return Size::ENDLESS;
     }
@@ -1313,12 +1330,15 @@ mod tests {
                 names.join(", ")
             ),
         );
+        f.write("deep/1.0.0/parts/crowd.json", &chain(3, "instances"));
+        f.write("deep/1.0.0/parts/crowds.json", &chain(5, "instances"));
         let sizes = f.store().find("deep", None).unwrap().sizes();
-        let size = |nodes: u64, layers: u64| Size { nodes, layers };
+        let size = |nodes: u64, layers: u64| Size { nodes, layers, copies: 0 };
         assert_eq!(sizes["some"], size(40, 40));
         assert_eq!(sizes["many"], size(400, 400));
         assert_eq!(sizes["steps"], size(399, 399));
         assert_eq!(sizes["row"], size(901, 2));
+        assert_eq!((sizes["crowd"].copies, sizes["crowds"].copies), (2, 4));
         let refused = |part: &str| {
             let mut d = doc(r#"{"deep": "1.0.0"}"#, part);
             d.load_packs(f.store());
@@ -1326,6 +1346,8 @@ mod tests {
         };
         assert_eq!(refused("deep:some"), None);
         assert_eq!(refused("deep:row"), None);
+        assert_eq!(refused("deep:crowd"), None);
+        assert!(refused("deep:crowds").unwrap().contains("copies copies 4 times over (at most 2)"));
         for part in ["deep:many", "deep:steps"] {
             assert!(refused(part).unwrap().contains("on top of one another (at most 300)"), "{part}");
         }
