@@ -466,6 +466,111 @@ agent Slang stepped once per frame on its own previous result: float4 update(flo
 - `u`: number[] - up to 16 values, param(i)
 - `u0`: number - u0..u15 individually (animatable)
 
+## sky
+a sky in smooth bands of color, by palette or your own colors, with a sun in flat steps; animate `mix` to turn day to night
+- `palette`: enum(day|morning|dawn|predawn|sunset|dusk|night|deep_night|winter_night|winter_day|city_night|overcast|storm) = day - its colors
+- `palette_b`: enum(day|morning|dawn|predawn|sunset|dusk|night|deep_night|winter_night|winter_day|city_night|overcast|storm) = palette - the palette `mix` blends toward
+- `mix`: number = 0 - 0 = palette, 1 = palette_b
+- `colors`: text - your own colors in place of `palette`, top to horizon: "#0c081e #6a3f5a #ffae68"
+- `horizon`: number = 0.62h - y where the last color sits px
+- `sun`: vec2 = [0.7w, 0.45h] - the sun's center px
+- `sun_radius`: number = 0 - the sun's size px; 0 = no sun
+- `sun_color`: color = #fff8e2 - the sun
+- `sun_glow`: color = #ffd292 - the light around it
+- `grain`: number = 0.02 - 0..1, a faint mottle that hides banding
+
+## clouds
+flat drawn clouds that drift, lit from above, in three rows
+- `top`: number = 0.06h - y of the highest row px
+- `bottom`: number = 0.3h - y of the lowest row px
+- `size`: number = 1 - 1: about 250 px wide
+- `density`: number = 0.6 - 0..1, how many
+- `speed`: number = 12 - drift of the nearest row, px/s
+- `color`: color = #fffaf2 - lit side
+- `shade`: color = #d9cfe0 - underside
+- `opacity`: number = 0.95 - 0..1
+- `seed`: number = 1 - another sky of clouds
+- `shade_width`: number = 1 - how much of each is shade
+
+## stars
+a still starry sky on nothing, to lay over a `sky`: three sizes, twinkling
+- `opacity`: number = 1 - 0..1
+- `density`: number = 1 - 0..1, how many
+- `size`: number = 1 - of each star
+- `twinkle`: number = 0.6 - 0..1
+- `turn`: number = 0 - degrees turned about `pole`; animate it as the night passes
+- `pole`: vec2 = [0.5w, -0.8h] - what they turn about px
+- `horizon`: number = 0 - y they fade toward px; 0 = none
+- `seed`: number = 0 - another pattern
+
+## fire
+flat flames in four colors that stand on `position`, with light around them
+- `position`: vec2 = [0.5w, 0.75h] - the foot of the flames px
+- `height`: number = 1 - how high they burn: 0.3 embers, 1.2 flaring; animate it
+- `size`: number = 1 - 1: about 130 px wide and 250 px high
+- `seed`: number = 0 - another pattern
+- `color`: color = #ed5429 - outer flame
+- `color_mid`: color = #ff9429 - middle
+- `color_inner`: color = #ffd64d - inner
+- `color_core`: color = #fffae0 - core
+- `glow`: number = 1 - light around it; 0 = none
+- `glow_color`: color = #ff7333 - color of that light
+- `lean`: number = 0 - -1..1, wind
+
+## smoke
+flat puffs that rise from `position`, spread and fade
+- `position`: vec2 = [0.5w, 0.7h] - where it rises from px
+- `size`: number = 1 - of the puffs and how far they go
+- `lean`: number = 150 - px to the side by the time they fade
+- `rise`: number = 430 - px up by the time they fade
+- `color`: color = #78578c - smoke color
+- `opacity`: number = 0.16 - 0..1
+- `warm`: number = 0 - 0..1, lit from below near its foot
+- `warm_color`: color = #ffb06e - color of that light
+- `speed`: number = 1 - how fast it rises
+- `seed`: number = 0 - another pattern
+- `puffs`: number = 9 - 1..24
+
+## rain
+one depth of rain: streaks with fading tails. Use two or three nodes between the layers of a scene
+- `angle`: number = 12 - degrees from straight down
+- `speed`: number = 1450 - px/s
+- `density`: number = 0.5 - 0..1
+- `length`: number = 78 - of a streak px
+- `thickness`: number = 2.1 - of a streak px
+- `opacity`: number = 0.42 - 0..1; animate it as rain starts and stops
+- `color`: color = #c9e3f0 - streak color
+- `spacing`: number = 22 - px between columns of streaks
+- `seed`: number = 0 - another pattern
+
+## snowfall
+one depth of falling snow, already in the air
+- `size`: number = 6 - largest flakes px
+- `speed`: number = 90 - px/s
+- `density`: number = 0.5 - 0..1
+- `wind`: number = 40 - px/s to the right
+- `sway`: number = 10 - px each flake wanders
+- `color`: color = #e6eeff - flake color
+- `opacity`: number = 0.9 - 0..1
+- `spacing`: number = 70 - px between flakes
+- `softness`: number = 0.2 - 0..1, of their edges
+- `seed`: number = 0 - another pattern
+
+## water
+a flat drawn water surface from `horizon` down: marks of light and dark that flow, larger toward the viewer. Mask it, or use it as a path's `fill`
+- `horizon`: number = 0.5h - y of its far edge px
+- `color`: color = #7fb6c8 - far color
+- `color_near`: color = #2c6a8c - near color
+- `light`: color = #e8f6f4 - light marks
+- `dark`: color = #1d4a6b - dark marks
+- `chop`: number = 1 - how rough; 0 = calm
+- `flow`: number = 30 - px/s to the left, for a river
+- `view`: number = 60 - px below the horizon where marks are a tenth of their size near the viewer; more looks down on it
+- `sparkle`: number = 0.85 - 0..1, strength of the light marks
+- `seed`: number = 0 - another pattern
+- `sun_x`: number = 0 - x of the sun or moon whose path lies on it px
+- `sun_width`: number = 0 - how wide that path is px; 0 = none
+
 ## raymarch(in0, in1, in2, in3)
 3D as a signed-distance scene marched per pixel: write float2 map(float3 p) -> (distance, material id); soft shadows, occlusion, a reflection bounce, environment and antialiasing come with it
 - `scene`: text - Slang: float2 map(float3 p) (+ optional void material(float id, float3 p, float3 n, inout float3 albedo, inout float metallic, inout float roughness)); helpers sdSphere, sdBox, sdCylinder, sdTorus, sdCapsule, sdBand, sdPlane, smin, opU, rotX/Y/Z, fbm3, knob(i), layerDistance + extrude (any ultrafast layer as a 3D solid), presetMaterial (ids 0 matte, 1 brass, 2 polished brass, 3 steel, 4 gold, 5 copper, 6 black lacquer, 7 ceramic, 8 rubber, 9 clear glass, 10 chrome; metallic < 0 makes glass); input(i, px) reads in0..in3
@@ -799,4 +904,4 @@ copperplate engraving: tone to hatching, contours inked, dark backdrop left as p
 - `paper_r`: number = 0.93 
 - `spacing`: number = 6.0 
 
-Illustrated films (flat drawn figures, lit scenes) have 4 more ops: toon, relight, light_pool, cast_shadow. `uf ops --pack illustrated` lists them.
+Illustrated films (flat drawn figures, lit scenes) have 18 more ops: toon, relight, light_pool, cast_shadow, moon, milky_way, aurora, torch, embers, ripples, splashes, drip_curtain, lightning, spindrift, breath, frost, mist, steam. `uf ops --pack illustrated` lists them.

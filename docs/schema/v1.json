@@ -7582,6 +7582,1384 @@
           "if": {
             "properties": {
               "op": {
+                "const": "sky"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "colors": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "your own colors in place of `palette`, top to horizon: \"#0c081e #6a3f5a #ffae68\""
+                  },
+                  "grain": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, a faint mottle that hides banding. Default: 0.02."
+                  },
+                  "horizon": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where the last color sits px. Default: 0.62h."
+                  },
+                  "mix": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0 = palette, 1 = palette_b. Default: 0."
+                  },
+                  "palette": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "dawn",
+                          "predawn",
+                          "sunset",
+                          "dusk",
+                          "night",
+                          "deep_night",
+                          "winter_night",
+                          "winter_day",
+                          "city_night",
+                          "overcast",
+                          "storm"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "its colors. Default: day."
+                  },
+                  "palette_b": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "dawn",
+                          "predawn",
+                          "sunset",
+                          "dusk",
+                          "night",
+                          "deep_night",
+                          "winter_night",
+                          "winter_day",
+                          "city_night",
+                          "overcast",
+                          "storm"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the palette `mix` blends toward. Default: palette."
+                  },
+                  "sun": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the sun's center px. Default: [0.7w, 0.45h]."
+                  },
+                  "sun_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the sun. Default: #fff8e2."
+                  },
+                  "sun_glow": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the light around it. Default: #ffd292."
+                  },
+                  "sun_radius": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the sun's size px; 0 = no sun. Default: 0."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "clouds"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "bottom": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y of the lowest row px. Default: 0.3h."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "lit side. Default: #fffaf2."
+                  },
+                  "density": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how many. Default: 0.6."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.95."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another sky of clouds. Default: 1."
+                  },
+                  "shade": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "underside. Default: #d9cfe0."
+                  },
+                  "shade_width": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how much of each is shade. Default: 1."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "1: about 250 px wide. Default: 1."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "drift of the nearest row, px/s. Default: 12."
+                  },
+                  "top": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y of the highest row px. Default: 0.06h."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "stars"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "density": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how many. Default: 1."
+                  },
+                  "horizon": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y they fade toward px; 0 = none. Default: 0."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 1."
+                  },
+                  "pole": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "what they turn about px. Default: [0.5w, -0.8h]."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of each star. Default: 1."
+                  },
+                  "turn": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees turned about `pole`; animate it as the night passes. Default: 0."
+                  },
+                  "twinkle": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.6."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "fire"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "outer flame. Default: #ed5429."
+                  },
+                  "color_core": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "core. Default: #fffae0."
+                  },
+                  "color_inner": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "inner. Default: #ffd64d."
+                  },
+                  "color_mid": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "middle. Default: #ff9429."
+                  },
+                  "glow": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "light around it; 0 = none. Default: 1."
+                  },
+                  "glow_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "color of that light. Default: #ff7333."
+                  },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how high they burn: 0.3 embers, 1.2 flaring; animate it. Default: 1."
+                  },
+                  "lean": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "-1..1, wind. Default: 0."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the foot of the flames px. Default: [0.5w, 0.75h]."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "1: about 130 px wide and 250 px high. Default: 1."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "smoke"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "smoke color. Default: #78578c."
+                  },
+                  "lean": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px to the side by the time they fade. Default: 150."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.16."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "where it rises from px. Default: [0.5w, 0.7h]."
+                  },
+                  "puffs": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "1..24. Default: 9."
+                  },
+                  "rise": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px up by the time they fade. Default: 430."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of the puffs and how far they go. Default: 1."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how fast it rises. Default: 1."
+                  },
+                  "warm": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, lit from below near its foot. Default: 0."
+                  },
+                  "warm_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "color of that light. Default: #ffb06e."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "rain"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "angle": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees from straight down. Default: 12."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "streak color. Default: #c9e3f0."
+                  },
+                  "density": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.5."
+                  },
+                  "length": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of a streak px. Default: 78."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1; animate it as rain starts and stops. Default: 0.42."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "spacing": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px between columns of streaks. Default: 22."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px/s. Default: 1450."
+                  },
+                  "thickness": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of a streak px. Default: 2.1."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "snowfall"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "flake color. Default: #e6eeff."
+                  },
+                  "density": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.5."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.9."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "largest flakes px. Default: 6."
+                  },
+                  "softness": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, of their edges. Default: 0.2."
+                  },
+                  "spacing": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px between flakes. Default: 70."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px/s. Default: 90."
+                  },
+                  "sway": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px each flake wanders. Default: 10."
+                  },
+                  "wind": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px/s to the right. Default: 40."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "water"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "chop": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how rough; 0 = calm. Default: 1."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "far color. Default: #7fb6c8."
+                  },
+                  "color_near": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "near color. Default: #2c6a8c."
+                  },
+                  "dark": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "dark marks. Default: #1d4a6b."
+                  },
+                  "flow": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px/s to the left, for a river. Default: 30."
+                  },
+                  "horizon": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y of its far edge px. Default: 0.5h."
+                  },
+                  "light": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "light marks. Default: #e8f6f4."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "sparkle": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, strength of the light marks. Default: 0.85."
+                  },
+                  "sun_width": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how wide that path is px; 0 = none. Default: 0."
+                  },
+                  "sun_x": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "x of the sun or moon whose path lies on it px. Default: 0."
+                  },
+                  "view": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px below the horizon where marks are a tenth of their size near the viewer; more looks down on it. Default: 60."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
                 "const": "raymarch"
               }
             },
@@ -10847,6 +12225,1982 @@
           "if": {
             "properties": {
               "op": {
+                "const": "moon"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "center": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: [0.25w, 0.2h]."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "moon color. Default: #faecd0."
+                  },
+                  "halo": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, rings of light around it. Default: 1."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 1."
+                  },
+                  "phase": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0 full, 0.5 half, 1 new. Default: 0."
+                  },
+                  "radius": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 40."
+                  },
+                  "tilt": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees its lit side is turned. Default: -20."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "milky_way"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "angle": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees. Default: 31."
+                  },
+                  "center": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: [0.62w, 0.12h]."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "faint parts. Default: #463c78."
+                  },
+                  "color_bright": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "bright parts. Default: #aa96c8."
+                  },
+                  "horizon": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y it fades toward px; 0 = none. Default: 0."
+                  },
+                  "pole": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "what it turns about px. Default: [0.5w, -0.8h]."
+                  },
+                  "strength": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how bright. Default: 1."
+                  },
+                  "turn": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees turned about `pole`, as `stars`. Default: 0."
+                  },
+                  "width": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 170."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "aurora"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "low color. Default: #6effbe."
+                  },
+                  "color_mid": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "middle color. Default: #3cd6c4."
+                  },
+                  "color_top": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "high color. Default: #8c64e2."
+                  },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 170."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how fast it moves. Default: 1."
+                  },
+                  "steps": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "flat levels; 0 = smooth. Default: 6."
+                  },
+                  "strength": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how bright; animate it. Default: 1."
+                  },
+                  "y": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y of its lower edge px. Default: 0.35h."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "torch"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "outer flame. Default: #fa7329."
+                  },
+                  "color_core": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "core. Default: #fff7d9."
+                  },
+                  "color_inner": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "inner. Default: #ffc74d."
+                  },
+                  "glow": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "light around it; 0 = none. Default: 1."
+                  },
+                  "glow_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "color of that light. Default: #ff7333."
+                  },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 60."
+                  },
+                  "lean": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "-1..1, wind, or the way it is carried. Default: 0."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the foot of the flame px. Default: [0.5w, 0.6h]."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "sway": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how much it flickers. Default: 1."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "embers"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "at birth. Default: #fff1b0."
+                  },
+                  "color_end": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "at death. Default: #ff5a24."
+                  },
+                  "lean": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees from straight up. Default: 0."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "where they rise from px; as it moves they stay behind. Default: [0.5w, 0.7h]."
+                  },
+                  "rate": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "sparks per second. Default: 22."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 4."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of the sparks and how far they go. Default: 1."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "ripples"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "ring color. Default: #d8eef6."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.55."
+                  },
+                  "radius": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of a ring at its largest px. Default: 26."
+                  },
+                  "rate": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "rings per second at each place. Default: 1.2."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "spacing": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px between drops. Default: 60."
+                  },
+                  "squash": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "height over width of the rings. Default: 0.3."
+                  },
+                  "thickness": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 2."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "splashes"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "droplet color. Default: #d6ecf5."
+                  },
+                  "depth": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px the line is thick. Default: 6."
+                  },
+                  "end": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the other end px. Default: [w, 0.8h]."
+                  },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how high they jump. Default: 1."
+                  },
+                  "rate": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "droplets per second. Default: 260."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 1."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 3.2."
+                  },
+                  "start": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "one end of the line px. Default: [0, 0.8h]."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "drip_curtain"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "drop color. Default: #cfe6f2."
+                  },
+                  "d": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "SVG path data of the edge"
+                  },
+                  "ground": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where it lands px. Default: 0.8h."
+                  },
+                  "rate": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "drops per second for each px of the edge. Default: 1.6."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 3."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px. Default: 4.2."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "lightning"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "at": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "when, s: one time or several. Default: 0."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "bolt color. Default: #f4f7ff."
+                  },
+                  "end": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "where it strikes px. Default: [0.5w, 0.7h]."
+                  },
+                  "flash": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how much the whole frame lights up. Default: 0.35."
+                  },
+                  "forks": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "branches. Default: 4."
+                  },
+                  "glow_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "color of its glow and the flash. Default: #9fb6ff."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another bolt. Default: 1."
+                  },
+                  "start": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "where it starts px. Default: [0.55w, 0]."
+                  },
+                  "thickness": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px at its start. Default: 8."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "spindrift"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "bottom": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where it ends px. Default: 0.85h."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "snow color. Default: #c8dcff."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.5."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px/s to the right. Default: 420."
+                  },
+                  "steps": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "flat levels; 0 = smooth. Default: 4."
+                  },
+                  "top": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where it begins px. Default: 0.65h."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "breath"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "steam color. Default: #dfe8ff."
+                  },
+                  "direction": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees (-90 = up). Default: -20."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.44."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the mouth px; as it moves the puffs stay behind. Default: [0.5w, 0.4h]."
+                  },
+                  "rate": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "puffs per second; animate it to breathe. Default: 7."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 3."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of the puffs. Default: 1."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "frost"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "amount": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how far it has grown; animate it. Default: 1."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "ice color. Default: #e4f0ff."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.9."
+                  },
+                  "reach": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px it grows in. Default: 260."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "mist"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "bottom": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where it ends px. Default: 0.8h."
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "mist color. Default: #9fb8c8."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.25."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "drift. Default: 18."
+                  },
+                  "steps": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "flat levels; 0 = smooth. Default: 3."
+                  },
+                  "top": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where it begins px. Default: 0.5h."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "steam"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "steam color. Default: #fff6ea."
+                  },
+                  "lean": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px to the side by the time they fade. Default: 40."
+                  },
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 0.3."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "where it rises from px. Default: [0.5w, 0.6h]."
+                  },
+                  "puffs": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "1..24. Default: 7."
+                  },
+                  "rise": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px up by the time they fade. Default: 300."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another pattern. Default: 0."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "of the puffs and how far they go. Default: 0.5."
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how fast it rises. Default: 1.3."
+                  },
+                  "warm": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, lit from below near its foot. Default: 0."
+                  },
+                  "warm_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "color of that light. Default: #ffd9a0."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
                 "const": "drop_shadow"
               }
             },
@@ -12800,6 +16154,14 @@
                 "particles",
                 "fluid",
                 "feedback",
+                "sky",
+                "clouds",
+                "stars",
+                "fire",
+                "smoke",
+                "rain",
+                "snowfall",
+                "water",
                 "raymarch",
                 "transition",
                 "block",
@@ -12814,6 +16176,20 @@
                 "relight",
                 "light_pool",
                 "cast_shadow",
+                "moon",
+                "milky_way",
+                "aurora",
+                "torch",
+                "embers",
+                "ripples",
+                "splashes",
+                "drip_curtain",
+                "lightning",
+                "spindrift",
+                "breath",
+                "frost",
+                "mist",
+                "steam",
                 "drop_shadow",
                 "glow",
                 "vignette",

@@ -932,7 +932,7 @@ fn split(c: Rgb, m: &Mood) -> [Rgb; 3] {
     [base, shifted(base, m.shade), shifted(base, m.lit)]
 }
 
-fn to_srgb(v: f64) -> f64 {
+pub(crate) fn to_srgb(v: f64) -> f64 {
     if v <= 0.003_130_8 {
         v * 12.92
     } else {

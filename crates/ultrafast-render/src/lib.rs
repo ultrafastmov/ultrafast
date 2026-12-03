@@ -29,6 +29,7 @@ pub mod code;
 pub mod codegen;
 mod draw3d;
 mod draw_particles;
+mod effects;
 mod expand;
 mod glyph_atlas;
 pub mod images;

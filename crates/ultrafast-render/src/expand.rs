@@ -33,6 +33,10 @@ const PASSES: &[ExpandPass] = &[
         run: Renderer::pass_transitions,
     },
     ExpandPass {
+        used_by: |d| anywhere(d, effects::used_by),
+        run: Renderer::pass_effects,
+    },
+    ExpandPass {
         used_by: |d| anywhere(d, texture::used_by),
         run: Renderer::pass_textures,
     },
@@ -253,7 +257,7 @@ impl Renderer {
         // Components whose nodes expand from their params get a copy per
         // instance with the instance's values in, so those nodes expand
         // wherever they are.
-        let mut own = specialize::per_instance(doc, PER_INSTANCE);
+        let mut own = specialize::per_instance(doc, |op| PER_INSTANCE.contains(&op) || effects::is(op));
         // Cues are read before nodes that expand from their times.
         if doc.uses_cues() {
             let mut d = own.unwrap_or_else(|| doc.clone());
@@ -364,6 +368,10 @@ impl Renderer {
 
     fn pass_cameras(&mut self, doc: &Document) -> Document {
         self.everywhere(doc, camera2d::used_by, camera2d::expand)
+    }
+
+    fn pass_effects(&mut self, doc: &Document) -> Document {
+        self.everywhere(doc, effects::used_by, effects::expand)
     }
 
     fn pass_textures(&mut self, doc: &Document) -> Document {

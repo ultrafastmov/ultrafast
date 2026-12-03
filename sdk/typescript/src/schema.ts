@@ -281,6 +281,14 @@ export type OpName =
   | "particles"
   | "fluid"
   | "feedback"
+  | "sky"
+  | "clouds"
+  | "stars"
+  | "fire"
+  | "smoke"
+  | "rain"
+  | "snowfall"
+  | "water"
   | "raymarch"
   | "transition"
   | "block"
@@ -295,6 +303,20 @@ export type OpName =
   | "relight"
   | "light_pool"
   | "cast_shadow"
+  | "moon"
+  | "milky_way"
+  | "aurora"
+  | "torch"
+  | "embers"
+  | "ripples"
+  | "splashes"
+  | "drip_curtain"
+  | "lightning"
+  | "spindrift"
+  | "breath"
+  | "frost"
+  | "mist"
+  | "steam"
   | "drop_shadow"
   | "glow"
   | "vignette"
@@ -362,6 +384,14 @@ export const OPS: readonly OpName[] = [
   "particles",
   "fluid",
   "feedback",
+  "sky",
+  "clouds",
+  "stars",
+  "fire",
+  "smoke",
+  "rain",
+  "snowfall",
+  "water",
   "raymarch",
   "transition",
   "block",
@@ -376,6 +406,20 @@ export const OPS: readonly OpName[] = [
   "relight",
   "light_pool",
   "cast_shadow",
+  "moon",
+  "milky_way",
+  "aurora",
+  "torch",
+  "embers",
+  "ripples",
+  "splashes",
+  "drip_curtain",
+  "lightning",
+  "spindrift",
+  "breath",
+  "frost",
+  "mist",
+  "steam",
   "drop_shadow",
   "glow",
   "vignette",
@@ -1602,6 +1646,256 @@ export interface FeedbackNode {
   timing?: Timing;
 }
 
+/** Params of `sky`. */
+export interface SkyParams {
+  /** your own colors in place of `palette`, top to horizon: "#0c081e #6a3f5a #ffae68" */
+  colors?: Param<string>;
+  /** 0..1, a faint mottle that hides banding. Default: 0.02. */
+  grain?: Param<number>;
+  /** y where the last color sits px. Default: 0.62h. */
+  horizon?: Param<number>;
+  /** 0 = palette, 1 = palette_b. Default: 0. */
+  mix?: Param<number>;
+  /** its colors. Default: day. */
+  palette?: Param<"day" | "morning" | "dawn" | "predawn" | "sunset" | "dusk" | "night" | "deep_night" | "winter_night" | "winter_day" | "city_night" | "overcast" | "storm">;
+  /** the palette `mix` blends toward. Default: palette. */
+  palette_b?: Param<"day" | "morning" | "dawn" | "predawn" | "sunset" | "dusk" | "night" | "deep_night" | "winter_night" | "winter_day" | "city_night" | "overcast" | "storm">;
+  /** the sun's center px. Default: [0.7w, 0.45h]. */
+  sun?: Param<number | [number, number]>;
+  /** the sun. Default: #fff8e2. */
+  sun_color?: Param<Color>;
+  /** the light around it. Default: #ffd292. */
+  sun_glow?: Param<Color>;
+  /** the sun's size px; 0 = no sun. Default: 0. */
+  sun_radius?: Param<number>;
+}
+
+/** A `sky` node. */
+export interface SkyNode {
+  op: "sky";
+  params?: SkyParams;
+  timing?: Timing;
+}
+
+/** Params of `clouds`. */
+export interface CloudsParams {
+  /** y of the lowest row px. Default: 0.3h. */
+  bottom?: Param<number>;
+  /** lit side. Default: #fffaf2. */
+  color?: Param<Color>;
+  /** 0..1, how many. Default: 0.6. */
+  density?: Param<number>;
+  /** 0..1. Default: 0.95. */
+  opacity?: Param<number>;
+  /** another sky of clouds. Default: 1. */
+  seed?: Param<number>;
+  /** underside. Default: #d9cfe0. */
+  shade?: Param<Color>;
+  /** how much of each is shade. Default: 1. */
+  shade_width?: Param<number>;
+  /** 1: about 250 px wide. Default: 1. */
+  size?: Param<number>;
+  /** drift of the nearest row, px/s. Default: 12. */
+  speed?: Param<number>;
+  /** y of the highest row px. Default: 0.06h. */
+  top?: Param<number>;
+}
+
+/** A `clouds` node. */
+export interface CloudsNode {
+  op: "clouds";
+  params?: CloudsParams;
+  timing?: Timing;
+}
+
+/** Params of `stars`. */
+export interface StarsParams {
+  /** 0..1, how many. Default: 1. */
+  density?: Param<number>;
+  /** y they fade toward px; 0 = none. Default: 0. */
+  horizon?: Param<number>;
+  /** 0..1. Default: 1. */
+  opacity?: Param<number>;
+  /** what they turn about px. Default: [0.5w, -0.8h]. */
+  pole?: Param<number | [number, number]>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** of each star. Default: 1. */
+  size?: Param<number>;
+  /** degrees turned about `pole`; animate it as the night passes. Default: 0. */
+  turn?: Param<number>;
+  /** 0..1. Default: 0.6. */
+  twinkle?: Param<number>;
+}
+
+/** A `stars` node. */
+export interface StarsNode {
+  op: "stars";
+  params?: StarsParams;
+  timing?: Timing;
+}
+
+/** Params of `fire`. */
+export interface FireParams {
+  /** outer flame. Default: #ed5429. */
+  color?: Param<Color>;
+  /** core. Default: #fffae0. */
+  color_core?: Param<Color>;
+  /** inner. Default: #ffd64d. */
+  color_inner?: Param<Color>;
+  /** middle. Default: #ff9429. */
+  color_mid?: Param<Color>;
+  /** light around it; 0 = none. Default: 1. */
+  glow?: Param<number>;
+  /** color of that light. Default: #ff7333. */
+  glow_color?: Param<Color>;
+  /** how high they burn: 0.3 embers, 1.2 flaring; animate it. Default: 1. */
+  height?: Param<number>;
+  /** -1..1, wind. Default: 0. */
+  lean?: Param<number>;
+  /** the foot of the flames px. Default: [0.5w, 0.75h]. */
+  position?: Param<number | [number, number]>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** 1: about 130 px wide and 250 px high. Default: 1. */
+  size?: Param<number>;
+}
+
+/** A `fire` node. */
+export interface FireNode {
+  op: "fire";
+  params?: FireParams;
+  timing?: Timing;
+}
+
+/** Params of `smoke`. */
+export interface SmokeParams {
+  /** smoke color. Default: #78578c. */
+  color?: Param<Color>;
+  /** px to the side by the time they fade. Default: 150. */
+  lean?: Param<number>;
+  /** 0..1. Default: 0.16. */
+  opacity?: Param<number>;
+  /** where it rises from px. Default: [0.5w, 0.7h]. */
+  position?: Param<number | [number, number]>;
+  /** 1..24. Default: 9. */
+  puffs?: Param<number>;
+  /** px up by the time they fade. Default: 430. */
+  rise?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** of the puffs and how far they go. Default: 1. */
+  size?: Param<number>;
+  /** how fast it rises. Default: 1. */
+  speed?: Param<number>;
+  /** 0..1, lit from below near its foot. Default: 0. */
+  warm?: Param<number>;
+  /** color of that light. Default: #ffb06e. */
+  warm_color?: Param<Color>;
+}
+
+/** A `smoke` node. */
+export interface SmokeNode {
+  op: "smoke";
+  params?: SmokeParams;
+  timing?: Timing;
+}
+
+/** Params of `rain`. */
+export interface RainParams {
+  /** degrees from straight down. Default: 12. */
+  angle?: Param<number>;
+  /** streak color. Default: #c9e3f0. */
+  color?: Param<Color>;
+  /** 0..1. Default: 0.5. */
+  density?: Param<number>;
+  /** of a streak px. Default: 78. */
+  length?: Param<number>;
+  /** 0..1; animate it as rain starts and stops. Default: 0.42. */
+  opacity?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** px between columns of streaks. Default: 22. */
+  spacing?: Param<number>;
+  /** px/s. Default: 1450. */
+  speed?: Param<number>;
+  /** of a streak px. Default: 2.1. */
+  thickness?: Param<number>;
+}
+
+/** A `rain` node. */
+export interface RainNode {
+  op: "rain";
+  params?: RainParams;
+  timing?: Timing;
+}
+
+/** Params of `snowfall`. */
+export interface SnowfallParams {
+  /** flake color. Default: #e6eeff. */
+  color?: Param<Color>;
+  /** 0..1. Default: 0.5. */
+  density?: Param<number>;
+  /** 0..1. Default: 0.9. */
+  opacity?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** largest flakes px. Default: 6. */
+  size?: Param<number>;
+  /** 0..1, of their edges. Default: 0.2. */
+  softness?: Param<number>;
+  /** px between flakes. Default: 70. */
+  spacing?: Param<number>;
+  /** px/s. Default: 90. */
+  speed?: Param<number>;
+  /** px each flake wanders. Default: 10. */
+  sway?: Param<number>;
+  /** px/s to the right. Default: 40. */
+  wind?: Param<number>;
+}
+
+/** A `snowfall` node. */
+export interface SnowfallNode {
+  op: "snowfall";
+  params?: SnowfallParams;
+  timing?: Timing;
+}
+
+/** Params of `water`. */
+export interface WaterParams {
+  /** how rough; 0 = calm. Default: 1. */
+  chop?: Param<number>;
+  /** far color. Default: #7fb6c8. */
+  color?: Param<Color>;
+  /** near color. Default: #2c6a8c. */
+  color_near?: Param<Color>;
+  /** dark marks. Default: #1d4a6b. */
+  dark?: Param<Color>;
+  /** px/s to the left, for a river. Default: 30. */
+  flow?: Param<number>;
+  /** y of its far edge px. Default: 0.5h. */
+  horizon?: Param<number>;
+  /** light marks. Default: #e8f6f4. */
+  light?: Param<Color>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** 0..1, strength of the light marks. Default: 0.85. */
+  sparkle?: Param<number>;
+  /** how wide that path is px; 0 = none. Default: 0. */
+  sun_width?: Param<number>;
+  /** x of the sun or moon whose path lies on it px. Default: 0. */
+  sun_x?: Param<number>;
+  /** px below the horizon where marks are a tenth of their size near the viewer; more looks down on it. Default: 60. */
+  view?: Param<number>;
+}
+
+/** A `water` node. */
+export interface WaterNode {
+  op: "water";
+  params?: WaterParams;
+  timing?: Timing;
+}
+
 /** Params of `raymarch`. */
 export interface RaymarchParams {
   /** environment, transparent (to composite over 2D), or a color. Default: environment. */
@@ -2116,6 +2410,380 @@ export interface CastShadowNode {
   timing?: Timing;
 }
 
+/** Params of `moon`. */
+export interface MoonParams {
+  /** px. Default: [0.25w, 0.2h]. */
+  center?: Param<number | [number, number]>;
+  /** moon color. Default: #faecd0. */
+  color?: Param<Color>;
+  /** 0..1, rings of light around it. Default: 1. */
+  halo?: Param<number>;
+  /** 0..1. Default: 1. */
+  opacity?: Param<number>;
+  /** 0 full, 0.5 half, 1 new. Default: 0. */
+  phase?: Param<number>;
+  /** px. Default: 40. */
+  radius?: Param<number>;
+  /** degrees its lit side is turned. Default: -20. */
+  tilt?: Param<number>;
+}
+
+/** A `moon` node. */
+export interface MoonNode {
+  op: "moon";
+  params?: MoonParams;
+  timing?: Timing;
+}
+
+/** Params of `milky_way`. */
+export interface MilkyWayParams {
+  /** degrees. Default: 31. */
+  angle?: Param<number>;
+  /** px. Default: [0.62w, 0.12h]. */
+  center?: Param<number | [number, number]>;
+  /** faint parts. Default: #463c78. */
+  color?: Param<Color>;
+  /** bright parts. Default: #aa96c8. */
+  color_bright?: Param<Color>;
+  /** y it fades toward px; 0 = none. Default: 0. */
+  horizon?: Param<number>;
+  /** what it turns about px. Default: [0.5w, -0.8h]. */
+  pole?: Param<number | [number, number]>;
+  /** how bright. Default: 1. */
+  strength?: Param<number>;
+  /** degrees turned about `pole`, as `stars`. Default: 0. */
+  turn?: Param<number>;
+  /** px. Default: 170. */
+  width?: Param<number>;
+}
+
+/** A `milky_way` node. */
+export interface MilkyWayNode {
+  op: "milky_way";
+  params?: MilkyWayParams;
+  timing?: Timing;
+}
+
+/** Params of `aurora`. */
+export interface AuroraParams {
+  /** low color. Default: #6effbe. */
+  color?: Param<Color>;
+  /** middle color. Default: #3cd6c4. */
+  color_mid?: Param<Color>;
+  /** high color. Default: #8c64e2. */
+  color_top?: Param<Color>;
+  /** px. Default: 170. */
+  height?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** how fast it moves. Default: 1. */
+  speed?: Param<number>;
+  /** flat levels; 0 = smooth. Default: 6. */
+  steps?: Param<number>;
+  /** how bright; animate it. Default: 1. */
+  strength?: Param<number>;
+  /** y of its lower edge px. Default: 0.35h. */
+  y?: Param<number>;
+}
+
+/** A `aurora` node. */
+export interface AuroraNode {
+  op: "aurora";
+  params?: AuroraParams;
+  timing?: Timing;
+}
+
+/** Params of `torch`. */
+export interface TorchParams {
+  /** outer flame. Default: #fa7329. */
+  color?: Param<Color>;
+  /** core. Default: #fff7d9. */
+  color_core?: Param<Color>;
+  /** inner. Default: #ffc74d. */
+  color_inner?: Param<Color>;
+  /** light around it; 0 = none. Default: 1. */
+  glow?: Param<number>;
+  /** color of that light. Default: #ff7333. */
+  glow_color?: Param<Color>;
+  /** px. Default: 60. */
+  height?: Param<number>;
+  /** -1..1, wind, or the way it is carried. Default: 0. */
+  lean?: Param<number>;
+  /** the foot of the flame px. Default: [0.5w, 0.6h]. */
+  position?: Param<number | [number, number]>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** how much it flickers. Default: 1. */
+  sway?: Param<number>;
+}
+
+/** A `torch` node. */
+export interface TorchNode {
+  op: "torch";
+  params?: TorchParams;
+  timing?: Timing;
+}
+
+/** Params of `embers`. */
+export interface EmbersParams {
+  /** at birth. Default: #fff1b0. */
+  color?: Param<Color>;
+  /** at death. Default: #ff5a24. */
+  color_end?: Param<Color>;
+  /** degrees from straight up. Default: 0. */
+  lean?: Param<number>;
+  /** where they rise from px; as it moves they stay behind. Default: [0.5w, 0.7h]. */
+  position?: Param<number | [number, number]>;
+  /** sparks per second. Default: 22. */
+  rate?: Param<number>;
+  /** another pattern. Default: 4. */
+  seed?: Param<number>;
+  /** of the sparks and how far they go. Default: 1. */
+  size?: Param<number>;
+}
+
+/** A `embers` node. */
+export interface EmbersNode {
+  op: "embers";
+  params?: EmbersParams;
+  timing?: Timing;
+}
+
+/** Params of `ripples`. */
+export interface RipplesParams {
+  /** ring color. Default: #d8eef6. */
+  color?: Param<Color>;
+  /** 0..1. Default: 0.55. */
+  opacity?: Param<number>;
+  /** of a ring at its largest px. Default: 26. */
+  radius?: Param<number>;
+  /** rings per second at each place. Default: 1.2. */
+  rate?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** px between drops. Default: 60. */
+  spacing?: Param<number>;
+  /** height over width of the rings. Default: 0.3. */
+  squash?: Param<number>;
+  /** px. Default: 2. */
+  thickness?: Param<number>;
+}
+
+/** A `ripples` node. */
+export interface RipplesNode {
+  op: "ripples";
+  params?: RipplesParams;
+  timing?: Timing;
+}
+
+/** Params of `splashes`. */
+export interface SplashesParams {
+  /** droplet color. Default: #d6ecf5. */
+  color?: Param<Color>;
+  /** px the line is thick. Default: 6. */
+  depth?: Param<number>;
+  /** the other end px. Default: [w, 0.8h]. */
+  end?: Param<number | [number, number]>;
+  /** how high they jump. Default: 1. */
+  height?: Param<number>;
+  /** droplets per second. Default: 260. */
+  rate?: Param<number>;
+  /** another pattern. Default: 1. */
+  seed?: Param<number>;
+  /** px. Default: 3.2. */
+  size?: Param<number>;
+  /** one end of the line px. Default: [0, 0.8h]. */
+  start?: Param<number | [number, number]>;
+}
+
+/** A `splashes` node. */
+export interface SplashesNode {
+  op: "splashes";
+  params?: SplashesParams;
+  timing?: Timing;
+}
+
+/** Params of `drip_curtain`. */
+export interface DripCurtainParams {
+  /** drop color. Default: #cfe6f2. */
+  color?: Param<Color>;
+  /** SVG path data of the edge */
+  d?: Param<string>;
+  /** y where it lands px. Default: 0.8h. */
+  ground?: Param<number>;
+  /** drops per second for each px of the edge. Default: 1.6. */
+  rate?: Param<number>;
+  /** another pattern. Default: 3. */
+  seed?: Param<number>;
+  /** px. Default: 4.2. */
+  size?: Param<number>;
+}
+
+/** A `drip_curtain` node. */
+export interface DripCurtainNode {
+  op: "drip_curtain";
+  params?: DripCurtainParams;
+  timing?: Timing;
+}
+
+/** Params of `lightning`. */
+export interface LightningParams {
+  /** when, s: one time or several. Default: 0. */
+  at?: Param<number | number[]>;
+  /** bolt color. Default: #f4f7ff. */
+  color?: Param<Color>;
+  /** where it strikes px. Default: [0.5w, 0.7h]. */
+  end?: Param<number | [number, number]>;
+  /** 0..1, how much the whole frame lights up. Default: 0.35. */
+  flash?: Param<number>;
+  /** branches. Default: 4. */
+  forks?: Param<number>;
+  /** color of its glow and the flash. Default: #9fb6ff. */
+  glow_color?: Param<Color>;
+  /** another bolt. Default: 1. */
+  seed?: Param<number>;
+  /** where it starts px. Default: [0.55w, 0]. */
+  start?: Param<number | [number, number]>;
+  /** px at its start. Default: 8. */
+  thickness?: Param<number>;
+}
+
+/** A `lightning` node. */
+export interface LightningNode {
+  op: "lightning";
+  params?: LightningParams;
+  timing?: Timing;
+}
+
+/** Params of `spindrift`. */
+export interface SpindriftParams {
+  /** y where it ends px. Default: 0.85h. */
+  bottom?: Param<number>;
+  /** snow color. Default: #c8dcff. */
+  color?: Param<Color>;
+  /** 0..1. Default: 0.5. */
+  opacity?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** px/s to the right. Default: 420. */
+  speed?: Param<number>;
+  /** flat levels; 0 = smooth. Default: 4. */
+  steps?: Param<number>;
+  /** y where it begins px. Default: 0.65h. */
+  top?: Param<number>;
+}
+
+/** A `spindrift` node. */
+export interface SpindriftNode {
+  op: "spindrift";
+  params?: SpindriftParams;
+  timing?: Timing;
+}
+
+/** Params of `breath`. */
+export interface BreathParams {
+  /** steam color. Default: #dfe8ff. */
+  color?: Param<Color>;
+  /** degrees (-90 = up). Default: -20. */
+  direction?: Param<number>;
+  /** 0..1. Default: 0.44. */
+  opacity?: Param<number>;
+  /** the mouth px; as it moves the puffs stay behind. Default: [0.5w, 0.4h]. */
+  position?: Param<number | [number, number]>;
+  /** puffs per second; animate it to breathe. Default: 7. */
+  rate?: Param<number>;
+  /** another pattern. Default: 3. */
+  seed?: Param<number>;
+  /** of the puffs. Default: 1. */
+  size?: Param<number>;
+}
+
+/** A `breath` node. */
+export interface BreathNode {
+  op: "breath";
+  params?: BreathParams;
+  timing?: Timing;
+}
+
+/** Params of `frost`. */
+export interface FrostParams {
+  /** 0..1, how far it has grown; animate it. Default: 1. */
+  amount?: Param<number>;
+  /** ice color. Default: #e4f0ff. */
+  color?: Param<Color>;
+  /** 0..1. Default: 0.9. */
+  opacity?: Param<number>;
+  /** px it grows in. Default: 260. */
+  reach?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+}
+
+/** A `frost` node. */
+export interface FrostNode {
+  op: "frost";
+  params?: FrostParams;
+  timing?: Timing;
+}
+
+/** Params of `mist`. */
+export interface MistParams {
+  /** y where it ends px. Default: 0.8h. */
+  bottom?: Param<number>;
+  /** mist color. Default: #9fb8c8. */
+  color?: Param<Color>;
+  /** 0..1. Default: 0.25. */
+  opacity?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** drift. Default: 18. */
+  speed?: Param<number>;
+  /** flat levels; 0 = smooth. Default: 3. */
+  steps?: Param<number>;
+  /** y where it begins px. Default: 0.5h. */
+  top?: Param<number>;
+}
+
+/** A `mist` node. */
+export interface MistNode {
+  op: "mist";
+  params?: MistParams;
+  timing?: Timing;
+}
+
+/** Params of `steam`. */
+export interface SteamParams {
+  /** steam color. Default: #fff6ea. */
+  color?: Param<Color>;
+  /** px to the side by the time they fade. Default: 40. */
+  lean?: Param<number>;
+  /** 0..1. Default: 0.3. */
+  opacity?: Param<number>;
+  /** where it rises from px. Default: [0.5w, 0.6h]. */
+  position?: Param<number | [number, number]>;
+  /** 1..24. Default: 7. */
+  puffs?: Param<number>;
+  /** px up by the time they fade. Default: 300. */
+  rise?: Param<number>;
+  /** another pattern. Default: 0. */
+  seed?: Param<number>;
+  /** of the puffs and how far they go. Default: 0.5. */
+  size?: Param<number>;
+  /** how fast it rises. Default: 1.3. */
+  speed?: Param<number>;
+  /** 0..1, lit from below near its foot. Default: 0. */
+  warm?: Param<number>;
+  /** color of that light. Default: #ffd9a0. */
+  warm_color?: Param<Color>;
+}
+
+/** A `steam` node. */
+export interface SteamNode {
+  op: "steam";
+  params?: SteamParams;
+  timing?: Timing;
+}
+
 /** Params of `drop_shadow`. */
 export interface DropShadowParams {
   /** Default: #000000. */
@@ -2610,6 +3278,14 @@ export type Node =
   | ParticlesNode
   | FluidNode
   | FeedbackNode
+  | SkyNode
+  | CloudsNode
+  | StarsNode
+  | FireNode
+  | SmokeNode
+  | RainNode
+  | SnowfallNode
+  | WaterNode
   | RaymarchNode
   | TransitionNode
   | BlockNode
@@ -2624,6 +3300,20 @@ export type Node =
   | RelightNode
   | LightPoolNode
   | CastShadowNode
+  | MoonNode
+  | MilkyWayNode
+  | AuroraNode
+  | TorchNode
+  | EmbersNode
+  | RipplesNode
+  | SplashesNode
+  | DripCurtainNode
+  | LightningNode
+  | SpindriftNode
+  | BreathNode
+  | FrostNode
+  | MistNode
+  | SteamNode
   | DropShadowNode
   | GlowNode
   | VignetteNode
@@ -2691,6 +3381,14 @@ export interface OpParams {
   particles: ParticlesParams;
   fluid: FluidParams;
   feedback: FeedbackParams;
+  sky: SkyParams;
+  clouds: CloudsParams;
+  stars: StarsParams;
+  fire: FireParams;
+  smoke: SmokeParams;
+  rain: RainParams;
+  snowfall: SnowfallParams;
+  water: WaterParams;
   raymarch: RaymarchParams;
   transition: TransitionParams;
   block: BlockParams;
@@ -2705,6 +3403,20 @@ export interface OpParams {
   relight: RelightParams;
   light_pool: LightPoolParams;
   cast_shadow: CastShadowParams;
+  moon: MoonParams;
+  milky_way: MilkyWayParams;
+  aurora: AuroraParams;
+  torch: TorchParams;
+  embers: EmbersParams;
+  ripples: RipplesParams;
+  splashes: SplashesParams;
+  drip_curtain: DripCurtainParams;
+  lightning: LightningParams;
+  spindrift: SpindriftParams;
+  breath: BreathParams;
+  frost: FrostParams;
+  mist: MistParams;
+  steam: SteamParams;
   drop_shadow: DropShadowParams;
   glow: GlowParams;
   vignette: VignetteParams;

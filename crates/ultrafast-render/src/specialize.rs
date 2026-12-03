@@ -13,16 +13,12 @@ const DEPTH: usize = 32;
 /// The document with every instance of a component that holds a node of one
 /// of `ops` (itself, or through the components it instances) given a copy
 /// of its own, named `component@instance/path`; None when there is none.
-pub fn per_instance(doc: &Document, ops: &[&str]) -> Option<Document> {
+pub fn per_instance(doc: &Document, takes: impl Fn(&str) -> bool) -> Option<Document> {
     let mut holds: BTreeSet<String> = BTreeSet::new();
     loop {
         let before = holds.len();
         for (name, c) in &doc.components {
-            if !holds.contains(name)
-                && c.nodes
-                    .values()
-                    .any(|n| ops.contains(&n.op.as_str()) || holds.contains(&n.op))
-            {
+            if !holds.contains(name) && c.nodes.values().any(|n| takes(&n.op) || holds.contains(&n.op)) {
                 holds.insert(name.clone());
             }
         }
@@ -122,7 +118,7 @@ mod tests {
               "p":{"op":"plain"}}}"##,
         )
         .unwrap();
-        let d = per_instance(&doc, &["captions"]).unwrap();
+        let d = per_instance(&doc, |op| op == "captions").unwrap();
         assert_eq!(d.nodes["a"].op, "subs@a");
         assert_eq!(d.nodes["b"].op, "card@b");
         assert_eq!(d.nodes["p"].op, "plain");
@@ -137,6 +133,6 @@ mod tests {
         );
         assert!(!d.components.contains_key("subs") && !d.components.contains_key("card"));
         assert!(d.components.contains_key("plain"));
-        assert!(per_instance(&doc, &["block"]).is_none());
+        assert!(per_instance(&doc, |op| op == "block").is_none());
     }
 }

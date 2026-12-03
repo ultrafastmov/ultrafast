@@ -351,6 +351,14 @@ blurs itself along its path in the frame, the camera's move included, whether
 or not anything else moves. `ground` is solved for each particle, so a bounce
 or a splash needs no memory between frames.
 
+### Effects
+
+Skies, weather, fire and water (`effects/`, one file a group) are mostly one
+shader node each, reading nothing, so cameras and `fill` redraw them at their
+size. A table says what each shader's numbers are; colors are packed into one
+number each. Embers, splashes, drips and breath are particles, lightning is
+paths. All are functions of time, under way at time 0.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

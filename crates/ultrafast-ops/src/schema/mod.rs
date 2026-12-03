@@ -5,6 +5,7 @@
 mod build;
 mod combine;
 mod draw;
+mod effects;
 mod film;
 mod light;
 mod simulate;
@@ -79,12 +80,13 @@ const FAMILIES: &[&[OpSchema]] = &[
     film::OPS,
     three::OPS,
     simulate::OPS,
+    effects::OPS,
     build::OPS,
 ];
 
 /// Ops only some films use, by pack: known like any other, and left out of
 /// the list agents read first.
-const PACKS: &[(&str, &[OpSchema])] = &[("illustrated", light::OPS)];
+const PACKS: &[(&str, &[OpSchema])] = &[("illustrated", light::OPS), ("illustrated", effects::PACK)];
 
 fn schemas() -> impl Iterator<Item = &'static OpSchema> {
     FAMILIES
