@@ -287,11 +287,15 @@ impl Rig {
     }
 
     /// How it must bend for the arm `a` to get to `to` (own px) with the
-    /// point it brings there, stretched no more than `most` of its length; as
-    /// near as it can.
-    pub(super) fn bend(&self, a: usize, to: P, body: &Body, t: f64, most: f64) -> Bend {
+    /// point it brings there (what it does: its palm), stretched no more than
+    /// `most` of its length; as near as it can.
+    pub(super) fn bend(&self, a: usize, to: P, body: &Body, t: f64, most: f64, does: bool) -> Bend {
         let none = Bend::default();
-        let Some((low, end)) = self.brings(a, &body.turn, t) else {
+        let of = match does {
+            true => self.grasps(a, &body.turn, t),
+            false => self.brings(a, &body.turn, t),
+        };
+        let Some((low, end)) = of else {
             return none;
         };
         let Some(&(torso, _)) = self.parts.spine.first() else {
@@ -383,7 +387,7 @@ impl Rig {
         if reach && much > 0.0 {
             for a in self.parts.arms.iter().flatten() {
                 if let Some((to, w)) = self.reaches(*a, t) {
-                    bend = bend.or(self.bend(*a, to, body, t, 0.97).times(w * much));
+                    bend = bend.or(self.bend(*a, to, body, t, 0.97, false).times(w * much));
                 }
             }
         }

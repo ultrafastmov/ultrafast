@@ -129,6 +129,10 @@ pub fn json_schema() -> Value {
                     if takes_cue(name, ty) {
                         forms.push(json!({ "$ref": "#/$defs/cue" }));
                     }
+                    // (A bone in a pose may have any name, and says degrees.)
+                    if o["op"] == "rig" && ty != "number" {
+                        forms.push(param_type("number"));
+                    }
                     Some((name.to_string(), json!({ "anyOf": forms, "description": p["doc"] })))
                 })
                 .collect();

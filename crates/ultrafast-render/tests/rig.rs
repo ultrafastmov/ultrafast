@@ -202,7 +202,8 @@ fn cloth_goes_with_the_legs() {
     // Sitting, it lies on the legs and not through the seat.
     let sits = json!([{"do": "sit", "to": [130, 140]}]);
     let px = draw(&mut r, rig(1.0, json!({}), sits), 0.0);
-    assert!(green(&px, 155, 118), "over the thighs");
+    // (Clear of the hand that rests on it.)
+    assert!(green(&px, 172, 132), "over the thighs");
     assert!((165..190).all(|y| !green(&px, 130, y)), "under the seat");
 }
 

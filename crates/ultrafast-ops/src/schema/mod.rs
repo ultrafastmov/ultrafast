@@ -532,8 +532,10 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                     );
                 }
                 for (k, why, severity) in item_problems(schema, item) {
-                    // (A pose's items are named after bones.)
-                    if node.op == "rig" && ultrafast_graph::rig::Rig::takes(node, item, &k) && severity == "warning" {
+                    // (A pose's other keys are bones, and one may be named as
+                    // another key is.)
+                    let takes = node.op == "rig" && ultrafast_graph::rig::Rig::takes(node, item, &k);
+                    if takes && (severity == "warning" || ultrafast_graph::rig::Rig::is_angle(node, item, &k)) {
                         continue;
                     }
                     issue(&path, severity, format!("`{k}`: {why}"));

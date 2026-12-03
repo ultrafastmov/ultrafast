@@ -315,6 +315,12 @@ shots one after another, each on a clock that starts at 0: moving a shot moves a
 ## group(source)
 part of a picture on its own clock: its `timing` (window, offset, speed, loop) reaches everything under it
 
+## snap
+things that stay where they touch, a line each: a point of one stuck to a point of another (a cup in a hand, a foot on a rung, a shadow under its owner, a camera's look on a hoof) through any camera, depth and blur; nothing reads it
+
+## touch
+points that should meet, a line each: moves nothing, `check` says where and when one misses and by how many px; nothing reads it
+
 ## mesh(texture)
 3D mesh (scene object for render3d); with items, thousands of blocks in one (buildings, roofs, columns)
 - `primitive`: enum(cube|plane|sphere|cylinder|cone|torus|text|path) = cube - unit-sized primitive, or extruded text / SVG path; with items, what each is unless it says

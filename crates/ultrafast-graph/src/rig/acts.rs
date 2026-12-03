@@ -86,7 +86,7 @@ pub(super) const KEYS: &[&str] = &[
 /// Seconds a hand stays with what it takes or leaves.
 const GRAB: f64 = 0.08;
 /// Just before the moment that counts: where a thing is until a hand has it.
-const JUST: f64 = 1e-3;
+pub(super) const JUST: f64 = 1e-3;
 
 impl Act {
     /// What the item `name` says, on a rig with `params`.
@@ -528,7 +528,7 @@ impl Rig {
                 }
             }
             let to = |side| self.grip(a, side, a.at);
-            let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91));
+            let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91, true));
             let arms = (0..2).filter(|s| a.arms[*s]).filter_map(of);
             arms.fold(Bend::default(), Bend::or)
         })

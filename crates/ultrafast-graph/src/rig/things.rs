@@ -2,7 +2,7 @@
 //! is picked up is stuck to the hand, until that puts it down or throws it, or
 //! another hand takes it.
 
-use super::acts::Does;
+use super::acts::{Does, JUST};
 use super::*;
 use crate::snap::Name;
 use crate::{Document, NodeId, Timing};
@@ -168,12 +168,20 @@ fn of_graph(nodes: &BTreeMap<NodeId, Node>, fps: f64) -> Vec<(NodeId, Node)> {
                     (None, Some(p)) => p.clone(),
                     (None, None) => continue,
                 };
-                let long = e.lands - e.at;
+                // Whoever takes it sooner has it by then.
+                let lands = e.lands.min(next).max(e.at + JUST);
+                let long = lands - e.at;
                 // As high as it falls in that time, for a figure 0.9 m to the
                 // hip.
                 let falls = 9.81 * e.scale / 0.9 * long * long / 8.0;
                 let arc = Param::Number(e.act.arc.unwrap_or(falls));
-                line(id, to, e.lands, next, &[("before", Param::Number(long)), ("arc", arc)]);
+                // (Taken just as it lands, it is there for a moment, or that
+                // would be a hold that ends as it begins.)
+                let until = match next <= lands + JUST {
+                    true => lands + JUST,
+                    false => next,
+                };
+                line(id, to, lands, until, &[("before", Param::Number(long)), ("arc", arc)]);
             }
             _ => {}
         }

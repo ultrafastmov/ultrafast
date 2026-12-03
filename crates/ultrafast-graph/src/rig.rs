@@ -551,6 +551,13 @@ impl Rig {
         }
     }
 
+    /// Whether `k` in an item of a rig is a bone of a pose, and so the degrees
+    /// it turns, whatever else has that name.
+    pub fn is_angle(n: &Node, item: &Item, k: &str) -> bool {
+        let names = |(i, b): (usize, &Item)| is_bone(b) && b.name(i) == k;
+        is_pose(item) && !POSE_KEYS.contains(&k) && n.items.iter().enumerate().any(names)
+    }
+
     /// Each bone's name, the node it shows, and its pivot; in the order they
     /// are drawn.
     pub fn bones(&self) -> impl Iterator<Item = (&str, Option<&String>, P)> {
@@ -764,9 +771,19 @@ impl Rig {
         ))
     }
 
-    /// What the limb whose top is `b` brings to what it reaches: its lower
-    /// bone and the point, as the lower bone carries it at rest.
+    /// What the limb whose top is `b` brings to what it is told to reach: its
+    /// lower bone and the point, as the lower bone carries it at rest. That is
+    /// where the limb ends, unless it is told otherwise.
     fn brings(&self, b: usize, turn: &[f64], t: f64) -> Option<(usize, P)> {
+        self.brought(b, turn, t, false)
+    }
+
+    /// What it brings to what it takes or leaves: a hand its palm.
+    fn grasps(&self, b: usize, turn: &[f64], t: f64) -> Option<(usize, P)> {
+        self.brought(b, turn, t, true)
+    }
+
+    fn brought(&self, b: usize, turn: &[f64], t: f64, palm: bool) -> Option<(usize, P)> {
         let (low, end) = self.lower(b)?;
         // (No number: it doesn't count now.)
         let of = |b: usize| match self.bones[b].reach_at.as_ref()?.eval(t)?.as_slice() {
@@ -789,7 +806,7 @@ impl Rig {
         };
         // (A hand that says where its palm is brings that.)
         let palm = || {
-            let hand = self.child[low].filter(|_| self.bones[b].leg.is_none())?;
+            let hand = self.child[low].filter(|_| palm && self.bones[b].leg.is_none())?;
             Some((hand, self.bones[hand].tip?))
         };
         let Some((mut on, mut at)) = told.or_else(palm) else {
@@ -1228,12 +1245,18 @@ impl Rig {
                 out[b].turn = mixed(out[b].turn, top - angle(u), w);
                 held[low][slot] = Some((bottom - angle(l), w));
             };
-            let brought = || self.brings(b, &body.turn, t).map_or(own, |x| x.1);
+            let brought = |does: bool| {
+                let of = match does {
+                    true => self.grasps(b, &body.turn, t),
+                    false => self.brings(b, &body.turn, t),
+                };
+                of.map_or(own, |x| x.1)
+            };
             let mut pitch = end.and_then(|e| Some((e.pitch?, e.much)));
             match (end, reach) {
                 // A leg: from where it steps to what it reaches.
                 (Some(e), Some((to, m))) if bone.leg.is_some() => {
-                    let point = brought();
+                    let point = brought(false);
                     let to = body::mid(add(e.to, sub(point, own)), to, m);
                     bring(1, point, to, e.much + (1.0 - e.much) * m);
                     pitch = pitch.map(|(a, w)| (a, w * (1.0 - m)));
@@ -1242,11 +1265,11 @@ impl Rig {
                 (end, reach) => {
                     if let Some(e) = end {
                         // (A hand brings its palm, a foot its ankle.)
-                        let point = if bone.leg.is_some() { own } else { brought() };
+                        let point = if bone.leg.is_some() { own } else { brought(true) };
                         bring(1, point, e.to, e.much);
                     }
                     if let Some((to, w)) = reach {
-                        bring(2, brought(), to, w);
+                        bring(2, brought(false), to, w);
                     }
                 }
             }

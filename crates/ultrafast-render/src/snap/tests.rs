@@ -625,20 +625,35 @@ fn an_arm_that_is_too_short_says_by_how_much() {
     let nodes = |list: Json, reach: Json| {
         json!({
             "body": art(), "arm": art(), "hand": art(), "cup": art(),
-            "man": with(man(), json!({"params": with(json!({"position": [700, 900]}), reach)})),
+            "man": with(man(), json!({"params": with(json!({"position": [700, 900], "lean": 0}), reach)})),
             "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
                 "anchor": [0, 0], "position": {"keys": [[0, [840, 580], "hold"], [3, [930, 580]]]}}},
             "out": {"op": "over", "inputs": ["man", "cup_at"]},
             "holds": list})
     };
     let held = snap(json!([{"what": "man.hand_near", "to": "cup_at"}]));
-    let found = said(nodes(held, json!({})), json!({}));
+    let found = said(nodes(held.clone(), json!({})), json!({}));
     one(
         &found,
         &[
             "holds#0: `man.hand_near` can't reach `cup_at`: 6",
             " px short from 3.0 to 6.0 s",
         ],
+    );
+    // Its body leans to it, unless it is told not to.
+    let leans = |list: Json, reach: Json| {
+        let mut n = nodes(list, reach);
+        n["man"]["params"].as_object_mut().unwrap().remove("lean");
+        said(n, json!({}))
+    };
+    assert_eq!(leans(held.clone(), json!({})), Vec::<String>::new());
+    // Out of reach of that too, it says by how much.
+    let mut far_off = nodes(held, json!({}));
+    far_off["man"]["params"].as_object_mut().unwrap().remove("lean");
+    far_off["cup_at"]["params"]["position"] = json!({"keys": [[0, [840, 580], "hold"], [3, [1400, 580]]]});
+    one(
+        &said(far_off, json!({})),
+        &["`man.hand_near` can't reach `cup_at`: ", " px short from 3.0 to 6.0 s"],
     );
     // Told by its own param: the same.
     let told = json!({"reach_arm_near": {"keys": [[0, [840, 580], "hold"], [3, [930, 580]]]}});
