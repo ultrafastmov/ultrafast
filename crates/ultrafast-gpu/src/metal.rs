@@ -289,9 +289,6 @@ impl Device {
         self.inner.limit.store(bytes, Ordering::Relaxed);
     }
 
-    /// (For drivers that run on the CPU, which Metal's never does.)
-    pub fn spare_memory(&self, _on: bool) {}
-
     /// Counts `bytes` of the memory limit as held by other programs: what a
     /// shared GPU looks like, for tests.
     pub fn pretend_others(&self, bytes: u64) {

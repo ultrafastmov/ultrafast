@@ -1,5 +1,6 @@
-//! The computer's own memory: what a driver that runs on the CPU draws in,
-//! and what a program should stop before it has used up.
+//! The computer's own memory, which a program should stop before it has used
+//! up. (What a driver that runs on the CPU sets aside for pictures says little:
+//! it uses what it draws in, a small part of it.)
 
 /// Memory in bytes: all there is to this process, and what is free of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,12 +62,6 @@ fn plain(text: &str, key: &str) -> u64 {
     line.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 
-/// Half of the memory that is free, but not too little to draw anything
-/// (None where this isn't known).
-pub fn half_of_free_memory() -> Option<u64> {
-    host_memory().map(|m| (m.free / 2).max(256 << 20))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,7 +95,6 @@ mod tests {
             let m = host_memory().unwrap();
             assert!(m.total > 0 && m.free <= m.total);
             assert!(held_memory().unwrap() > 1 << 20);
-            assert!(half_of_free_memory().unwrap() >= 256 << 20);
         }
     }
 }

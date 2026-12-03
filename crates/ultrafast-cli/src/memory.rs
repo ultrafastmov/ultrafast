@@ -9,7 +9,7 @@ use ultrafast_gpu::HostMemory;
 use ultrafast_graph::pack;
 
 /// Less than this share of the memory left is too little.
-const LEFT: u64 = 24;
+const LEFT: u64 = 16;
 /// What this program must hold of it, at least, to be the one to stop.
 const OWN: u64 = 8;
 
@@ -134,7 +134,7 @@ mod tests {
         assert!(!too_full(m(gb(1)), gb(2)), "another program filled it");
         assert!(!too_full(m(gb(4)), gb(40)), "there is room");
         // A small computer, or a container.
-        let small = HostMemory { total: gb(4), free: gb(4) / 30 };
+        let small = HostMemory { total: gb(4), free: gb(4) / 20 };
         assert!(too_full(small, gb(3)) && !too_full(small, gb(4) / 10));
     }
 }

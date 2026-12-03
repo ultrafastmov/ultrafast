@@ -243,7 +243,7 @@ impl Renderer {
             && *k == key
         {
             let f = f.clone();
-            self.hold_to(self.flat_own.clone());
+            self.fonts.set_own(self.flat_own.clone());
             return Ok(f);
         }
         let mut doc = doc;
@@ -258,8 +258,7 @@ impl Renderer {
         // What the film names itself: nothing a pack says has a font file
         // opened, or a font fetched.
         let own_words = doc.own_words().map(Arc::new);
-        self.device.spare_memory(false);
-        self.hold_to(own_words.clone());
+        self.fonts.set_own(own_words.clone());
         // Shots come first: everything after works inside them.
         let shots;
         if doc.uses_shots() {

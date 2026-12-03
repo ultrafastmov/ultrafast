@@ -1622,21 +1622,12 @@ impl Renderer {
         Ok((list.submit(), report))
     }
 
-    /// What a film that uses packs (`own`: the words it says itself) is held
-    /// to: a font is read or fetched only if it names it, and pictures that a
-    /// driver draws on the CPU leave the computer some memory. None: any other
-    /// film, held to nothing.
-    pub(crate) fn hold_to(&mut self, own: Option<Arc<Vec<String>>>) {
-        self.device.spare_memory(own.is_some());
-        self.fonts.set_own(own);
-    }
-
     /// Plans `doc` (see [`Renderer::plan`]) without drawing a frame of it.
     pub fn prepare(&mut self, doc: &Document) -> Result<(), RenderError> {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
-            self.hold_to(None);
+            self.fonts.set_own(None);
             None
         };
         let chains = flat.as_ref().map(|f| &f.chains);
@@ -1677,7 +1668,7 @@ impl Renderer {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
-            self.hold_to(None);
+            self.fonts.set_own(None);
             None
         };
         let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);

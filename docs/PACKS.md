@@ -110,9 +110,9 @@ list is refused, so a setting that is added to ultrafast later is refused too, u
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 
 A film may take at most 60,000 nodes, 100,000 copies, 20 million lines and curves and 500 effects from all its packs together (about twenty
-rich shots in one document). While a film uses packs,
-ultrafast leaves the computer some memory: where the CPU draws, pictures take at most half of what is free, and on Linux the program stops
-before the computer runs out, says so, and leaves nothing half-written. Films without packs run as they always have.
+rich shots in one document). On Linux, while a film
+uses packs, the program stops before the computer runs out of memory, says so, and leaves nothing half-written. Films without packs run as
+they always have.
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left
 where they are, and `uf pack add` names them. Once a pack is added it doesn't change: one that was
