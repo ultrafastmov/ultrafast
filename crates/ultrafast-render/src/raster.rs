@@ -4,7 +4,8 @@
 use super::*;
 
 impl Renderer {
-    /// Flattened geometry for a raster node, rebuilt only when its key changes.
+    /// Flattened geometry for a raster node, rebuilt only when its key
+    /// changes, on texels `px` frame px wide.
     pub(crate) fn geometry(
         &mut self,
         id: &str,
@@ -12,9 +13,10 @@ impl Renderer {
         t: f64,
         outer: ops::Affine,
         key: u64,
+        px: f32,
     ) -> Result<Arc<geom::Geometry>, RenderError> {
         let g = self.geometry_as(id, id, doc, t, outer, key)?;
-        self.bounds.insert(id.to_string(), self.frame_bounds(g.bounds));
+        self.bounds.insert(id.to_string(), g.bounds.map(|v| v * px));
         Ok(g)
     }
 
@@ -73,13 +75,6 @@ impl Renderer {
         Ok(g)
     }
 
-    /// Bounds of geometry built on the device grid, in frame px (what
-    /// picking, inspection and motion extents read).
-    pub(crate) fn frame_bounds(&self, b: [f32; 4]) -> [f32; 4] {
-        let px = self.view.px;
-        [b[0] * px, b[1] * px, b[2] * px, b[3] * px]
-    }
-
     /// The color glyphs of `geo` for `k_raster_resolve`: their bitmaps put
     /// in the atlas (recorded on `list` before the resolve reads them), and
     /// twelve floats each (see `glyph_images` in lib.slang).
@@ -133,37 +128,77 @@ impl Renderer {
         Ok(out)
     }
 
-    /// The region (device texels) a raster group draws: the geometry's
-    /// bounds, even off-frame, as far as `need` (frame px; see
-    /// [`reach::needs`]) says anything reads them (when that is anywhere, or
-    /// more than three frames across, within a frame around the frame:
-    /// content placed outside may be moved in by later warps or shaders),
-    /// and the texture size limit. Layers zoomed far past the frame then cost a frame plus what
-    /// their readers reach, not nine.
-    /// `past`: texels around the geometry that are drawn too (a limb's
-    /// light is cut by its other parts).
-    pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64) -> [i64; 4] {
-        // In device texels: the geometry was built on the view's grid.
-        let (fw, fh) = (self.view.w as i64, self.view.h as i64);
-        let around = [-fw, -fh, 2 * fw, 2 * fh];
-        let [wx0, wy0, wx1, wy1] = match need {
-            None => around,
+    /// How finely a raster group is drawn: how many texels each way for one
+    /// of the view's. One, but for a layer that several readers share and
+    /// show at other sizes: half as much again as the one that shows it
+    /// biggest has pixels, so that each samples it as sharp as its own, in no
+    /// more than [`SHARED_TEXELS`] (or what it takes at one). `readers`: the
+    /// kernels that read it, when they all sample it wherever its texels are.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fineness(
+        &mut self,
+        plan: &Plan,
+        gi: usize,
+        rc: &plan::RasterChain,
+        doc: &Document,
+        when: At,
+        need: Option<ops::Rect>,
+        readers: Option<&[usize]>,
+    ) -> Result<f64, RenderError> {
+        let zoom = self.needs.zoom(gi);
+        if (zoom - 1.0).abs() < 1e-3 || !zoom.is_finite() || zoom <= 0.0 {
+            return Ok(1.0);
+        }
+        let ready = |r: &Self, c: usize| matches!(r.fused_state(plan, c), KernelState::Ready(_));
+        if !readers.is_some_and(|rs| rs.iter().all(|&c| ready(self, c))) {
+            return Ok(1.0);
+        }
+        // In steps of a fifth, so a slow zoom doesn't draw it again each frame.
+        let step = |z: f64, round: fn(f64) -> f64| 2f64.powf(round(z.log2() * 4.0) / 4.0);
+        let mut fine = step(zoom * 1.5 * 0.9999, f64::ceil).clamp(1.0 / 64.0, 64.0);
+        let rn = &plan.nodes[rc.node];
+        let (lt, on) = local_time(rn, when);
+        while fine > 1.0 && on {
+            let d = fine / self.view.px as f64;
+            let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
+            let key = geom::geometry_key(&doc.nodes[&rn.id], lt, &outer);
+            let geo = self.geometry_as(&rn.id, &rn.id, doc, lt, outer, key)?;
+            let px = self.view.px / fine as f32;
+            let Some([x0, y0, x1, y1]) = self.raster_wanted(&geo, need, 0.0, px) else {
+                break;
+            };
+            let (w, h) = ((x1 - x0) as f64, (y1 - y0) as f64);
+            let most = SHARED_TEXELS * self.view.w as f64 * self.view.h as f64;
+            let over = (w * h / most).sqrt().max(w.max(h) / MAX_RASTER as f64);
+            if over <= 1.0 {
+                break;
+            }
+            fine = step(fine / over, f64::floor).min(step(fine / 1.1, f64::floor)).max(1.0);
+        }
+        Ok(fine)
+    }
+
+    /// The area around the frame that is drawn of what may be read anywhere,
+    /// in texels `px` frame px wide.
+    fn around(&self, px: f32) -> [i64; 4] {
+        let k = self.view.px as f64 / px as f64;
+        let (w, h) = (
+            (self.view.w as f64 * k).round() as i64,
+            (self.view.h as f64 * k).round() as i64,
+        );
+        [-w, -h, 2 * w, 2 * h]
+    }
+
+    /// The part of `geo` (built in texels `px` frame px wide; and `past`
+    /// texels around it) that something reads.
+    fn raster_wanted(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64, px: f32) -> Option<[i64; 4]> {
+        let w = match need {
+            None => self.around(px),
             Some(r) => {
-                let px = self.view.px as f64;
+                let px = px as f64;
                 let down = |v: f64| (v / px + 1e-6).floor() as i64;
                 let up = |v: f64| (v / px - 1e-6).ceil() as i64;
-                let r = [down(r[0]), down(r[1]), up(r[2]), up(r[3])];
-                // A camera looking elsewhere reads it there; one looking at
-                // more than three frames each way, around the frame only.
-                let side = |lo: i64, hi: i64, size: i64, k: usize| {
-                    if hi - lo <= 3 * size {
-                        (lo, hi)
-                    } else {
-                        (lo.max(around[k]), hi.min(around[k + 2]))
-                    }
-                };
-                let ((x0, x1), (y0, y1)) = (side(r[0], r[2], fw, 0), side(r[1], r[3], fh, 1));
-                [x0, y0, x1, y1]
+                [down(r[0]), down(r[1]), up(r[2]), up(r[3])]
             }
         };
         let b = match past as f32 {
@@ -175,18 +210,38 @@ impl Renderer {
             ],
             _ => geo.bounds,
         };
-        let (x0, y0, mut x1, mut y1) = if geo.is_empty() || b[0] > b[2] {
-            (0, 0, 1, 1)
-        } else {
-            (
-                (b[0].floor() as i64 - 1).max(wx0),
-                (b[1].floor() as i64 - 1).max(wy0),
-                (b[2].ceil() as i64 + 2).min(wx1),
-                (b[3].ceil() as i64 + 2).min(wy1),
-            )
+        if geo.is_empty() || b[0] > b[2] {
+            return None;
+        }
+        let r = [
+            (b[0].floor() as i64 - 1).max(w[0]),
+            (b[1].floor() as i64 - 1).max(w[1]),
+            (b[2].ceil() as i64 + 2).min(w[2]),
+            (b[3].ceil() as i64 + 2).min(w[3]),
+        ];
+        (r[0] < r[2] && r[1] < r[3]).then_some(r)
+    }
+
+    /// The region (in texels `px` frame px wide) a raster group draws: the
+    /// geometry, even off-frame, as far as `need` (frame px; see
+    /// [`reach::needs`]) says anything reads it; within a frame around the
+    /// frame when that is anywhere (content placed outside may be moved in by
+    /// later warps or shaders), or when it is more than three frames across;
+    /// and the texture size limit. Layers zoomed far past the frame then cost
+    /// a frame plus what their readers reach, not nine.
+    /// `past`: texels around the geometry that are drawn too (a limb's
+    /// light is cut by its other parts).
+    pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64, px: f32) -> [i64; 4] {
+        let Some(r) = self.raster_wanted(geo, need, past, px) else {
+            return [0, 0, 1, 1];
         };
-        x1 = x1.min(x0 + MAX_RASTER);
-        y1 = y1.min(y0 + MAX_RASTER);
+        let around = self.around(px);
+        let side = |k: usize, size: u32| match (r[k], r[k + 2]) {
+            (lo, hi) if hi - lo <= 3 * size as i64 => (lo, hi),
+            (lo, hi) => (lo.max(around[k]), hi.min(around[k + 2])),
+        };
+        let ((x0, x1), (y0, y1)) = (side(0, self.view.w), side(1, self.view.h));
+        let (x1, y1) = (x1.min(x0 + MAX_RASTER), y1.min(y0 + MAX_RASTER));
         if x1 <= x0 || y1 <= y0 {
             return [0, 0, 1, 1];
         }
@@ -258,8 +313,8 @@ impl Renderer {
         Ok(acc)
     }
 
-    /// Rasterizes geometry into a texture covering `region` (device texels,
-    /// from [`Renderer::raster_region`]): clear the accumulator rows it
+    /// Rasterizes geometry into a texture covering `region` (texels `px` frame
+    /// px wide, from [`Renderer::raster_region`]): clear the accumulator rows it
     /// touches, deposit segment areas, prefix-sum rows into coverage times
     /// color. Reuses `prev` when its size still fits.
     #[allow(clippy::too_many_arguments)]
@@ -269,6 +324,7 @@ impl Renderer {
         prev: Option<Placed>,
         image_opacity: f32,
         region: [i64; 4],
+        px: f32,
         doc: &Document,
         t: f64,
         list: &mut CommandList,
@@ -344,8 +400,8 @@ impl Renderer {
         );
         Ok(Placed {
             tex,
-            origin: [x0 as f32 * self.view.px, y0 as f32 * self.view.px],
-            scale: self.view.px,
+            origin: [x0 as f32 * px, y0 as f32 * px],
+            scale: px,
         })
     }
 }

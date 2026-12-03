@@ -715,6 +715,7 @@ impl Renderer {
         paint: &Paint,
         prev: Option<Placed>,
         region: [i64; 4],
+        px: f32,
         doc: &Document,
         t: f64,
         list: &mut CommandList,
@@ -807,8 +808,8 @@ impl Renderer {
         );
         Ok(Placed {
             tex,
-            origin: [x0 as f32 * self.view.px, y0 as f32 * self.view.px],
-            scale: self.view.px,
+            origin: [x0 as f32 * px, y0 as f32 * px],
+            scale: px,
         })
     }
 }

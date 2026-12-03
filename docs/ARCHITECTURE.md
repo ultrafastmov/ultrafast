@@ -295,6 +295,13 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
 - Raster outputs are **placed textures** sized to the geometry bounds (in
   64 px buckets), not frame-sized. Every kernel input carries a frame origin,
   so consumers sample them transparently.
+- A layer is drawn only as far as something reads it (`reach.rs`, worked out
+  each frame from the output back). A shader that reads layers may look
+  anywhere around where it is itself drawn, so what it reads is drawn around
+  there too, wherever a camera over the shader puts that.
+- A layer that more than 8 transforms show at once is drawn once for all of
+  them, as finely as the one that shows it biggest needs (in steps of a fifth,
+  at most four frames of texels), and sampled by each.
 
 ### Flat light
 
