@@ -3,6 +3,8 @@
 //! numbers from that. Never written in documents: expansion makes them.
 
 use crate::Vals;
+use crate::rig::Rig;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +13,37 @@ pub trait Motion: Send + Sync {
     /// Everything it moves, at time `t` (seconds, on the clock of the nodes
     /// that read it).
     fn at(&self, t: f64) -> Vec<f64>;
+
+    /// What it is when it would wait for itself: worked out without what
+    /// other motions say.
+    fn rest(&self, _t: f64) -> Vec<f64> {
+        Vec::new()
+    }
+
+    /// What messages call it.
+    fn name(&self) -> &str {
+        ""
+    }
+
+    /// The figure it moves, when it is one.
+    fn rig(&self) -> Option<&Rig> {
+        None
+    }
+}
+
+thread_local! {
+    /// The motions being worked out, outermost first: which, its moment, and
+    /// its name.
+    static BUSY: RefCell<Vec<(*const Shared, u64, Arc<str>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Takes the last one off again, however its work ends.
+struct Busy;
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.with_borrow_mut(|b| b.pop());
+    }
 }
 
 /// Moments kept: the samples of a motion-blurred frame, and a little more.
@@ -19,29 +52,65 @@ const KEPT: usize = 48;
 /// A [`Motion`], computed once per moment.
 pub struct Shared {
     motion: Box<dyn Motion>,
+    name: Arc<str>,
     kept: Mutex<VecDeque<(u64, Arc<Vec<f64>>)>>,
+    /// The motions it was found to wait for itself through.
+    ring: Mutex<Option<Vec<String>>>,
 }
 
 impl Shared {
     pub fn new(motion: impl Motion + 'static) -> Arc<Self> {
         Arc::new(Shared {
+            name: motion.name().into(),
             motion: Box::new(motion),
             kept: Mutex::new(VecDeque::new()),
+            ring: Mutex::new(None),
         })
     }
 
     pub fn at(&self, t: f64) -> Arc<Vec<f64>> {
         let key = t.to_bits();
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, v)) = kept.iter().rev().find(|(k, _)| *k == key) {
+        // (The lock is not held while it is worked out: that may ask other
+        // motions, and those this one.)
+        let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, v)) = kept().iter().rev().find(|(k, _)| *k == key) {
             return v.clone();
         }
+        let me = std::ptr::from_ref(self);
+        let started = BUSY.with_borrow(|b| b.iter().position(|(m, k, _)| (*m, *k) == (me, key)));
+        if let Some(from) = started {
+            self.goes_round(from);
+            return Arc::new(self.motion.rest(t));
+        }
+        BUSY.with_borrow_mut(|b| b.push((me, key, self.name.clone())));
+        let busy = Busy;
         let v = Arc::new(self.motion.at(t));
+        drop(busy);
+        let mut kept = kept();
         if kept.len() >= KEPT {
             kept.pop_front();
         }
         kept.push_back((key, v.clone()));
         v
+    }
+
+    /// Notes the ring it is in: what is being worked out since `from`.
+    fn goes_round(&self, from: usize) {
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_none() {
+            let names = BUSY.with_borrow(|b| b[from..].iter().map(|x| x.2.to_string()).collect::<Vec<_>>());
+            *ring = Some(names.into_iter().filter(|n| !n.is_empty()).collect());
+        }
+    }
+
+    /// The motions it waited for itself through, if it ever did.
+    pub fn ring(&self) -> Option<Vec<String>> {
+        self.ring.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The figure it moves, when it is one.
+    pub fn rig(&self) -> Option<&Rig> {
+        self.motion.rig()
     }
 }
 
@@ -77,6 +146,46 @@ mod tests {
     use super::*;
     use crate::Param;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_ring_stops_and_is_named() {
+        use std::sync::OnceLock;
+        struct Follows {
+            name: &'static str,
+            other: Arc<OnceLock<Arc<Shared>>>,
+        }
+        impl Motion for Follows {
+            fn at(&self, t: f64) -> Vec<f64> {
+                vec![1.0 + self.other.get().map_or(0.0, |o| o.at(t)[0])]
+            }
+            fn rest(&self, _: f64) -> Vec<f64> {
+                vec![100.0]
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+        }
+        let (to_hand, to_cup) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        let follows = |name, other: &Arc<OnceLock<Arc<Shared>>>| {
+            Shared::new(Follows {
+                name,
+                other: other.clone(),
+            })
+        };
+        let cup = follows("cup.handle", &to_hand);
+        let hand = follows("man.hand", &to_cup);
+        // One way it is just asked.
+        to_hand.set(hand.clone()).ok();
+        assert_eq!(cup.at(0.0)[0], 2.0);
+        assert_eq!(cup.ring(), None);
+        // Both ways, it stops where it began.
+        to_cup.set(cup.clone()).ok();
+        assert_eq!(cup.at(1.0)[0], 102.0);
+        assert_eq!(cup.ring().unwrap(), ["cup.handle", "man.hand"]);
+        assert_eq!(hand.ring(), None);
+        // What was worked out before stays.
+        assert_eq!(cup.at(0.0)[0], 2.0);
+    }
 
     #[test]
     fn a_moment_is_worked_out_once() {
