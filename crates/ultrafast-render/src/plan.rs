@@ -28,6 +28,22 @@ const HEAVY_STATIC: usize = 4;
 pub const MAX_TEXTURES: usize = 16;
 /// How deep the nodes of one kernel nest, at most.
 const DEEPEST: usize = 1000;
+/// How much one kernel draws point by point, at most, in a film that uses
+/// packs (see [`code_of`]). Drivers take far longer, and far more memory, over
+/// one long kernel than over several, and a pack may ask for a very long one.
+/// What films draw themselves is as long as they like.
+const LONGEST: usize = 256;
+
+/// What a node that is drawn point by point adds to its kernel: a plain fill
+/// or shape counts 1.
+fn code_of(def: &OpDef) -> usize {
+    match (def.form, def.name) {
+        (Form::Custom, _) => 6,
+        (Form::Gen, "solid" | "shape" | "checker") => 1,
+        (Form::Gen, _) => 3,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PlanNode {
@@ -198,6 +214,7 @@ pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc.output.hash(&mut h);
+    doc.holds_packs().hash(&mut h);
     (doc.format.width, doc.format.height).hash(&mut h);
     doc.format.motion_blur.is_some_and(|m| m.samples > 1).hash(&mut h);
     for (id, n) in &doc.nodes {
@@ -395,6 +412,23 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
     };
     if let Some(x) = split {
         materialize[x] = true;
+    }
+
+    // Kernels grow only so long: the heaviest of what one would take in is
+    // drawn apart. (Never what a warp moves: it would turn soft.)
+    let longest = if doc.holds_packs() { LONGEST } else { usize::MAX };
+    let mut code = vec![0usize; n];
+    for i in 0..n {
+        let inlined = |c: usize, m: &[bool]| !m[c] && !in_chain[c] && nodes[c].def.form != Form::Object;
+        let mut sum = code_of(nodes[i].def);
+        sum += nodes[i].inputs.iter().filter(|&&c| inlined(c, &materialize)).map(|&c| code[c]).sum::<usize>();
+        while sum > longest {
+            let apart = nodes[i].inputs.iter().copied().filter(|&c| inlined(c, &materialize) && !warped[c]);
+            let Some(c) = apart.max_by_key(|&c| code[c]).filter(|&c| code[c] > 0) else { break };
+            sum -= code[c];
+            materialize[c] = true;
+        }
+        code[i] = sum;
     }
 
     // Kernels bind at most 16 textures. Walking in dependency order, count
@@ -1089,6 +1123,38 @@ mod tests {
         assert_eq!(plan.nodes.len(), 39);
         assert_eq!(plan.groups.len(), 1, "{}", plan.describe());
         assert_eq!(plan.slot_count, 1);
+    }
+
+    #[test]
+    fn a_kernel_grows_only_so_long_in_films_with_packs() {
+        // What a film draws itself is as long as it likes.
+        assert_eq!(compile(&layered(300, true), None).unwrap().groups.len(), 1);
+        let packed = |shapes: usize| {
+            let mut d = layered(shapes, true);
+            d.packs.insert("toys".into(), "1.0.0".into());
+            d.load_packs(Arc::new(ultrafast_graph::pack::Store::new(Vec::new())));
+            d
+        };
+        assert_ne!(signature(&packed(3), None), signature(&layered(3, true), None));
+        // As many as fit in one, and one more.
+        assert_eq!(compile(&packed(LONGEST), None).unwrap().groups.len(), 1);
+        for (shapes, kernels) in [(LONGEST + 1, 2), (3 * LONGEST, 3), (3000, 12)] {
+            let plan = compile(&packed(shapes), None).unwrap();
+            assert_eq!(plan.groups.len(), kernels, "{shapes}");
+            for g in &plan.groups {
+                let drawn: usize = g.nodes.iter().map(|&i| code_of(plan.nodes[i].def)).sum();
+                assert!(drawn <= LONGEST && g.textures.len() <= 1, "{drawn}");
+            }
+            // Each shape is drawn once.
+            assert_eq!(plan.groups.iter().map(|g| g.nodes.len()).sum::<usize>(), plan.nodes.len());
+        }
+        // What a warp moves stays whole: cut off and stretched, it would be
+        // soft.
+        let mut waved = packed(LONGEST + 40);
+        let wave = serde_json::json!({"op": "wave", "inputs": {"source": waved.output}});
+        waved.nodes.insert("w".into(), serde_json::from_value(wave).unwrap());
+        waved.output = "w".into();
+        assert_eq!(compile(&waved, None).unwrap().groups.len(), 1);
     }
 
     #[test]

@@ -508,6 +508,9 @@ pub struct Document {
     /// What is wrong with its packs.
     #[serde(skip)]
     pub(crate) troubles: Vec<pack::Trouble>,
+    /// Says that the program holds a film that uses packs.
+    #[serde(skip)]
+    pub(crate) in_use: Option<std::sync::Arc<pack::InUse>>,
     /// Bumped on every applied edit batch. Not serialized.
     #[serde(skip)]
     pub revision: u64,
@@ -907,6 +910,7 @@ impl Document {
             store: None,
             borrowed: BTreeSet::new(),
             troubles: Vec::new(),
+            in_use: None,
             revision: 0,
             structure_revision: 0,
             instance: 0,

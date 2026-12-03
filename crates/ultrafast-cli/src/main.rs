@@ -11,6 +11,7 @@ use ultrafast_render::{Mode, Renderer};
 mod export;
 mod gpulock;
 mod mcp;
+mod memory;
 mod pack;
 mod serve;
 
@@ -218,6 +219,10 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
+    // (A server has other callers' films in it, and limits of its own.)
+    if cmd != "serve" {
+        memory::for_packs();
+    }
     match cmd.as_str() {
         "--version" | "-V" | "version" => {
             println!("ultrafast {}", version());
@@ -1632,6 +1637,7 @@ fn warn_params(doc: &Document) {
 }
 
 fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    let _writing = ultrafast_live::unfinished::Unfinished::file(path);
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(file, w, h);
     let (color, px) = ultrafast_live::png_pixels(rgba);

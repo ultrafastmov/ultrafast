@@ -272,7 +272,9 @@ impl Renderer {
         if let Some((k, f)) = &self.flat
             && *k == key
         {
-            return Ok(f.clone());
+            let f = f.clone();
+            self.fonts.set_own(self.flat_own.clone());
+            return Ok(f);
         }
         let (mut f, _) = self.expander().laid_out(doc)?;
         if light::used_by(&f.doc) {
@@ -284,6 +286,7 @@ impl Renderer {
         }
         let f = Arc::new(f);
         self.flat = Some((key, f.clone()));
+        self.flat_own = self.fonts.own();
         Ok(f)
     }
 
@@ -313,6 +316,9 @@ impl Expander<'_> {
             read = d;
             doc = &read;
         }
+        // What the film names itself: nothing a pack says has a font file
+        // opened, or a font fetched.
+        self.fonts.set_own(doc.own_words().map(Arc::new));
         // Shots come first: everything after works inside them.
         let shots;
         if doc.uses_shots() {

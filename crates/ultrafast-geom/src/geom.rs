@@ -183,6 +183,19 @@ pub struct Fonts {
     /// for almost every document, which then lays out exactly as it always
     /// has.
     script_fonts: Vec<ScriptFont>,
+    /// The film's own words, when it uses packs (see [`Fonts::set_own`]).
+    own: Option<Arc<Vec<String>>>,
+}
+
+/// Whether `path` is in `base` (the folder a program is in, if that is empty:
+/// every path starts with an empty one).
+fn is_under(path: &Path, base: &Path) -> bool {
+    let up = path.components().any(|c| c == std::path::Component::ParentDir);
+    let inside = match base.as_os_str().is_empty() {
+        true => path.is_relative() && !path.has_root(),
+        false => path.starts_with(base),
+    };
+    inside && !up
 }
 
 /// How a document sets one writing system: the face that stands in for each
@@ -543,6 +556,7 @@ impl Fonts {
             resolved: HashMap::new(),
             pins: HashMap::new(),
             script_fonts: Vec::new(),
+            own: None,
         }
     }
 
@@ -730,6 +744,9 @@ impl Fonts {
                 .any(|f| f.families.iter().any(|(n, _)| n.to_lowercase() == key))
         };
         let mut ok = has(self.db());
+        if !ok && !self.may_read(family.trim()) {
+            return false;
+        }
         if !ok {
             for p in crate::fontfetch::fetch(family) {
                 let _ = self.db().load_font_file(&p);
@@ -760,6 +777,10 @@ impl Fonts {
                 | "blinkmacsystemfont"
         );
         if generic || key.starts_with("ultrafast:") || [".ttf", ".otf", ".ttc"].iter().any(|e| key.ends_with(e)) {
+            return false;
+        }
+        // (Nothing is fetched for a pack.)
+        if !self.may_read(family.trim()) {
             return false;
         }
         if self.pins.keys().any(|(f, _, _)| *f == key) {
@@ -833,10 +854,11 @@ impl Fonts {
             // A service rendering many callers' documents reads font files
             // only from the document's own inputs (its base directory), so
             // markup cannot name another path on the machine.
-            if std::env::var("ULTRAFAST_NO_EXTERNAL_FILES").as_deref() == Ok("1")
-                && (!path.starts_with(base) || path.components().any(|c| c == std::path::Component::ParentDir))
-            {
+            if std::env::var("ULTRAFAST_NO_EXTERNAL_FILES").as_deref() == Ok("1") && !is_under(&path, base) {
                 return Err(format!("font file {} is outside the document's inputs", path.display()));
+            }
+            if !self.may_read(font) {
+                return Err("a pack names a font file: packs use the fonts that come with ultrafast".into());
             }
             if let Some(id) = self.files.get(&path) {
                 return Ok(Some(*id));
@@ -1034,6 +1056,40 @@ impl Fonts {
         found
     }
 
+    /// The words a film that uses packs says itself (None: any other film,
+    /// which names what files it likes). In it, a font file is opened and a
+    /// font fetched only if the film itself names it: nothing that comes from
+    /// a pack can, however it was put together.
+    pub fn set_own(&mut self, own: Option<Arc<Vec<String>>>) {
+        let same = match (&self.own, &own) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        };
+        if !same {
+            // (What another film could look up may not be this one's.)
+            self.resolved.clear();
+        }
+        self.own = own;
+    }
+
+    /// What [`Fonts::set_own`] was told last: None for a film without packs.
+    pub fn own(&self) -> Option<Arc<Vec<String>>> {
+        self.own.clone()
+    }
+
+    /// Whether a font file may be opened, or a font fetched, by this name.
+    fn may_read(&self, name: &str) -> bool {
+        let Some(own) = &self.own else { return true };
+        // (The whole name, not a part of a longer one.)
+        let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "\"'=,;{}()[]".contains(c));
+        !name.is_empty()
+            && own.iter().any(|w| {
+                w.match_indices(name)
+                    .any(|(i, _)| edge(w[..i].chars().next_back()) && edge(w[i + name.len()..].chars().next()))
+            })
+    }
+
     /// The preferred color emoji face that has `c`.
     fn emoji_face(&mut self, c: char) -> Option<fontdb::ID> {
         if self.emoji.is_none() {
@@ -1043,6 +1099,10 @@ impl Fonts {
             // Noto Color Emoji, what the render service draws with, is
             // fetched once.
             if !ids.iter().any(|&id| self.has_color_bitmaps(id)) {
+                // (None is fetched for a letter that only a pack has.)
+                if self.own.as_ref().is_some_and(|own| !own.iter().any(|w| w.contains(c))) {
+                    return ids.into_iter().find(|&id| self.has_glyph(id, c));
+                }
                 for p in crate::fontfetch::fetch_emoji() {
                     let _ = self.db().load_font_file(&p);
                 }
@@ -3175,6 +3235,66 @@ mod tests {
 #[cfg(test)]
 mod emoji_tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_in_a_folder_or_not() {
+        let under = |p: &str, base: &str| is_under(Path::new(p), Path::new(base));
+        assert!(under("/job/fonts/a.ttf", "/job") && under("fonts/a.ttf", "") && under("in/a.ttf", "in"));
+        assert!(!under("/etc/a.ttf", "/job") && !under("/etc/a.ttf", "") && !under("/job/../etc/a.ttf", "/job"));
+        assert!(!under("../a.ttf", "") && !under("in/../../a.ttf", "in") && !under("/jobs/a.ttf", "/job"));
+    }
+
+    /// In a film that uses packs, a font file is opened and a font fetched
+    /// only if the film itself names it.
+    #[test]
+    fn only_what_a_film_names_itself_is_read_for_a_font() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-own-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        let file = dir.join("fonts/Brand.ttf");
+        std::fs::write(&file, include_bytes!("../fonts/InstrumentSerif-Regular.ttf")).unwrap();
+        let abs = file.to_string_lossy().into_owned();
+        let own = |words: &[&str]| Some(Arc::new(words.iter().map(|w| w.to_string()).collect::<Vec<_>>()));
+        let mut f = Fonts::new();
+        // A film without packs names what it likes.
+        assert!(f.resolve("fonts/Brand.ttf", 400, false, &dir).is_ok());
+        assert!(f.resolve(&abs, 400, false, &dir).is_ok());
+        // With packs, what it doesn't name is refused, though it was read
+        // for another film before; in a list, joined, or by any other name.
+        f.set_own(own(&["a title", "[hi]{font='other.otf'}", "fonts/Brand.ttfx", "xfonts/Brand.ttf"]));
+        for name in ["fonts/Brand.ttf", &abs, "Inter, fonts/Brand.ttf", "'fonts/Brand.ttf'", "Brand.ttf", "./fonts/Brand.ttf", ".ttf"] {
+            let e = f.resolve(name, 400, false, &dir).unwrap_err();
+            assert!(e.contains("a pack names a font file"), "{name}: {e}");
+        }
+        // What it does name, in whatever it says, works as ever.
+        for (words, name) in [
+            (own(&["fonts/Brand.ttf"]), "fonts/Brand.ttf"),
+            (own(&["Poppins, fonts/Brand.ttf"]), "Poppins, fonts/Brand.ttf"),
+            (own(&["[hi]{font=\"fonts/Brand.ttf\" weight=700}"]), "fonts/Brand.ttf"),
+            (own(&["[hi]{font=fonts/Brand.ttf}"]), "fonts/Brand.ttf"),
+            (own(&[abs.as_str()]), abs.as_str()),
+        ] {
+            f.set_own(words.clone());
+            // (Not a name that is part of it.)
+            assert!(f.resolve("Brand.ttf", 400, false, &dir).is_err());
+            let _ = f.ensure_family("No Such Family Of A Pack");
+            assert!(f.resolve(name, 400, false, &dir).is_ok() || name.contains("Poppins"), "{words:?}");
+        }
+        // No family is asked for that only a pack names, and it isn't
+        // remembered as missing.
+        f.set_own(own(&["a title"]));
+        assert!(!f.lacks("No Such Family Of A Pack") && !f.ensure_family("No Such Family Of A Pack"));
+        assert!(!f.families.contains_key("no such family of a pack"));
+        f.set_own(own(&["set in No Such Family Of A Pack"]));
+        assert!(f.lacks("No Such Family Of A Pack"));
+        // The fonts that come with ultrafast are always there.
+        f.set_own(own(&[]));
+        for name in ["ultrafast:sans", "ultrafast:serif", "", "serif"] {
+            assert!(f.resolve(name, 400, false, &dir).is_ok(), "{name}");
+        }
+        f.set_own(None);
+        assert!(f.resolve("fonts/Brand.ttf", 400, false, &dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn color_emoji_have_bitmaps() {

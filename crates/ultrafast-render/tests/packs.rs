@@ -169,6 +169,57 @@ fn what_is_not_the_pack_it_was_made_with_is_not_drawn() {
     assert!(Pack::open(&p.0.join("toys/1.0.0")).unwrap().print().is_none());
 }
 
+/// What is too long for one kernel is drawn in several, and looks as it does
+/// in one (as the frozen film draws it): also where a camera goes close, and
+/// where a warp moves it.
+#[test]
+fn a_part_too_long_for_one_kernel_stays_sharp() {
+    let p = Packs::new("long");
+    let mut nodes = serde_json::Map::new();
+    let mut names = Vec::new();
+    for i in 0..280 {
+        let (x, y) = (4 + i * 37 % 312, 4 + i * 91 % 192);
+        let color = format!("#{:06x}", (i * 791_900 + 4096) % 0xff_ffff);
+        let kind = if i % 2 == 0 { "rect" } else { "circle" };
+        let shape = json!({"op": "shape", "params": {"kind": kind, "center": [x, y], "size": [7 + i % 5, 5 + i % 4], "radius": 2 + i % 3, "color": color}});
+        nodes.insert(format!("s{i}"), shape);
+        names.push(format!("s{i}"));
+    }
+    nodes.insert("all".into(), json!({"op": "over", "inputs": names}));
+    nodes.insert("way".into(), json!({"op": "wave", "inputs": {"source": "all"}, "params": {"amplitude": 2}}));
+    p.write("many", json!({"about": "many shapes", "nodes": nodes, "output": "all"}));
+    p.write("waving", json!({"about": "many shapes", "nodes": nodes, "output": "way"}));
+    let close = json!({"anchor": [160, 100], "position": [160, 100], "scale": 4});
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    for (part, how, params) in [
+        ("many", "transform", close.clone()),
+        ("many", "camera2d", json!({"zoom": {"keys": [[0, 1], [2, 5]]}, "look": {"keys": [[0, [160, 100]], [2, [190, 80]]]}})),
+        ("waving", "transform", close),
+    ] {
+        let (port, seen) = if how == "camera2d" { ("scene", "world") } else { ("source", "a") };
+        let doc = p.doc(json!({"sky": {"op": "solid", "params": {"color": "#e8e2d6"}},
+            "a": {"op": format!("toys:{part}")}, "world": {"op": "scene2d", "items": [{"source": "a", "parallax": 1}]},
+            "z": {"op": how, "inputs": {port: seen}, "params": params},
+            "o": {"op": "over", "inputs": ["sky", "z"]}}));
+        assert_eq!(doc.pack_troubles().iter().find(|t| t.error), None);
+        let mut frozen = doc.clone();
+        frozen.freeze().unwrap();
+        let mut alone = Document::from_json(&frozen.to_json()).unwrap();
+        alone.load_packs(Arc::new(Store::new(Vec::new())));
+        assert!(doc.holds_packs() && !alone.holds_packs());
+        let a = r.render_rgba8(&doc, 1.5).unwrap().0;
+        r.prepare(&doc).unwrap();
+        let kernels = r.plan().unwrap().groups.len();
+        let b = r.render_rgba8(&alone, 1.5).unwrap().0;
+        r.prepare(&alone).unwrap();
+        assert!(kernels > r.plan().unwrap().groups.len() || part == "waving", "{part}: it was not cut");
+        let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off <= 2, "{part} under {how}: {off}");
+        // (It shows something.)
+        assert!(a.chunks_exact(4).filter(|p| *p != &a[..4]).count() > W * H / 20, "{part} under {how}");
+    }
+}
+
 /// A session that edits a document looks its parts up again.
 #[test]
 fn edits_bring_in_the_parts_they_name() {

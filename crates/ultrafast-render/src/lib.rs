@@ -598,6 +598,8 @@ pub struct Renderer {
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
     flat: Option<((u64, u64), Arc<ultrafast_graph::Flat>)>,
+    /// The film's own words, with `flat` (see [`geom::Fonts::set_own`]).
+    flat_own: Option<Arc<Vec<String>>>,
     /// Where swarm particles settle, by the shape they form.
     swarm_homes: HashMap<u64, Arc<Vec<[f32; 2]>>>,
     three: Option<Three>,
@@ -773,6 +775,7 @@ impl Renderer {
             acc: None,
             videos: HashMap::new(),
             flat: None,
+            flat_own: None,
             swarm_homes: HashMap::new(),
             three: None,
             accum: None,
@@ -1617,6 +1620,7 @@ impl Renderer {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
+            self.fonts.set_own(None);
             None
         };
         let chains = flat.as_ref().map(|f| &f.chains);
@@ -1661,6 +1665,7 @@ impl Renderer {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
+            self.fonts.set_own(None);
             None
         };
         let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);

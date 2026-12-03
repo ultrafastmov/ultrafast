@@ -430,14 +430,17 @@ fn given_presets(doc: &Document, prefix: &str, node: &Node) -> Vec<std::collecti
     out
 }
 
-/// What is wrong with the items an instance gives its component: they are
-/// things a figure does, and poses.
-fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, String)> {
+/// What is wrong with the items an instance gives its component, and how bad
+/// it is: they are things a figure does, and poses, and say what a figure's
+/// own do.
+fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, String, &'static str)> {
     if node.items.is_empty() {
         return Vec::new();
     }
-    let Some(to) = rest_node(doc, c).filter(|to| find(&to.op).is_some_and(|s| !s.items.is_empty())) else {
-        return vec![(String::new(), format!("`{}` takes no `items`; they are ignored", node.op))];
+    let to = rest_node(doc, c).and_then(|to| Some((to, find(&to.op).filter(|s| !s.items.is_empty())?)));
+    let Some((to, schema)) = to else {
+        let why = format!("`{}` takes no `items`; they are ignored", node.op);
+        return vec![(String::new(), why, "warning")];
     };
     let mut out = Vec::new();
     for (place, item) in node.items.iter().enumerate() {
@@ -446,21 +449,41 @@ fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, Strin
             out.push((
                 format!("#{}", item.name(place)),
                 format!("an item of `{}` says what it does (`do`) or a `pose`, and shows no node", node.op),
+                "warning",
             ));
         }
     }
-    if to.op == "rig" && out.is_empty() {
+    if !out.is_empty() {
+        return out;
+    }
+    let mut with = to.clone();
+    with.items.extend(node.items.iter().cloned());
+    for (place, item) in node.items.iter().enumerate() {
+        for (k, why, severity) in item_problems(schema, item) {
+            if !may_say(&with, item, &k, severity) {
+                out.push((format!("#{}", item.name(place)), format!("`{k}`: {why}"), severity));
+            }
+        }
+    }
+    if to.op == "rig" {
         // What its bones have to say about them, besides what they say anyway.
-        let mut with = to.clone();
-        with.items.extend(node.items.iter().cloned());
         let before: Vec<String> = ultrafast_graph::rig::Rig::of(to).1.into_iter().map(|w| w.why).collect();
         for w in ultrafast_graph::rig::Rig::of(&with).1 {
             if !before.contains(&w.why) {
-                out.push((String::new(), w.why));
+                let at = node.items.iter().enumerate().map(|(i, item)| item.name(i)).find(|n| *n == w.at);
+                let at = at.map(|n| format!("#{n}")).unwrap_or_default();
+                out.push((at, w.why, if w.error { "error" } else { "warning" }));
             }
         }
     }
     out
+}
+
+/// Whether what `item_problems` finds wrong with `k` is right for a figure's
+/// item. (A pose's are named after bones.)
+fn may_say(figure: &Node, item: &ultrafast_graph::Item, k: &str, severity: &str) -> bool {
+    let takes = figure.op == "rig" && ultrafast_graph::rig::Rig::takes(figure, item, k);
+    takes && (severity == "warning" || ultrafast_graph::rig::Rig::is_angle(figure, item, k))
 }
 
 /// Static checks agents can run before rendering: unknown ops, misspelled
@@ -563,8 +586,8 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                         issue(&path, "error", why);
                     }
                 }
-                for (at, why) in given_items(doc, c, node) {
-                    issue(&format!("{path}{at}"), "warning", why);
+                for (at, why, severity) in given_items(doc, c, node) {
+                    issue(&format!("{path}{at}"), severity, why);
                 }
                 continue;
             }
@@ -1277,6 +1300,41 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a figure in a component is asked to do is checked as what one in
+    /// the film does.
+    #[test]
+    fn a_figure_in_a_component_is_checked_as_any_other() {
+        let bones = r#"{"id": "body", "pivot": [0, 0], "source": "leg"}, {"id": "head", "parent": "body", "pivot": [0, -9], "source": "leg"}"#;
+        let leg = r#""leg": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}"#;
+        let film = |nodes: String, components: String| {
+            let doc = format!(
+                r#"{{"version": 1, "format": {{"width": 64, "height": 64, "fps": 30, "duration": 2}}, "output": "who",
+                    "components": {{{components}}}, "nodes": {{{nodes}}}}}"#
+            );
+            let mut said: Vec<(String, String)> = check(&Document::from_json(&doc).unwrap())
+                .into_iter()
+                .filter(|i| i.severity != "info")
+                .map(|i| (i.severity.to_string(), i.message))
+                .collect();
+            said.sort();
+            said
+        };
+        for (item, fine) in [
+            (r#"{"id": "nod", "pose": "nod", "head": 20}"#, true),
+            (r#"{"id": "nod", "pose": "nod", "haed": 20}"#, false),
+            (r#"{"id": "nod", "pose": 3, "head": 20}"#, false),
+            (r#"{"id": "nod", "pose": "nod", "head": 20, "weight": "much"}"#, false),
+        ] {
+            let here = film(format!(r#"{leg}, "who": {{"op": "rig", "items": [{bones}, {item}]}}"#), String::new());
+            let inside = film(
+                format!(r#""who": {{"op": "person", "items": [{item}]}}"#),
+                format!(r#""person": {{"rest": "fig", "nodes": {{{leg}, "fig": {{"op": "rig", "items": [{bones}]}}}}, "output": "fig"}}"#),
+            );
+            assert_eq!(inside, here, "{item}");
+            assert_eq!(here.is_empty(), fine, "{item}: {here:?}");
+        }
+    }
 
     #[test]
     fn cues_and_items_are_checked() {

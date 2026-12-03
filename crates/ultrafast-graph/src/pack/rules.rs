@@ -3,14 +3,18 @@
 //! hand, or lying beside a film someone else made.
 //!
 //! A pack holds drawings: it runs nothing, names no file and no address, is
-//! no larger than drawings are, and its words are short lines.
+//! no larger than drawings are, and its words are short lines. What it may
+//! use is a list ([`allowed`]); what isn't on it is refused.
 
+use super::allowed::{self, Words};
 use super::{Manifest, Part, Picture, split};
 use crate::settings::{PRESET, named};
 use crate::{Component, Item, Node, Param};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Params of built-in ops that name a file (or a font family).
+/// Params of built-in ops that name a file (or a font family): what a
+/// document that is rendered for someone else may not name. (Packs are held
+/// to a list of what they may, [`allowed`].)
 pub const FILE_PARAMS: &[(&str, &str)] = &[
     ("image", "src"),
     ("video", "src"),
@@ -28,21 +32,14 @@ pub const FILE_PARAMS: &[(&str, &str)] = &[
     ("block", "display_font"),
     ("block", "text_font"),
     ("block", "mono_font"),
+    ("block", "title_font"),
+    ("block", "number_font"),
     ("mesh", "font"),
     ("swarm", "font"),
     ("code", "font"),
     ("captions", "font"),
 ];
 
-/// Ops that run the document's own code on the graphics card.
-const CODE: &[&str] = &["shader", "feedback", "raymarch"];
-
-/// The most nodes one part may stand for, with every part it uses.
-pub const MAX_PART_NODES: u64 = 20_000;
-/// The most of them on top of one another (each the source of the next).
-pub const MAX_PART_LAYERS: u64 = 300;
-/// How often copies may be copied again (`instances` of `instances`).
-pub const MAX_PART_COPIES: u64 = 2;
 /// How deep parts may use parts.
 pub const DEEPEST: usize = 24;
 
@@ -54,7 +51,7 @@ const MOST_TEXT: usize = 10_000;
 const MOST_PATH: usize = 1 << 20;
 /// Settings, presets, points, inputs or parts' notes: the most of each.
 const MOST_NAMES: usize = 300;
-const MOST_PARTS: usize = 2_000;
+pub(super) const MOST_PARTS: usize = 2_000;
 const MOST_NOTES: usize = 20;
 /// Letters in a line a pack says about itself.
 pub const LINE: usize = 240;
@@ -106,25 +103,12 @@ fn is_plain(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '#' | ':' | '$' | '/'))
 }
 
-fn is_color(s: &str) -> bool {
-    s.strip_prefix('#')
-        .is_some_and(|h| matches!(h.len(), 3 | 4 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-/// The settings of a part that reach a place where a file is named, and
-/// whether only as a font.
-pub type Slots = BTreeMap<String, bool>;
-
-/// The params of an op that name files; `inner` says those of other parts.
-fn slots_of(op: &str, inner: &mut dyn FnMut(&str) -> Slots) -> Slots {
-    match split(op) {
-        Some((_, part)) => inner(part),
-        None => FILE_PARAMS
-            .iter()
-            .filter(|(o, _)| *o == op)
-            .map(|(_, k)| (k.to_string(), k.ends_with("font")))
-            .collect(),
-    }
+/// What the words of a part's settings must be, by where they go in it.
+#[derive(Debug, Clone, Default)]
+pub struct Slots {
+    settings: BTreeMap<String, BTreeSet<Words>>,
+    /// The op of its `rest` node, which takes what is no setting of it.
+    rest: Option<String>,
 }
 
 /// Whether a param a component's instance gives goes to its `rest` node.
@@ -132,65 +116,130 @@ fn goes_on(c: &Component, reads: &BTreeSet<&str>, k: &str) -> bool {
     c.rest.is_some() && !c.params.contains_key(k) && !reads.contains(k)
 }
 
-/// The settings of `c` that name a file somewhere in it.
-pub fn file_slots(c: &Component, inner: &mut dyn FnMut(&str) -> Slots) -> Slots {
-    let mut out = Slots::new();
-    let mut add = |name: &str, font: bool| {
-        let was = out.get(name).copied().unwrap_or(true);
-        out.insert(name.to_string(), was && font);
-    };
-    let reads = c.reads();
-    for (id, n) in &c.nodes {
-        let rest = c.rest.as_ref() == Some(id);
-        for (k, font) in slots_of(&n.op, inner) {
-            if let Some(Param::Text(s)) = n.params.get(&k)
+/// What the words in a param of an op must be; `inner` says those of other
+/// parts.
+fn words_at(op: &str, key: &str, inner: &mut dyn FnMut(&str) -> Slots, deep: usize) -> BTreeSet<Words> {
+    let Some((_, part)) = split(op) else { return [allowed::words(op, key)].into() };
+    if key == PRESET {
+        return [Words::Word].into();
+    }
+    let slots = inner(part);
+    match (slots.settings.get(key), &slots.rest) {
+        (Some(kinds), _) => kinds.clone(),
+        (None, Some(rest)) if deep < DEEPEST => words_at(rest, key, inner, deep + 1),
+        _ => [Words::Nothing].into(),
+    }
+}
+
+/// Where the words of a part's settings go.
+pub fn slots(c: &Component, inner: &mut dyn FnMut(&str) -> Slots) -> Slots {
+    let mut settings: BTreeMap<String, BTreeSet<Words>> = BTreeMap::new();
+    for n in c.nodes.values() {
+        for (k, v) in &n.params {
+            if let Param::Text(s) = v
                 && let Some(name) = named(s)
             {
-                add(name, font);
+                settings.entry(name.to_string()).or_default().extend(words_at(&n.op, k, inner, 0));
             }
-            if rest && goes_on(c, &reads, &k) {
-                add(&k, font);
+        }
+        for item in &n.items {
+            for v in item.params.values() {
+                if let Param::Text(s) = v
+                    && let Some(name) = named(s)
+                {
+                    settings.entry(name.to_string()).or_default().insert(Words::Name);
+                }
             }
         }
     }
-    out
+    let rest = c.rest.as_ref().and_then(|r| c.nodes.get(r)).map(|n| n.op.clone());
+    Slots { settings, rest }
 }
 
 /// Why a part may not be used: the node and param, and why. `inner` says
-/// which settings of the pack's other parts name a file.
+/// where the words of the pack's other parts' settings go.
 pub fn refused(part: &Part, inner: &mut dyn FnMut(&str) -> Slots) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let c = &part.component;
+    // (A field that is added to these is looked at here first: the compiler
+    // asks for it.)
+    let Component {
+        nodes,
+        output: _,
+        params: _,
+        inputs: _,
+        optional: _,
+        presets: _,
+        rest: _,
+        points: _,
+    } = &part.component;
     misnamed(part, &mut out);
-    for (id, n) in &c.nodes {
-        if CODE.contains(&n.op.as_str()) {
+    for (id, n) in nodes {
+        let Node {
+            op,
+            params: _,
+            inputs: _,
+            timing: _,
+            timing_cues: _,
+            items,
+        } = n;
+        if op.contains(':') && split(op).is_none() {
+            out.push((id.clone(), format!("`{}` can't name a part", line_of(op))));
+        } else if split(op).is_none() && !allowed::op(op) {
             out.push((
                 id.clone(),
-                format!("`{}` runs its own code on the graphics card: packs hold drawings", n.op),
+                format!("packs may not use `{}`: they hold flat drawings (no code, no files, no sound, no 3D)", line_of(op)),
             ));
         }
-        if n.op.contains(':') && split(&n.op).is_none() {
-            out.push((id.clone(), format!("`{}` can't name a part", line_of(&n.op))));
+        if !items.is_empty() && !allowed::WITH_ITEMS.contains(&op.as_str()) {
+            out.push((id.clone(), format!("packs may not give `{}` items", line_of(op))));
+        }
+        if items.len() > MOST_ITEMS {
+            out.push((id.clone(), format!("{} items (at most {MOST_ITEMS})", items.len())));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Item {
+                id: _,
+                source: _,
+                with,
+                sounds,
+                params: _,
+            } = item;
+            if with.is_some() || !sounds.is_empty() {
+                out.push((format!("{id}#{}", item.name(i)), "packs have no sounds and no cuts".into()));
+            }
         }
     }
     each_param(part, &mut |at, key, v| {
-        if !v.sounds().is_empty() {
-            out.push((at(), "follows a sound file: packs name no files".into()));
-        }
-        if matches!(v, Param::Text(t) if styled_by_file(t)) {
-            out.push((at(), "names a file: packs read none".into()));
+        if let Some(why) = strange(v) {
+            out.push((at(), why.into()));
         }
         if let Some(why) = outsized(key, v) {
             out.push((at(), why));
         }
     });
-    named_files(part, inner, &mut out);
-    for (id, n) in &c.nodes {
-        if n.items.len() > MOST_ITEMS {
-            out.push((id.clone(), format!("{} items (at most {MOST_ITEMS})", n.items.len())));
-        }
+    all_words(part, inner, &mut out);
+    if part.about.picture.background.as_ref().is_some_and(|b| !Words::Color.fit(b)) {
+        out.push((String::new(), "what its picture stands on is a color (#aabbcc)".into()));
     }
     out
+}
+
+/// What in a param is neither a number, nor plain words.
+fn strange(v: &Param) -> Option<&'static str> {
+    let mut why = None;
+    v.each(&mut |inner| {
+        // (A kind of value that is added is looked at here first.)
+        match inner {
+            Param::Number(_) | Param::Vector(_) | Param::Bool(_) => {}
+            Param::Animated { .. } | Param::Wiggle { .. } | Param::Oscillate { .. } | Param::Expr { .. } => {}
+            Param::Text(_) if std::ptr::eq(inner, v) => {}
+            Param::Text(s) if named(s).is_some() => {}
+            Param::Text(_) => why = Some("words inside a formula: packs have none"),
+            Param::Audio { .. } => why = Some("follows a sound file: packs name no files"),
+            Param::Computed(_) => why = Some("is worked out by the engine: packs hold what is written"),
+        }
+    });
+    why
 }
 
 /// Calls `f` on every param in a part: where it is, its name, and it.
@@ -211,51 +260,61 @@ fn each_param(part: &Part, f: &mut dyn FnMut(&dyn Fn() -> String, &str, &Param))
     }
 }
 
-/// Where a part names a file.
-fn named_files(part: &Part, inner: &mut dyn FnMut(&str) -> Slots, out: &mut Vec<(String, String)>) {
+/// Every word a part gives: where it may hold words at all, and whether
+/// they are such words.
+fn all_words(part: &Part, inner: &mut dyn FnMut(&str) -> Slots, out: &mut Vec<(String, String)>) {
     let c = &part.component;
-    let fine = |v: &Param, font: bool| matches!(v, Param::Text(s) if s.is_empty() || (font && is_family_name(s)));
-    // What the part itself gives a setting: its default, its presets, how
-    // pictures show it.
-    let says = |name: &str| -> Vec<&Param> {
-        let presets = c.presets.values().filter_map(|p| p.get(name));
-        c.params.get(name).into_iter().chain(presets).chain(part.about.picture.params.get(name)).collect()
+    let mut say = |at: String, kinds: &BTreeSet<Words>, s: &str| {
+        if let Some(kind) = allowed::misfit(kinds, s) {
+            out.push((at, kind.needs().to_string()));
+        }
     };
-    // (Colors, numbers and the like are no files: what is inside another
-    // part is looked at only for words.)
-    let words = |v: &Param| match v {
-        Param::Text(s) => match named(s) {
-            Some(name) => says(name)
-                .iter()
-                .any(|v| matches!(v, Param::Text(s) if !s.is_empty() && !is_color(s))),
-            None => !s.is_empty() && !is_color(s),
-        },
-        _ => false,
-    };
-    let reads = c.reads();
-    let said: BTreeSet<&String> = c.presets.values().flatten().chain(&part.about.picture.params).map(|(k, _)| k).collect();
     for (id, n) in &c.nodes {
-        let rest = c.rest.as_ref() == Some(id) && said.iter().any(|k| goes_on(c, &reads, k));
-        let looked = split(&n.op).is_none() || rest || n.params.iter().any(|(k, v)| k != PRESET && words(v));
-        if !looked {
+        for (k, v) in &n.params {
+            let Param::Text(s) = v else { continue };
+            let kinds = words_at(&n.op, k, inner, 0);
+            if named(s).is_some() {
+                // (What isn't written here can't be measured.)
+                if kinds.contains(&Words::Path) {
+                    say(format!("{id}.{k}"), &[Words::Path].into(), s);
+                }
+            } else if !s.is_empty() {
+                say(format!("{id}.{k}"), &kinds, s);
+            }
+        }
+        for (i, item) in n.items.iter().enumerate() {
+            for (k, v) in &item.params {
+                if let Param::Text(s) = v
+                    && named(s).is_none()
+                {
+                    say(format!("{id}#{}.{k}", item.name(i)), &[Words::Name].into(), s);
+                }
+            }
+        }
+    }
+    // What settings are by default, in presets and in pictures, by where
+    // they go.
+    let own = slots(c, inner);
+    let reads = c.reads();
+    let rest = c.rest.as_ref().and_then(|r| c.nodes.get(r));
+    for (k, v) in c.params.iter().chain(c.presets.values().flatten()).chain(&part.about.picture.params) {
+        let Param::Text(s) = v else { continue };
+        if s.is_empty() {
             continue;
         }
-        for (k, font) in slots_of(&n.op, inner) {
-            let bad = match n.params.get(&k) {
-                None => false,
-                Some(Param::Text(s)) if named(s).is_some() => {
-                    // (Whoever uses the part may name a file of theirs.)
-                    named(s).is_some_and(|name| says(name).iter().any(|v| !fine(v, font)))
-                }
-                Some(v) => !fine(v, font),
-            };
-            let bad = bad || (rest && goes_on(c, &reads, &k) && says(&k).iter().any(|v| !fine(v, font)));
-            if bad {
-                out.push((
-                    format!("{id}.{k}"),
-                    "names a file: packs read none. Let a setting with no default name it".into(),
-                ));
-            }
+        let kinds = match own.settings.get(k) {
+            Some(kinds) => kinds.clone(),
+            None if k == PRESET => [Words::Word].into(),
+            None => match rest {
+                Some(n) if goes_on(c, &reads, k) => words_at(&n.op, k, inner, 0),
+                // (It goes nowhere: what it says can be a color, or a word.)
+                _ if allowed::misfit(&[Words::Color].into(), s).is_none() => continue,
+                _ => [Words::Word].into(),
+            },
+        };
+        // (A setting may be named in another one's default.)
+        if named(s).is_none() {
+            say(format!(".{k}"), &kinds, s);
         }
     }
 }
@@ -335,18 +394,6 @@ fn outsized(key: &str, v: &Param) -> Option<String> {
     why
 }
 
-/// Whether styling in a text names a font by a file (`[word]{font="x.ttf"}`).
-fn styled_by_file(text: &str) -> bool {
-    text.match_indices("font=").any(|(i, m)| {
-        let rest = &text[i + m.len()..];
-        let name = match rest.strip_prefix('"') {
-            Some(r) => r.split('"').next(),
-            None => rest.split([' ', '}']).next(),
-        };
-        name.is_some_and(|n| !is_family_name(n))
-    })
-}
-
 /// Why a pack may not be used, by what it says about itself.
 pub fn refused_pack(m: &Manifest) -> Option<String> {
     let lines = [&m.title, &m.about, &m.license].into_iter().chain(&m.notes).chain(&m.groups).chain(&m.authors);
@@ -355,6 +402,9 @@ pub fn refused_pack(m: &Manifest) -> Option<String> {
         return Some(format!(
             "what it says about itself is lines of at most {LINE} letters, and at most {MOST_NOTES} notes"
         ));
+    }
+    if m.background.as_ref().is_some_and(|b| !Words::Color.fit(b)) {
+        return Some("`background` is a color (#aabbcc)".into());
     }
     if m.needs.as_ref().is_some_and(|v| !super::is_version(v)) {
         return Some("`needs` is the oldest ultrafast that draws it: three numbers (0.4.0)".into());
@@ -372,5 +422,9 @@ pub fn stage_of(m: &Manifest) -> Option<Part> {
         picture: Picture::default(),
         ..Default::default()
     };
-    Some(Part { component, about })
+    Some(Part {
+        component,
+        about,
+        bytes: 0,
+    })
 }

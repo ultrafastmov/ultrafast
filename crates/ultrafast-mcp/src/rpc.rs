@@ -462,7 +462,11 @@ pub fn serve_stdio(tb: &mut dyn Toolbox, info: &Info) -> std::io::Result<()> {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&msg, tb, info).map(|r| r.message),
+            Ok(msg) => {
+                #[cfg(unix)]
+                let _running = Running::begin(&msg, &out);
+                handle(&msg, tb, info).map(|r| r.message)
+            }
             Err(e) => Some(error(Value::Null, -32700, e.to_string())),
         };
         if let Some(r) = reply {
@@ -471,6 +475,45 @@ pub fn serve_stdio(tb: &mut dyn Toolbox, info: &Info) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The request being answered over stdio, and where its answer goes.
+#[cfg(unix)]
+static RUNNING: std::sync::Mutex<Option<(Value, std::fs::File)>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+struct Running;
+
+#[cfg(unix)]
+impl Running {
+    fn begin(msg: &Value, out: &std::fs::File) -> Running {
+        if let (Some(id), Ok(out), Ok(mut running)) = (msg.get("id"), out.try_clone(), RUNNING.lock()) {
+            *running = Some((id.clone(), out));
+        }
+        Running
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut running) = RUNNING.lock() {
+            *running = None;
+        }
+    }
+}
+
+/// Answers the request being worked on over stdio, if there is one, with an
+/// error: for a program that has to end at once.
+pub fn fail_running(message: &str) {
+    #[cfg(unix)]
+    if let Ok(mut running) = RUNNING.lock()
+        && let Some((id, mut out)) = running.take()
+    {
+        let _ = writeln!(out, "{}", error(id, -32603, message.to_string()));
+    }
+    #[cfg(not(unix))]
+    let _ = message;
 }
 
 #[cfg(unix)]

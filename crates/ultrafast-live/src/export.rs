@@ -276,6 +276,7 @@ struct Partial {
     /// Where it goes when it is whole (None: written in place).
     to: Option<PathBuf>,
     finished: bool,
+    _unfinished: Option<crate::unfinished::Unfinished>,
 }
 
 impl Partial {
@@ -286,13 +287,16 @@ impl Partial {
                 file: path.to_path_buf(),
                 to: None,
                 finished: false,
+                _unfinished: None,
             };
         }
         let ext = path
             .extension()
             .map_or(target.container.name().into(), |e| e.to_string_lossy().into_owned());
+        let file = path.with_extension(format!("partial.{ext}"));
         Partial {
-            file: path.with_extension(format!("partial.{ext}")),
+            _unfinished: Some(crate::unfinished::Unfinished::film(&file)),
+            file,
             to: Some(path.to_path_buf()),
             finished: false,
         }
@@ -1416,6 +1420,7 @@ pub fn export_parallel(
     let scratch = Scratch {
         dir: (!sequence).then(|| parts_dir.clone()),
         keep: parts_kept,
+        _unfinished: (!sequence && !parts_kept).then(|| Scratch::unfinished(&parts_dir)),
         _lock: lock,
     };
     if !sequence && !parts_kept {
@@ -1741,10 +1746,19 @@ pub fn export_parallel(
 struct Scratch {
     dir: Option<PathBuf>,
     keep: bool,
+    _unfinished: Option<crate::unfinished::Unfinished>,
     _lock: Option<std::fs::File>,
 }
 
 impl Scratch {
+    /// A folder that is taken away even if the program has to stop at once.
+    fn unfinished(dir: &Path) -> crate::unfinished::Unfinished {
+        crate::unfinished::Unfinished::of(dir, |dir| {
+            let dir = Some(dir.to_path_buf());
+            drop(Scratch { dir, keep: false, _unfinished: None, _lock: None });
+        })
+    }
+
     /// Takes the parts away.
     fn clear_parts(&self) {
         let Some(dir) = &self.dir else { return };

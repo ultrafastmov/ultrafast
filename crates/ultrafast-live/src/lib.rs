@@ -47,6 +47,8 @@ pub mod ts;
 #[cfg(all(feature = "window", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
 pub mod window;
 
+pub mod unfinished;
+
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -999,6 +1001,7 @@ pub fn png_pixels(rgba: &[u8]) -> (png::ColorType, std::borrow::Cow<'_, [u8]>) {
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let _writing = unfinished::Unfinished::file(path);
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     let (color, px) = png_pixels(rgba);
