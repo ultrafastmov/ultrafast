@@ -3,8 +3,8 @@
 //! a computer whose memory is full stands still and ends other programs first.
 //! Films without packs run as they always have: nothing is watched.
 
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
 use std::time::Duration;
 use ultrafast_gpu::HostMemory;
 use ultrafast_graph::pack;
@@ -31,11 +31,11 @@ fn watch() {
     let Some(m) = ultrafast_gpu::host_memory() else { return };
     let own = ultrafast_gpu::held_memory().unwrap_or(0);
     let said = std::env::var(MOST_VAR).ok().and_then(|v| v.trim().parse().ok());
-    // (What it held before it ever did: what it has taken since is no reason
-    // to let it take more.)
-    static FIRST: OnceLock<u64> = OnceLock::new();
-    let first = *FIRST.get_or_init(|| own);
-    MOST.store(most(m, own, first, said), Ordering::Relaxed);
+    // (The least it held whenever it began: what it has taken since is no
+    // reason to let it take more.)
+    static LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let least = LEAST.fetch_min(own, Ordering::Relaxed).min(own);
+    MOST.store(most(m, own, least, said), Ordering::Relaxed);
     look();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -43,12 +43,12 @@ fn watch() {
     });
 }
 
-/// What it may hold: what was said, or what it held at `first` and half of
-/// what is free but for what it has taken since.
-fn most(m: HostMemory, own: u64, first: u64, said: Option<u64>) -> u64 {
+/// What it may hold: what was said, or the `least` it held and half of what is
+/// free but for what it has taken since.
+fn most(m: HostMemory, own: u64, least: u64, said: Option<u64>) -> u64 {
     match said {
         Some(mb) => mb << 20,
-        None => first + ((m.free + own.saturating_sub(first)) / 2).max(ENOUGH),
+        None => least + ((m.free + own.saturating_sub(least)) / 2).max(ENOUGH),
     }
 }
 
@@ -170,6 +170,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn beginning_again_and_again_allows_no_more() {
+        const MB: u64 = 1 << 20;
         let room = || ultrafast_gpu::host_memory().unwrap().free + ultrafast_gpu::held_memory().unwrap();
         // What it may hold, and what there is but for other programs: they take
         // and give back meanwhile, so just before and just after.
@@ -179,13 +180,18 @@ mod tests {
             let after = room();
             (MOST.load(Ordering::Relaxed), before.min(after), before.max(after))
         };
-        let (most, least, _) = begin();
+        let others = |least: u64, room: u64| room.saturating_sub(least) / 2 + 40 * MB;
+        let much = vec![1u8; (192 * MB) as usize];
+        let (then, least, _) = begin();
+        // What it has given back is free: half of it is for packs.
+        drop(std::hint::black_box(much));
+        let (most, _, room) = begin();
+        assert!(most + 96 * MB <= then + others(least, room), "{most} after {then}");
         let mut kept = Vec::new();
         for n in 1..=8 {
-            kept.push(vec![1u8; 24 << 20]);
+            kept.push(std::hint::black_box(vec![1u8; (24 * MB) as usize]));
             let (now, _, room) = begin();
-            let others = room.saturating_sub(least) / 2;
-            assert!(now <= most + others + (40 << 20), "{n}: {now} after {most}, {others} of it from other programs");
+            assert!(now + 96 * MB <= then + others(least, room), "{n}: {now} after {most}");
         }
     }
 
@@ -203,7 +209,6 @@ mod tests {
             assert_eq!(most(m(gb(30 - kept)), gb(1 + kept), gb(1), None), gb(16), "{kept}");
         }
         assert_eq!(most(m(gb(40)), gb(1), gb(1), None), gb(21));
-        assert_eq!(most(m(gb(30)), gb(1) / 2, gb(1), None), gb(16), "it holds less than at first");
         let stops = |free: u64, own: u64, most: u64| too_much(m(free), own, most);
         assert_eq!(stops(gb(20), gb(15), gb(16)), None);
         assert!(stops(gb(19), gb(17), gb(16)).unwrap().contains("it may hold 16.0 GB"));
