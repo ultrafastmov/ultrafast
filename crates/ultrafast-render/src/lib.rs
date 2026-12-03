@@ -2831,8 +2831,9 @@ impl Renderer {
             let lm = local_time(pn, self.at((t0 + t1) / 2.0)).0;
             let varies = |p: &ultrafast_graph::Param| {
                 p.is_animated() && {
-                    let v0 = p.eval(l0);
-                    v0 != p.eval(l1) || v0 != p.eval(lm)
+                    let v0 = p.eval_vals(l0);
+                    let same = |at: f64| v0.as_deref() == p.eval_vals(at).as_deref();
+                    !same(l1) || !same(lm)
                 }
             };
             // A shader is an effect: held at the frame's time (its clock and
@@ -2847,8 +2848,13 @@ impl Renderer {
             let changed: Vec<&str> = node
                 .params
                 .iter()
+                // (Names are looked up only for what is animated.)
                 .filter(|(k, p)| {
-                    *k != "number" && *k != "scramble" && !schema::moves_nothing(pn.def.name, k) && varies(p)
+                    p.is_animated()
+                        && *k != "number"
+                        && *k != "scramble"
+                        && !schema::moves_nothing(pn.def.name, k)
+                        && varies(p)
                 })
                 .map(|(k, _)| k.as_str())
                 .collect();
@@ -2858,7 +2864,11 @@ impl Renderer {
             let most = |f: &dyn Fn(f64, f64) -> f64| f(l0, l1).max(f(l0, lm)).max(f(lm, l1));
             moving[i] = match pn.def.name {
                 _ if changed.is_empty() => false,
-                "transform" => most(&|a, b| transform_motion_px(node, &doc.format, a, b)) >= 1.5,
+                "transform" => {
+                    let [a0, am, a1] = [l0, lm, l1].map(|t| ops::transform_affine(node, &doc.format, t));
+                    let far = |a: &ops::Affine, b: &ops::Affine| affine_motion_px(&doc.format, a, b);
+                    far(&a0, &a1).max(far(&a0, &am)).max(far(&am, &a1)) >= 1.5
+                }
                 "shape" if changed.iter().all(|k| ops::SHAPE_PLACEMENT.contains(k)) => {
                     most(&|a, b| ops::shape_motion_px(node, &doc.format, a, b)) >= 1.5
                 }
@@ -4226,7 +4236,7 @@ fn live_shown(plan: &Plan, doc: &Document, t: f64, times: &[f64]) -> Vec<bool> {
         let none = |at: f64| {
             let (lt, _) = local_time(pn, At { t: at, frame: t });
             opacity
-                .eval(lt)
+                .eval_vals(lt)
                 .and_then(|v| v.first().copied())
                 .is_some_and(|v| v == 0.0)
         };
@@ -4341,8 +4351,13 @@ fn placed_output(active: &Active, mut gi: usize) -> Placed {
 /// How far (frame px) a `transform` node moves what it shows between local
 /// times l0 and l1: the largest shift of any point of the frame.
 fn transform_motion_px(node: &ultrafast_graph::Node, fmt: &ultrafast_graph::Format, l0: f64, l1: f64) -> f64 {
-    let a0 = ops::transform_affine(node, fmt, l0);
-    let a1 = ops::transform_affine(node, fmt, l1);
+    let [a0, a1] = [l0, l1].map(|t| ops::transform_affine(node, fmt, t));
+    affine_motion_px(fmt, &a0, &a1)
+}
+
+/// How far (frame px) any point of the frame goes from under `a0` to under
+/// `a1`, at most.
+fn affine_motion_px(fmt: &ultrafast_graph::Format, a0: &ops::Affine, a1: &ops::Affine) -> f64 {
     let Some(back) = a0.inverse() else {
         return f64::INFINITY;
     };

@@ -541,9 +541,9 @@ pub const INVERSE: &str = "_inverse";
 pub fn transform_affine(node: &Node, fmt: &Format, t: f64) -> Affine {
     let p = Packer { id: "", node, t };
     let center = [fmt.width as f64 / 2.0, fmt.height as f64 / 2.0];
-    let pos = p.vecn("position", &center);
-    let anchor = p.vecn("anchor", &center);
-    let scale = p.vecn("scale", &[1.0, 1.0]);
+    let pos = p.arr("position", center);
+    let anchor = p.arr("anchor", center);
+    let scale = p.arr("scale", [1.0, 1.0]);
     let rot = p.num("rotation", 0.0).to_radians();
     let skew = p.num("skew", 0.0).to_radians();
     let m = Affine::translate(pos[0], pos[1])
@@ -989,8 +989,18 @@ impl Packer<'_> {
         out.extend(self.vecn(name, default).into_iter().map(|x| x as f32));
     }
 
+    /// `name` as `N` numbers, as [`Packer::vecn`] reads it: one number stands
+    /// for all of them, and what is missing is 0.
+    fn arr<const N: usize>(&self, name: &str, default: [f64; N]) -> [f64; N] {
+        let mut v = [0.0; N];
+        match self.node.params.get(name).and_then(|p| p.eval_to(self.t, &mut v)) {
+            None => default,
+            Some(1) => [v[0]; N],
+            Some(_) => v,
+        }
+    }
     fn num(&self, name: &str, default: f64) -> f64 {
-        self.vecn(name, &[default])[0]
+        self.arr(name, [default])[0]
     }
 
     /// Packs a gradient: stops (from `stops`, else `a`/`b`), interpolation

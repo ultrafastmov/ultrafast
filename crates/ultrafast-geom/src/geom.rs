@@ -1488,8 +1488,18 @@ impl Reader<'_> {
         v.resize(default.len(), 0.0);
         v
     }
+    /// `name` as `N` numbers, as [`Reader::vecn`] reads it: one number stands
+    /// for all of them, and what is missing is 0.
+    fn arr<const N: usize>(&self, name: &str, default: [f64; N]) -> [f64; N] {
+        let mut v = [0.0; N];
+        match self.node.params.get(name).and_then(|p| p.eval_to(self.t, &mut v)) {
+            None => default,
+            Some(1) => [v[0]; N],
+            Some(_) => v,
+        }
+    }
     fn num(&self, name: &str, default: f64) -> f64 {
-        self.vecn(name, &[default])[0]
+        self.arr(name, [default])[0]
     }
     fn text(&self, name: &str) -> Option<&str> {
         text(self.node, name)
@@ -1506,9 +1516,9 @@ impl Reader<'_> {
 /// The node's own placement: position, anchor, scale, rotation (degrees).
 /// Unlike the `transform` op, geometry stays vector until rasterization.
 fn placement(r: &Reader, default_anchor: [f64; 2]) -> Affine {
-    let pos = r.vecn("position", &default_anchor);
-    let anchor = r.vecn("anchor", &default_anchor);
-    let scale = r.vecn("scale", &[1.0, 1.0]);
+    let pos = r.arr("position", default_anchor);
+    let anchor = r.arr("anchor", default_anchor);
+    let scale = r.arr("scale", [1.0, 1.0]);
     let rot = r.num("rotation", 0.0).to_radians();
     Affine::translate(pos[0], pos[1])
         .mul(Affine::rotate(rot))
