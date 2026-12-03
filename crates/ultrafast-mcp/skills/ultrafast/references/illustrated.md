@@ -30,7 +30,8 @@ The ops are in their own set: `uf ops --pack illustrated` (one line each), then
 - **Depth**: 1 is where the subject stands; 0.05 sky, 0.3 far, 1.2 to 1.5 in
   front. Everything people touch goes in the subject's layer.
 - **A cut-in is one more `camera2d` on the same scene.** `from` is what the
-  shot's clock reads when it starts, so the action goes on.
+  shot's clock reads when it starts, so the action goes on. Give it the same
+  `haze`, or the colors change at the cut.
 - **Keep the camera alive**: a slow eased push, or `drift`. A new picture every
   two to three seconds; a hold longer than that reads as a still.
 - **Weather at two or three depths**: `snowfall`, `rain` behind, between and in
