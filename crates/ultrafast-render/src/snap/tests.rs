@@ -998,6 +998,39 @@ fn figures_in_parts_hold_things_by_their_points() {
     }
 }
 
+/// A spot to throw a thing to is one of the scene the thrower stands in, whether
+/// the thing is named itself or by the transform that places it.
+#[test]
+fn a_thing_lands_on_the_spot_it_is_thrown_to_however_it_is_named() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let parts = json!({
+        "person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}},
+        "log": {"output": "bark", "points": {"grip": [0, -8]}, "nodes": {"bark": dot}}});
+    let mut landed = Vec::new();
+    for part in [false, true] {
+        for thing in ["log.grip", "log_at.grip", "log_up.grip"] {
+            let acts = json!([{"do": "pick_up", "what": thing, "at": 1}, {"do": "throw", "at": 3, "to": [1100, 560], "lands": 3.6}]);
+            let man = match part {
+                true => json!({"op": "person", "params": {"position": [500, 800]}, "items": acts}),
+                false => person(json!([500, 800]), acts),
+            };
+            let put = |of: &str, at: [f64; 2]| json!({"op": "transform", "inputs": {"source": of}, "params": {"anchor": [0, 0], "position": at}});
+            let nodes = json!({"dot": dot, "man": man, "log": {"op": "log"}, "log_at": put("log", [40.0, 20.0]), "log_up": put("log_at", [500.0, 760.0]),
+                "out": {"op": "over", "inputs": ["man", "log_up"]}});
+            let f = laid(&film(nodes, parts.clone()));
+            let grip = |t: f64| lands(&f, "log/bark", [0.0, -8.0], t);
+            // (Where it lies, and where it lands and stays.)
+            let is = [far(grip(0.5), [540.0, 772.0]) < 0.1, far(grip(3.6), [1100.0, 560.0]) < 1.0, far(grip(5.0), [1100.0, 560.0]) < 1.0];
+            let high = grip(3.3)[1] < 560.0;
+            landed.push((part, thing, is, high));
+        }
+    }
+    let wrong: Vec<_> = landed.iter().filter(|(.., is, high)| *is != [true; 3] || !high).collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// The hand goes to the cup until the moment the cup is in the hand: neither
 /// waits for the other.
 #[test]

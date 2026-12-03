@@ -114,19 +114,41 @@ fn graphs(doc: &Document) -> Vec<Graph<'_>> {
     out
 }
 
-/// What a name in `graph` means: the graph it is in, and the node.
-fn thing(graph: &Graph, all: &[Graph], what: &str) -> Option<(String, NodeId)> {
+/// The outermost of the transforms that do nothing but place `id`, itself
+/// without one: that moves it as the scene sees it.
+fn placed<'a>(nodes: &'a BTreeMap<NodeId, Node>, id: &'a NodeId) -> &'a NodeId {
+    let mut at = id;
+    for _ in 0..nodes.len() {
+        let mut readers = nodes.iter().filter(|(_, n)| n.sources().any(|s| s == at));
+        match (readers.next(), readers.next()) {
+            (Some((id, n)), None) if n.op == "transform" => at = id,
+            _ => break,
+        }
+    }
+    at
+}
+
+/// What a name in `graph` means: the name of what places it, and the graph and
+/// node of that. (Two who name one thing differently mean the same.)
+fn thing(graph: &Graph, all: &[Graph], what: &str) -> Option<(String, (String, NodeId))> {
+    let of = |nodes: &BTreeMap<NodeId, Node>, name: &str| {
+        let node = Name::of(name, nodes)?.node;
+        let top = placed(nodes, &node).clone();
+        Some((format!("{top}{}", &name[node.len()..]), top))
+    };
     match crate::snap::unscoped(what) {
-        None => Some((graph.prefix.clone(), Name::of(what, graph.nodes)?.node)),
+        None => {
+            let (name, node) = of(graph.nodes, what)?;
+            Some((name, (graph.prefix.clone(), node)))
+        }
         Some((prefix, name)) => {
-            let there = all.iter().find(|g| g.prefix == prefix).map(|g| g.nodes);
-            let node = match there {
-                Some(nodes) => Name::of(name, nodes).map(|n| n.node),
-                None => None,
-            };
+            let there = all.iter().find(|g| g.prefix == prefix).and_then(|g| of(g.nodes, name));
             // (Named in full, whatever is there.)
-            let node = node.unwrap_or_else(|| name.split(['.', '#']).next().unwrap_or(name).to_string());
-            Some((prefix.to_string(), node))
+            let (name, node) = there.unwrap_or_else(|| {
+                let node = name.split(['.', '#']).next().unwrap_or(name);
+                (name.to_string(), node.to_string())
+            });
+            Some((crate::snap::scoped(prefix, &name), (prefix.to_string(), node)))
         }
     }
 }
@@ -211,7 +233,7 @@ impl<'a> Rigs<'a> {
                     _ => None,
                 };
                 let Some(what) = takes else { continue };
-                let Some(thing) = thing(graph, graphs, &what) else { continue };
+                let Some((what, thing)) = thing(graph, graphs, &what) else { continue };
                 if a.does == Does::PickUp {
                     for s in (0..2).filter(|s| a.arms[*s]) {
                         has[s] = Some(what.clone());
