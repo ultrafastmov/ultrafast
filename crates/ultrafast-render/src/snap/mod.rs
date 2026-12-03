@@ -422,7 +422,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
         id: what.id.clone(),
         kind: what.kind.clone(),
         lines: Vec::new(),
-        numbers: Numbers::new(name, rest),
+        numbers: Numbers::new(name, rest, what.kind == Kind::Gaze),
         own,
         rig: what.limb.as_ref().map(|l| l.0.clone()),
         bones,

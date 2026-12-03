@@ -555,6 +555,8 @@ pub(crate) struct Cell {
     pub solved: OnceLock<Solved>,
     /// What it is until then.
     rest: Vec<f64>,
+    /// A gaze: in a ring, it gives way.
+    gaze: bool,
 }
 
 struct Late(Arc<Cell>);
@@ -578,6 +580,10 @@ impl Motion for Late {
         }
     }
 
+    fn gives_way(&self) -> bool {
+        self.0.gaze
+    }
+
     fn name(&self) -> &str {
         &self.0.name
     }
@@ -590,11 +596,12 @@ pub(crate) struct Numbers {
 }
 
 impl Numbers {
-    pub fn new(name: &str, rest: Vec<f64>) -> Numbers {
+    pub fn new(name: &str, rest: Vec<f64>, gaze: bool) -> Numbers {
         let cell = Arc::new(Cell {
             name: name.to_string(),
             solved: OnceLock::new(),
             rest,
+            gaze,
         });
         Numbers {
             shared: Shared::new(Late(cell.clone())),
