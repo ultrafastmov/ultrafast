@@ -1,0 +1,132 @@
+# Illustrated films
+
+Flat drawn worlds: people and animals that act, lit scenes, weather, cameras
+with depth. Start from the template and change it, instead of writing a film
+from nothing: `uf new illustrated film.json` (three shots: a village in the
+snow, a room by the fire, a cut-in). Its people, house and tree are components:
+use them, recolor them, draw your own beside them.
+
+The ops are in their own set: `uf ops --pack illustrated` (one line each), then
+`uf ops rig snap toon camera2d` for the params of the ones you use.
+
+## A shot
+
+```json
+"world":  { "op": "scene2d", "items": [
+  { "source": "sky",    "parallax": 0.05 },
+  { "source": "hills",  "parallax": 0.3 },
+  { "source": "street", "parallax": 1 },
+  { "source": "fence",  "parallax": 1.4 } ] },
+"lit":    { "op": "toon", "inputs": { "source": "world" }, "params": { "mood": "golden", "angle": -140 } },
+"cam":    { "op": "camera2d", "inputs": { "scene": "lit" }, "params": {
+  "look": { "keys": [[0, [900, 560], "in_out_sine"], [4, [1040, 590]]] },
+  "zoom": { "keys": [[0, 1, "in_out_sine"], [4, 1.14]] }, "drift": 4, "haze": "#c9b48e" } },
+"shot":   { "op": "over", "inputs": ["cam", "snow_near"] },
+"film":   { "op": "sequence", "items": [
+  { "id": "street", "source": "shot", "duration": 4 },
+  { "id": "face", "source": "cam_close", "duration": 2, "from": 4 } ] }
+```
+
+- **Depth**: 1 is where the subject stands; 0.05 sky, 0.3 far, 1.2 to 1.5 in
+  front. Everything people touch goes in the subject's layer.
+- **A cut-in is one more `camera2d` on the same scene.** `from` is what the
+  shot's clock reads when it starts, so the action goes on.
+- **Keep the camera alive**: a slow eased push, or `drift`. A new picture every
+  two to three seconds; a hold longer than that reads as a still.
+- **Weather at two or three depths**: `snowfall`, `rain` behind, between and in
+  front of the layers (small and slow far away, big and soft near).
+
+## Draw flat, light with `toon`
+
+Draw each shape once, in its plain color. `toon` adds the lit and the shaded
+edge, and keeps them on the right side as things turn. Never draw shading by
+hand.
+
+- `mood` sets how colors split (day, morning, golden, dusk, fire, cave, night).
+  `kind: "point"` with `light` at the fire and `flicker` lights a room.
+- Pieces of one limb share a `limb` name, so no line shows at the joint.
+- `toon: false` on eyes, windows, small dark details. `tones` sets a shape's
+  three colors by hand.
+- `texture` (mottle, grain, weave, hatch, fur, ...) keeps big shapes from
+  looking empty. A wall, a floor and a sky each need something on them.
+- `light_pool` under every lamp and fire; `cast_shadow` or a soft ellipse under
+  everything that stands.
+- Night falls on a whole scene with `relight` (animate `amount`).
+
+## People and animals
+
+A `rig` is drawn once, standing, feet at (0, 0), facing right. Items are its
+bones, back to front, then its poses, then what it does.
+
+```json
+{ "id": "arm_near", "parent": "torso", "pivot": [0, -252], "source": "arm", "swing": -24 },
+{ "id": "fore_near", "parent": "arm_near", "pivot": [0, -198], "tip": [0, -152], "source": "fore" },
+{ "id": "hand_near", "parent": "fore_near", "pivot": [0, -152], "tip": [1, -142], "source": "hand", "with": "fist" },
+{ "id": "thigh_near", "parent": "hips", "pivot": [0, -162], "leg": "near", "source": "thigh" },
+{ "id": "skirt", "parent": "hips", "pivot": [0, -168], "source": "skirt", "drape": 1 },
+{ "pose": "stand", "arm_near": 6, "fore_near": -16, "thigh_near": -4, "thigh_far": 5 }
+```
+
+- Names `arm_near`, `arm_far` and `leg` on the thighs are how it finds its
+  limbs. A hand's `tip` is its palm; `with` is its fist.
+- `drape: 1` on skirts, robes, cloaks; `hang` on swords and braids; `lag` on
+  tails and hair.
+- Walk with `gait: "walk"` and `travel` in px: feet stay where they land. Don't
+  move a walking figure with `position` keys.
+- Still: `pose_stand: 1`. Alive: `breathe`, `blink`, `talk` (0..1), `look` at a
+  point.
+- A hand that reaches too far makes the body lean, and bend its knees for low
+  things. `lean: 0` turns that off.
+
+### What it does
+
+One line each. `at` is the moment that counts; the body gets there by then
+(`before`) and back (`after`). `to` is a point, [x, y] or a name.
+
+| line | at | to |
+|---|---|---|
+| `{"do": "sit", "at": 2, "until": 6, "to": "stool.top"}` | touches the seat | the top of the seat, a thigh behind its feet (without `at`: sits from the start) |
+| `{"do": "pick_up", "at": 1.1, "what": "log.grip"}` | has it | where the thing lies |
+| `{"do": "put_down", "at": 4, "to": "table.top"}` | lets go | where the hand leaves it |
+| `{"do": "throw", "at": 3, "to": [1100, 560], "lands": 3.6}` | leaves the hand | where it lands; `how: "under"` tosses it |
+| `{"do": "startle", "at": 2, "to": [900, 800]}` | off the ground | what startles it; `size` 0.2 only flinches, 1 jumps back and stays there |
+| `{"do": "climb", "at": 1, "until": 5, "to": [820, 240], "rungs": 46}` | hops on | the highest hold; stand it right in front |
+| `{"do": "crouch", "at": 2, "until": 3}` | is down | |
+
+- `what` sticks the thing to the hand until it is put down, thrown, or another
+  figure picks it up. `arm`: near (default), far or both (`apart`: px between
+  the hands).
+- A pack person takes these lines as `items` of its node.
+
+## Things that touch
+
+`snap` lines stick a point of one thing to a point of another; `touch` lines
+only check. Use them for everything a hand, foot or seat meets.
+
+```json
+"holds": { "op": "snap", "items": [
+  { "what": "man#hand_near", "to": "flail.grip" },
+  { "what": "man#hand_far",  "to": "flail.butt" },
+  { "what": "glow.center",   "to": "lamp.flame" } ] }
+```
+
+Two hands on one tool: animate the tool, stick both hands to it. The arms,
+the lean and the knees follow.
+
+## Check before you look
+
+- `uf check film.json` says which hand misses what, when, and by how many px,
+  with no GPU. Fix those first.
+- Then one `uf sheet` of the shot, then single frames where something moves
+  fast. Look at faces, hands and feet close up.
+- `uf review film.json` before the final render.
+
+## Mistakes to avoid
+
+- A person standing in front of a blank wall. Give every layer something: a
+  texture, a prop, a light.
+- Everyone upright and still. Give each figure something to do, and a reason to
+  look somewhere (`look`).
+- Moving an arm by hand to meet a thing. Use `do` or `snap`.
+- A hand over the face at the peak of a swing. Look at the peak frame.
+- `ease` on the last key (it does nothing; `check` says so).
