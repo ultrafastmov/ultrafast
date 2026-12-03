@@ -1,0 +1,783 @@
+//! Things that stay where they touch. A `snap` list becomes motion in two
+//! steps:
+//!
+//! - [`prepare`] runs on the document. What each line moves is given numbers
+//!   that are not known yet: a drawing gets a transform over it, an arm or
+//!   leg a place to reach, a param its value.
+//! - [`attach`] runs on the film laid out, where every layer, camera, limb
+//!   and clock is known. It finds the transforms each end of a line is seen
+//!   through, and with those the numbers.
+//!
+//! A line holds where its two ends are seen. What is stuck is drawn as if it
+//! stood right beside what it is stuck to, at that depth, so no camera can
+//! pull them apart; a camera over both changes nothing, so a scene two
+//! cameras look at is still there once.
+//!
+//! A hold is worked out again for every moment a frame is drawn at (motion
+//! blur), and begins and ends on whole frames. What it needs is a list of
+//! transforms to multiply and the numbers of its line: nothing here keeps
+//! anything from one frame to the next.
+
+mod places;
+mod solve;
+#[cfg(test)]
+mod tests;
+
+use crate::looks::node;
+use crate::schema;
+use places::{Beside, Laid, Point, Scene, Spot};
+use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use ultrafast_graph::rig::Rig;
+use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To};
+use ultrafast_graph::{Document, Flat, Node, NodeId, Param};
+
+/// What is wrong with a line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Problem {
+    pub node: String,
+    pub message: String,
+    pub error: bool,
+}
+
+/// Begins a text that names a point, with the graph it was written in: what a
+/// component is given names things around it, not in it.
+const SCOPED: char = '\u{2}';
+
+/// Takes such a text apart: the prefix of its graph, and the name.
+fn unscoped(s: &str) -> Option<(&str, &str)> {
+    s.strip_prefix(SCOPED)?.split_once(SCOPED)
+}
+
+/// What a param written `"$name"` takes.
+fn taken(p: &Param) -> Option<&str> {
+    match p {
+        Param::Text(s) => s.strip_prefix('$').filter(|r| !r.starts_with('$')),
+        _ => None,
+    }
+}
+
+/// Params of components that an instance names a point in.
+pub struct Given(BTreeSet<(String, String)>);
+
+impl Given {
+    pub fn of(doc: &Document) -> Given {
+        // Those that end up as a point.
+        let mut points: BTreeSet<(String, String)> = BTreeSet::new();
+        let has = |of: &BTreeSet<(String, String)>, c: &str, p: &str| of.contains(&(c.to_string(), p.to_string()));
+        loop {
+            let mut more = Vec::new();
+            for (name, c) in &doc.components {
+                for n in c.nodes.values() {
+                    let ends = |k: &str| schema::is_point(&n.op, k) || has(&points, &n.op, k);
+                    let of = n.params.iter().filter(|(k, _)| ends(k));
+                    more.extend(of.filter_map(|(_, v)| Some((name.clone(), taken(v)?.to_string()))));
+                }
+            }
+            let before = points.len();
+            points.extend(more);
+            if points.len() == before {
+                break;
+            }
+        }
+        // Of those, the ones a text is given to somewhere.
+        let mut texts: BTreeSet<(String, String)> = BTreeSet::new();
+        let text = |p: &Param| matches!(p, Param::Text(s) if may_name(s));
+        for (name, c) in &doc.components {
+            let of = c.params.iter().filter(|(_, v)| text(v));
+            texts.extend(of.map(|(k, _)| (name.clone(), k.clone())));
+        }
+        loop {
+            let mut more = Vec::new();
+            let mut look = |inside: Option<&str>, nodes: &BTreeMap<NodeId, Node>| {
+                for n in nodes.values().filter(|n| doc.components.contains_key(&n.op)) {
+                    let by = |v: &Param| taken(v).zip(inside).is_some_and(|(p, c)| has(&texts, c, p));
+                    let of = n.params.iter().filter(|(_, v)| text(v) || by(v));
+                    more.extend(of.map(|(k, _)| (n.op.clone(), k.clone())));
+                }
+            };
+            look(None, &doc.nodes);
+            for (name, c) in &doc.components {
+                look(Some(name), &c.nodes);
+            }
+            let before = texts.len();
+            texts.extend(more);
+            if texts.len() == before {
+                break;
+            }
+        }
+        Given(points.intersection(&texts).cloned().collect())
+    }
+
+    /// Whether a node of `component` is given the name of a point.
+    pub fn names(&self, component: &str, n: &Node) -> bool {
+        n.params.iter().any(|(k, v)| {
+            schema::is_point(&n.op, k)
+                && taken(v).is_some_and(|p| self.0.contains(&(component.to_string(), p.to_string())))
+        })
+    }
+
+    /// Notes the graph that gives an instance of `component` its names.
+    pub fn scope(&self, component: &str, params: &mut BTreeMap<String, Param>, prefix: &str) {
+        for (k, v) in params.iter_mut() {
+            if let Param::Text(s) = v
+                && may_name(s)
+                && unscoped(s).is_none()
+                && self.0.contains(&(component.to_string(), k.clone()))
+            {
+                *s = format!("{SCOPED}{prefix}{SCOPED}{s}");
+            }
+        }
+    }
+}
+
+/// A point's name in a param of `n`: the params that hold one.
+fn named(n: &Node) -> impl Iterator<Item = (&String, &String)> {
+    n.params.iter().filter_map(|(k, v)| match v {
+        Param::Text(s) if may_name(s) && schema::is_point(&n.op, k) => Some((k, s)),
+        _ => None,
+    })
+}
+
+/// Whether a text could be a point's name.
+fn may_name(s: &str) -> bool {
+    !s.is_empty() && s.len() < 200 && !s.starts_with(['$', '@', '#']) && !s.contains([' ', ','])
+}
+
+/// Whether a node is a list of holds, or names a point.
+pub(crate) fn used_by_node(n: &Node) -> bool {
+    snap::is_list(n) || named(n).next().is_some()
+}
+
+/// Whether anything in `doc` is stuck, or should touch.
+pub fn used_by(doc: &Document) -> bool {
+    let any = |nodes: &BTreeMap<NodeId, Node>| nodes.values().any(used_by_node);
+    any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
+}
+
+/// The id of the transform over a thing that is held, laid out.
+pub(crate) fn held_id(prefix: &str, id: &str) -> NodeId {
+    format!("{prefix}{id}/__held")
+}
+
+/// What a line moves.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Kind {
+    Drawing,
+    /// The limb whose top is this bone.
+    Limb(usize),
+    Param(String),
+    Look,
+}
+
+/// Something lines move, with its lines.
+struct Mover {
+    graph: usize,
+    id: NodeId,
+    kind: Kind,
+    lines: Vec<Line>,
+    numbers: Numbers,
+    /// What it was told without them.
+    own: Option<(Param, Option<Param>)>,
+    /// Of a limb: its figure, and the bones lines name of it (with where on
+    /// each it was told to reach by).
+    rig: Option<Arc<Rig>>,
+    bones: Vec<(usize, Option<Param>)>,
+}
+
+/// A line, and the graph it is read in.
+#[derive(Clone)]
+struct Line {
+    hold: Hold,
+    graph: usize,
+    /// What of the thing it moves.
+    part: Part,
+}
+
+/// What a name moves.
+struct What {
+    graph: usize,
+    id: NodeId,
+    kind: Kind,
+    /// Of a limb: its figure, and the bone named.
+    limb: Option<(Arc<Rig>, usize)>,
+}
+
+/// Everything stuck in a film.
+pub(crate) struct Holds {
+    scene: Scene,
+    movers: Vec<Mover>,
+    /// Lines that are only checked.
+    touches: Vec<Line>,
+    pub problems: Vec<Problem>,
+}
+
+/// Where a param's numbers start, and how many, in a mover's.
+const POINT: (usize, usize) = (0, 2);
+const MUCH: (usize, usize) = (2, 1);
+const ROTATION: (usize, usize) = (2, 1);
+const SKEW: (usize, usize) = (3, 1);
+const SCALE: (usize, usize) = (4, 2);
+
+/// Gives what `doc`'s lists and named points move numbers to be, and takes
+/// the lists out. None when nothing is stuck or should touch.
+pub(crate) fn prepare(doc: &Document) -> Option<(Document, Holds)> {
+    if !used_by(doc) {
+        return None;
+    }
+    let scene = Scene::of(doc.clone());
+    let mut problems = Vec::new();
+    let mut movers: Vec<Mover> = Vec::new();
+    let mut index: HashMap<(usize, NodeId, Kind), usize> = HashMap::new();
+    let mut touches = Vec::new();
+    let mut lines: Vec<(bool, usize, Hold, Result<(usize, Name), String>)> = Vec::new();
+    for g in 0..scene.graphs.len() {
+        let prefix = scene.graphs[g].prefix.clone();
+        for (id, n) in scene.nodes(g) {
+            if snap::is_list(n) {
+                let (holds, bad) = Hold::all(&format!("{prefix}{id}"), n);
+                problems.extend(bad.into_iter().map(|w| Problem {
+                    node: w.at,
+                    message: w.why,
+                    error: w.error,
+                }));
+                for h in holds {
+                    let what = scene.find(g, &h.what);
+                    lines.push((n.op == "touch", g, h, what));
+                }
+            }
+            for (k, s) in named(n) {
+                let (graph, to) = match unscoped(s) {
+                    Some((p, name)) => (scene.graphs.iter().position(|x| x.prefix == p).unwrap_or(g), name),
+                    None => (g, s.as_str()),
+                };
+                let hold = Hold::always(&format!("{prefix}{id}"), &format!("{id}.{k}"), to);
+                let what = Name {
+                    node: id.clone(),
+                    part: Part::Point(k.clone()),
+                };
+                lines.push((false, graph, hold, Ok((g, what))));
+            }
+        }
+    }
+    for (touch, graph, hold, what) in lines {
+        let bad = |message: String| Problem {
+            node: hold.id.clone(),
+            message,
+            error: true,
+        };
+        let (g, name) = match what {
+            Ok(x) => x,
+            Err(why) => {
+                problems.push(bad(format!("`what`: {why}")));
+                continue;
+            }
+        };
+        let line = Line {
+            hold: hold.clone(),
+            graph,
+            part: name.part.clone(),
+        };
+        if touch {
+            touches.push(line);
+            continue;
+        }
+        let what = match kind_of(&scene, g, &name, 0) {
+            Ok(x) => x,
+            Err(why) => {
+                problems.push(bad(format!("`what`: {why}")));
+                continue;
+            }
+        };
+        // (A limb is named where it is asked for; the line is its figure's.)
+        let key = (what.graph, what.id.clone(), what.kind.clone());
+        let at = *index.entry(key).or_insert_with(|| {
+            movers.push(mover(&scene, &what, &line.hold.what));
+            movers.len() - 1
+        });
+        if let Some((rig, bone)) = &what.limb {
+            let m = &mut movers[at];
+            if !m.bones.iter().any(|(b, _)| b == bone) {
+                m.bones.push((*bone, told(&scene, &what, rig.name(*bone), "reach_at_")));
+            }
+        }
+        movers[at].lines.push(line);
+    }
+    for m in &mut movers {
+        m.lines.sort_by(|a, b| a.hold.when.from.total_cmp(&b.hold.when.from));
+    }
+    let mut d = doc.clone();
+    for m in &movers {
+        edit(&mut d, &scene, m);
+    }
+    let of = |g: usize| scene.graphs[g].component.clone();
+    let components: HashSet<Option<String>> = (0..scene.graphs.len()).map(of).collect();
+    for c in components {
+        let nodes = nodes_mut(&mut d, c.as_deref());
+        nodes.retain(|_, n| !snap::is_list(n));
+        for n in nodes.values_mut() {
+            let params = n
+                .params
+                .values_mut()
+                .chain(n.items.iter_mut().flat_map(|i| i.params.values_mut()));
+            for p in params {
+                // (What was no point's name is the text it was.)
+                if let Param::Text(s) = p
+                    && let Some((_, name)) = unscoped(s)
+                {
+                    *s = name.to_string();
+                }
+            }
+        }
+    }
+    let holds = Holds {
+        scene: Scene::of(d.clone()),
+        movers,
+        touches,
+        problems,
+    };
+    Some((d, holds))
+}
+
+fn nodes_mut<'a>(d: &'a mut Document, component: Option<&str>) -> &'a mut BTreeMap<NodeId, Node> {
+    match component {
+        None => &mut d.nodes,
+        Some(c) => &mut d.components.get_mut(c).expect("a component of a graph").nodes,
+    }
+}
+
+/// A param of what a line moves, as it was told.
+fn told(scene: &Scene, what: &What, name: &str, before: &str) -> Option<Param> {
+    let n = scene.node(what.graph, &what.id)?;
+    let p = n.params.get(&format!("{before}{name}"))?;
+    (!matches!(p, Param::Text(_))).then(|| p.clone())
+}
+
+/// What a line moves, with no line yet.
+fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
+    let told = |name: &str, before: &str| told(scene, what, name, before);
+    let middle = {
+        let f = &scene.doc.format;
+        vec![f.width as f64 / 2.0, f.height as f64 / 2.0]
+    };
+    let mut bones = Vec::new();
+    let (own, rest) = match &what.kind {
+        Kind::Drawing => (None, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+        Kind::Limb(top) => {
+            let rig = what.limb.as_ref().map(|l| &l.0);
+            let name = rig.map_or("", |r| r.name(*top));
+            // (Told by the limb, the point is on its last bone.)
+            if let Some(at) = told(name, "reach_at_") {
+                bones.extend(rig.and_then(|r| r.last(*top)).map(|b| (b, Some(at))));
+            }
+            let own = told(name, "reach_").map(|p| (p, told(name, "reach_mix_")));
+            (own, vec![0.0; 3])
+        }
+        Kind::Param(k) => (told(k, "").map(|p| (p, None)), vec![0.0; 2]),
+        Kind::Look => (told("look", "").map(|p| (p, None)), middle),
+    };
+    Mover {
+        graph: what.graph,
+        id: what.id.clone(),
+        kind: what.kind.clone(),
+        lines: Vec::new(),
+        numbers: Numbers::new(name, rest),
+        own,
+        rig: what.limb.as_ref().map(|l| l.0.clone()),
+        bones,
+    }
+}
+
+/// What a line moves when it says `name` in graph `g`.
+fn kind_of(scene: &Scene, g: usize, name: &Name, depth: usize) -> Result<What, String> {
+    let id = &name.node;
+    let n = scene.node(g, id).ok_or_else(|| format!("there is no `{id}`"))?;
+    let whole = |kind| What {
+        graph: g,
+        id: id.clone(),
+        kind,
+        limb: None,
+    };
+    let drawing = || match n.op.as_str() {
+        "audio" | "camera" | "light" | "mesh" | "scene2d" => Err(format!(
+            "`{id}` is a `{}`: that can't be stuck to anything. Name a thing in it, or a param of it that is a point",
+            n.op
+        )),
+        _ => Ok(whole(Kind::Drawing)),
+    };
+    let part = match &name.part {
+        Part::Itself if n.op == "camera2d" => return Ok(whole(Kind::Look)),
+        Part::Itself => return drawing(),
+        Part::Item(s) | Part::Point(s) => s,
+    };
+    if let Some(limb) = limb_of(scene, g, id, &name.part, depth) {
+        return Ok(limb);
+    }
+    let point = matches!(name.part, Part::Point(_));
+    if point && n.op == "camera2d" && part == "look" {
+        return Ok(whole(Kind::Look));
+    }
+    let is_bone = n.op == "rig" && scene.rig(g, id).is_some_and(|r| r.bone(part).is_some());
+    if point && !is_bone && schema::is_point(&n.op, part) {
+        return Ok(whole(Kind::Param(part.clone())));
+    }
+    // (Any other point of it: the whole of it moves.)
+    drawing()
+}
+
+/// The limb a name ends, when it names the end of one.
+fn limb_of(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option<What> {
+    if depth > 16 {
+        return None;
+    }
+    let n = scene.node(g, id)?;
+    let (Part::Item(name) | Part::Point(name)) = part else {
+        return None;
+    };
+    if n.op == "rig" {
+        let rig = scene.rig(g, id)?;
+        let bone = rig.bone(name)?;
+        return Some(What {
+            graph: g,
+            id: id.to_string(),
+            kind: Kind::Limb(rig.limb(bone)?),
+            limb: Some((rig, bone)),
+        });
+    }
+    if let Some(k) = scene.inside(g, id) {
+        let component = scene.graphs[k].component.as_deref()?;
+        return match scene.doc.components[component].points.get(name) {
+            Some(p) => {
+                let (kk, on) = scene.find(k, p.on.as_deref()?).ok()?;
+                limb_of(scene, kk, &on.node, &on.part, depth + 1)
+            }
+            None => limb_of(scene, k, scene.output(k), part, depth + 1),
+        };
+    }
+    let source = n.inputs.get("source")?;
+    limb_of(scene, g, source, part, depth + 1)
+}
+
+/// Gives what a mover moves its numbers.
+fn edit(d: &mut Document, scene: &Scene, m: &Mover) {
+    let component = scene.graphs[m.graph].component.clone();
+    let numbers = |(from, len): (usize, usize)| m.numbers.param(from, len);
+    let nodes = nodes_mut(d, component.as_deref());
+    match &m.kind {
+        Kind::Drawing => {
+            let held = held_id("", &m.id);
+            for n in nodes.values_mut() {
+                for (port, s) in n.inputs.iter_mut() {
+                    // (What reads the thing for what it is, not its picture.)
+                    let shows = !matches!(
+                        (n.op.as_str(), port.as_str()),
+                        ("pin3d" | "camera2d", "scene") | ("render3d", _)
+                    );
+                    if shows && *s == m.id {
+                        *s = held.clone();
+                    }
+                }
+                for i in &mut n.items {
+                    for s in i.source.iter_mut().chain(&mut i.with).filter(|s| **s == m.id) {
+                        *s = held.clone();
+                    }
+                }
+            }
+            let over = node(
+                "transform",
+                [
+                    ("anchor", Param::Vector(vec![0.0, 0.0])),
+                    ("position", numbers(POINT)),
+                    ("rotation", numbers(ROTATION)),
+                    ("skew", numbers(SKEW)),
+                    ("scale", numbers(SCALE)),
+                ],
+                [("source", m.id.clone())],
+            );
+            nodes.insert(held.clone(), over);
+            let output = match &component {
+                None => &mut d.output,
+                Some(c) => &mut d.components.get_mut(c).expect("a component of a graph").output,
+            };
+            if *output == m.id {
+                *output = held;
+            }
+        }
+        Kind::Limb(top) => {
+            let Some((rig, n)) = m.rig.as_ref().zip(nodes.get_mut(&m.id)) else {
+                return;
+            };
+            let top = rig.name(*top);
+            n.params.remove(&format!("reach_at_{top}"));
+            n.params.insert(format!("reach_{top}"), numbers(POINT));
+            n.params.insert(format!("reach_mix_{top}"), numbers(MUCH));
+            for (k, (b, _)) in m.bones.iter().enumerate() {
+                let at = numbers((3 + 2 * k, 2));
+                n.params.insert(format!("reach_at_{}", rig.name(*b)), at);
+            }
+        }
+        Kind::Param(k) => {
+            if let Some(n) = nodes.get_mut(&m.id) {
+                n.params.insert(k.clone(), numbers(POINT));
+            }
+        }
+        Kind::Look => {
+            if let Some(n) = nodes.get_mut(&m.id) {
+                n.params.insert("look".into(), numbers(POINT));
+            }
+        }
+    }
+}
+
+/// Works out what holds need to know, with the film laid out. What is wrong
+/// is added to its problems.
+pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
+    let mut problems = std::mem::take(&mut holds.problems);
+    let mut still: Vec<(NodeId, Vec<f64>)> = Vec::new();
+    let mut films: Vec<NodeId> = Vec::new();
+    {
+        let held = held_things(holds);
+        let laid = Laid::of(&holds.scene, flat, held);
+        for m in &holds.movers {
+            let me = reader(&laid, m);
+            if m.kind == Kind::Drawing {
+                films.push(me.clone());
+            }
+            let Some(solved) = solve(&laid, m, &me, &mut problems) else {
+                continue;
+            };
+            if m.kind == Kind::Drawing && !solved.changes() {
+                still.push((me.clone(), solved.at(0.0)));
+            }
+            let _ = m.numbers.cell.solved.set(solved);
+        }
+    }
+    // Its transform is on the film's clock: what it follows may be on any.
+    for id in films {
+        flat.chains.remove(&id);
+    }
+    for (id, v) in still {
+        if let Some(n) = flat.doc.nodes.get_mut(&id) {
+            let pair = |k: usize| Param::Vector(vec![v[k], v[k + 1]]);
+            n.params.insert("position".into(), pair(POINT.0));
+            n.params.insert("rotation".into(), Param::Number(v[ROTATION.0]));
+            n.params.insert("skew".into(), Param::Number(v[SKEW.0]));
+            n.params.insert("scale".into(), pair(SCALE.0));
+        }
+    }
+    holds.problems = problems;
+}
+
+/// Things with a transform of their own over them.
+fn held_things(holds: &Holds) -> HashSet<(usize, NodeId)> {
+    holds
+        .movers
+        .iter()
+        .filter(|m| m.kind == Kind::Drawing)
+        .map(|m| (m.graph, m.id.clone()))
+        .collect()
+}
+
+/// The node, laid out, whose place in the picture says what a mover's numbers
+/// are in.
+fn reader(laid: &Laid, m: &Mover) -> NodeId {
+    match m.kind {
+        Kind::Drawing => held_id(&laid.scene.graphs[m.graph].prefix, &m.id),
+        _ => laid.scene.laid(m.graph, &m.id),
+    }
+}
+
+/// How `me` is seen beside `others` (those it is stuck to; none: to a place,
+/// which is beside itself), by each of its ways that isn't like another:
+/// what must be open for each, and how each of `others` is seen by it.
+fn ways(laid: &Laid, me: &str, others: &[Option<NodeId>]) -> (Vec<Windows>, Vec<Vec<Beside>>) {
+    let mut keys: Vec<Vec<Vec<String>>> = Vec::new();
+    let (mut windows, mut seen): (Vec<Windows>, Vec<Vec<Beside>>) = Default::default();
+    for way in 0..laid.seen(me) {
+        let by: Vec<Beside> = others
+            .iter()
+            .map(|o| match o {
+                Some(id) => laid.beside(me, way, id).unwrap_or_else(|| solve::here(Vec::new())),
+                None => solve::here(laid.steps_over(me, way, 0)),
+            })
+            .collect();
+        let key: Vec<Vec<String>> = by.iter().map(Beside::key).collect();
+        let k = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
+            keys.push(key);
+            windows.push(Vec::new());
+            seen.push(by);
+            keys.len() - 1
+        });
+        windows[k].push(laid.windows(me, way));
+    }
+    (windows, seen)
+}
+
+/// What a mover needs to know. None when it is not in the picture, or no line
+/// of it can be read.
+fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Option<Solved> {
+    let scene = laid.scene;
+    if laid.seen(me) == 0 {
+        return None;
+    }
+    // (What a line sticks, what it is stuck to, the node that shows that, and
+    // for a camera how it sees it.)
+    type Read = (Hold, Point, Point, Option<NodeId>, Option<(Beside, Spot)>);
+    let mut read: Vec<Read> = Vec::new();
+    let list = m.lines.first().map_or(0, |l| l.graph);
+    for l in &m.lines {
+        let clock = &scene.graphs[l.graph].chain;
+        let mut bad = |message: String| {
+            let p = Problem {
+                node: l.hold.id.clone(),
+                message,
+                error: true,
+            };
+            if !problems.contains(&p) {
+                problems.push(p);
+            }
+        };
+        if *clock != scene.graphs[list].chain {
+            bad(format!(
+                "`{}` is also moved by a list on another clock: put both in one list",
+                l.hold.what
+            ));
+            continue;
+        }
+        let spot = |p: &Option<Param>| p.as_ref().map(|p| Spot::new(p, clock));
+        let by = match &m.kind {
+            Kind::Drawing => laid.own_point(m.graph, &m.id, &l.part, spot(&l.hold.at), 0),
+            Kind::Limb(_) => by_limb(laid, m, l, spot(&l.hold.at)),
+            Kind::Param(_) | Kind::Look => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
+        };
+        let by = match by {
+            Ok(p) => p,
+            Err(why) => {
+                bad(format!("`what`: {why}"));
+                continue;
+            }
+        };
+        let found = match &l.hold.to {
+            To::Place(p) => Ok((solve::place(p, clock), None, None)),
+            To::Named(s) => scene.find(l.graph, s).and_then(|(g, n)| {
+                if (g, &n.node) == (m.graph, &m.id) && m.kind == Kind::Drawing {
+                    return Err("a thing can't be stuck to itself".into());
+                }
+                let top = laid.top(g, &n.node);
+                if laid.seen(&top) == 0 {
+                    return Err(format!("`{}` is not in the picture: nothing shows it", n.node));
+                }
+                let to = laid.point(g, &n.node, &n.part, spot(&l.hold.to_at))?;
+                let look = match m.kind {
+                    Kind::Look => Some(
+                        look_at(laid, m, &top)
+                            .ok_or_else(|| format!("`{}` is not on a layer `{}` moves over", n.node, m.id))?,
+                    ),
+                    _ => None,
+                };
+                Ok((to, Some(top), look))
+            }),
+        };
+        match found {
+            Ok((to, top, look)) => read.push((l.hold.clone(), by, to, top, look)),
+            Err(why) => bad(format!("`to`: {why}")),
+        }
+    }
+    let tops: Vec<Option<NodeId>> = read.iter().map(|r| r.3.clone()).collect();
+    let (ways, by_way) = ways(laid, me, &tops);
+    let mut holds: Vec<Held> = Vec::new();
+    let mut depths: Vec<Option<Spot>> = Vec::new();
+    for (k, (hold, by, to, _, look)) in read.into_iter().enumerate() {
+        let (beside, depth) = match look {
+            // (A camera's own layer is the same by any way it is seen.)
+            Some((b, d)) => (vec![b; by_way.len()], Some(d)),
+            None => (by_way.iter().map(|b| b[k].clone()).collect(), None),
+        };
+        let held = Held::new(hold, beside, to, by);
+        if let Some((id, op)) = held.lost() {
+            problems.push(Problem {
+                node: held.hold.id.clone(),
+                message: format!(
+                    "`{}` and what it is stuck to are seen through `{id}` (a `{op}`): where that puts a point isn't known",
+                    held.hold.what
+                ),
+                error: true,
+            });
+            continue;
+        }
+        holds.push(held);
+        depths.push(depth);
+    }
+    if holds.is_empty() {
+        return None;
+    }
+    let spans: Vec<Span> = holds.iter().map(|h| h.hold.when).collect();
+    let f = &scene.doc.format;
+    Some(Solved {
+        moves: match &m.kind {
+            Kind::Drawing => Moves::Drawing,
+            Kind::Limb(_) => Moves::Limb {
+                rig: scene.rig(m.graph, &m.id)?,
+                bones: m
+                    .bones
+                    .iter()
+                    .map(|(bone, own)| Touching {
+                        bone: *bone,
+                        own: own.clone(),
+                    })
+                    .collect(),
+                chain: scene.clock(m.graph, &m.id),
+            },
+            Kind::Param(_) => Moves::Param,
+            Kind::Look => Moves::Look {
+                home: [f.width as f64 / 2.0, f.height as f64 / 2.0],
+                depths,
+            },
+        },
+        fmt: *f,
+        reader: match m.kind {
+            Kind::Drawing => Vec::new(),
+            _ => scene.clock(m.graph, &m.id),
+        },
+        list: scene.graphs[list].chain.clone(),
+        ways,
+        holds,
+        spans,
+        own: m.own.clone(),
+    })
+}
+
+/// The point of a limb that a line sticks.
+fn by_limb(laid: &Laid, m: &Mover, l: &Line, at: Option<Spot>) -> Result<Point, String> {
+    let (g, n) = laid.scene.find(l.graph, &l.hold.what)?;
+    let p = laid.own_point(g, &n.node, &n.part, at, 0)?;
+    match &p.bone {
+        Some(b) if (b.graph, &b.rig_id) == (m.graph, &m.id) => Ok(p),
+        _ => Err(format!("`{}` is no end of an arm or leg", l.hold.what)),
+    }
+}
+
+/// How a camera sees a thing: what is over the thing within its layer, and
+/// the layer's depth.
+fn look_at(laid: &Laid, m: &Mover, top: &str) -> Option<(Beside, Spot)> {
+    let layers: HashMap<NodeId, &ultrafast_graph::Item> = laid.scene.layers(m.graph, &m.id).into_iter().collect();
+    (0..laid.seen(top)).find_map(|k| {
+        let over = laid.over(top, k);
+        let i = over.iter().position(|id| layers.contains_key(*id))?;
+        let depth = layers[over[i]].params.get("parallax").cloned();
+        let clock = laid.scene.clock(m.graph, &m.id);
+        let mut shared = laid.steps_over(top, k, 0);
+        let theirs = laid.steps_over(top, k, i + 1);
+        shared.truncate(shared.len() - theirs.len());
+        Some((
+            Beside {
+                shared,
+                mine: Vec::new(),
+                depth: laid.depth(&theirs),
+                theirs,
+            },
+            Spot::new(&depth.unwrap_or(Param::Number(1.0)), &clock),
+        ))
+    })
+}

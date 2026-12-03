@@ -615,6 +615,13 @@ impl Rig {
         ]
     }
 
+    /// The last bone of the arm or leg whose top is `b`: its hand or foot, or
+    /// its lower bone.
+    pub fn last(&self, b: usize) -> Option<usize> {
+        let low = self.child[b]?;
+        Some(self.child[low].unwrap_or(low))
+    }
+
     /// The end of the lower bone of an arm or leg whose top is `b`: that
     /// bone, and its end at rest.
     fn lower(&self, b: usize) -> Option<(usize, P)> {
@@ -631,8 +638,9 @@ impl Rig {
     /// bone and the point, as the lower bone carries it at rest.
     fn brings(&self, b: usize, turn: &[f64], t: f64) -> Option<(usize, P)> {
         let (low, end) = self.lower(b)?;
+        // (No number: it doesn't count now.)
         let of = |b: usize| match self.bones[b].reach_at.as_ref()?.eval(t)?.as_slice() {
-            [x, y, ..] => Some([*x, *y]),
+            [x, y, ..] if x.is_finite() && y.is_finite() => Some([*x, *y]),
             _ => None,
         };
         // Told by the limb, it is on its last bone; else on the one named.

@@ -4,21 +4,24 @@
 //! a copy per instance with the instance's values substituted in, so its
 //! nodes expand like the document's own, wherever it is used.
 
+use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
-use ultrafast_graph::{Component, Document, Param};
+use ultrafast_graph::{Component, Document, Node, Param};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
 
-/// The document with every instance of a component that holds a node of one
-/// of `ops` (itself, or through the components it instances) given a copy
-/// of its own, named `component@instance/path`; None when there is none.
-pub fn per_instance(doc: &Document, takes: impl Fn(&str) -> bool) -> Option<Document> {
+/// The document with every instance of a component that holds a node `takes`
+/// says (itself, or through the components it instances) given a copy of its
+/// own, named `component@instance/path`; None when there is none. Names of
+/// points an instance gives are noted as its graph's.
+pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool) -> Option<Document> {
     let mut holds: BTreeSet<String> = BTreeSet::new();
     loop {
         let before = holds.len();
         for (name, c) in &doc.components {
-            if !holds.contains(name) && c.nodes.values().any(|n| takes(&n.op) || holds.contains(&n.op)) {
+            let any = |n: &Node| takes(n) || given.names(name, n) || holds.contains(&n.op);
+            if !holds.contains(name) && c.nodes.values().any(any) {
                 holds.insert(name.clone());
             }
         }
@@ -33,7 +36,13 @@ pub fn per_instance(doc: &Document, takes: impl Fn(&str) -> bool) -> Option<Docu
     let mut made = BTreeMap::new();
     for (id, node) in out.nodes.iter_mut() {
         if holds.contains(&node.op) {
-            node.op = copy_for(doc, &holds, &node.op, &node.params, id, 0, &mut made);
+            given.scope(&node.op, &mut node.params, "");
+            let from = Copied {
+                doc,
+                given,
+                holds: &holds,
+            };
+            node.op = from.copy_for(&node.op, &node.params, id, 0, &mut made);
         }
     }
     // Every use now has its own copy; the originals' nodes could not expand.
@@ -44,37 +53,45 @@ pub fn per_instance(doc: &Document, takes: impl Fn(&str) -> bool) -> Option<Docu
     Some(out)
 }
 
-fn copy_for(
-    doc: &Document,
-    holds: &BTreeSet<String>,
-    name: &str,
-    params: &BTreeMap<String, Param>,
-    path: &str,
-    depth: usize,
-    made: &mut BTreeMap<String, Component>,
-) -> String {
-    let Some(c) = doc.components.get(name) else {
-        return name.to_string();
-    };
-    if depth > DEPTH {
-        return name.to_string();
-    }
-    let mut values = c.params.clone();
-    values.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let mut copy = c.clone();
-    for (id, n) in copy.nodes.iter_mut() {
-        n.params = substitute(&n.params, &values);
-        for i in &mut n.items {
-            i.params = substitute(&i.params, &values);
+struct Copied<'a> {
+    doc: &'a Document,
+    given: &'a Given,
+    holds: &'a BTreeSet<String>,
+}
+
+impl Copied<'_> {
+    fn copy_for(
+        &self,
+        name: &str,
+        params: &BTreeMap<String, Param>,
+        path: &str,
+        depth: usize,
+        made: &mut BTreeMap<String, Component>,
+    ) -> String {
+        let Some(c) = self.doc.components.get(name) else {
+            return name.to_string();
+        };
+        if depth > DEPTH {
+            return name.to_string();
         }
-        if holds.contains(&n.op) {
-            let op = n.op.clone();
-            n.op = copy_for(doc, holds, &op, &n.params, &format!("{path}/{id}"), depth + 1, made);
+        let mut values = c.params.clone();
+        values.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut copy = c.clone();
+        for (id, n) in copy.nodes.iter_mut() {
+            n.params = substitute(&n.params, &values);
+            for i in &mut n.items {
+                i.params = substitute(&i.params, &values);
+            }
+            if self.holds.contains(&n.op) {
+                let op = n.op.clone();
+                self.given.scope(&op, &mut n.params, &format!("{path}/"));
+                n.op = self.copy_for(&op, &n.params, &format!("{path}/{id}"), depth + 1, made);
+            }
         }
+        let named = format!("{name}@{path}");
+        made.insert(named.clone(), copy);
+        named
     }
-    let named = format!("{name}@{path}");
-    made.insert(named.clone(), copy);
-    named
 }
 
 /// `"$name"` params given their value (as flattening gives them; `$$`
@@ -118,7 +135,8 @@ mod tests {
               "p":{"op":"plain"}}}"##,
         )
         .unwrap();
-        let d = per_instance(&doc, |op| op == "captions").unwrap();
+        let given = Given::of(&doc);
+        let d = per_instance(&doc, &given, |n| n.op == "captions").unwrap();
         assert_eq!(d.nodes["a"].op, "subs@a");
         assert_eq!(d.nodes["b"].op, "card@b");
         assert_eq!(d.nodes["p"].op, "plain");
@@ -133,6 +151,6 @@ mod tests {
         );
         assert!(!d.components.contains_key("subs") && !d.components.contains_key("card"));
         assert!(d.components.contains_key("plain"));
-        assert!(per_instance(&doc, |op| op == "block").is_none());
+        assert!(per_instance(&doc, &given, |n| n.op == "block").is_none());
     }
 }
