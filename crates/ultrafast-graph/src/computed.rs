@@ -4,7 +4,7 @@
 
 use crate::Vals;
 use crate::rig::Rig;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +35,32 @@ thread_local! {
     /// The motions being worked out, outermost first: which, its moment, and
     /// its name.
     static BUSY: RefCell<Vec<(*const Shared, u64, Arc<str>)>> = const { RefCell::new(Vec::new()) };
+    /// How many were when each [`probe`] began.
+    static PROBES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// The outermost of them that was asked again: what was worked out since
+    /// holds only for now.
+    static ROUND: Cell<usize> = const { Cell::new(NOT_ROUND) };
+}
+
+const NOT_ROUND: usize = usize::MAX;
+
+/// Works out `f`, and whether that came back to what is being worked out
+/// already (then it can't be had, and what it gave means nothing).
+pub fn probe<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Began;
+    impl Drop for Began {
+        fn drop(&mut self) {
+            PROBES.with_borrow_mut(|p| p.pop());
+        }
+    }
+    let depth = BUSY.with_borrow(Vec::len);
+    PROBES.with_borrow_mut(|p| p.push(depth));
+    let began = Began;
+    let before = ROUND.replace(NOT_ROUND);
+    let v = f();
+    let round = ROUND.replace(before);
+    drop(began);
+    (v, round < depth)
 }
 
 /// Takes the last one off again, however its work ends.
@@ -79,13 +105,28 @@ impl Shared {
         let me = std::ptr::from_ref(self);
         let started = BUSY.with_borrow(|b| b.iter().position(|(m, k, _)| (*m, *k) == (me, key)));
         if let Some(from) = started {
-            self.goes_round(from);
+            ROUND.set(ROUND.get().min(from));
+            // (A probe finds that out, and does without.)
+            if !PROBES.with_borrow(|p| p.iter().any(|d| *d > from)) {
+                self.goes_round(from);
+            }
             return Arc::new(self.motion.rest(t));
         }
-        BUSY.with_borrow_mut(|b| b.push((me, key, self.name.clone())));
+        let mine = BUSY.with_borrow_mut(|b| {
+            b.push((me, key, self.name.clone()));
+            b.len() - 1
+        });
+        let before = ROUND.replace(NOT_ROUND);
         let busy = Busy;
         let v = Arc::new(self.motion.at(t));
         drop(busy);
+        let round = ROUND.get();
+        if round < mine {
+            // It waited for what waits for it: next time it may not.
+            ROUND.set(round.min(before));
+            return v;
+        }
+        ROUND.set(before);
         let mut kept = kept();
         if kept.len() >= KEPT {
             kept.pop_front();
