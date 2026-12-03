@@ -244,9 +244,17 @@ impl Renderer {
         {
             return Ok(f.clone());
         }
+        let mut doc = doc;
+        // (A document that came with no file of its own.)
+        let read;
+        if doc.uses_packs() && !doc.packs_read() {
+            let mut d = doc.clone();
+            d.load_packs(Arc::new(ultrafast_graph::pack::Store::beside(&self.base_dir)));
+            read = d;
+            doc = &read;
+        }
         // Shots come first: everything after works inside them.
         let shots;
-        let mut doc = doc;
         if doc.uses_shots() {
             let mut d = doc.clone();
             let failed = d.load_cues(&self.base_dir).err();
@@ -296,6 +304,10 @@ impl Renderer {
         } else {
             doc.flatten_in(&self.base_dir)?
         };
+        // A part that isn't there is no film: nothing stands in for it.
+        if let Some((node, why)) = f.missing.first() {
+            return Err(ultrafast_graph::DocumentError::Component(format!("node `{node}`: {why}")).into());
+        }
         self.report_cues(std::mem::take(&mut f.cue_problems));
         self.bake_audio_drivers(&mut f.doc);
         if instances::used_by(&f.doc) {
@@ -399,12 +411,7 @@ impl Renderer {
         all.extend(d.components.values_mut().flat_map(|c| c.nodes.values_mut()));
         for n in all.into_iter().filter(|n| n.op == "rig") {
             for p in n.params.values_mut() {
-                if let ultrafast_graph::Param::Audio { audio } = p {
-                    let audio = audio.clone();
-                    if let Some(keys) = self.audio_keys(&audio, duration) {
-                        *p = keys;
-                    }
-                }
+                self.follow_sounds(p, duration);
             }
         }
         self.everywhere(&d, rig::used_by, rig::expand)
@@ -686,18 +693,30 @@ impl Renderer {
         let mut baked: Vec<(String, String, ultrafast_graph::Param)> = Vec::new();
         for (id, node) in &doc.nodes {
             for (name, p) in &node.params {
-                let ultrafast_graph::Param::Audio { audio } = p else {
+                if p.sounds().is_empty() {
                     continue;
-                };
-                let Some(keys) = self.audio_keys(audio, duration) else {
-                    continue;
-                };
-                baked.push((id.clone(), name.clone(), keys));
+                }
+                let mut followed = p.clone();
+                self.follow_sounds(&mut followed, duration);
+                baked.push((id.clone(), name.clone(), followed));
             }
         }
         for (id, name, p) in baked {
             doc.nodes.get_mut(&id).unwrap().params.insert(name, p);
         }
+    }
+
+    /// Puts keys in place of every sound a param follows, itself or in a
+    /// value it holds.
+    fn follow_sounds(&mut self, p: &mut ultrafast_graph::Param, duration: f64) {
+        p.each_mut(&mut |v| {
+            if let ultrafast_graph::Param::Audio { audio } = v {
+                let audio = audio.clone();
+                if let Some(keys) = self.audio_keys(&audio, duration) {
+                    *v = keys;
+                }
+            }
+        });
     }
 
     /// A param that follows a soundtrack, as keys (60 per second).

@@ -59,9 +59,14 @@ fn copy_for(
     if depth > DEPTH {
         return name.to_string();
     }
-    let mut values = c.params.clone();
-    values.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // (A preset there is none of is said when the document is flattened.)
+    let given = c.given(params).unwrap_or_else(|_| ultrafast_graph::settings::Given {
+        values: c.params.clone().into_iter().chain(params.clone()).collect(),
+        ..Default::default()
+    });
+    let values = given.values;
     let mut copy = c.clone();
+    copy.give_rest(&given.rest);
     for (id, n) in copy.nodes.iter_mut() {
         n.params = substitute(&n.params, &values);
         for i in &mut n.items {
@@ -77,24 +82,12 @@ fn copy_for(
     named
 }
 
-/// `"$name"` params given their value (as flattening gives them; `$$`
-/// escapes stay for flattening to undo).
+/// Params with their settings' values in (as flattening gives them; what
+/// has none, and `$$` escapes, stay for flattening to see).
 fn substitute(params: &BTreeMap<String, Param>, values: &BTreeMap<String, Param>) -> BTreeMap<String, Param> {
-    let is_ref = |s: &str| {
-        s.strip_prefix('$').is_some_and(|r| {
-            r.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
     params
         .iter()
-        .map(|(k, v)| {
-            let v = match v {
-                Param::Text(s) if is_ref(s) => values.get(&s[1..]).cloned().unwrap_or_else(|| v.clone()),
-                v => v.clone(),
-            };
-            (k.clone(), v)
-        })
+        .map(|(k, v)| (k.clone(), v.with_settings(values).unwrap_or_else(|_| v.clone())))
         .collect()
 }
 
@@ -134,5 +127,22 @@ mod tests {
         assert!(!d.components.contains_key("subs") && !d.components.contains_key("card"));
         assert!(d.components.contains_key("plain"));
         assert!(per_instance(&doc, |op| op == "block").is_none());
+    }
+
+    #[test]
+    fn copies_take_presets_and_what_goes_to_the_rest() {
+        let doc = Document::from_json(
+            r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":2},"output":"a",
+            "components":{"subs":{"output":"c","rest":"c","params":{"tint":"#fff"},
+              "presets":{"red":{"tint":"#f00","size":40}},
+              "nodes":{"c":{"op":"captions","params":{"color":"$tint"}}}}},
+            "nodes":{"a":{"op":"subs","params":{"preset":"red","words":"0 1 hi"}}}}"##,
+        )
+        .unwrap();
+        let d = per_instance(&doc, |op| op == "captions").unwrap();
+        let p = &d.components["subs@a"].nodes["c"].params;
+        assert_eq!(p["color"], Param::Text("#f00".into()));
+        assert_eq!(p["size"], Param::Number(40.0));
+        assert_eq!(p["words"], Param::Text("0 1 hi".into()));
     }
 }
