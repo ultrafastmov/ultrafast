@@ -13,12 +13,16 @@ pub struct HostMemory {
 }
 
 /// The computer's memory as this process may use it (a container's limit is
-/// its limit). None where this isn't known (other systems than Linux).
+/// its limit). None where this isn't known (other systems than Linux and
+/// macOS).
 pub fn host_memory() -> Option<HostMemory> {
-    let root = std::path::Path::new("/");
-    host_memory_in(root)
+    #[cfg(target_os = "macos")]
+    return mac::host();
+    #[cfg(not(target_os = "macos"))]
+    host_memory_in(std::path::Path::new("/"))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok();
     let info = read(root.join("proc/meminfo"))?;
@@ -50,6 +54,9 @@ fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
 
 /// What this process holds in memory (None where this isn't known).
 pub fn held_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return mac::held();
+    #[cfg(not(target_os = "macos"))]
     kilobytes(&std::fs::read_to_string("/proc/self/status").ok()?, "VmRSS:")
 }
 
@@ -63,6 +70,54 @@ fn kilobytes(text: &str, key: &str) -> Option<u64> {
 fn plain(text: &str, key: &str) -> u64 {
     let line = text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' '));
     line.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
+/// On macOS: what is free, or only keeps files and what programs can do
+/// without. (Compiled, but not run on a Mac yet.)
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::HostMemory;
+
+    pub fn host() -> Option<HostMemory> {
+        let mut total = 0u64;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: the name ends in 0, and `size` bytes of `total` may be written.
+        let read = unsafe {
+            let to = (&raw mut total).cast();
+            libc::sysctlbyname(c"hw.memsize".as_ptr(), to, &mut size, std::ptr::null_mut(), 0)
+        };
+        // SAFETY: plain numbers.
+        let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `count` says how much of `vm` may be written.
+        #[allow(deprecated)]
+        let asked = unsafe {
+            let to = (&raw mut vm).cast();
+            libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, to, &mut count)
+        };
+        if read != 0 || asked != libc::KERN_SUCCESS || total == 0 {
+            return None;
+        }
+        // SAFETY: asks for one number.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+        let (free, files, spare) = (vm.free_count, vm.external_page_count, vm.purgeable_count);
+        let free = (free as u64 + files as u64 + spare as u64) * page;
+        Some(HostMemory {
+            total,
+            free: free.min(total),
+        })
+    }
+
+    pub fn held() -> Option<u64> {
+        // SAFETY: plain numbers.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is of the kind that is asked for.
+        let asked = unsafe {
+            let to = (&raw mut info).cast::<libc::rusage_info_t>();
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, to)
+        };
+        (asked == 0).then_some(info.ri_phys_footprint)
+    }
 }
 
 static HALT: Mutex<Option<String>> = Mutex::new(None);

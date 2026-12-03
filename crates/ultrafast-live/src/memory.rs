@@ -198,7 +198,8 @@ fn stop(said: &str, last: fn(&str)) -> ! {
     })
 }
 
-/// The programs this one started (Linux, the only place that is watched).
+/// The programs this one started.
+#[cfg(not(target_os = "macos"))]
 fn children() -> Vec<i32> {
     let own = std::process::id().to_string();
     let parent = |dir: &std::path::Path| {
@@ -210,6 +211,17 @@ fn children() -> Vec<i32> {
     let id = |f: &std::fs::DirEntry| f.file_name().to_string_lossy().parse::<i32>().ok();
     all.filter_map(|f| id(&f).filter(|_| parent(&f.path()).as_deref() == Some(&own)))
         .collect()
+}
+
+/// The programs this one started. (Compiled, but not run on a Mac yet.)
+#[cfg(target_os = "macos")]
+fn children() -> Vec<i32> {
+    let mut ids = vec![0i32; 256];
+    // SAFETY: as many bytes of `ids` may be written as are said.
+    let n = unsafe { libc::proc_listchildpids(libc::getpid(), ids.as_mut_ptr().cast(), (ids.len() * 4) as i32) };
+    ids.truncate(n.max(0) as usize);
+    ids.retain(|id| *id > 0);
+    ids
 }
 
 /// Ends them, and waits (not long) until they are gone.

@@ -19,6 +19,7 @@ ash = "0.38"
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"

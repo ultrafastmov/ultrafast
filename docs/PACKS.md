@@ -118,7 +118,8 @@ GB at most; `ULTRAFAST_PACK_MEMORY_MB` says another amount, larger or smaller. I
 full and packs took part of it. A command then stops, says so, and leaves nothing half-written. In `uf mcp` and `uf serve`, which have several
 films, only that call or request fails (on the server with 413 `over_limit`, limit `pack_memory`), what it took is given back, and the rest goes
 on; only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched
-nowhere, and run as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (Linux only.)
+nowhere, and run as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (On Linux, and on macOS,
+where that part has been compiled but not run yet.)
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left
 where they are, and `uf pack add` names them. Once a pack is added it doesn't change: one that was
