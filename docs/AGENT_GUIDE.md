@@ -10,10 +10,11 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
 ## The loop
 
 1. **Start**: `ultrafast new vertical film.json` (or `title`, `square`, `promo`,
-   `explainer`, `product`) writes a template that already looks good (`promo`
-   and `explainer` are blocks joined by transitions: change the words and go;
-   `product` is a raymarched product shot with copy beside it: change the
-   shape in its `scene` and the words), or copy one of `examples/films/*.json`.
+   `explainer`, `product`, `illustrated`) writes a template that already looks
+   good (`promo` and `explainer` are blocks joined by transitions: change the
+   words and go; `product` is a raymarched product shot with copy beside it:
+   change the shape in its `scene` and the words; `illustrated` is a drawn
+   film in three shots), or copy one of `examples/films/*.json`.
 2. **Learn the vocabulary**: `ultrafast ops` (JSON: every op, its ports, params,
    types, defaults; built-in looks included). Human-readable: [OPS.md](OPS.md).
 3. **Check**: `ultrafast check film.json` reports unknown ops, misspelled params

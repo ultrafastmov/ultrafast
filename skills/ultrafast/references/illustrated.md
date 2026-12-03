@@ -2,12 +2,20 @@
 
 Flat drawn worlds: people and animals that act, lit scenes, weather, cameras
 with depth. Start from the template and change it, instead of writing a film
-from nothing: `uf new illustrated film.json` (three shots: a village in the
-snow, a room by the fire, a cut-in). Its people, house and tree are components:
-use them, recolor them, draw your own beside them.
+from nothing: `uf new illustrated film.json` (three shots: a cottage in the
+snow, a room by the fire, a cut-in). Its nodes come a line each, shot by shot;
+its drawings are components at the end of the file (person, stone, log, pine,
+tree, lantern, jug, cat and more): use them by name without reading them,
+recolor them by their `params`, draw your own beside them. `person` takes
+skin, hair, cloth, trim, legs, shoes (and `*_far` for the far side).
 
 The ops are in their own set: `uf ops --pack illustrated` (one line each), then
 `uf ops rig snap toon camera2d` for the params of the ones you use.
+
+If a pack of drawings is on the computer (`uf ops --index` names it), start
+there: `uf ops --pack NAME`. A room or a place of it with people in its
+`people` input is the quickest good shot, and its people take the poses, `do`
+lines and `snap` below.
 
 ## A shot
 
@@ -28,7 +36,9 @@ The ops are in their own set: `uf ops --pack illustrated` (one line each), then
 ```
 
 - **Depth**: 1 is where the subject stands; 0.05 sky, 0.3 far, 1.2 to 1.5 in
-  front. Everything people touch goes in the subject's layer.
+  front. Everything people touch goes in the subject's layer. On a layer of
+  depth p, the point in the middle of the picture is M + p × (look − M), where
+  M is the frame's middle: place near and far things around that.
 - **A cut-in is one more `camera2d` on the same scene.** `from` is what the
   shot's clock reads when it starts, so the action goes on. Give it the same
   `haze`, or the colors change at the cut.
@@ -112,7 +122,16 @@ only check. Use them for everything a hand, foot or seat meets.
 ```
 
 Two hands on one tool: animate the tool, stick both hands to it. The arms,
-the lean and the knees follow.
+the lean and the knees follow. At the top of a swing keep the hands below the
+chin and let the tool go over the head: raised arms hide the face.
+
+## Again and again
+
+- `"repeat": "cycle"` on keys starts them over: one blow, one step, one turn.
+- Two of a kind: make it a component, use it twice, and give the second
+  `"timing": {"offset": -0.5}` so they don't move as one.
+- Chaff, sparks, spray at every hit: one `particles` with `rate` keyed in the
+  same cycle (`[[0, 0, "hold"], [0.44, 900, "hold"], [0.48, 0, "hold"], [1, 0]]`).
 
 ## Check before you look
 
@@ -130,4 +149,6 @@ the lean and the knees follow.
   look somewhere (`look`).
 - Moving an arm by hand to meet a thing. Use `do` or `snap`.
 - A hand over the face at the peak of a swing. Look at the peak frame.
+- Two tools, or a tool and a person, crossing as they pass. Look at the moment
+  they are closest.
 - `ease` on the last key (it does nothing; `check` says so).

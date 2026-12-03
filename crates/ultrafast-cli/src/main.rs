@@ -22,7 +22,7 @@ usage:
   ultrafast info                                 show GPU device
   ultrafast mcp                                  serve ultrafast to agents over MCP (stdio): the tools (new, check,
                                              frame and sheet as images, review, edit, export, ...) and the skill
-  ultrafast new    <vertical|title|square|promo|explainer|product> <out.json>
+  ultrafast new    <vertical|title|square|promo|explainer|product|illustrated> <out.json>
                                              start a document from a template (edit, check, sheet, export)
   ultrafast ops                                  op vocabulary (JSON): ports, params, types, defaults
   ultrafast ops --index | <op>... | --markdown   every op on one line | those ops' params | all, as Markdown
@@ -321,7 +321,7 @@ fn main() -> Result<()> {
         "new" => {
             let name = pos
                 .get(1)
-                .context("missing template (vertical, title, square, promo, explainer or product)")?;
+                .context("missing template (vertical, title, square, promo, explainer, product or illustrated)")?;
             let out = PathBuf::from(pos.get(2).context("missing <out.json>")?);
             let src = ultrafast_ops::templates::get(name).with_context(|| {
                 format!(

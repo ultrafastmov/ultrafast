@@ -42,7 +42,7 @@ looked at.
 
 | step | MCP | CLI |
 |---|---|---|
-| start | `ultrafast_new` (`vertical`, `title`, `square`, `promo`, `explainer`, `product`) or write the JSON | `uf new promo film.json` |
+| start | `ultrafast_new` (`vertical`, `title`, `square`, `promo`, `explainer`, `product`, `illustrated`) or write the JSON | `uf new promo film.json` |
 | vocabulary | `ultrafast_ops` (every op on one line), `ultrafast_ops {"ops": ["text", "captions"]}` for their params, `ultrafast_ops {"pack": "illustrated"}` for illustrated films, `{"pack": "NAME"}` for a pack of finished drawings | `uf ops --index`, `uf ops text captions`, `uf ops --pack illustrated` |
 | check | `ultrafast_check` | `uf check film.json` |
 | look | `ultrafast_sheet` (whole film), `ultrafast_frame` (one moment) | `uf sheet film.json --count 9 --out sheet.png`, `uf render film.json --at 2.5 --out f.png` |
@@ -212,6 +212,7 @@ from: [examples/](examples/).
 ## References
 
 - [references/document.md](references/document.md): the document format in full.
+- [references/illustrated.md](references/illustrated.md): drawn films (people who act, lit scenes, weather, cameras with depth). Read it before you start one.
 - [references/recipes.md](references/recipes.md): tested patterns (vertical promo, captions over footage, explainer with a chart, beat cuts, voiceover).
 - [references/setup.md](references/setup.md): install `uf` and connect Claude Code, Claude Desktop, Codex, Cursor, Antigravity CLI, Gemini CLI or a remote server.
 - The op list comes from `ultrafast_ops` or `uf ops --index`, and every

@@ -63,7 +63,7 @@ pub(super) const OPS: &[OpSchema] = &[
         ports: &["sprite"],
         params: &[
             ("seed", "number", "1", "random seed"),
-            ("rate", "number", "60", "particles emitted per second"),
+            ("rate", "number", "60", "particles emitted per second; key it for bursts"),
             ("max", "number", "5000", "cap on particles alive"),
             ("life", "vec2", "[1.5,2.5]", "lifetime range, s"),
             (

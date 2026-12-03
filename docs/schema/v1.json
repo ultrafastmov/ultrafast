@@ -7947,7 +7947,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "particles emitted per second. Default: 60."
+                    "description": "particles emitted per second; key it for bursts. Default: 60."
                   },
                   "seed": {
                     "anyOf": [

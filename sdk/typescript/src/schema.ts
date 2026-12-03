@@ -1644,7 +1644,7 @@ export interface ParticlesParams {
   max?: Param<number>;
   /** emitter center px; as it moves, what it threw stays behind. Default: [960,540]. */
   position?: Param<number | [number, number] | PointName>;
-  /** particles emitted per second. Default: 60. */
+  /** particles emitted per second; key it for bursts. Default: 60. */
   rate?: Param<number>;
   /** random seed. Default: 1. */
   seed?: Param<number>;

@@ -6,10 +6,11 @@
 //! They write keys as `{"t", "v", "ease"}` objects and an `over` with `fg`
 //! and `bg`, as every release has: code that fetches a template edits it in
 //! those forms. The short forms (`[t, v, ease]`, an over's list of layers)
-//! are for documents people write.
+//! are for documents people write, and for `illustrated`, which came after
+//! them: no code edits it in the long ones, and it is long enough.
 
 /// Template names, in the order `ultrafast new` lists them.
-pub const NAMES: &[&str] = &["vertical", "title", "square", "promo", "explainer", "product"];
+pub const NAMES: &[&str] = &["vertical", "title", "square", "promo", "explainer", "product", "illustrated"];
 
 /// The document JSON of template `name`, or `None` for an unknown name.
 pub fn get(name: &str) -> Option<&'static str> {
@@ -20,6 +21,7 @@ pub fn get(name: &str) -> Option<&'static str> {
         "promo" => include_str!("../templates/promo.json"),
         "explainer" => include_str!("../templates/explainer.json"),
         "product" => include_str!("../templates/product.json"),
+        "illustrated" => include_str!("../templates/illustrated.json"),
         _ => return None,
     })
 }
@@ -69,7 +71,7 @@ mod tests {
                 _ => {}
             }
         }
-        for n in super::NAMES {
+        for n in super::NAMES.iter().filter(|n| **n != "illustrated") {
             let doc: Value = serde_json::from_str(super::get(n).unwrap()).unwrap();
             walk(&doc, "", n);
         }
