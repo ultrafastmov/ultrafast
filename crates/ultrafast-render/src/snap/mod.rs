@@ -222,7 +222,10 @@ enum Kind {
     /// The limb whose top is this bone.
     Limb(usize),
     Param(String),
+    /// A camera's look.
     Look,
+    /// Where a figure's head and eyes turn.
+    Gaze,
 }
 
 /// Something lines move, with its lines.
@@ -238,6 +241,8 @@ struct Mover {
     /// each it was told to reach by).
     rig: Option<Arc<Rig>>,
     bones: Vec<(usize, Option<Param>)>,
+    /// Of a gaze: how much it was told to turn.
+    amount: Option<Param>,
 }
 
 /// A line, and the graph it is read in.
@@ -326,11 +331,15 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
                 }
             }
             for (k, s) in named(n) {
-                let (graph, to) = match unscoped(s) {
-                    Some((p, name)) => (scene.graphs.iter().position(|x| x.prefix == p).unwrap_or(g), name),
-                    None => (g, s.as_str()),
+                // (Named from outside, messages name it from there.)
+                let (graph, to, called) = match unscoped(s) {
+                    Some((p, name)) => {
+                        let of = scene.graphs.iter().position(|x| x.prefix == p);
+                        (of.unwrap_or(g), name, format!("{prefix}{id}.{k}"))
+                    }
+                    None => (g, s.as_str(), format!("{id}.{k}")),
                 };
-                let hold = Hold::always(&format!("{prefix}{id}"), &format!("{id}.{k}"), to);
+                let hold = Hold::always(&format!("{prefix}{id}"), &called, to);
                 let what = Name {
                     node: id.clone(),
                     part: Part::Point(k.clone()),
@@ -454,6 +463,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
         }
         Kind::Param(k) => (told(k, "").map(|p| (p, None)), vec![0.0; 2]),
         Kind::Look => (told("look", "").map(|p| (p, None)), middle),
+        Kind::Gaze => (told("look", "").map(|p| (p, None)), vec![0.0; 3]),
     };
     Mover {
         graph: what.graph,
@@ -464,6 +474,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
         own,
         rig: what.limb.as_ref().map(|l| l.0.clone()),
         bones,
+        amount: told("look_amount", "").filter(|_| what.kind == Kind::Gaze),
     }
 }
 
@@ -496,12 +507,41 @@ fn kind_of(scene: &Scene, g: usize, name: &Name, depth: usize) -> Result<What, S
     if point && n.op == "camera2d" && part == "look" {
         return Ok(whole(Kind::Look));
     }
+    if point
+        && part == "look"
+        && let Some((graph, id)) = figure_of(scene, g, id, 0)
+    {
+        return Ok(What {
+            graph,
+            id,
+            kind: Kind::Gaze,
+            limb: None,
+        });
+    }
     let is_bone = n.op == "rig" && scene.rig(g, id).is_some_and(|r| r.bone(part).is_some());
     if point && !is_bone && schema::can_follow(&n.op, part) {
         return Ok(whole(Kind::Param(part.clone())));
     }
     // (Any other point of it, or one that is read once: the whole of it moves.)
     drawing()
+}
+
+/// The figure a thing shows, however it is wrapped, unless the thing has a
+/// point or a setting called `look` of its own.
+fn figure_of(scene: &Scene, g: usize, id: &str, depth: usize) -> Option<(usize, NodeId)> {
+    let n = scene.node(g, id)?;
+    if n.op == "rig" {
+        return Some((g, id.to_string()));
+    }
+    if depth > 16 {
+        return None;
+    }
+    if let Some(k) = scene.inside(g, id) {
+        let c = &scene.doc.components[scene.graphs[k].component.as_deref()?];
+        let own = c.points.contains_key("look") || c.params.contains_key("look");
+        return (!own).then(|| figure_of(scene, k, scene.output(k), depth + 1))?;
+    }
+    figure_of(scene, g, n.inputs.get("source")?, depth + 1)
 }
 
 /// The limb a name ends, when it names the end of one.
@@ -603,6 +643,12 @@ fn edit(d: &mut Document, scene: &Scene, m: &Mover) {
         Kind::Look => {
             if let Some(n) = nodes.get_mut(&m.id) {
                 n.params.insert("look".into(), numbers(POINT));
+            }
+        }
+        Kind::Gaze => {
+            if let Some(n) = nodes.get_mut(&m.id) {
+                n.params.insert("look".into(), numbers(POINT));
+                n.params.insert("look_amount".into(), numbers(MUCH));
             }
         }
     }
@@ -727,7 +773,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         let by = match &m.kind {
             Kind::Drawing => laid.own_point(m.graph, &m.id, &l.part, spot(&l.hold.at), 0),
             Kind::Limb(_) => by_limb(laid, m, l, spot(&l.hold.at)),
-            Kind::Param(_) | Kind::Look => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
+            Kind::Param(_) | Kind::Look | Kind::Gaze => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
         };
         let by = match by {
             Ok(p) => p,
@@ -811,6 +857,9 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                 chain: scene.clock(m.graph, &m.id),
             },
             Kind::Param(_) => Moves::Param,
+            Kind::Gaze => Moves::Gaze {
+                amount: m.amount.clone(),
+            },
             Kind::Look => Moves::Look {
                 home: [f.width as f64 / 2.0, f.height as f64 / 2.0],
                 depths,

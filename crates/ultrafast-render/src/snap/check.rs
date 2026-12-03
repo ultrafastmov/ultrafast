@@ -378,7 +378,8 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     let Some(solved) = m.numbers.cell.solved.get() else {
         return Vec::new();
     };
-    if m.kind == Kind::Look {
+    // (What is looked at isn't touched.)
+    if matches!(m.kind, Kind::Look | Kind::Gaze) {
         return Vec::new();
     }
     let Ok(pair) = Pair::of(laid, l) else {
