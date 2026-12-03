@@ -941,6 +941,36 @@ fn figures_in_parts_do_things_with_what_is_around_them() {
     assert!(found.iter().all(|m| !m.contains('\u{2}')), "{found:?}");
 }
 
+/// Held by its named point, and put on one: a log by its grip, on a table's top,
+/// whoever draws them.
+#[test]
+fn figures_in_parts_hold_things_by_their_points() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let parts = json!({
+        "person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}},
+        "log": {"output": "bark", "points": {"grip": [0, -8], "end": [30, 0]}, "nodes": {"bark": dot}},
+        "table": {"output": "leg", "points": {"top": [4, -60]}, "nodes": {"leg": dot}}});
+    for thing in ["log", "log_at"] {
+        let nodes = json!({
+            "log": {"op": "log"}, "log_at": {"op": "transform", "inputs": {"source": "log"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+            "table": {"op": "table"}, "table_at": {"op": "transform", "inputs": {"source": "table"}, "params": {"anchor": [0, 0], "position": [640, 800]}},
+            "man": {"op": "person", "params": {"position": [500, 800]}, "items": [
+                {"do": "pick_up", "what": format!("{thing}.grip"), "at": 2},
+                {"do": "put_down", "at": 4, "to": "table_at.top"}]},
+            "out": {"op": "over", "inputs": ["table_at", "man", "log_at"]}});
+        assert_eq!(said(nodes.clone(), parts.clone()), Vec::<String>::new(), "{thing}");
+        let f = laid(&film(nodes, parts.clone()));
+        let grip = |t: f64| lands(&f, "log/bark", [0.0, -8.0], t);
+        let palm = |t: f64| lands_by(&f, "man/dot", "man/figure/hand_near", [0.0, -176.0], t);
+        for t in [2.0, 2.6, 3.3, 3.9] {
+            assert!(far(grip(t), palm(t)) < 0.1, "{thing} at {t}: {:?} {:?}", grip(t), palm(t));
+        }
+        assert!(far(grip(4.5), [644.0, 740.0]) < 1.0, "{thing}: {:?}", grip(4.5));
+    }
+}
+
 /// The hand goes to the cup until the moment the cup is in the hand: neither
 /// waits for the other.
 #[test]
