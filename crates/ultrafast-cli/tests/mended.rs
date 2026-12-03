@@ -134,6 +134,64 @@ fn a_mended_film_is_the_film_rendered_whole() {
     assert_eq!(reused(&said6), 0, "{said6}");
 }
 
+/// A shot on its own is encoded as inside the film, whatever came before it.
+///
+/// The rate control of a session that was only reset kept something of the
+/// shots before: these colors, of some films, then showed it a second into a
+/// shot.
+#[test]
+fn a_shot_is_encoded_as_if_alone() {
+    let s = Scratch::new("alone");
+    s.film(&shots(&COLORS));
+    if !nvenc(&s) {
+        return;
+    }
+    let films = [
+        COLORS,
+        ["#6deceb", "#1332a1", "#2c0146", "#de06ce"],
+        ["#d95a94", "#1e43bb", "#3f62f8", "#724c60"],
+        ["#1fac61", "#cb19b4", "#1963c5", "#7131a3"],
+        ["#17d9af", "#442f7d", "#9447ab", "#d69964"],
+    ];
+    for colors in films {
+        s.film(&shots(&colors));
+        s.run(&[
+            "export",
+            "film.json",
+            "whole.mp4",
+            "--fresh",
+            "--no-audio",
+            "--workers",
+            "1",
+        ]);
+        let whole = frames(&s.path("whole.mp4"));
+        for (i, from) in ["0", "2", "4", "6"].iter().enumerate() {
+            let to = (2 * i + 2).to_string();
+            s.run(&[
+                "export",
+                "film.json",
+                "shot.mp4",
+                "--fresh",
+                "--no-audio",
+                "--workers",
+                "1",
+                "--from",
+                from,
+                "--to",
+                &to,
+            ]);
+            let shot = frames(&s.path("shot.mp4"));
+            assert_eq!(shot.len(), 120, "{colors:?}: shot {i}");
+            let other: Vec<usize> = (0..120).filter(|f| shot[*f] != whole[120 * i + f]).collect();
+            assert!(
+                other.is_empty(),
+                "{colors:?}: shot {i} differs in {} frames: {other:?}",
+                other.len()
+            );
+        }
+    }
+}
+
 /// A shot that gets longer moves those after it, and the others stay.
 #[test]
 fn a_cut_that_moves_is_mended() {

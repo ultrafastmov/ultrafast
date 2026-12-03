@@ -272,4 +272,9 @@ and they run one at a time in the order they came; `flock path command` in
 your own scripts shares the same lock. `check` and `plan` need next to no GPU
 memory and never wait. Without the lock, a frame that other programs left no
 room for frees what its process holds and waits for them, up to
-`ULTRAFAST_GPU_WAIT` seconds (60; 0 fails at once).
+`ULTRAFAST_GPU_WAIT` seconds (60; 0 fails at once). So does an export that
+needs a video encoder when all are in use (a GeForce has 12, for all programs
+together; an export with two or more workers holds one more than it has
+workers). If none comes free it stops and says so, and the same command goes
+on from what it has; one that had no frames yet is encoded by ffmpeg instead,
+which is slower.

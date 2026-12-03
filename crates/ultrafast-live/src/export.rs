@@ -505,6 +505,12 @@ struct Run<'a> {
     aside: Option<&'a Aside<'a>>,
     deadline: Option<Instant>,
     cancel: Option<&'static AtomicBool>,
+    /// How long it waits for other programs to free an encoder.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    patience: std::time::Duration,
+    /// Who to tell that it waits (see [`ExportOptions::tell`]).
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    tell: Option<fn(&str)>,
     /// The board it is a part on, and the frame it starts at there.
     board: Option<(&'a Board, u64)>,
     /// The document already has the quality level's motion blur.
@@ -524,18 +530,53 @@ impl<'a> Run<'a> {
             aside: None,
             deadline: opts.deadline,
             cancel: opts.cancel,
+            patience: opts.memory_wait,
+            tell: opts.tell,
             board: None,
             tuned: false,
             gpu_us: None,
         }
     }
 
+    /// Whether it was told to stop.
+    fn stopped(&self) -> bool {
+        let set = |f: Option<&AtomicBool>| f.is_some_and(|f| f.load(Ordering::Relaxed));
+        set(self.cancel) || set(self.board.map(|(b, _)| &b.stop))
+    }
+
+    /// Why it has to end now, if it does.
+    #[cfg(any(target_os = "linux", windows))]
+    fn over(&self) -> Option<&'static str> {
+        match self.deadline {
+            _ if self.stopped() => Some(CANCELLED),
+            Some(d) if Instant::now() >= d => Some(DEADLINE_PASSED),
+            _ => None,
+        }
+    }
+
+    /// Whether to go on asking for an encoder after `waited`, for `patience`
+    /// at most; `said` is whether it has told so.
+    #[cfg(any(target_os = "linux", windows))]
+    fn waits(&self, waited: std::time::Duration, patience: std::time::Duration, said: &mut bool) -> bool {
+        if waited >= patience || self.over().is_some() {
+            return false;
+        }
+        if waited >= SAID_AFTER && !*said {
+            *said = true;
+            let most = patience.as_secs_f64().round();
+            say(
+                self.tell,
+                &format!("every video encoder the GPU allows is in use: waiting for one, up to {most} s"),
+            );
+        }
+        true
+    }
+
     /// Whether to render the run's frame `i`, or it ends there. Asked before
     /// every frame, and a look that is being drawn goes first.
     fn go_on(&self, i: u64) -> Result<bool, String> {
         crate::turns::give_way();
-        let set = |f: Option<&AtomicBool>| f.is_some_and(|f| f.load(Ordering::Relaxed));
-        if set(self.cancel) || set(self.board.map(|(b, _)| &b.stop)) {
+        if self.stopped() {
             return Err(CANCELLED.into());
         }
         match self.deadline {
@@ -662,7 +703,26 @@ fn export_frames(
             way = None;
         }
         if known != Some(Way::Other) {
-            match nvenc::open(renderer, &target) {
+            // (Where others of this export have one, the film is left to
+            // them.)
+            let others = run.board.is_some_and(|(b, _)| b.active() > 1);
+            let patience = match known.is_some() && others {
+                true => std::time::Duration::ZERO,
+                false => run.patience,
+            };
+            let (since, mut said) = (Instant::now(), false);
+            let opened = loop {
+                match nvenc::open(renderer, &target) {
+                    Err(nvenc::Error::NoneFree(_)) if run.waits(since.elapsed(), patience, &mut said) => {
+                        std::thread::sleep(nvenc::ASK_AGAIN)
+                    }
+                    opened => break opened,
+                }
+            };
+            if let Some(why) = run.over() {
+                return Err(why.into());
+            }
+            match opened {
                 Ok(enc) => {
                     if let Some(way) = &mut way {
                         **way = Some(Way::Nvenc);
@@ -670,10 +730,13 @@ fn export_frames(
                     drop(way);
                     return nvenc::export(renderer, enc, doc, path, target, clock, progress, run);
                 }
+                Err(nvenc::Error::NoneFree(e)) if known.is_some() => {
+                    return Err(no_encoder(since.elapsed(), &e));
+                }
                 Err(nvenc::Error::Unavailable(e)) if known.is_some() => {
                     return Err(format!("{NO_ENCODER}: {e}"));
                 }
-                Err(nvenc::Error::Unavailable(e)) => {
+                Err(nvenc::Error::NoneFree(e) | nvenc::Error::Unavailable(e)) => {
                     if let Some(way) = &mut way {
                         **way = Some(Way::Other);
                     }
@@ -706,7 +769,24 @@ fn may_use_nvenc(target: &Target) -> bool {
 
 /// The error of a part that can't be encoded as the others were.
 #[cfg(any(target_os = "linux", windows))]
-const NO_ENCODER: &str = "NVENC, which encodes the film's other parts, has no session free";
+const NO_ENCODER: &str = "NVENC, which encodes the film's other parts, has no encoder for this one";
+
+/// That error where every encoder is in use, and still was after `waited`.
+#[cfg(any(target_os = "linux", windows))]
+fn no_encoder(waited: std::time::Duration, e: &str) -> String {
+    let waited = match waited.as_secs_f64().round() {
+        0.0 => String::new(),
+        s => format!(", and none came free in {s} s"),
+    };
+    format!("{NO_ENCODER}{waited}: {e}. Run the same command again when other programs are done with some")
+}
+
+/// A wait for an encoder that takes this long is told.
+#[cfg(any(target_os = "linux", windows))]
+const SAID_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// The least an export waits for the encoder it has just let go of.
+#[cfg(any(target_os = "linux", windows))]
+const PATIENCE_LEAST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a worker can't go on for now, and others or a later try may (the
 /// GPU's memory or its encoder is taken).
@@ -1278,8 +1358,12 @@ mod nvenc {
         /// No encoder could be opened (no NVIDIA driver, no NVENC, no
         /// external memory): the caller falls back.
         Unavailable(String),
+        /// Programs have every encoder the GPU allows.
+        NoneFree(String),
         Failed(String),
     }
+
+    pub use ultrafast_media::nvenc::ASK_AGAIN;
 
     /// What NVENC makes here: H.264 or HEVC without alpha, in MP4, MOV or
     /// Matroska.
@@ -1349,6 +1433,8 @@ mod nvenc {
             // A full GPU is no reason to encode another way.
             if is_out_of_memory(&e) {
                 Error::Failed(e)
+            } else if ultrafast_media::nvenc::none_free(&e) {
+                Error::NoneFree(e)
             } else {
                 Error::Unavailable(e)
             }
@@ -1548,7 +1634,20 @@ mod nvenc {
                     for (frame, slot) in (0u64..).zip(rx) {
                         let e0 = Instant::now();
                         if anew.binary_search(&frame).is_ok() {
-                            enc.restart(&mut write)?;
+                            let patience = run.patience.max(PATIENCE_LEAST);
+                            let (mut waited, mut said) = (std::time::Duration::ZERO, false);
+                            let open = enc.restart(
+                                &mut |w| {
+                                    waited = w;
+                                    run.waits(w, patience, &mut said)
+                                },
+                                &mut write,
+                            );
+                            open.map_err(|e| match (run.over(), ultrafast_media::nvenc::none_free(&e)) {
+                                (Some(why), _) => why.into(),
+                                (None, true) => no_encoder(waited, &e),
+                                (None, false) => e,
+                            })?;
                         }
                         enc.encode(slot, &mut write)?;
                         busy += e0.elapsed().as_secs_f64();
@@ -2001,6 +2100,8 @@ fn export_parts(
         aside: None,
         deadline: opts.deadline,
         cancel: opts.cancel,
+        patience: opts.memory_wait,
+        tell: opts.tell,
         board: None,
         tuned: true,
         gpu_us: Some(&gpu_us),
@@ -2432,8 +2533,13 @@ fn parts_lock(dir: &Path) -> Result<std::fs::File, String> {
 
 /// A line for whoever runs the export (stderr may be closed).
 fn note(opts: &ExportOptions, text: &str) {
+    say(opts.tell, text);
+}
+
+/// Tells `tell` (stderr without one).
+fn say(tell: Option<fn(&str)>, text: &str) {
     use std::io::Write;
-    match opts.tell {
+    match tell {
         Some(tell) => tell(text),
         None => {
             let _ = writeln!(std::io::stderr(), "ultrafast: {text}");

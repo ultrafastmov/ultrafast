@@ -179,7 +179,7 @@ A command that takes a while runs on its own with --background, and leaves its t
 
 Several jobs on one GPU: --wait on a rendering command (or ULTRAFAST_GPU_LOCK=path, for every one)
 runs them one at a time, in the order they came, sharing the lock with scripts that use `flock path`.
-A frame that other programs left no memory for waits for them, ULTRAFAST_GPU_WAIT seconds (60).";
+A frame that other programs left no memory (or no video encoder) for waits for them, ULTRAFAST_GPU_WAIT seconds (60).";
 
 /// The usage of `cmd` (each of its forms, with their notes), or all of it
 /// when `cmd` is not a command.
@@ -1509,7 +1509,7 @@ fn renderer(doc_path: &Path) -> Result<Renderer> {
     Ok(r)
 }
 
-/// How long a frame waits for other programs to free GPU memory:
+/// How long a frame waits for other programs to free GPU memory or an encoder:
 /// ULTRAFAST_GPU_WAIT seconds (default 60; 0: not at all).
 fn memory_wait() -> std::time::Duration {
     let seconds = std::env::var("ULTRAFAST_GPU_WAIT").ok().and_then(|v| v.parse().ok());
