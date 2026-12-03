@@ -107,6 +107,17 @@ impl Held {
     }
 }
 
+/// A value worked out once. (Working it out may ask for it: a thing that
+/// waits for itself goes round and stops elsewhere.)
+fn kept<T: Copy>(cell: &OnceLock<T>, work: impl FnOnce() -> T) -> T {
+    if let Some(v) = cell.get() {
+        return *v;
+    }
+    let v = work();
+    let _ = cell.set(v);
+    v
+}
+
 /// Clocks whose windows must all be open, for any of a few.
 pub(crate) type Windows = Vec<Vec<Vec<Timing>>>;
 
@@ -232,7 +243,7 @@ impl Solved {
         if self.holds[i].hold.size {
             return self.onto(i, when).det().abs().sqrt();
         }
-        let base = *self.holds[i].size.get_or_init(|| {
+        let base = kept(&self.holds[i].size, || {
             let from = self.spans[i].from;
             let when = When::at(film_time(&self.list, if from.is_finite() { from } else { 0.0 }));
             // (As large as the hold before it, or its end, left it.)
@@ -321,7 +332,7 @@ impl Solved {
             Stand::Left(i) => i,
         };
         // It stays there, whatever moves there by.
-        let left = *self.holds[i].left.get_or_init(|| self.let_go(i));
+        let left = kept(&self.holds[i].left, || self.let_go(i));
         let by = {
             let end = self.end(i);
             apply(
@@ -364,7 +375,7 @@ impl Solved {
             }
             Stand::On(i) => Some((self.spot(i, when), 1.0)),
             Stand::Left(i) => {
-                let left = *self.holds[i].left.get_or_init(|| self.let_go(i));
+                let left = kept(&self.holds[i].left, || self.let_go(i));
                 let moved = self.since(i, self.end(i), when);
                 Some((apply(moved.mul(left), [0.0; 2]), 1.0))
             }
@@ -583,6 +594,7 @@ pub(crate) fn here(shared: Vec<Step>) -> Beside {
         mine: Vec::new(),
         theirs: Vec::new(),
         depth: 0,
+        way: 0,
     }
 }
 

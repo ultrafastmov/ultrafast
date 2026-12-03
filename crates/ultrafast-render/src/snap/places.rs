@@ -3,9 +3,8 @@
 
 use crate::ops::{self, Affine};
 use crate::schema;
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{Name, Part};
 use ultrafast_graph::{Document, Flat, Format, Item, Node, NodeId, Param, Timing};
@@ -83,7 +82,7 @@ pub(crate) struct Scene {
     pub doc: Document,
     pub graphs: Vec<Graph>,
     inner: HashMap<(usize, NodeId), usize>,
-    rigs: RefCell<HashMap<(usize, NodeId), Option<Arc<Rig>>>>,
+    rigs: Mutex<HashMap<(usize, NodeId), Option<Arc<Rig>>>>,
 }
 
 /// Components deeper than this are left to flattening (which rejects rings).
@@ -179,12 +178,13 @@ impl Scene {
     /// The figure a `rig` node is.
     pub fn rig(&self, g: usize, id: &str) -> Option<Arc<Rig>> {
         let key = (g, id.to_string());
-        if let Some(r) = self.rigs.borrow().get(&key) {
+        let rigs = || self.rigs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = rigs().get(&key) {
             return r.clone();
         }
         let made = self.node(g, id).filter(|n| n.op == "rig").and_then(|n| Rig::of(n).0);
         let made = made.map(Arc::new);
-        self.rigs.borrow_mut().insert(key, made.clone());
+        rigs().insert(key, made.clone());
         made
     }
 
@@ -477,6 +477,8 @@ pub(crate) struct Beside {
     /// How many of those, from the outermost on, put it at the depth it is
     /// at: up to its camera's.
     pub depth: usize,
+    /// Which of the second's ways this is.
+    pub way: usize,
 }
 
 impl Beside {
@@ -569,20 +571,30 @@ impl<'a> Laid<'a> {
             return Vec::new();
         };
         let path = self.path(i, way);
-        path.windows(2)
-            .filter_map(|w| {
-                let (r, s) = (self.ids[w[0].0], self.ids[w[1].0]);
-                let chain = self.flat.chains.get(r)?;
-                if !chain.iter().any(Timing::has_window) {
-                    return None;
-                }
-                // (Closed, a composite shows what it is over, and an effect
-                // what it is on.)
-                let inputs = &self.flat.doc.nodes[r].inputs;
-                let through = ["bg", "a", "source"].iter().find_map(|p| inputs.get(*p));
-                (through != Some(s)).then(|| chain.clone())
-            })
-            .collect()
+        let windowed = |r: &NodeId| {
+            let chain = self.flat.chains.get(r)?;
+            chain.iter().any(Timing::has_window).then(|| chain.clone())
+        };
+        let over = path.windows(2).filter_map(|w| {
+            let (r, s) = (self.ids[w[0].0], self.ids[w[1].0]);
+            // (Closed, a composite shows what it is over, and an effect what
+            // it is on.)
+            let inputs = &self.flat.doc.nodes[r].inputs;
+            let through = ["bg", "a", "source"].iter().find_map(|p| inputs.get(*p));
+            windowed(r).filter(|_| through != Some(s))
+        });
+        over.chain(windowed(self.ids[i])).collect()
+    }
+
+    /// How faded a node is by one of its ways: opacities, and their clocks.
+    pub fn fades(&self, id: &str, way: usize) -> Vec<(Param, Vec<Timing>)> {
+        let of = |r: &NodeId| {
+            let n = &self.flat.doc.nodes[r];
+            let p = n.params.get("opacity").filter(|p| !matches!(p, Param::Text(_)))?;
+            Some((p.clone(), self.flat.chains.get(r).cloned().unwrap_or_default()))
+        };
+        let me = self.index.get(id).map(|i| self.ids[*i]);
+        self.over(id, way).into_iter().chain(me).filter_map(of).collect()
     }
 
     /// From the output down to a node, by one of its ways.
@@ -647,22 +659,23 @@ impl<'a> Laid<'a> {
         }
         let mine = self.path(a, way);
         let up = &mine[..mine.len() - 1];
-        let mut best: Option<(usize, Vec<(usize, usize)>)> = None;
+        let mut best: Option<(usize, Vec<(usize, usize)>, usize)> = None;
         for k in 0..self.ways[b].len() {
             let mut theirs = self.path(b, k);
             theirs.pop();
             let shared = up.iter().zip(&theirs).take_while(|(x, y)| x.0 == y.0).count();
-            if best.as_ref().is_none_or(|(s, _)| shared > *s) {
-                best = Some((shared, theirs));
+            if best.as_ref().is_none_or(|(s, ..)| shared > *s) {
+                best = Some((shared, theirs, k));
             }
         }
-        let (shared, theirs) = best?;
+        let (shared, theirs, way) = best?;
         let theirs = self.steps(&theirs[shared..]);
         Some(Beside {
             shared: self.steps(&up[..shared]),
             mine: self.steps(&up[shared..]),
             depth: self.depth(&theirs),
             theirs,
+            way,
         })
     }
 

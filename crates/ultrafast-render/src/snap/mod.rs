@@ -18,16 +18,18 @@
 //! transforms to multiply and the numbers of its line: nothing here keeps
 //! anything from one frame to the next.
 
+mod check;
 mod places;
 mod solve;
 #[cfg(test)]
 mod tests;
 
 use crate::looks::node;
-use crate::schema;
+use crate::schema::{self, may_name};
 use places::{Beside, Laid, Point, Scene, Spot};
 use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To};
@@ -140,11 +142,6 @@ fn named(n: &Node) -> impl Iterator<Item = (&String, &String)> {
     })
 }
 
-/// Whether a text could be a point's name.
-fn may_name(s: &str) -> bool {
-    !s.is_empty() && s.len() < 200 && !s.starts_with(['$', '@', '#']) && !s.contains([' ', ','])
-}
-
 /// Whether a node is a list of holds, or names a point.
 pub(crate) fn used_by_node(n: &Node) -> bool {
     snap::is_list(n) || named(n).next().is_some()
@@ -220,10 +217,34 @@ const ROTATION: (usize, usize) = (2, 1);
 const SKEW: (usize, usize) = (3, 1);
 const SCALE: (usize, usize) = (4, 2);
 
+/// What should touch in a film and doesn't, and what is wrong with what is
+/// stuck in it, with no GPU. `base`: where its files are.
+pub fn misses(doc: &Document, base: &Path) -> Vec<Problem> {
+    if !check::wanted(doc) {
+        return Vec::new();
+    }
+    let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
+    let laid = crate::expand::Expander {
+        device: None,
+        base_dir: base,
+        fonts: &mut fonts,
+        kept: &mut kept,
+        diagnostics: &mut diagnostics,
+        inspect: true,
+    }
+    .laid_out(doc);
+    match laid {
+        Ok((flat, Some(holds))) => check::all(&flat, &holds),
+        // (What can't be laid out says so where it is drawn.)
+        _ => Vec::new(),
+    }
+}
+
 /// Gives what `doc`'s lists and named points move numbers to be, and takes
-/// the lists out. None when nothing is stuck or should touch.
-pub(crate) fn prepare(doc: &Document) -> Option<(Document, Holds)> {
-    if !used_by(doc) {
+/// the lists out. None when nothing is stuck or should touch (with `inspect`
+/// there are holds all the same).
+pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)> {
+    if !inspect && !used_by(doc) {
         return None;
     }
     let scene = Scene::of(doc.clone());
@@ -776,6 +797,7 @@ fn look_at(laid: &Laid, m: &Mover, top: &str) -> Option<(Beside, Spot)> {
                 mine: Vec::new(),
                 depth: laid.depth(&theirs),
                 theirs,
+                way: k,
             },
             Spot::new(&depth.unwrap_or(Param::Number(1.0)), &clock),
         ))

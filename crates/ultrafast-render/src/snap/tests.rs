@@ -22,6 +22,7 @@ fn lay(doc: &Document) -> (Flat, Vec<String>) {
         fonts: &mut fonts,
         kept: &mut kept,
         diagnostics: &mut diagnostics,
+        inspect: false,
     };
     let (flat, _) = x.laid_out(doc).unwrap();
     let bad = diagnostics.iter().map(|d| format!("{}: {}", d.node, d.message));
@@ -526,4 +527,220 @@ fn one_hand_takes_from_the_other() {
             assert!(d < 1e-6, "{d} at {t}");
         }
     }
+}
+
+fn said(nodes: Json, components: Json) -> Vec<String> {
+    let found = misses(&film(nodes, components), Path::new("."));
+    found.iter().map(|p| format!("{}: {}", p.node, p.message)).collect()
+}
+
+fn touch(items: Json) -> Json {
+    json!({"op": "touch", "items": items})
+}
+
+/// One message, with all of `parts` in it.
+fn one(said: &[String], parts: &[&str]) {
+    assert!(said.len() == 1 && parts.iter().all(|p| said[0].contains(p)), "{said:?}");
+}
+
+#[test]
+fn a_miss_is_named_with_its_px_and_times() {
+    // The cup is 30 px off the palm from 2 to 3 s, in the frame 2 times that.
+    let nodes = json!({
+        "body": art(), "arm": art(), "hand": art(), "cup": art(),
+        "man": with(man(), json!({"params": {"position": [700, 900]}})),
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [740, 710], "hold"], [2, [770, 710], "hold"], [3, [740, 710]]]}}},
+        "world": {"op": "scene2d", "items": [{"source": "man"}, {"source": "cup_at"}]},
+        "out": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": [740, 710], "zoom": 2}},
+        "meets": touch(json!([{"what": "man.hand_near", "to": "cup_at"}]))});
+    let found = said(nodes.clone(), json!({}));
+    one(
+        &found,
+        &[
+            "meets#0",
+            "`man.hand_near` misses `cup_at` by up to 60 px from 2.0 to 3.0 s",
+        ],
+    );
+    // Told that is near enough, or not to look then, it is silent.
+    let list = |line: Json| {
+        let nodes = with(nodes.clone(), json!({"meets": touch(json!([line]))}));
+        said(nodes, json!({}))
+    };
+    for quiet in [
+        json!({"what": "man.hand_near", "to": "cup_at", "within": 61}),
+        json!({"what": "man.hand_near", "to": "cup_at", "until": 2}),
+        json!({"what": "man.hand_near", "to": "cup_at", "from": 3}),
+    ] {
+        assert_eq!(list(quiet.clone()), Vec::<String>::new(), "{quiet}");
+    }
+    // A line that never counts says so.
+    one(
+        &list(json!({"what": "man.hand_near", "to": "cup_at", "from": 8})),
+        &["never seen at once"],
+    );
+    one(
+        &list(json!({"what": "man.hand_neer", "to": "cup_at"})),
+        &["did you mean `hand_near`?"],
+    );
+    // A film without lists has nothing to say.
+    assert!(said(with(nodes, json!({"meets": art()})), json!({})).is_empty());
+}
+
+/// What nobody sees doesn't count: before it fades in, in a closed window,
+/// off the frame.
+#[test]
+fn only_what_is_seen_counts() {
+    let nodes = |over: Json| {
+        with(
+            json!({
+                "cup": art(), "table": art(),
+                "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+                    "anchor": [0, 0], "position": {"keys": [[0, [300, 300]], [2, [900, 700]]]}}},
+                "shown": {"op": "opacity", "inputs": {"source": "cup_at"}, "params": {
+                    "opacity": {"keys": [[0, 0, "hold"], [2, 1]]}}},
+                "table_at": {"op": "transform", "inputs": {"source": "table"}, "params": {
+                    "anchor": [0, 0], "position": [900, 700]}},
+                "out": {"op": "over", "inputs": ["table_at", "shown"]},
+                "meets": touch(json!([{"what": "cup_at", "to": "table_at"}]))}),
+            over,
+        )
+    };
+    assert_eq!(said(nodes(json!({})), json!({})), Vec::<String>::new());
+    let opaque = json!({"shown": {"op": "opacity", "inputs": {"source": "cup_at"}, "params": {"opacity": 1}}});
+    one(&said(nodes(opaque), json!({})), &["from 0.0 to 2.0 s"]);
+    let timed = json!({"shown": {"op": "opacity", "inputs": {"source": "cup_at"}, "timing": {"in": 2}},
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "timing": {"in": 2}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [300, 300]], [2, [900, 700]]]}}}});
+    assert_eq!(said(nodes(timed), json!({})), Vec::<String>::new());
+    let gone = json!({"shown": {"op": "opacity", "inputs": {"source": "cup_at"}},
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [3000, 700]}},
+        "table_at": {"op": "transform", "inputs": {"source": "table"}, "params": {"anchor": [0, 0], "position": [4000, 700]}}});
+    one(&said(nodes(gone), json!({})), &["never seen at once"]);
+}
+
+#[test]
+fn an_arm_that_is_too_short_says_by_how_much() {
+    // Its cup is 60 px past where a 130 px arm ends, from 3 s on.
+    let nodes = |list: Json, reach: Json| {
+        json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": with(json!({"position": [700, 900]}), reach)})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [840, 580], "hold"], [3, [930, 580]]]}}},
+            "out": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": list})
+    };
+    let held = snap(json!([{"what": "man.hand_near", "to": "cup_at"}]));
+    let found = said(nodes(held, json!({})), json!({}));
+    one(
+        &found,
+        &[
+            "holds#0: `man.hand_near` can't reach `cup_at`: 6",
+            " px short from 3.0 to 6.0 s",
+        ],
+    );
+    // Told by its own param: the same.
+    let told = json!({"reach_arm_near": {"keys": [[0, [840, 580], "hold"], [3, [930, 580]]]}});
+    let found = said(nodes(snap(json!([])), told), json!({}));
+    one(
+        &found,
+        &[
+            "man: `arm_near` can't reach as far as it is told: 7",
+            " px short from 3.0 to 6.0 s",
+        ],
+    );
+    let near = json!({"reach_arm_near": {"keys": [[0, [840, 580], "hold"], [3, [820, 600]]]}});
+    assert_eq!(said(nodes(snap(json!([])), near), json!({})), Vec::<String>::new());
+}
+
+#[test]
+fn jumps_and_things_left_in_the_air_are_named() {
+    let nodes = |items: Json| {
+        json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": {"position": [700, 900], "turn_arm_near": {"keys": [[0, 0], [3, 0], [6, -80]]}}})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [820, 800]}},
+            "out": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": snap(items)})
+    };
+    // Taken from 120 px away, at once.
+    let found = said(
+        nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2}])),
+        json!({}),
+    );
+    one(
+        &found,
+        &[
+            "`cup_at` jumps 120 px as it is taken to `man.hand_near` at 2.0 s",
+            "`before`",
+        ],
+    );
+    let slow = json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5}]);
+    assert_eq!(said(nodes(slow), json!({})), Vec::<String>::new());
+    // Let go as the arm moves on.
+    let found = said(
+        nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5, "until": 3.5}])),
+        json!({}),
+    );
+    one(
+        &found,
+        &["`cup_at` is held by nothing after 3.5 s and stays in the air as `man.hand_near` goes on"],
+    );
+    for fine in [
+        json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5, "until": 3.5, "then": "stay"}]),
+        json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5, "until": 3.5},
+            {"what": "cup_at", "to": [740, 730], "from": 3.7, "before": 0.2}]),
+        // (Nothing moves on: it is as good as held.)
+        json!([{"what": "cup_at", "to": "man.hand_near", "from": 1, "before": 0.5, "until": 2.9, "then": "back", "after": 0.5}]),
+    ] {
+        assert_eq!(said(nodes(fine.clone()), json!({})), Vec::<String>::new(), "{fine}");
+    }
+}
+
+#[test]
+fn rings_and_two_cameras_are_named() {
+    let found = said(
+        scene(
+            snap(json!([
+                {"what": "cup_at", "to": "man.hand_near"},
+                {"what": "man.hand_near", "to": "cup_at"}])),
+            json!({}),
+        ),
+        json!({}),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|s| s.contains("`cup_at` and `man.hand_near` wait for each other")),
+        "{found:?}"
+    );
+    // Two cameras at once, the cup on a nearer layer than the hand.
+    let nodes = with(
+        scene(snap(json!([{"what": "cup_at", "to": "man.hand_near"}])), json!({})),
+        json!({
+            "wide": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 1.2}},
+            "close": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 3}},
+            "inset": {"op": "crop", "inputs": {"source": "close"}, "params": {"center": [300, 300], "size": [300, 300]}},
+            "out": {"op": "over", "inputs": ["wide", "inset"]}}),
+    );
+    let found = said(nodes, json!({}));
+    assert!(
+        found.iter().any(|s| s.contains("two cameras show `cup_at` at once")),
+        "{found:?}"
+    );
+}
+
+/// The scenes that hold exactly have nothing to say.
+#[test]
+fn what_holds_is_silent() {
+    let held = snap(json!([
+        {"what": "cup_at", "at": [0, -8], "to": "man.hand_near", "from": 1, "until": 4, "before": 0.6, "then": "stay"},
+        {"what": "out.look", "to": "man", "from": 4, "before": 1}]));
+    let nodes = scene(
+        held,
+        json!({"man": with(man(), json!({"params": {
+        "breathe": 1, "turn_arm_near": {"keys": [[0, -20], [3, 60], [6, -30]]}}}))}),
+    );
+    assert_eq!(said(nodes, json!({})), Vec::<String>::new());
 }

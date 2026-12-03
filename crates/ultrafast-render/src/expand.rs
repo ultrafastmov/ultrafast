@@ -14,6 +14,8 @@ pub(crate) struct Expander<'a> {
     pub fonts: &'a mut geom::Fonts,
     pub kept: &'a mut Kept,
     pub diagnostics: &'a mut Vec<Diagnostic>,
+    /// What is stuck is asked for, though nothing may be.
+    pub inspect: bool,
 }
 
 /// What is kept from one document to the next.
@@ -292,6 +294,7 @@ impl Renderer {
             fonts: &mut self.fonts,
             kept: &mut self.kept,
             diagnostics: &mut self.diagnostics,
+            inspect: false,
         }
     }
 }
@@ -344,7 +347,7 @@ impl Expander<'_> {
         }
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
-        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc)) {
+        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), self.inspect) {
             own = Some(next);
             holds = Some(h);
         }
