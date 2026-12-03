@@ -11,7 +11,9 @@
 // parallel arrays are the clearest form here.
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::needless_range_loop)]
 
+mod host;
 mod stats;
+pub use host::{HostMemory, cpu_driver_limit, held_memory, host_memory};
 pub use stats::TransferStats;
 
 #[cfg(backend_metal)]

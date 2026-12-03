@@ -13,8 +13,8 @@ use ultrafast_render::Renderer;
 /// The extension of a pack in one file (a zip).
 const FILE: &str = "ufpack";
 /// The most a pack may weigh, packed and not.
-const PACKED_BYTES: u64 = 128 << 20;
-const PLAIN_BYTES: u64 = 512 << 20;
+const PACKED_BYTES: u64 = 96 << 20;
+const PLAIN_BYTES: u64 = 192 << 20;
 
 pub struct Args<'a> {
     pub pos: &'a [String],
@@ -133,26 +133,39 @@ impl Drop for Scratch {
 }
 
 /// Copies what packs have, and nothing else, from a folder to another: plain
-/// files, by name.
-fn copy_pack(from: &Path, to: &Path) -> Result<()> {
+/// files, by name. A link where packs have files is refused; what else is
+/// there is left out, and named.
+fn copy_pack(from: &Path, to: &Path) -> Result<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
     for (under, dir) in [
         ("", from.to_path_buf()),
         ("parts/", from.join(PARTS)),
         ("sheets/", from.join(SHEETS)),
     ] {
-        // (A folder that is a link is not the pack's.)
-        if !under.is_empty() && !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            continue;
+        if !under.is_empty() {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() => {}
+                Ok(m) if m.is_symlink() => bail!("{}: `{under}` is a link: packs hold plain files", from.display()),
+                _ => continue,
+            }
         }
         for f in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
             let f = f?;
             let name = format!("{under}{}", f.file_name().to_string_lossy());
-            if f.file_type()?.is_file() && packs::holds(&name) {
+            let kind = f.file_type()?;
+            let part = !under.is_empty() || packs::holds(&name);
+            if kind.is_symlink() && part {
+                bail!("{}: `{name}` is a link: packs hold plain files", from.display());
+            }
+            if kind.is_file() && packs::holds(&name) {
                 names.push(name);
+            } else if !(kind.is_dir() && under.is_empty() && [PARTS, SHEETS].contains(&name.as_str())) {
+                left.push(name);
             }
         }
     }
+    left.sort();
     let mut total = 0;
     for name in names {
         let (src, dst) = (from.join(&name), to.join(&name));
@@ -165,7 +178,19 @@ fn copy_pack(from: &Path, to: &Path) -> Result<()> {
         }
         std::fs::copy(&src, &dst).with_context(|| src.display().to_string())?;
     }
-    Ok(())
+    Ok(left)
+}
+
+/// Says what is not part of a pack, and was left where it is.
+fn say_left(left: &[String]) {
+    if !left.is_empty() {
+        let shown: Vec<String> = left.iter().take(8).map(|n| pack::rules::line_of(n)).collect();
+        let more = match left.len() - shown.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        eprintln!("left out, as packs have no such files: {}{more}", shown.join(", "));
+    }
 }
 
 /// The folder of a pack among what was unpacked: at its top, or in the one
@@ -244,7 +269,7 @@ fn add_to(home: &Path, from: &str, replace: bool) -> Result<Pack> {
         bail!("{}: no {MANIFEST} in it: it is not a pack", src.display());
     }
     let new = scratch.0.join("pack");
-    copy_pack(&src, &new)?;
+    say_left(&copy_pack(&src, &new)?);
     let p = settle(&new)?;
     let name = p.name().to_string();
     if ultrafast_render::schema::vocabulary()
@@ -347,7 +372,7 @@ fn build_to(dir: &Path, out: Option<PathBuf>) -> Result<(PathBuf, Pack)> {
         .unwrap_or(Path::new("."));
     let scratch = Scratch::new(beside)?;
     let new = scratch.0.join("pack");
-    copy_pack(dir, &new)?;
+    say_left(&copy_pack(dir, &new)?);
     build(&new)?;
     let p = settle(&new)?;
     if out.extension().is_none() {
@@ -1021,7 +1046,14 @@ mod tests {
             std::fs::write(d.0.join("secret.json"), part).unwrap();
             std::fs::remove_file(src.join("parts/ball.json")).unwrap();
             std::os::unix::fs::symlink(d.0.join("secret.json"), src.join("parts/ball.json")).unwrap();
-            refused("a linked part", &src, "no parts");
+            refused("a linked part", &src, "is a link");
+            let src = d.drawn("linked2", "1.0.0", "#ff0000");
+            std::fs::rename(src.join("parts"), d.0.join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(d.0.join("elsewhere"), src.join("parts")).unwrap();
+            refused("linked parts", &src, "is a link");
+            let src = d.drawn("linked3", "1.0.0", "#ff0000");
+            std::os::unix::fs::symlink("/etc/passwd", src.join("LICENSE")).unwrap();
+            refused("a linked license", &src, "is a link");
         }
     }
 }

@@ -44,6 +44,13 @@ pub struct Expr {
     scalar: bool,
 }
 
+impl Expr {
+    /// What is written.
+    pub fn sources(&self) -> &[String] {
+        &self.src
+    }
+}
+
 impl PartialEq for Expr {
     fn eq(&self, o: &Self) -> bool {
         self.src == o.src && self.ast == o.ast

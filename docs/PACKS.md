@@ -94,13 +94,22 @@ A part is a component (`nodes`, `output`, `params`, `inputs`) and a few words ab
 
 ## Packs from strangers
 
-Adding a pack checks it and copies it. **Nothing in a pack is ever run.** A pack is refused when a part:
+Adding a pack checks it and copies it. **Nothing in a pack is ever run.** A pack is held to a list of what it may use. What isn't on the
+list is refused, so a setting that is added to ultrafast later is refused too, until someone has looked at it. A part is refused when it:
 
-- runs shader code (`shader`, `feedback`, `raymarch`);
-- names a file, an address or a sound, or a font by its file;
-- uses a part of another pack, stands for more than 20,000 nodes, stacks more than 300 effects, or copies copies more than twice;
-- holds numbers, lists or texts far larger than a drawing needs;
+- uses an op that isn't a flat drawing: code (`shader`, `feedback`, `raymarch`), files (`video`, `svg`, `lottie`, `lut`), sound, 3D, captions,
+  other films;
+- names a file, an address, or a font that doesn't come with ultrafast, so that a pack never has anything opened or downloaded (a film may
+  give a picture or a font to a setting that has no default);
+- gives words where none belong, or words in another shape than that place takes (a color, a plain word, a path, letters);
+- gives a path to a setting (a part's paths are its own), emoji, or letters the fonts that come with ultrafast don't have;
+- uses a part of another pack;
+- is far larger than a drawing needs: more than 10,000 nodes, 100 on top of one another, 2 million lines and curves (with all copies, dashes and
+  rough edges), 200 effects, 50,000 letters, or 200,000 keys and steps of formulas;
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 
-Files with odd names, links, programs and huge archives are refused before anything is unpacked into place. A pack that was
+A film may take at most 200,000 nodes, 20 million lines and curves and 2,500 effects from all its packs together.
+
+Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left
+where they are, and `uf pack add` names them. Once a pack is added it doesn't change: one that was
 changed after it was added no longer matches its fingerprint and isn't used.

@@ -11,6 +11,7 @@ use ultrafast_render::{Mode, Renderer};
 mod export;
 mod gpulock;
 mod mcp;
+mod memory;
 mod pack;
 mod serve;
 
@@ -212,6 +213,7 @@ fn version() -> String {
 
 fn main() -> Result<()> {
     quiet_on_closed_stdout();
+    memory::watch();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
         println!("{USAGE}");

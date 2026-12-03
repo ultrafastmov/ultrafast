@@ -19,10 +19,13 @@
 //! or reads a file a document or a part names: packs are found by name and
 //! version, in folders the computer's owner chose.
 
+pub mod allowed;
 pub mod rules;
+mod size;
 
 use crate::{Component, Document, Node, NodeId, Param};
 use rules::{Slots, line_of};
+pub use size::{MOST_IN_FILM, MOST_IN_PART, Size};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,6 +48,8 @@ pub const PATH_VAR: &str = "ULTRAFAST_PACKS";
 const PRINT: usize = 32;
 const MANIFEST_BYTES: u64 = 16 << 20;
 const PART_BYTES: u64 = 8 << 20;
+/// The most a film reads of parts, and a pack keeps of them in memory.
+const READ_BYTES: u64 = 64 << 20;
 
 /// Whether `s` can name a pack or a part: it is a file name everywhere, and
 /// nothing else.
@@ -220,6 +225,8 @@ pub struct Picture {
 pub struct Part {
     pub component: Component,
     pub about: About,
+    /// How long its file is.
+    pub bytes: u64,
 }
 
 impl Part {
@@ -228,6 +235,7 @@ impl Part {
         Ok(Part {
             component: serde_json::from_str(json).map_err(|e| e.to_string())?,
             about: serde_json::from_str(json).map_err(|e| e.to_string())?,
+            bytes: json.len() as u64,
         })
     }
 
@@ -350,6 +358,7 @@ impl Pack {
                 .flatten()
                 .flatten()
                 .filter_map(|f| name(&f.file_name().to_string_lossy()))
+                .take(rules::MOST_PARTS + 1)
                 .collect(),
         };
         out.sort();
@@ -392,11 +401,11 @@ impl Pack {
         }
         // (Parts that use themselves, or go deeper, are never drawn.)
         if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
-            return Slots::new();
+            return Slots::default();
         }
-        let Ok(part) = self.read(name) else { return Slots::new() };
+        let Ok(part) = self.read(name) else { return Slots::default() };
         open.push(name.to_string());
-        let slots = rules::file_slots(&part.component, &mut |n| self.slots(n, known, open));
+        let slots = rules::slots(&part.component, &mut |n| self.slots(n, known, open));
         open.pop();
         known.insert(name.to_string(), slots.clone());
         slots
@@ -445,7 +454,10 @@ impl Pack {
         let part = Arc::new(part);
         // (Those of a pack being drawn may be different the next time.)
         if self.is_built() {
-            self.parts.lock().unwrap().insert(name.to_string(), (part.clone(), false));
+            let mut kept = self.parts.lock().unwrap();
+            if kept.values().map(|(p, _)| p.bytes).sum::<u64>() + part.bytes <= READ_BYTES {
+                kept.insert(name.to_string(), (part.clone(), false));
+            }
         }
         Ok(part)
     }
@@ -503,9 +515,8 @@ impl Pack {
             }
             let Ok(part) = pack.read(name) else { return Size::default() };
             open.push(name.to_string());
-            let total = Size::of(&part.component.nodes, &mut |op| match split(op) {
-                Some((_, inner)) => size(pack, inner, known, open),
-                None => Size::of_op(op),
+            let total = Size::of(&part.component.nodes, &mut |op| {
+                split(op).map(|(_, inner)| size(pack, inner, known, open))
             });
             open.pop();
             known.insert(name.to_string(), total);
@@ -517,111 +528,6 @@ impl Pack {
         }
         known
     }
-}
-
-/// What a part comes to, with every part it uses: how many nodes, how many
-/// on top of one another, and how often copies are copied.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Size {
-    pub nodes: u64,
-    pub layers: u64,
-    pub copies: u64,
-}
-
-impl Size {
-    const ONE: Size = Size {
-        nodes: 1,
-        layers: 1,
-        copies: 0,
-    };
-    /// That of a part that uses itself, or is beyond counting.
-    const ENDLESS: Size = Size {
-        nodes: u64::MAX,
-        layers: u64::MAX,
-        copies: u64::MAX,
-    };
-
-    /// That of one op that comes with ultrafast.
-    fn of_op(op: &str) -> Size {
-        let copies = (op == "instances") as u64;
-        Size { copies, ..Size::ONE }
-    }
-
-    /// That of a graph, where `of` says what an op comes to.
-    fn of(nodes: &BTreeMap<NodeId, Node>, of: &mut dyn FnMut(&str) -> Size) -> Size {
-        let own: BTreeMap<&str, Size> = nodes.iter().map(|(id, n)| (id.as_str(), of(&n.op))).collect();
-        // Sources first, each with what is under it. (Nodes in a ring are
-        // never reached: checks say what is wrong with them.)
-        let mut waits: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (id, n) in nodes {
-            let sources: Vec<&str> = n.sources().map(String::as_str).filter(|s| own.contains_key(s)).collect();
-            waits.insert(id, sources.len());
-            for s in sources {
-                readers.entry(s).or_default().push(id);
-            }
-        }
-        let mut todo: Vec<&str> = waits.iter().filter(|(_, n)| **n == 0).map(|(id, _)| *id).collect();
-        let mut under: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-        let (mut layers, mut copies) = (0, 0);
-        while let Some(id) = todo.pop() {
-            let (below, copied) = under.get(id).copied().unwrap_or_default();
-            let here = (below.saturating_add(own[id].layers), copied.saturating_add(own[id].copies));
-            layers = layers.max(here.0);
-            copies = copies.max(here.1);
-            for r in readers.get(id).into_iter().flatten() {
-                let most = under.entry(r).or_default();
-                *most = (here.0.max(most.0), here.1.max(most.1));
-                let left = waits.entry(r).or_default();
-                *left -= 1;
-                if *left == 0 {
-                    todo.push(r);
-                }
-            }
-        }
-        Size {
-            nodes: own.values().fold(0, |sum, s| sum.saturating_add(s.nodes)),
-            layers,
-            copies,
-        }
-    }
-
-    /// Why a part of this size can't be used.
-    pub fn too_much(&self) -> Option<String> {
-        use rules::{DEEPEST, MAX_PART_COPIES, MAX_PART_LAYERS, MAX_PART_NODES};
-        let Size { nodes, layers, copies } = *self;
-        if nodes == u64::MAX {
-            return Some(format!("it uses itself, or parts in parts more than {DEEPEST} deep"));
-        }
-        if nodes > MAX_PART_NODES {
-            return Some(format!("it stands for {nodes} nodes (at most {MAX_PART_NODES})"));
-        }
-        if layers > MAX_PART_LAYERS {
-            return Some(format!("{layers} of its nodes are on top of one another (at most {MAX_PART_LAYERS})"));
-        }
-        (copies > MAX_PART_COPIES).then(|| format!("it copies copies {copies} times over (at most {MAX_PART_COPIES})"))
-    }
-}
-
-/// What a component comes to, with every component in it.
-fn size_of(
-    all: &BTreeMap<String, Component>,
-    name: &str,
-    known: &mut HashMap<String, Size>,
-    open: &mut Vec<String>,
-) -> Size {
-    if let Some(s) = known.get(name) {
-        return *s;
-    }
-    let Some(c) = all.get(name) else { return Size::of_op(name) };
-    if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
-        return Size::ENDLESS;
-    }
-    open.push(name.to_string());
-    let sum = Size::of(&c.nodes, &mut |op| size_of(all, op, known, open));
-    open.pop();
-    known.insert(name.to_string(), sum);
-    sum
 }
 
 fn ops_mut(nodes: &mut BTreeMap<NodeId, Node>) -> impl Iterator<Item = &mut String> {
@@ -874,6 +780,16 @@ impl Document {
         Ok(n)
     }
 
+    /// What it takes from packs, all in all.
+    pub fn taken_from_packs(&self) -> Size {
+        let mut known = HashMap::new();
+        let counts = |name: &str| self.borrowed.contains(name);
+        Size::of(&self.nodes, &mut |op| {
+            let size = size::of_component(&self.components, op, &counts, &mut known, &mut Vec::new());
+            Some(size.unwrap_or_default())
+        })
+    }
+
     /// Reads the parts it uses anew.
     pub(crate) fn borrow_parts(&mut self) {
         for name in std::mem::take(&mut self.borrowed) {
@@ -903,6 +819,7 @@ impl Document {
         }
         let mut failed: BTreeSet<String> = BTreeSet::new();
         let mut users: BTreeMap<String, NodeId> = BTreeMap::new();
+        let mut read = 0;
         while let Some((op, user)) = todo.pop() {
             let Some((name, part)) = split(&op) else { continue };
             if self.components.contains_key(&op) || failed.contains(&op) {
@@ -919,6 +836,16 @@ impl Document {
                     Err(why) => format!("`{op}` is a part of a pack the document doesn't name, and {why}"),
                 }),
             };
+            let found = found.and_then(|p| {
+                read += p.bytes;
+                match read > READ_BYTES {
+                    true => Err(format!(
+                        "`{op}` can't be used: with it, the film reads more than {} MB of parts",
+                        READ_BYTES >> 20
+                    )),
+                    false => Ok(p),
+                }
+            });
             match found {
                 Ok(p) => {
                     todo.extend(
@@ -945,8 +872,10 @@ impl Document {
         }
         // One that stands for more than a computer holds is not there.
         let mut known = HashMap::new();
-        let sizes = self.borrowed.iter().map(|op| (op, size_of(&self.components, op, &mut known, &mut Vec::new())));
-        let big: Vec<(String, String)> = sizes.filter_map(|(op, s)| Some((op.clone(), s.too_much()?))).collect();
+        let mut size = |op: &str| size::of_component(&self.components, op, &|_| true, &mut known, &mut Vec::new());
+        let big: Vec<(String, String)> = (self.borrowed.iter())
+            .filter_map(|op| Some((op.clone(), size(op)?.too_much()?)))
+            .collect();
         for (op, why) in big {
             self.borrowed.remove(&op);
             self.components.remove(&op);
@@ -955,6 +884,17 @@ impl Document {
                 error: true,
                 message: format!("`{op}` can't be used: {why}"),
             });
+        }
+        // Nor are any, if all that the film uses of them do.
+        if let Some(why) = self.taken_from_packs().too_much_in_film() {
+            for op in std::mem::take(&mut self.borrowed) {
+                self.components.remove(&op);
+                self.troubles.push(Trouble {
+                    node: users.remove(&op).unwrap_or_default(),
+                    error: true,
+                    message: format!("`{op}` can't be used: together, the film takes {why} from packs"),
+                });
+            }
         }
         // A pack that is named and not used may still be wrong.
         for (name, found) in packs {
@@ -1278,7 +1218,7 @@ mod tests {
         );
         let p = f.store().find("bomb", None).unwrap();
         let sizes = p.sizes();
-        assert_eq!(sizes["p0"], Size::ONE);
+        assert_eq!(sizes["p0"].nodes, 1);
         assert_eq!(sizes["p3"].nodes, 64);
         assert_eq!(sizes["p40"].nodes, u64::MAX);
         assert_eq!(sizes["ring"], Size::ENDLESS);
@@ -1333,11 +1273,11 @@ mod tests {
         f.write("deep/1.0.0/parts/crowd.json", &chain(3, "instances"));
         f.write("deep/1.0.0/parts/crowds.json", &chain(5, "instances"));
         let sizes = f.store().find("deep", None).unwrap().sizes();
-        let size = |nodes: u64, layers: u64| Size { nodes, layers, copies: 0 };
-        assert_eq!(sizes["some"], size(40, 40));
-        assert_eq!(sizes["many"], size(400, 400));
-        assert_eq!(sizes["steps"], size(399, 399));
-        assert_eq!(sizes["row"], size(901, 2));
+        let size = |part: &str| (sizes[part].nodes, sizes[part].layers);
+        assert_eq!(size("some"), (40, 40));
+        assert_eq!(size("many"), (400, 400));
+        assert_eq!(size("steps"), (399, 399));
+        assert_eq!(size("row"), (901, 2));
         assert_eq!((sizes["crowd"].copies, sizes["crowds"].copies), (2, 4));
         let refused = |part: &str| {
             let mut d = doc(r#"{"deep": "1.0.0"}"#, part);
@@ -1349,8 +1289,61 @@ mod tests {
         assert_eq!(refused("deep:crowd"), None);
         assert!(refused("deep:crowds").unwrap().contains("copies copies 4 times over (at most 2)"));
         for part in ["deep:many", "deep:steps"] {
-            assert!(refused(part).unwrap().contains("on top of one another (at most 300)"), "{part}");
+            assert!(refused(part).unwrap().contains("on top of one another (at most 100)"), "{part}");
         }
+    }
+
+    /// Each part is within its limits, and a film uses many of them.
+    #[test]
+    fn a_film_takes_only_so_much_from_packs() {
+        let f = Folder::new("film");
+        f.write("big/1.0.0/pack.json", r#"{"pack": 1, "name": "big", "version": "1.0.0"}"#);
+        let row: Vec<String> = (0..9_000).map(|i| format!(r#""n{i}": {{"op": "solid"}}"#)).collect();
+        f.write("big/1.0.0/parts/row.json", &format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, row.join(", ")));
+        f.write("big/1.0.0/parts/small.json", r#"{"nodes": {"x": {"op": "solid"}}, "output": "x"}"#);
+        // A film of shots (components of its own), each with one part or more.
+        let film = |shots: usize, each: usize| {
+            let mut d: Document = Document::from_json(
+                r#"{"version": 1, "format": {"width": 64, "height": 64, "fps": 30, "duration": 1},
+                    "packs": {"big": "1.0.0"}, "nodes": {"o": {"op": "solid"}}, "output": "o"}"#,
+            )
+            .unwrap();
+            let uses: Vec<String> = (0..each).map(|i| format!(r#""n{i}": {{"op": "big:row"}}"#)).collect();
+            let shot = format!(r#"{{"nodes": {{{}, "s": {{"op": "big:small"}}}}, "output": "s"}}"#, uses.join(", "));
+            for k in 0..shots {
+                d.components.insert(format!("shot{k}"), serde_json::from_str(&shot).unwrap());
+                let node: Node = serde_json::from_str(&format!(r#"{{"op": "shot{k}"}}"#)).unwrap();
+                d.nodes.insert(format!("s{k}"), node);
+            }
+            d.load_packs(f.store());
+            d
+        };
+        let d = film(20, 1);
+        assert_eq!(d.pack_troubles().iter().filter(|t| t.error).count(), 0, "{:?}", d.pack_troubles());
+        assert_eq!(d.taken_from_packs().nodes, 20 * 9_001);
+        for (shots, each) in [(23, 1), (2, 12), (1, 24)] {
+            let d = film(shots, each);
+            let t = d.pack_troubles().iter().find(|t| t.error && t.message.contains("big:row")).unwrap();
+            assert!(t.message.contains("together, the film takes") && t.message.contains("(at most 200000)"), "{t:?}");
+            assert!(d.borrowed().is_empty());
+        }
+        // What the film draws itself is its own business.
+        let mut d = film(20, 1);
+        for k in 0..30_000 {
+            d.nodes.insert(format!("own{k}"), serde_json::from_str(r#"{"op": "solid"}"#).unwrap());
+        }
+        assert_eq!(d.taken_from_packs().nodes, 20 * 9_001);
+        // Nor does a film read without end: parts that each use others.
+        for k in 0..12 {
+            let text = " ".repeat(9_000);
+            let nodes: Vec<String> = (0..700).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0{text}"}}}}"#)).collect();
+            let next = if k < 11 { format!(r#", "next": {{"op": ":f{}"}}"#, k + 1) } else { String::new() };
+            f.write(&format!("big/1.0.0/parts/f{k}.json"), &format!(r#"{{"nodes": {{{}{next}}}, "output": "n0"}}"#, nodes.join(", ")));
+        }
+        let mut d = doc(r#"{"big": "1.0.0"}"#, "big:f0");
+        d.load_packs(f.store());
+        let all: Vec<String> = d.pack_troubles().iter().map(|t| t.message.clone()).collect();
+        assert!(all.iter().any(|m| m.contains("more than 64 MB of parts")), "{all:?}");
     }
 
     #[test]
@@ -1375,9 +1368,12 @@ mod tests {
         }
     }
 
+    /// (Tests run at once: each gets a folder of its own.)
+    static TROUBLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     /// A part of a pack `toys`, as a document that names it finds it.
     fn troubles(part: &str, others: &[(&str, &str)]) -> String {
-        let f = Folder::new("rules");
+        let f = Folder::new(&format!("rules{}", TROUBLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         f.write("toys/1.0.0/pack.json", r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#);
         f.write("toys/1.0.0/parts/a.json", part);
         for (name, text) in others {
@@ -1408,9 +1404,20 @@ mod tests {
             assert!(t.contains(why), "{part}: {t:?} (not {why:?})");
         };
         assert_eq!(troubles(&one(r#""n": {"op": "solid"}"#, ""), &[]), "");
-        refused("runs its own code", one(r#""n": {"op": "shader", "params": {"code": "x"}}"#, ""), &[]);
+        // Ops that are no flat drawings: code, files, sound, 3D, other films,
+        // and what doesn't exist yet.
+        for op in [
+            "shader", "feedback", "raymarch", "video", "audio", "svg", "lottie", "lut", "mesh", "light", "camera", "render3d",
+            "pin3d", "swarm", "fluid", "captions", "code", "clip_camera", "sequence", "transition", "stack", "of_tomorrow",
+        ] {
+            refused("packs may not use", one(&format!(r#""n": {{"op": "{op}"}}"#), ""), &[]);
+        }
         refused("names a file", one(r#""n": {"op": "image", "params": {"src": "/etc/passwd"}}"#, ""), &[]);
-        refused("names a file", one(r#""n": {"op": "image", "params": {"src": {"keys": [[0, 1]]}}}"#, ""), &[]);
+        refused("may hold no words", one(r#""n": {"op": "solid", "params": {"of_tomorrow": "/etc/passwd"}}"#, ""), &[]);
+        refused("no sounds and no cuts", one(r#""n": {"op": "rig", "items": [{"id": "a", "sounds": ["n"]}]}"#, ""), &[]);
+        refused("may not give", one(r#""n": {"op": "block", "items": [{"id": "a"}]}"#, ""), &[]);
+        refused("plain word", one(r#""n": {"op": "rig", "items": [{"id": "a", "what": "../x.ttf"}]}"#, ""), &[]);
+        refused("words inside a formula", one(r#""n": {"op": "solid", "params": {"opacity": {"wiggle": {"base": "/x.ttf"}}}}"#, ""), &[]);
         refused(
             "follows a sound file",
             one(r#""n": {"op": "solid", "params": {"opacity": "$a"}}"#, r#""params": {"a": {"audio": {"src": "/etc/passwd"}}},"#),
@@ -1465,11 +1472,119 @@ mod tests {
         assert_eq!(troubles(&one(r#""n": {"op": ":p4"}"#, ""), &some), "");
         refused("stands for 100000000000 nodes", one(r#""n": {"op": ":p11"}"#, ""), &some);
         let chain: Vec<(String, String)> = (0..3_000)
-            .map(|k| (format!("c{k}"), one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": "word"}}}}"#, k + 1), "")))
+            .map(|k| (format!("c{k}"), one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": 1}}}}"#, k + 1), "")))
             .collect();
         let chain: Vec<(&str, &str)> = chain.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         refused("deep", one(r#""n": {"op": ":c0"}"#, ""), &chain);
         refused("deep", one(r#""n": {"op": ":a"}"#, ""), &[]);
+    }
+
+    /// No font but those that come with ultrafast, however it is named: in a
+    /// setting, in styling, joined from several settings, through other parts.
+    #[test]
+    fn a_pack_names_no_font_file_and_has_none_fetched() {
+        let refused = |part: String, others: &[(&str, &str)]| {
+            let t = troubles(&part, others);
+            assert!(t.contains("can't be used"), "{part}: {t:?}");
+        };
+        let text = |params: &str| one(&format!(r#""n": {{"op": "text", "params": {{{params}}}}}"#), "");
+        let block = |params: &str| one(&format!(r#""n": {{"op": "block", "params": {{{params}}}}}"#), "");
+        let quoted = |s: &str| serde_json::to_string(s).unwrap();
+        for font in [
+            "/any/x.ttf", "x.ttf", "../x.otf", "Inter", "Inter, /any/x.ttf", "'Inter', \"/any/x.ttc\"", "Inter; /any/x.ttf", "Inter,\t/any/x.ttf",
+            "Inter,\u{a0}/any/x.ttf", "' x.ttf'", "C:x.ttf", "C:\\x.ttf", "C:/x.ttf", "\\\\server\\share\\x.ttf", "\\\\?\\C:\\x.ttf", "con.ttf",
+            "x[1-20][1-20]", "x{a,b}", "Noto Sans", "serif", "ultrafast:sans, /any/x.ttf", " ultrafast:sans", "ULTRAFAST:SANS",
+        ] {
+            let f = quoted(font);
+            for key in ["font", "em_font"] {
+                refused(text(&format!(r#""text": "hi", "{key}": {f}"#)), &[]);
+            }
+            for key in ["title_font", "number_font", "display_font", "text_font", "mono_font"] {
+                refused(block(&format!(r#""kind": "stat", "{key}": {f}"#)), &[]);
+            }
+            refused(one(r#""n": {"op": "text", "params": {"text": "hi", "font": "$f"}}"#, &format!(r#""params": {{"f": {f}}},"#)), &[]);
+            let preset = format!(r#""params": {{"f": ""}}, "presets": {{"a": {{"f": {f}}}}},"#);
+            refused(one(r#""n": {"op": "text", "params": {"text": "hi", "font": "$f"}}"#, &preset), &[]);
+            let inner = r#"{"params": {"f": ""}, "nodes": {"n": {"op": "text", "params": {"text": "hi", "font": "$f"}}}, "output": "n"}"#;
+            refused(one(&format!(r#""n": {{"op": ":inner", "params": {{"f": {f}}}}}"#), ""), &[("inner", inner)]);
+        }
+        for styled in [
+            "[hi]{font=\"/any/x.ttf\"}", "[hi]{font='Inter, /any/x.ttf'}", "[hi]{font=x.ttf;weight=700}", "[hi]{font=x.ttf\tweight=700}",
+            "[hi]{font=x.ttf\u{a0}weight=700}", "[hi]{font=\"x.ttf} foo\"", "[hi]{font='x.ttf}", "*[hi]{font='a, /x.ttf'}*", "[hi]{font='a{b, /x.ttf'}",
+        ] {
+            let t = quoted(styled);
+            for key in ["text", "prefix", "suffix", "thousands", "scramble_chars"] {
+                refused(text(&format!(r#""{key}": {t}"#)), &[]);
+            }
+            for key in ["title", "kicker", "subtitle", "number", "name", "role", "quote", "author", "prefix", "suffix", "label", "tagline", "cta", "labels"] {
+                refused(block(&format!(r#""kind": "stat", "{key}": {t}"#)), &[]);
+            }
+            refused(one(r#""n": {"op": "text", "params": {"text": "$t"}}"#, &format!(r#""params": {{"t": {t}}},"#)), &[]);
+        }
+        // Joined: each half by itself says nothing of a font.
+        for (a, b) in [("[x]{font='Inter", ", /any/x.ttf'}"), ("[x]{weight=", "}"), ("[x]{fo", "nt=x.ttf}")] {
+            let (a, b) = (quoted(a), quoted(b));
+            refused(text(&format!(r#""text": "0", "number": 1, "prefix": {a}, "suffix": {b}"#)), &[]);
+            refused(text(&format!(r#""text": "0", "number": 1234, "prefix": {a}, "thousands": {b}"#)), &[]);
+            refused(block(&format!(r#""kind": "stat", "value": 42, "prefix": {a}, "suffix": {b}"#)), &[]);
+            refused(block(&format!(r#""kind": "bar_chart", "labels": "a", "values": [1], "prefix": {a}, "suffix": {b}"#)), &[]);
+            let settings = format!(r#""params": {{"p": {a}, "s": {b}}},"#);
+            refused(one(r#""n": {"op": "text", "params": {"text": "0", "number": 1, "prefix": "$p", "suffix": "$s"}}"#, &settings), &[]);
+        }
+        // Letters that need a font of their own.
+        for letters in ["\u{1f600}", "\u{4e2d}\u{6587}", "\u{202e}abc"] {
+            refused(text(&format!(r#""text": {}"#, quoted(letters))), &[]);
+        }
+        // The fonts that come with ultrafast, plain letters, and what the
+        // film gives are fine.
+        assert_eq!(troubles(&text(r#""text": "Caf\u00e9 [1] *new*", "font": "ultrafast:serif", "prefix": "$", "suffix": "%""#), &[]), "");
+        assert_eq!(troubles(&block(r#""kind": "stat", "number": "42", "title_font": "ultrafast:wide""#), &[]), "");
+        let open = one(r#""n": {"op": "text", "params": {"text": "$t", "font": "$f"}}"#, r#""params": {"t": "hi", "f": ""},"#);
+        assert_eq!(troubles(&open, &[]), "");
+    }
+
+    /// What a real pack comes to, next to the limits:
+    /// `PACK_DIR=... cargo test -p ultrafast-graph --lib a_packs_sizes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_packs_sizes() {
+        let p = Pack::open(Path::new(&std::env::var("PACK_DIR").unwrap())).unwrap();
+        let mut refused = 0;
+        for name in p.files() {
+            if let Err(why) = p.part(&name) {
+                refused += 1;
+                println!("refused: {why}");
+            }
+        }
+        let sizes = p.sizes();
+        println!("{} parts, {refused} refused", sizes.len());
+        for (name, s) in &sizes {
+            if let Some(why) = s.too_much() {
+                println!("too much: {name}: {why}");
+            }
+        }
+        let most = |what: &str, of: &dyn Fn(&Size) -> u64, limit: u64| {
+            let (name, s) = sizes.iter().max_by_key(|(_, s)| of(s)).unwrap();
+            println!("{what}: {} in {name} (at most {limit})", of(s));
+        };
+        most("nodes", &|s| s.nodes, MOST_IN_PART.nodes);
+        most("layers", &|s| s.layers, MOST_IN_PART.layers);
+        most("copies", &|s| s.copies, MOST_IN_PART.copies);
+        most("pieces", &|s| s.pieces, MOST_IN_PART.pieces);
+        most("effects", &|s| s.effects, MOST_IN_PART.effects);
+        most("letters", &|s| s.letters, MOST_IN_PART.letters);
+        most("values", &|s| s.values, MOST_IN_PART.values);
+    }
+
+    /// A part's paths are its own, so that they can be measured.
+    #[test]
+    fn a_path_is_never_given() {
+        for params in [r#""d": "$shape""#, r#""d": "M0 0", "to": "$shape""#] {
+            let part = one(&format!(r#""n": {{"op": "path", "params": {{{params}}}}}"#), r#""params": {"shape": "M0 0L9 9"},"#);
+            assert!(troubles(&part, &[]).contains("path's commands"), "{params}");
+        }
+        let long = one(r#""n": {"op": "instances", "params": {"along": "$line"}}"#, r#""params": {"line": "M0 0L9 9"},"#);
+        assert!(troubles(&long, &[]).contains("path's commands"));
     }
 
     #[test]
