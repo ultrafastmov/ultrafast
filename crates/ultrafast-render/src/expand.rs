@@ -33,6 +33,10 @@ const PASSES: &[ExpandPass] = &[
         run: Renderer::pass_transitions,
     },
     ExpandPass {
+        used_by: |d| anywhere(d, flat3d::used_by),
+        run: Renderer::pass_pins,
+    },
+    ExpandPass {
         used_by: |d| anywhere(d, rig::used_by),
         run: Renderer::pass_rigs,
     },
@@ -84,6 +88,7 @@ const PER_INSTANCE: &[&str] = &[
     "scene2d",
     "camera2d",
     "rig",
+    "pin3d",
 ];
 
 /// An empty layer.
@@ -379,6 +384,10 @@ impl Renderer {
 
     fn pass_cameras(&mut self, doc: &Document) -> Document {
         self.everywhere(doc, camera2d::used_by, camera2d::expand)
+    }
+
+    fn pass_pins(&mut self, doc: &Document) -> Document {
+        self.everywhere(doc, flat3d::used_by, flat3d::expand)
     }
 
     /// Rigs, with what follows a voice read first: their motion is worked

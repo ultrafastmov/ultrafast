@@ -312,7 +312,8 @@ impl<'de> Deserialize<'de> for Node {
 
 impl Node {
     pub fn is_animated(&self) -> bool {
-        self.params.values().any(Param::is_animated)
+        let items = self.items.iter().flat_map(|i| i.params.values());
+        self.params.values().chain(items).any(Param::is_animated)
     }
 
     /// Its `timing` as it is written, cues and all.

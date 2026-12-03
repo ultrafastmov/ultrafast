@@ -24,7 +24,11 @@
 //   [109..112] fog color (linear)
 //   [112..114] blurred environment origin (frame px)
 //   [114] transmission (glass)  [115] index of refraction  [116] thickness
-//   (world units the refracted ray travels)  [117] dispersion  [118..120] unused
+//   (world units the refracted ray travels)  [117] dispersion  [118] flat tones (toon)
+//   [119] where the colors are, after the lights (0: none): lit above,
+//   shaded below (of the angle to light 0), shadow color and strength,
+//   whether vertices name theirs (by u), then a color each: base, shade,
+//   lit, emissive (linear)
 //   (glass draws in a second pass with T0 = the finished opaque scene)
 //   [120..]    lights, 8 floats each: kind (0 directional, 1 point),
 //              x, y, z (direction towards the light, or position),
@@ -237,6 +241,17 @@ float4 fs_mesh(VOut i) : SV_Target {
 
     float4 base = float4(P[52], P[53], P[54], P[55]);
     if (P[114] > 0.0) return glass(i, n, v, base);
+    // Its color, and the tones of it.
+    uint colors = uint(P[119] + 0.5);
+    float3 shade_tone = base.rgb, lit_tone = base.rgb;
+    float3 emitted = p3(60);
+    if (colors > 0) {
+        uint c = colors + 7 + (P[colors + 6] > 0.5 ? uint(i.uv.x + 0.5) * 12 : 0);
+        base.rgb = p3(c);
+        shade_tone = p3(c + 3);
+        lit_tone = p3(c + 6);
+        emitted = p3(c + 9);
+    }
     if (P[58] > 0.5) {
         // Albedo from a ultrafast image (linear, premultiplied, placed in frame).
         float2 frame = float2(P[78], P[79]);
@@ -264,6 +279,28 @@ float4 fs_mesh(VOut i) : SV_Target {
         }
         float3 straight = t.a > 1e-6 ? t.rgb / t.a : float3(0.0);
         base = float4(base.rgb * straight, base.a * t.a);
+        shade_tone *= straight;
+        lit_tone *= straight;
+    }
+    if (P[118] > 0.5) {
+        // Three flat tones by the angle to the light, and flat shadows with
+        // hard edges where it would have been lit.
+        float3 l = P[120] < 0.5 ? normalize(p3(121)) : normalize(p3(121) - i.world);
+        float nl = dot(n, l);
+        float w = fwidth(nl) * 0.75 + 1e-4;
+        float not_shade = smoothstep(P[colors + 1] - w, P[colors + 1] + w, nl);
+        float is_lit = smoothstep(P[colors] - w, P[colors] + w, nl);
+        float3 c = lerp(lerp(shade_tone, base.rgb, not_shade), lit_tone, is_lit);
+        if (P[96] > 0.5 && P[99] > 0.0) {
+            float s = saturate((shadow_factor(i.world, n) - 1.0 + P[99]) / P[99]);
+            float e = clamp(fwidth(s), 0.02, 0.5);
+            float dark = (1.0 - smoothstep(0.5 - e, 0.5 + e, s)) * not_shade;
+            c = lerp(c, lerp(c, p3(colors + 2), P[colors + 5]), dark);
+        }
+        c += emitted;
+        if (P[106] > 0.5) c = lerp(c, p3(109), smoothstep(P[107], P[108], length(i.world - p3(64))));
+        float a = saturate(base.a * P[59]);
+        return float4(c * a, a);
     }
     float metallic = saturate(P[56]);
     float rough = clamp(P[57], 0.04, 1.0);
@@ -309,7 +346,7 @@ float4 fs_mesh(VOut i) : SV_Target {
     }
     float3 fa = f0 + (max(float3(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
     color += diffuse_env * base.rgb * (1.0 - metallic) + spec_env * fa * (1.0 - 0.6 * rough);
-    color += p3(60);
+    color += emitted;
     if (P[106] > 0.5) {
         // Distance fog: far surfaces melt into the backdrop.
         float fd = smoothstep(P[107], P[108], length(i.world - p3(64)));

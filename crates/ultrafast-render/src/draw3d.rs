@@ -11,7 +11,11 @@ pub(crate) fn scene_key(plan: &Plan, g: &plan::Group, doc: &Document, t: At) -> 
         let pn = &plan.nodes[m];
         let (lt, on) = local_time(pn, t);
         on.hash(&mut h);
-        geom::geometry_key(&doc.nodes[&pn.id], lt, &ops::Affine::IDENTITY).hash(&mut h);
+        let node = &doc.nodes[&pn.id];
+        geom::geometry_key(node, lt, &ops::Affine::IDENTITY).hash(&mut h);
+        if flat3d::has_blocks(node) {
+            flat3d::blocks_key(node, lt).hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -21,40 +25,21 @@ impl Renderer {
     /// t0 and t1; infinite when it cannot tell (meshes not built yet,
     /// visibility changing, corners behind the camera).
     pub(crate) fn scene_motion_px(&self, plan: &Plan, g: &plan::Group, doc: &Document, t0: f64, t1: f64) -> f32 {
-        use scene3d::{Mat4, Params};
+        use scene3d::Params;
         let Some(three) = self.three.as_ref() else {
             return f32::INFINITY;
         };
         let (fw, fh) = (doc.format.width as f32, doc.format.height as f32);
         let project = |t: f64| -> Option<Vec<[f32; 2]>> {
-            let (mut eye, mut target, mut up) = ([0.0f32, 0.0, 5.0], [0.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0]);
-            let (mut fov, mut near, mut far) = (45.0f32, 0.1f32, 1000.0f32);
+            let mut cam = flat3d::Camera::default();
             for &o in &g.nodes[..g.nodes.len() - 1] {
                 let pn = &plan.nodes[o];
                 let (lt, on) = local_time(pn, self.at(t));
-                if pn.def.name != "camera" || !on {
-                    continue;
+                if pn.def.name == "camera" && on {
+                    cam = flat3d::Camera::of(cam, &doc.nodes[&pn.id], lt);
                 }
-                let node = &doc.nodes[&pn.id];
-                let p = Params { node, t: lt };
-                target = p.vec("target", target);
-                up = p.vec("up", up);
-                fov = p.num("fov", fov);
-                near = p.num("near", near);
-                far = p.num("far", far);
-                eye = if pn_has(node, "orbit") {
-                    let [az, el, dist] = p.vec("orbit", [0.0, 0.0, 5.0]);
-                    let (az, el) = (az.to_radians(), el.to_radians());
-                    [
-                        target[0] + dist * el.cos() * az.sin(),
-                        target[1] + dist * el.sin(),
-                        target[2] + dist * el.cos() * az.cos(),
-                    ]
-                } else {
-                    p.vec("position", eye)
-                };
             }
-            let vp = Mat4::perspective(fov, fw / fh.max(1.0), near, far).mul(&Mat4::look_at(eye, target, up));
+            let vp = cam.view_proj(fw / fh.max(1.0));
             let mut pts = Vec::new();
             for &o in &g.nodes[..g.nodes.len() - 1] {
                 let pn = &plan.nodes[o];
@@ -66,7 +51,11 @@ impl Renderer {
                     continue;
                 }
                 let node = &doc.nodes[&pn.id];
-                let [lo, hi] = three.meshes.get(&scene3d::mesh_key(node))?.3;
+                // (Blocks that move: no telling from where they are now.)
+                if flat3d::has_blocks(node) && node.is_animated() {
+                    return None;
+                }
+                let [lo, hi] = three.meshes.get(&scene3d::mesh_key(node, &pn.id))?.3;
                 let m = Params { node, t: lt }.model().0;
                 let v = &vp.0;
                 for corner in 0..8 {
@@ -126,6 +115,8 @@ impl Renderer {
         let when = self.at(t);
         const SAMPLES: u32 = 4;
         const SHADOW: u32 = 2048;
+        // Hard shadow edges take a finer map.
+        const FLAT_SHADOW: u32 = 4096;
         let (fw, fh) = (doc.format.width, doc.format.height);
         // The scene draws on the device grid (the view's size); the shaders
         // place textures and find screen positions in its texels, and every
@@ -211,6 +202,7 @@ impl Renderer {
                 dof: None,
                 white,
                 meshes: HashMap::new(),
+                blocks: HashMap::new(),
             });
         }
 
@@ -275,10 +267,7 @@ impl Renderer {
 
         // Camera and lights.
         let aspect = fw as f32 / fh.max(1) as f32;
-        let mut eye = [0.0f32, 0.0, 5.0];
-        let mut target = [0.0f32, 0.0, 0.0];
-        let mut up = [0.0f32, 1.0, 0.0];
-        let (mut fov, mut near, mut far) = (45.0f32, 0.1f32, 1000.0f32);
+        let mut cam = flat3d::Camera::default();
         let mut lights: Vec<[f32; 8]> = Vec::new();
         let mut meshes: Vec<usize> = Vec::new();
         for &o in &g.nodes[..g.nodes.len() - 1] {
@@ -292,25 +281,7 @@ impl Renderer {
                 t: lt,
             };
             match pn.def.name {
-                "camera" => {
-                    target = p.vec("target", target);
-                    up = p.vec("up", up);
-                    fov = p.num("fov", fov);
-                    near = p.num("near", near);
-                    far = p.num("far", far);
-                    eye = if pn_has(&doc.nodes[&pn.id], "orbit") {
-                        // Orbit: azimuth, elevation (degrees), distance around target.
-                        let [az, el, dist] = p.vec("orbit", [0.0, 0.0, 5.0]);
-                        let (az, el) = (az.to_radians(), el.to_radians());
-                        [
-                            target[0] + dist * el.cos() * az.sin(),
-                            target[1] + dist * el.sin(),
-                            target[2] + dist * el.cos() * az.cos(),
-                        ]
-                    } else {
-                        p.vec("position", eye)
-                    };
-                }
+                "camera" => cam = flat3d::Camera::of(cam, p.node, lt),
                 "light" => {
                     let c = p.color("color", [1.0, 1.0, 1.0, 1.0]);
                     let point = p.text("kind") == Some("point");
@@ -344,11 +315,29 @@ impl Renderer {
             lights.swap(0, i);
         }
         lights.truncate(16);
-        let view = Mat4::look_at(eye, target, up);
-        let view_proj = Mat4::perspective(fov, aspect, near, far).mul(&view);
+        let view_proj = cam.view_proj(aspect);
+        let (eye, target) = (cam.eye, cam.target);
+        let seen_from = cam.seen_from();
+        // Flat tones in place of shading, by the moods of `toon`.
+        let toon = rp.text("shading") == Some("toon");
+        let tones = |c: [f32; 4]| light::moods(rp.node, root_t, [c[0], c[1], c[2], 1.0]);
+        let shadow_color = rp.color("shadow_color", [0.0331, 0.0194, 0.0545, 0.5]);
 
         // Meshes: geometry from the cache, uploaded once.
         let three = self.three.as_mut().unwrap();
+        let shadow_size = if toon { FLAT_SHADOW } else { SHADOW };
+        if three.shadow_map.desc().width < shadow_size {
+            three.shadow_map = self.device.create_texture(TextureDesc {
+                width: shadow_size,
+                height: shadow_size,
+                format: PixelFormat::R32Float,
+                cpu_readable: false,
+            })?;
+            three.shadow_depth =
+                self.device
+                    .create_attachment(shadow_size, shadow_size, PixelFormat::Depth32Float, 1)?;
+        }
+        let shadow_size = three.shadow_map.desc().width as f32;
         if three
             .attachments
             .as_ref()
@@ -369,6 +358,9 @@ impl Renderer {
             /// Glass: transmission, index of refraction, thickness,
             /// dispersion.
             glass: Option<[f32; 4]>,
+            /// Its colors, and whether its vertices name theirs.
+            inks: Vec<flat3d::Ink>,
+            blocks: bool,
         }
         let mut draws_params: Vec<MeshDraw> = Vec::new();
         let mut scene_min = [f32::MAX; 3];
@@ -376,9 +368,26 @@ impl Renderer {
         for &o in &meshes {
             let pn = &plan.nodes[o];
             let node = &doc.nodes[&pn.id];
-            let key = scene3d::mesh_key(node);
-            if !three.meshes.contains_key(&key) {
-                let m = scene3d::build_mesh(&pn.id, node, &self.base_dir, &mut self.fonts)?;
+            let key = scene3d::mesh_key(node, &pn.id);
+            let lt = local_time(pn, when).0;
+            let made = flat3d::has_blocks(node).then(|| flat3d::blocks_key(node, lt));
+            let there = match made {
+                Some(k) => three.blocks.get(&key).is_some_and(|b| b.0 == k),
+                None => three.meshes.contains_key(&key),
+            };
+            if !there {
+                let m = match made {
+                    Some(k) => {
+                        let b = flat3d::blocks(node, lt).map_err(|(item, reason)| RenderError::BadParam {
+                            node: format!("{}#{item}", pn.id),
+                            param: "primitive".into(),
+                            reason,
+                        })?;
+                        three.blocks.insert(key.clone(), (k, b.inks));
+                        b.mesh
+                    }
+                    None => scene3d::build_mesh(&pn.id, node, &self.base_dir, &mut self.fonts)?,
+                };
                 let vb = self
                     .device
                     .create_buffer(m.vertices.len() * 4, Some(f32_bytes(&m.vertices)))?;
@@ -397,10 +406,7 @@ impl Renderer {
                     .meshes
                     .insert(key.clone(), (vb, ib, m.indices.len() as u32, [lo, hi]));
             }
-            let p = Params {
-                node,
-                t: local_time(pn, when).0,
-            };
+            let p = Params { node, t: lt };
             let model = p.model();
             // World bounds for fitting the shadow camera.
             let [lo, hi] = three.meshes[&key].3;
@@ -424,7 +430,12 @@ impl Renderer {
             let normal = model.inverse_affine().transpose();
             let base = p.color("color", [0.8, 0.8, 0.8, 1.0]);
             let emissive = p.color("emissive", [0.0, 0.0, 0.0, 1.0]);
-            let texture = pn.inputs.first().and_then(|&src| {
+            let inks: Vec<flat3d::Ink> = match made {
+                Some(_) => three.blocks[&key].1.clone(),
+                None => Vec::new(),
+            };
+            // (Blocks name their colors where a texture would be placed.)
+            let texture = pn.inputs.first().filter(|_| made.is_none()).and_then(|&src| {
                 g.textures
                     .iter()
                     .position(|ts| *ts == TexSource::Group(plan.group_of[src]))
@@ -442,7 +453,7 @@ impl Renderer {
                 p.num("opacity", 1.0),
             ]);
             prm.extend([emissive[0], emissive[1], emissive[2], 0.0]);
-            prm.extend([eye[0], eye[1], eye[2], lights.len() as f32]);
+            prm.extend([seen_from[0], seen_from[1], seen_from[2], lights.len() as f32]);
             prm.extend([sky[0], sky[1], sky[2], ambient, ground[0], ground[1], ground[2], 0.0]);
             prm.extend([origin[0], origin[1], fw as f32 / v.px, fh as f32 / v.px]);
             let transmission = p.num("transmission", 0.0);
@@ -460,6 +471,14 @@ impl Renderer {
                 params: prm,
                 texture,
                 glass,
+                inks: match inks.is_empty() {
+                    true => vec![flat3d::Ink {
+                        color: base,
+                        emissive: [emissive[0], emissive[1], emissive[2]],
+                    }],
+                    false => inks,
+                },
+                blocks: made.is_some(),
             });
         }
 
@@ -511,9 +530,9 @@ impl Renderer {
                 Some((lvp, extent)) => {
                     d.params.extend(lvp.0);
                     // Biases scale with how much world one shadow texel covers.
-                    let texel_world = extent / SHADOW as f32;
+                    let texel_world = extent / shadow_size;
                     d.params
-                        .extend([1.0, shadow_bias / SHADOW as f32, 1.0 / SHADOW as f32, shadow_strength]);
+                        .extend([1.0, shadow_bias / shadow_size, 1.0 / shadow_size, shadow_strength]);
                     d.params.push(texel_world * 1.5);
                 }
                 None => {
@@ -535,13 +554,32 @@ impl Renderer {
                 fog_color[1],
                 fog_color[2],
             ]);
-            // [112..114] blurred environment origin, [114..118] glass,
-            // [118..120] unused.
+            // [112..114] blurred environment origin, [114..118] glass, [118]
+            // flat tones, [119] where the colors are.
             let g = d.glass.unwrap_or([0.0; 4]);
+            let colors_at = match toon || d.blocks {
+                true => 120 + 8 * lights.len(),
+                false => 0,
+            };
+            d.params.extend([env_soft_origin[0], env_soft_origin[1]]);
             d.params
-                .extend([env_soft_origin[0], env_soft_origin[1], g[0], g[1], g[2], g[3], 0.0, 0.0]);
+                .extend([g[0], g[1], g[2], g[3], toon as u8 as f32, colors_at as f32]);
             for l in &lights {
                 d.params.extend(l);
+            }
+            if colors_at > 0 {
+                d.params.extend([rp.num("lit_above", 0.5), rp.num("shade_below", 0.1)]);
+                d.params.extend(shadow_color);
+                d.params.push(d.blocks as u8 as f32);
+                for ink in &d.inks {
+                    let [base, shade, lit] = match toon {
+                        true => tones(ink.color),
+                        false => [[ink.color[0], ink.color[1], ink.color[2]]; 3],
+                    };
+                    for c in [base, shade, lit, ink.emissive] {
+                        d.params.extend(c);
+                    }
+                }
             }
         }
 

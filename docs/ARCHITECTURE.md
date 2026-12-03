@@ -386,6 +386,17 @@ bone becomes one transform over its art, the figure one more over all of them.
 - A param that follows a voice is turned into keys before the figure is worked
   out.
 
+### Flat 3D
+
+A `camera` may have no perspective (`flat3d.rs`): `view` names a usual side,
+`height` is how much it shows. `render3d` with `shading: toon` gives each face
+one of three flat tones by its angle to the first light, from the same moods
+as `toon`, so drawn figures and buildings match; shadows are flat, and their
+edges are made hard from a finer shadow map. A mesh's `items` are blocks
+merged into one mesh; each vertex names its block's color in a list of them,
+and blocks that move are built again for the frame. `pin3d` is a transform
+worked out from the scene's camera.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

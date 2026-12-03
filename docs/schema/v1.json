@@ -5276,6 +5276,140 @@
                 },
                 "type": "object"
               },
+              "items": {
+                "items": {
+                  "properties": {
+                    "at": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 3,
+                              "minItems": 3,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "the middle of the block's underside"
+                    },
+                    "color": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/color"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "base color"
+                    },
+                    "emissive": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/color"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "emitted light (windows at night)"
+                    },
+                    "primitive": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "cube",
+                            "roof",
+                            "hip",
+                            "pyramid",
+                            "dome",
+                            "cylinder",
+                            "cone",
+                            "sphere",
+                            "plane",
+                            "torus"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "its solid; a roof's ridge runs along x"
+                    },
+                    "rotation": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "anyOf": [
+                                {
+                                  "type": "number"
+                                },
+                                {
+                                  "items": {
+                                    "type": "number"
+                                  },
+                                  "maxItems": 3,
+                                  "minItems": 3,
+                                  "type": "array"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "number"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "degrees about y, or [x,y,z]"
+                    },
+                    "size": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "anyOf": [
+                                {
+                                  "type": "number"
+                                },
+                                {
+                                  "items": {
+                                    "type": "number"
+                                  },
+                                  "maxItems": 3,
+                                  "minItems": 3,
+                                  "type": "array"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "number"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "width, height, depth"
+                    }
+                  }
+                },
+                "type": "array"
+              },
               "params": {
                 "properties": {
                   "align": {
@@ -5497,7 +5631,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "unit-sized primitive, or extruded text / SVG path. Default: cube."
+                    "description": "unit-sized primitive, or extruded text / SVG path; with items, what each is unless it says. Default: cube."
                   },
                   "rotation": {
                     "anyOf": [
@@ -5882,6 +6016,20 @@
                     ],
                     "description": "vertical, degrees. Default: 45."
                   },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "orthographic: world units the frame's height shows (animate it to zoom). Default: 10."
+                  },
                   "near": {
                     "anyOf": [
                       {
@@ -5948,6 +6096,23 @@
                     ],
                     "description": "Default: [0,0,5]."
                   },
+                  "projection": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "perspective",
+                          "orthographic"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "orthographic: no perspective, what is far is as large as what is near. Default: perspective (orthographic with `view`)."
+                  },
                   "target": {
                     "anyOf": [
                       {
@@ -5999,6 +6164,26 @@
                       }
                     ],
                     "description": "Default: [0,1,0]."
+                  },
+                  "view": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "isometric",
+                          "dimetric",
+                          "top",
+                          "front",
+                          "side"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "look from a usual side; `orbit` still turns it"
                   }
                 },
                 "type": "object"
@@ -6168,6 +6353,111 @@
                     ],
                     "description": "ambient from below. Default: #5a4d47."
                   },
+                  "lit_above": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: faces turned to the light this much are lit (cosine of the angle). Default: 0.5."
+                  },
+                  "mood": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "golden",
+                          "dusk",
+                          "fire",
+                          "cave",
+                          "night",
+                          "flat"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: how a color splits into base, lit and shade. Default: day."
+                  },
+                  "mood_b": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "golden",
+                          "dusk",
+                          "fire",
+                          "cave",
+                          "night",
+                          "flat"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: the mood `mood_mix` blends toward. Default: day."
+                  },
+                  "mood_mix": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: 0 = mood, 1 = mood_b; animate it to relight. Default: 0."
+                  },
+                  "shade_below": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: and turned less than this are in shade. Default: 0.1."
+                  },
+                  "shading": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "standard",
+                          "toon"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: three flat tones by the first light, the moods of `toon`, flat shadows. Default: standard."
+                  },
                   "shadow_bias": {
                     "anyOf": [
                       {
@@ -6181,6 +6471,20 @@
                       }
                     ],
                     "description": "depth bias in shadow-map texels (raise if surfaces self-shadow). Default: 1."
+                  },
+                  "shadow_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "toon: color of shadows, its alpha their strength. Default: #33264280."
                   },
                   "shadow_strength": {
                     "anyOf": [
@@ -6223,6 +6527,132 @@
                       }
                     ],
                     "description": "ambient from above. Default: #e6f2ff."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "pin3d"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "inputs": {
+                "properties": {
+                  "scene": {
+                    "description": "id of the node on this port",
+                    "type": "string"
+                  },
+                  "source": {
+                    "description": "id of the node on this port",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "params": {
+                "properties": {
+                  "anchor": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the layer's point that lies there (a figure's feet) px. Default: [0,0]."
+                  },
+                  "at": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 3,
+                            "minItems": 3,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the point it is pinned to. Default: [0,0,0]."
+                  },
+                  "offset": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px it is moved by in the frame. Default: [0,0]."
+                  },
+                  "units": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size. Default: 0."
                   }
                 },
                 "type": "object"
@@ -17253,6 +17683,7 @@
                 "light",
                 "camera",
                 "render3d",
+                "pin3d",
                 "swarm",
                 "particles",
                 "instances",

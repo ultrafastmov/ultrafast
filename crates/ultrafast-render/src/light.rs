@@ -946,7 +946,7 @@ fn linear(c: Rgb) -> [f32; 3] {
 
 /// The tones a path's color (linear premultiplied, as packed) has under
 /// `light`.
-fn moods(light: &Node, t: f64, color: [f32; 4]) -> [[f32; 3]; 3] {
+pub(crate) fn moods(light: &Node, t: f64, color: [f32; 4]) -> [[f32; 3]; 3] {
     let a = color[3].max(1e-6);
     let c: Rgb = std::array::from_fn(|i| (color[i] / a).max(0.0) as f64);
     // Light past white keeps its strength: the rule is for colors.

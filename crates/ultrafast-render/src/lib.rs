@@ -31,6 +31,7 @@ mod draw3d;
 mod draw_particles;
 mod effects;
 mod expand;
+mod flat3d;
 mod glyph_atlas;
 pub mod images;
 mod instances;
@@ -676,6 +677,8 @@ struct Three {
     white: Texture,
     /// Vertex buffer, index buffer, index count, local bounds (min, max).
     meshes: HashMap<String, (Buffer, Buffer, u32, [[f32; 3]; 2])>,
+    /// Meshes of blocks: what they were built from, and their colors.
+    blocks: HashMap<String, (u64, Vec<flat3d::Ink>)>,
 }
 
 #[derive(Default)]

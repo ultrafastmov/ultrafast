@@ -345,7 +345,7 @@ pub fn load_gltf(path: &Path) -> Result<MeshData, String> {
     Ok(m)
 }
 
-fn apply(m: &Mat4, v: [f32; 3], w: f32) -> [f32; 3] {
+pub(crate) fn apply(m: &Mat4, v: [f32; 3], w: f32) -> [f32; 3] {
     let a = &m.0;
     [
         a[0] * v[0] + a[1] * v[1] + a[2] * v[2] + a[3] * w,
@@ -428,8 +428,13 @@ const NON_GEOMETRY: &[&str] = &[
     "opacity",
 ];
 
-pub fn mesh_key(node: &Node) -> String {
+pub fn mesh_key(node: &Node, id: &str) -> String {
     use std::hash::{Hash, Hasher};
+    // (Its blocks may change from frame to frame: what they are is kept with
+    // the mesh.)
+    if crate::flat3d::has_blocks(node) {
+        return format!("blocks:{id}");
+    }
     match (text(node, "src"), text(node, "primitive")) {
         (Some(src), _) => format!("file:{src}"),
         (None, Some("text" | "path")) => {

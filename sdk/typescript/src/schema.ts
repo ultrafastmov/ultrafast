@@ -277,6 +277,7 @@ export type OpName =
   | "light"
   | "camera"
   | "render3d"
+  | "pin3d"
   | "swarm"
   | "particles"
   | "instances"
@@ -382,6 +383,7 @@ export const OPS: readonly OpName[] = [
   "light",
   "camera",
   "render3d",
+  "pin3d",
   "swarm",
   "particles",
   "instances",
@@ -1326,7 +1328,7 @@ export interface MeshParams {
   opacity?: Param<number>;
   /** Default: [0,0,0]. */
   position?: Param<number | [number, number, number]>;
-  /** unit-sized primitive, or extruded text / SVG path. Default: cube. */
+  /** unit-sized primitive, or extruded text / SVG path; with items, what each is unless it says. Default: cube. */
   primitive?: Param<"cube" | "plane" | "sphere" | "cylinder" | "cone" | "torus" | "text" | "path">;
   /** degrees, X then Y then Z. Default: [0,0,0]. */
   rotation?: Param<number | [number, number, number]>;
@@ -1392,16 +1394,22 @@ export interface CameraParams {
   far?: Param<number>;
   /** vertical, degrees. Default: 45. */
   fov?: Param<number>;
+  /** orthographic: world units the frame's height shows (animate it to zoom). Default: 10. */
+  height?: Param<number>;
   /** Default: 0.1. */
   near?: Param<number>;
   /** [azimuth, elevation, distance] around target (overrides position) */
   orbit?: Param<number | [number, number, number]>;
   /** Default: [0,0,5]. */
   position?: Param<number | [number, number, number]>;
+  /** orthographic: no perspective, what is far is as large as what is near. Default: perspective (orthographic with `view`). */
+  projection?: Param<"perspective" | "orthographic">;
   /** Default: [0,0,0]. */
   target?: Param<number | [number, number, number]>;
   /** Default: [0,1,0]. */
   up?: Param<number | [number, number, number]>;
+  /** look from a usual side; `orbit` still turns it */
+  view?: Param<"isometric" | "dimetric" | "top" | "front" | "side">;
 }
 
 /** A `camera` node. */
@@ -1431,8 +1439,22 @@ export interface Render3dParams {
   fog_color?: Param<Color>;
   /** ambient from below. Default: #5a4d47. */
   ground?: Param<Color>;
+  /** toon: faces turned to the light this much are lit (cosine of the angle). Default: 0.5. */
+  lit_above?: Param<number>;
+  /** toon: how a color splits into base, lit and shade. Default: day. */
+  mood?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
+  /** toon: the mood `mood_mix` blends toward. Default: day. */
+  mood_b?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
+  /** toon: 0 = mood, 1 = mood_b; animate it to relight. Default: 0. */
+  mood_mix?: Param<number>;
+  /** toon: and turned less than this are in shade. Default: 0.1. */
+  shade_below?: Param<number>;
+  /** toon: three flat tones by the first light, the moods of `toon`, flat shadows. Default: standard. */
+  shading?: Param<"standard" | "toon">;
   /** depth bias in shadow-map texels (raise if surfaces self-shadow). Default: 1. */
   shadow_bias?: Param<number>;
+  /** toon: color of shadows, its alpha their strength. Default: #33264280. */
+  shadow_color?: Param<Color>;
   /** 0 = no darkening, 1 = full. Default: 0.85. */
   shadow_strength?: Param<number>;
   /** the first directional light casts a shadow map. Default: true. */
@@ -1447,6 +1469,27 @@ export interface Render3dNode {
   params?: Render3dParams;
   /** Any port names, each the id of the node feeding it. */
   inputs?: Record<string, string>;
+  timing?: Timing;
+}
+
+/** Params of `pin3d`. */
+export interface Pin3dParams {
+  /** the layer's point that lies there (a figure's feet) px. Default: [0,0]. */
+  anchor?: Param<number | [number, number]>;
+  /** the point it is pinned to. Default: [0,0,0]. */
+  at?: Param<number | [number, number, number]>;
+  /** px it is moved by in the frame. Default: [0,0]. */
+  offset?: Param<number | [number, number]>;
+  /** px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size. Default: 0. */
+  units?: Param<number>;
+}
+
+/** A `pin3d` node. */
+export interface Pin3dNode {
+  op: "pin3d";
+  params?: Pin3dParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { scene?: string; source?: string };
   timing?: Timing;
 }
 
@@ -3392,6 +3435,7 @@ export type Node =
   | LightNode
   | CameraNode
   | Render3dNode
+  | Pin3dNode
   | SwarmNode
   | ParticlesNode
   | InstancesNode
@@ -3497,6 +3541,7 @@ export interface OpParams {
   light: LightParams;
   camera: CameraParams;
   render3d: Render3dParams;
+  pin3d: Pin3dParams;
   swarm: SwarmParams;
   particles: ParticlesParams;
   instances: InstancesParams;

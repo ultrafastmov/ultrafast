@@ -316,8 +316,8 @@ shots one after another, each on a clock that starts at 0: moving a shot moves a
 part of a picture on its own clock: its `timing` (window, offset, speed, loop) reaches everything under it
 
 ## mesh(texture)
-3D mesh (scene object for render3d)
-- `primitive`: enum(cube|plane|sphere|cylinder|cone|torus|text|path) = cube - unit-sized primitive, or extruded text / SVG path
+3D mesh (scene object for render3d); with items, thousands of blocks in one (buildings, roofs, columns)
+- `primitive`: enum(cube|plane|sphere|cylinder|cone|torus|text|path) = cube - unit-sized primitive, or extruded text / SVG path; with items, what each is unless it says
 - `text`: text - primitive text: content
 - `font`: text = Helvetica Neue - primitive text: family or file
 - `weight`: number = 400 - primitive text: weight
@@ -358,6 +358,9 @@ part of a picture on its own clock: its `timing` (window, offset, speed, loop) r
 - `position`: vec3 = [0,0,5] 
 - `orbit`: vec3 - [azimuth, elevation, distance] around target (overrides position)
 - `target`: vec3 = [0,0,0] 
+- `projection`: enum(perspective|orthographic) = perspective (orthographic with `view`) - orthographic: no perspective, what is far is as large as what is near
+- `view`: enum(isometric|dimetric|top|front|side) - look from a usual side; `orbit` still turns it
+- `height`: number = 10 - orthographic: world units the frame's height shows (animate it to zoom)
 - `up`: vec3 = [0,1,0] 
 - `fov`: number = 45 - vertical, degrees
 - `near`: number = 0.1 
@@ -365,6 +368,13 @@ part of a picture on its own clock: its `timing` (window, offset, speed, loop) r
 
 ## render3d(*)
 renders connected meshes/lights/camera (any port names; camera on `camera`)
+- `shading`: enum(standard|toon) = standard - toon: three flat tones by the first light, the moods of `toon`, flat shadows
+- `mood`: enum(day|morning|golden|dusk|fire|cave|night|flat) = day - toon: how a color splits into base, lit and shade
+- `mood_b`: enum(day|morning|golden|dusk|fire|cave|night|flat) = day - toon: the mood `mood_mix` blends toward
+- `mood_mix`: number = 0 - toon: 0 = mood, 1 = mood_b; animate it to relight
+- `lit_above`: number = 0.5 - toon: faces turned to the light this much are lit (cosine of the angle)
+- `shade_below`: number = 0.1 - toon: and turned less than this are in shade
+- `shadow_color`: color = #33264280 - toon: color of shadows, its alpha their strength
 - `ambient`: number = 0.35 - hemisphere light intensity
 - `sky`: color = #e6f2ff - ambient from above
 - `ground`: color = #5a4d47 - ambient from below
@@ -378,6 +388,13 @@ renders connected meshes/lights/camera (any port names; camera on `camera`)
 - `fog_color`: color = background - fog color
 - `aperture`: number = 0 - depth of field: blur radius px far from focus (0 = off)
 - `focus`: number = camera to target - depth of field: in-focus distance, world units
+
+## pin3d(source, scene)
+a 2D layer pinned to a point of a 3D `scene`: a label that follows a building, a drawn figure that stands in a street
+- `at`: vec3 = [0,0,0] - the point it is pinned to
+- `anchor`: vec2 = [0,0] - the layer's point that lies there (a figure's feet) px
+- `offset`: vec2 = [0,0] - px it is moved by in the frame
+- `units`: number = 0 - px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size
 
 ## swarm
 particles that assemble into text (or a path) and scatter: progress 0..1

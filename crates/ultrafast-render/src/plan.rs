@@ -211,6 +211,8 @@ pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
                 k.hash(&mut h);
             }
         }
+        let mut items = n.items.iter().flat_map(|i| i.params.values());
+        items.any(ultrafast_graph::Param::is_animated).hash(&mut h);
         // A reduced-resolution shader is its own group.
         ops::render_scale(n).is_some().hash(&mut h);
         gated(chains, id).hash(&mut h);
