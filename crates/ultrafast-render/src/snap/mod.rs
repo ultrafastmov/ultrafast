@@ -43,6 +43,15 @@ pub struct Problem {
     pub error: bool,
 }
 
+impl Problem {
+    pub fn severity(&self) -> &'static str {
+        match self.error {
+            true => "error",
+            false => "warning",
+        }
+    }
+}
+
 /// Begins a text that names a point, with the graph it was written in: what a
 /// component is given names things around it, not in it.
 const SCOPED: char = '\u{2}';

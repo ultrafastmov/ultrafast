@@ -606,7 +606,12 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             }
         }
     }
-    let (slot_count, output_slot) = assign_slots(&mut groups);
+    // (What stands in front of a pinned layer is as small as that layer.)
+    let small: Vec<bool> = groups
+        .iter()
+        .map(|g| doc.nodes.get(&nodes[g.root].id).is_some_and(crate::flat3d::is_front))
+        .collect();
+    let (slot_count, output_slot) = assign_slots(&mut groups, &small);
     let (mb_split, post) = match split {
         Some(x) => {
             let up = upstream(&nodes, x);
@@ -898,8 +903,9 @@ fn build_fused(
 
 /// Assigns texture slots by lifetime. Static group outputs are read on frames
 /// where their producer does not run, so they keep dedicated slots. Dynamic
-/// outputs share slots once their last reader has run.
-fn assign_slots(groups: &mut [Group]) -> (usize, usize) {
+/// outputs share slots once their last reader has run. `small` ones have a
+/// texture of their own size and no slot.
+fn assign_slots(groups: &mut [Group], small: &[bool]) -> (usize, usize) {
     let n = groups.len();
     // A group is only static if every group it reads is static.
     for g in 0..n {
@@ -925,6 +931,9 @@ fn assign_slots(groups: &mut [Group]) -> (usize, usize) {
         *count - 1
     };
     for g in 0..n {
+        if small[g] {
+            continue;
+        }
         // 3D passes keep their own slot: with motion blur a still scene is
         // rendered once and read by every sample.
         let slot = if groups[g].is_static || groups[g].kind == GroupKind::Render3D {

@@ -717,7 +717,7 @@ fn later(flat: &mut Flat, source: &str, mine: &[Timing], ahead: f64, name: &str)
 }
 
 /// The part of the plane `source` fills, over its first while.
-fn fills(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
+pub(crate) fn fills(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
     let doc = &flat.doc;
     let frame = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
     // From when it is on screen.

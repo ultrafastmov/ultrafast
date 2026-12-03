@@ -744,3 +744,73 @@ fn what_holds_is_silent() {
     );
     assert_eq!(said(nodes, json!({})), Vec::<String>::new());
 }
+
+/// The hand goes to the cup until the moment the cup is in the hand: neither
+/// waits for the other.
+#[test]
+fn a_hand_reaches_a_cup_and_takes_it() {
+    let nodes = json!({
+        "body": art(), "arm": art(), "hand": art(), "cup": art(),
+        "man": with(man(), json!({"params": {"position": [700, 900], "turn_arm_near": {"keys": [[0, 0], [3, 0], [5, -70]]}}})),
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [815, 640]}},
+        "out": {"op": "over", "inputs": ["man", "cup_at"]},
+        "holds": snap(json!([
+            {"what": "man.hand_near", "to": "cup_at", "until": 2, "from": 1.5},
+            {"what": "cup_at", "to": "man.hand_near", "from": 2, "until": 4.5, "then": "stay"}]))});
+    let doc = film(nodes, json!({}));
+    assert_eq!(misses(&doc, Path::new(".")), Vec::new());
+    let flat = laid(&doc);
+    let cup = |t: f64| lands(&flat, "cup", [0.0, 0.0], t);
+    for k in 90..270 {
+        let t = k as f64 / 60.0;
+        assert!(
+            far(cup(t), palm(&flat, t)) < 1e-3,
+            "at {t}: {:?} {:?}",
+            cup(t),
+            palm(&flat, t)
+        );
+    }
+    // It goes with the arm, smoothly, from where it stood.
+    assert!(far(cup(1.9), [815.0, 640.0]) < 1e-9 && far(cup(4.4), [815.0, 640.0]) > 30.0);
+    for k in 60..300 {
+        let (a, b) = (k as f64 / 60.0, (k + 1) as f64 / 60.0);
+        assert!(far(cup(a), cup(b)) < 25.0, "{:?} {:?} at {a}", cup(a), cup(b));
+    }
+}
+
+/// An arm told by name what to reach for says when it can't.
+#[test]
+fn a_named_reach_is_looked_at_too() {
+    let nodes = |x: f64| {
+        json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": {"position": [700, 900], "reach_arm_near": "cup_at"}})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [x, 600]}},
+            "out": {"op": "over", "inputs": ["man", "cup_at"]}})
+    };
+    assert_eq!(said(nodes(800.0), json!({})), Vec::<String>::new());
+    one(
+        &said(nodes(1000.0), json!({})),
+        &["man: `arm_near` can't reach as far as it is told", "from 0.0 to 6.0 s"],
+    );
+}
+
+/// A bolt on a folding door is squashed with it, and turns with it.
+#[test]
+fn what_is_drawn_on_a_thing_is_stretched_with_it() {
+    let door = json!({"output": "leaf", "nodes": {"leaf": art()}, "points": {"staple": [40, -20]}});
+    let nodes = json!({
+        "door": {"op": "door"}, "bolt": art(),
+        "door_at": {"op": "transform", "inputs": {"source": "door"}, "params": {"anchor": [0, 0], "position": [500, 600],
+            "scale": {"keys": [[0, [1, 1]], [6, [0.1, 1.2]]]}, "rotation": {"keys": [[0, 0], [6, 30]]}}},
+        "out": {"op": "over", "inputs": ["door_at", "bolt"]},
+        "holds": snap(json!([{"what": "bolt", "at": [5, 0], "to": "door_at.staple", "turn": true, "size": true}]))});
+    let flat = laid(&film(nodes, json!({"door": door})));
+    for t in [0.0, 2.0, 5.5] {
+        // Any px of the bolt is where that px of the leaf is, from the staple.
+        for p in [[5.0, 0.0], [25.0, 0.0], [5.0, 12.0], [-9.0, -7.0]] {
+            let on = lands(&flat, "door/leaf", [40.0 + p[0] - 5.0, -20.0 + p[1]], t);
+            assert!(far(lands(&flat, "bolt", p, t), on) < 1e-6, "{p:?} at {t}");
+        }
+    }
+}

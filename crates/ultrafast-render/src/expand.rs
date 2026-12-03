@@ -375,6 +375,9 @@ impl Expander<'_> {
             let problems = instances::attach(&mut f, self.fonts, self.base_dir);
             self.report(problems);
         }
+        if flat3d::fronts(&f.doc) {
+            flat3d::attach(&mut f, self.fonts, self.base_dir);
+        }
         Ok((f, holds))
     }
 

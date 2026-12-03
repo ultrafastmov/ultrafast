@@ -659,12 +659,16 @@ pub struct Renderer {
 /// GPU state of the 3D pass, created on first use.
 struct Three {
     pipeline: ultrafast_gpu::DrawPipeline,
+    /// Draws what stands in front of a pinned layer, once one is.
+    front_pipeline: Option<ultrafast_gpu::DrawPipeline>,
     shadow_pipeline: ultrafast_gpu::DrawPipeline,
     /// Light-space depth (R32F) and its depth attachment.
     shadow_map: Texture,
     shadow_depth: Texture,
-    /// Multisampled color and depth attachments, at frame size.
-    attachments: Option<(Texture, Texture)>,
+    /// What the shadow map holds, this frame (0: nothing).
+    shadow_of: u64,
+    /// Multisampled color and depth attachments, by size.
+    attachments: HashMap<(u32, u32), (Texture, Texture)>,
     /// Depth of field: camera-distance pass, its target (R32F) and depth
     /// attachment, and the sharp image it blurs (all at frame size).
     dist_pipeline: ultrafast_gpu::DrawPipeline,
@@ -926,7 +930,7 @@ impl Renderer {
         self.flat = None;
         self.swarm_homes.clear();
         if let Some(three) = self.three.as_mut() {
-            three.attachments = None;
+            three.attachments.clear();
             three.dof = None;
             three.meshes.clear();
         }
@@ -1650,6 +1654,10 @@ impl Renderer {
     ) -> Result<(CommandList, Placed), RenderError> {
         let start = Instant::now();
         self.encoding = None;
+        // (A frame that failed may not have drawn it.)
+        if let Some(three) = &mut self.three {
+            three.shadow_of = 0;
+        }
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
@@ -3138,6 +3146,9 @@ impl Renderer {
                         region.map_or(frame_rect, |r| r.rect(px)),
                     )
                 }
+                GroupKind::Render3D if flat3d::is_front(&doc.nodes[&plan.nodes[g.root].id]) => {
+                    content[gi] = raster[gi].as_ref().map_or(ops::EMPTY, extent);
+                }
                 GroupKind::Render3D | GroupKind::Sim => content[gi] = frame_rect,
                 _ => {}
             }
@@ -3390,7 +3401,7 @@ impl Renderer {
                     report.kernels_run += 1;
                 }
                 GroupKind::Render3D => {
-                    let out = slots[g.output].clone();
+                    let front = flat3d::is_front(&doc.nodes[&plan.nodes[g.root].id]);
                     // Motion blur: a 3D scene is rendered only as often as
                     // it moves (about every 1.5 px on screen during the
                     // shutter); samples in between reuse the last render.
@@ -3409,14 +3420,23 @@ impl Renderer {
                         let at = tc - span / 2.0 + span * (bucket(s) as f64 + 0.5) / k as f64;
                         (first, at)
                     });
-                    match plan_mb {
-                        Some((false, _)) => report.groups_cached += 1,
-                        Some((true, at)) => {
-                            self.encode_render3d(plan, g, &inputs, &out, doc, at, list)?;
+                    let at = match plan_mb {
+                        Some((false, _)) => None,
+                        Some((true, at)) => Some(at),
+                        None => Some(t),
+                    };
+                    match at {
+                        None => report.groups_cached += 1,
+                        Some(at) if front => {
+                            let prev = raster[gi].take();
+                            let placed = self.encode_front(plan, g, &inputs, prev, doc, at, list)?;
+                            content[gi] = extent(&placed);
+                            raster[gi] = Some(placed);
                             report.kernels_run += 1;
                         }
-                        None => {
-                            self.encode_render3d(plan, g, &inputs, &out, doc, t, list)?;
+                        Some(at) => {
+                            let out = slots[g.output].clone();
+                            self.encode_render3d(plan, g, &inputs, &out, None, doc, at, list)?;
                             report.kernels_run += 1;
                         }
                     }

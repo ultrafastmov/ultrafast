@@ -404,6 +404,41 @@ merged into one mesh; each vertex names its block's color in a list of them,
 and blocks that move are built again for the frame. `pin3d` is a transform
 worked out from the scene's camera.
 
+A pinned person is hidden by what stands in front of them. The pin makes a
+second, small `render3d` of the same scene that keeps only what is on the
+camera's side of an upright plane through the pinned point and above the ground
+there, and lays it `atop` the person: only where the person is. It goes through
+the same pass with the same sampling, so its edges are the building's own. It
+is drawn only as far as the person goes (measured on the CPU), so it costs
+little for many people, and shares the frame's shadow map.
+
+### Things that touch
+
+A `snap` is a list of points stuck to points (`ultrafast-graph/src/snap.rs`:
+what a line says, and which line counts at a moment). It works in two steps
+(`ultrafast-render/src/snap/`):
+
+1. `prepare`, on the document: what each line moves is given numbers that are
+   not known yet. A drawing gets a transform over it, an arm or leg a place to
+   reach, a param its value, a camera its look.
+2. `attach`, on the document laid out: every layer, camera, bone and clock is
+   known now. It finds the transforms each end is seen through, down from where
+   the two part. Those, multiplied, are the numbers.
+
+- What is stuck is drawn as if it stood right beside what it is stuck to, at
+  that depth. A camera over both changes nothing, so one scene can have many.
+- Nothing is kept from one moment to the next: each sample of a blurred frame
+  is worked out again. Which line counts is the frame's, so a pick-up never
+  blends two places.
+- It keeps the size it had when it was taken, then grows and shrinks with where
+  it is stuck. Let go, it stays at the depth where it was left.
+- A bone is asked for by itself (`Rig::bone_at`): a cup in one hand can be
+  reached by the other. What waits for itself stops, and `check` names it.
+
+`check` works the same points out without a GPU (`snap/check.rs`): how far apart
+they are in px of the frame, for each frame they are seen in. A `touch` list
+moves nothing and is only looked at.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

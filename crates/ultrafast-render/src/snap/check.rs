@@ -235,11 +235,18 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
     }
     for g in 0..holds.scene.graphs.len() {
         for (id, n) in holds.scene.nodes(g).iter().filter(|(_, n)| n.op == "rig") {
-            let reaches = |(k, p): (&String, &Param)| {
-                k.starts_with("reach_") && !matches!(p, Param::Computed(_) | Param::Text(_))
-            };
-            if n.params.iter().any(reaches) {
-                jobs.push(Job::Figure(g, id));
+            // (What a line moves is looked at with the line.)
+            let lines: Vec<usize> = holds
+                .movers
+                .iter()
+                .filter(|m| (m.graph, &m.id) == (g, id))
+                .filter_map(|m| match m.kind {
+                    Kind::Limb(top) => Some(top),
+                    _ => None,
+                })
+                .collect();
+            if n.params.keys().any(|k| k.starts_with("reach_")) {
+                jobs.push(Job::Figure(g, id, lines));
             }
         }
     }
@@ -295,8 +302,8 @@ enum Job<'a> {
     Touch(&'a Line),
     /// A line of something that is moved.
     Line(&'a Mover, usize),
-    /// A figure whose limbs were told where to reach.
-    Figure(usize, &'a String),
+    /// A figure whose limbs were told where to reach, but for these.
+    Figure(usize, &'a String, Vec<usize>),
 }
 
 impl Job<'_> {
@@ -304,7 +311,7 @@ impl Job<'_> {
         match self {
             Job::Touch(l) => touch(laid, l),
             Job::Line(m, k) => line(laid, m, *k),
-            Job::Figure(g, id) => figure(laid, *g, id),
+            Job::Figure(g, id, lines) => figure(laid, *g, id, lines),
         }
     }
 }
@@ -520,8 +527,9 @@ fn is_left(solved: &Solved, when: When) -> bool {
     matches!(solved.holding(when), Stand::Left(_))
 }
 
-/// The limbs of a figure that are told to reach what they can't.
-fn figure(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
+/// The limbs of a figure that are told to reach what they can't (`lines`:
+/// those lines move).
+fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
     let scene = laid.scene;
     let top = laid.top(g, id);
     let (Some(rig), true) = (scene.rig(g, id), laid.seen(&top) > 0) else {
@@ -549,7 +557,6 @@ fn figure(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
     let every = shown.len().div_ceil(MOMENTS / 2).max(1);
     let frames: Vec<u64> = shown.into_iter().step_by(every).collect();
     let mut by_limb: std::collections::BTreeMap<usize, Vec<(u64, f64)>> = Default::default();
-    let node = scene.node(g, id);
     for f in &frames {
         let when = When::at(fmt.time_of(*f));
         let Some(w) = ways.iter().find(|w| seen(w, when)) else {
@@ -557,9 +564,7 @@ fn figure(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
         };
         let over: Affine = product(&w.0, &fmt, when);
         for r in rig.reaching(local(&chain, when.t)) {
-            let told = node.and_then(|n| n.params.get(&format!("reach_{}", rig.name(r.limb))));
-            // (What a line moves is looked at with the line.)
-            if matches!(told, Some(Param::Computed(_))) || r.much < 0.95 {
+            if lines.contains(&r.limb) || r.much < 0.95 {
                 continue;
             }
             let (a, b) = (apply(over, r.is), apply(over, r.to));

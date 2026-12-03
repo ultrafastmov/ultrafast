@@ -169,10 +169,11 @@ impl Solved {
         }
     }
 
-    /// The moment a hold lets go.
+    /// The last moment a hold still holds. (Not the one it lets go at: by
+    /// then what it was stuck to may be stuck to it, a cup that was reached
+    /// for and is now in the hand.)
     fn end(&self, i: usize) -> When {
-        let t = film_time(&self.list, self.spans[i].until);
-        When { t, frame: t }
+        When::at(film_time(&self.list, self.spans[i].until - 2.0 * snap::EARLY))
     }
 
     fn eval(&self, p: &Option<Param>, when: When) -> Option<Vec<f64>> {
@@ -307,20 +308,36 @@ impl Solved {
             };
             // As if it were drawn on it: turned, and mirrored, with it.
             let onto = self.onto(i, when);
+            let extra = extra.unwrap_or(0.0).to_radians();
+            if h.hold.size {
+                // And stretched as that is.
+                let (to, from) = match h.to.angle.zip(h.by.angle) {
+                    Some((to, by)) => (to.to_radians(), way(own, by)),
+                    None => (0.0, 0.0),
+                };
+                let on_it = turns(onto).mul(Affine::rotate(to + extra - from));
+                return self.at_spot(i, when, own, on_it);
+            }
             let flip = if onto.det() < 0.0 { -1.0 } else { 1.0 };
             let (to, from) = match h.to.angle.zip(h.by.angle) {
                 Some((to, by)) => (way(onto, to), way(own, by)),
                 None => (way(onto, 0.0), 0.0),
             };
-            turn = Affine::rotate(to + flip * extra.unwrap_or(0.0).to_radians())
+            turn = Affine::rotate(to + flip * extra)
                 .mul(Affine::scale(1.0, flip))
                 .mul(Affine::rotate(-from));
         }
-        let (q, s) = (self.spot(i, when), self.size(i, when));
-        let by = apply(own, h.by.at.at(when));
+        let s = self.size(i, when);
+        self.at_spot(i, when, own, turn.mul(Affine::scale(s, s)))
+    }
+
+    /// A drawing turned (and stretched) by `turn`, with its stuck point where
+    /// hold `i` puts it. `own`: how it moves by itself.
+    fn at_spot(&self, i: usize, when: When, own: Affine, turn: Affine) -> Affine {
+        let q = self.spot(i, when);
+        let by = apply(own, self.holds[i].by.at.at(when));
         Affine::translate(q[0], q[1])
             .mul(turn)
-            .mul(Affine::scale(s, s))
             .mul(Affine::translate(-by[0], -by[1]))
     }
 

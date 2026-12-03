@@ -766,6 +766,10 @@ impl<'a> Laid<'a> {
                 Part::Item(b) | Part::Point(b) => b,
             };
             let Some(bone) = rig.bone(name) else {
+                // (A param of it that is a point.)
+                if let (true, Some(value)) = (schema::is_point("rig", name), n.params.get(name.as_str())) {
+                    return Ok(plain(Vec::new(), Some(Spot::new(value, &chain))));
+                }
                 let have: Vec<&str> = rig.bones().map(|b| b.0).collect();
                 let near = closest(name, have.iter().copied());
                 return Err(format!("`{id}` has no bone `{name}`{near}; it has {}", have.join(", ")));

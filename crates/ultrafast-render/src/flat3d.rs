@@ -6,7 +6,7 @@ use crate::looks::{Value, clear, node, worked_all};
 use crate::ops;
 use crate::scene3d::{Mat4, MeshData, Params, apply, primitive};
 use std::hash::{Hash, Hasher};
-use ultrafast_graph::{Document, Format, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Document, Flat, Format, Node, NodeId, Param, Timing};
 
 /// A 3D camera at a moment.
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +351,13 @@ pub fn expand(doc: &Document) -> Expansion {
     (d, problems)
 }
 
+/// The hidden params of a `render3d` that draws only what stands in front of
+/// a pinned layer: the point that is pinned, and the layer's place in the
+/// frame (position, scale, anchor) and box (x, y, w, h, as it is drawn).
+pub(crate) const BEFORE: &str = "_before";
+const PUT: &str = "_put";
+pub(crate) const BOX: &str = "_box";
+
 fn pin(id: &str, n: &Node, doc: &Document) -> Result<Vec<(NodeId, Node)>, String> {
     let Some(source) = n.inputs.get("source").cloned() else {
         return Err("`pin3d` needs an input `source`: the layer it pins".into());
@@ -369,25 +376,32 @@ fn pin(id: &str, n: &Node, doc: &Document) -> Result<Vec<(NodeId, Node)>, String
     let at = Value::of(n, "at", &[0.0, 0.0, 0.0]);
     let units = Value::of(n, "units", &[0.0]);
     let offset = Value::of(n, "offset", &[0.0, 0.0]);
+    let anchor = Value::of(n, "anchor", &[0.0, 0.0]);
     let local = |t: f64, timing: Option<Timing>| timing.map_or(t, |x| x.local(t));
-    let moves = cameras.iter().any(Node::is_animated) || [&at, &units, &offset].iter().any(|v| v.animated());
+    let moves = cameras.iter().any(Node::is_animated) || [&at, &units, &offset, &anchor].iter().any(|v| v.animated());
     let (fmt, mine) = (doc.format, n.timing);
-    let params = worked_all(&[], moves, &[2, 1], move |t| {
+    // Its place in the frame and scale, and where in the scene it stands, at
+    // a time of the graph it is in.
+    let (a, u, o) = (at.clone(), units.clone(), offset.clone());
+    let place = move |t: f64| {
         let cam = cameras
             .iter()
             .fold(Camera::default(), |before, c| Camera::of(before, c, local(t, c.timing)));
         let lt = local(t, mine);
-        let p = at.at(lt);
-        let o = offset.at(lt);
-        match cam.project([p[0] as f32, p[1] as f32, p[2] as f32], &fmt) {
+        let p = a.at(lt);
+        let o = o.at(lt);
+        let there = match cam.project([p[0] as f32, p[1] as f32, p[2] as f32], &fmt) {
             Some((q, per)) => {
-                let u = units.num(lt);
-                vec![q[0] + o[0], q[1] + o[1], if u > 0.0 { per / u } else { 1.0 }]
+                let u = u.num(lt);
+                [q[0] + o[0], q[1] + o[1], if u > 0.0 { per / u } else { 1.0 }]
             }
             // (Behind the camera it is nowhere.)
-            None => vec![0.0, 0.0, 0.0],
-        }
-    });
+            None => [0.0, 0.0, 0.0],
+        };
+        (there, [p[0], p[1], p[2]])
+    };
+    let put = place.clone();
+    let params = worked_all(&[], moves, &[2, 1], move |t| put(t).0.to_vec());
     let mut t = node(
         "transform",
         [
@@ -400,18 +414,159 @@ fn pin(id: &str, n: &Node, doc: &Document) -> Result<Vec<(NodeId, Node)>, String
         ],
         [("source", source)],
     );
-    let Some(window) = n.timing.filter(Timing::has_window) else {
-        t.timing = None;
-        return Ok(vec![(id.to_string(), t)]);
+    t.timing = None;
+    let window = n.timing.filter(Timing::has_window);
+    // A thing that stands in the scene at its size is hidden by what stands
+    // in front of it; a label isn't.
+    let stands = units.animated() || units.num(0.0) > 0.0;
+    let behind = match n.params.get("behind") {
+        Some(Param::Bool(b)) => *b,
+        _ => stands,
     };
-    let (pinned, empty) = (format!("{id}/pinned"), format!("{id}/empty"));
-    let mut gate = node(
-        "mix",
-        [("t", Param::Number(1.0))],
-        [("a", empty.clone()), ("b", pinned.clone())],
-    );
-    gate.timing = Some(window);
-    Ok(vec![(pinned, t), (empty, clear()), (id.to_string(), gate)])
+    let mut out = Vec::new();
+    let shown = match (window, behind) {
+        (None, false) => return Ok(vec![(id.to_string(), t)]),
+        (Some(_), _) => format!("{id}/shown"),
+        (None, true) => id.to_string(),
+    };
+    if behind {
+        let (pinned, front) = (format!("{id}/pinned"), format!("{id}/front"));
+        let mut f = scene.clone();
+        for k in ["aperture", "focus"] {
+            f.params.remove(k);
+        }
+        f.params.insert("background".into(), Param::Text("#00000000".into()));
+        // (Its params are on the scene's clock.)
+        let clock = scene.timing;
+        let graph = move |l: f64| match clock {
+            Some(c) if c.speed != 0.0 => l / c.speed + c.offset,
+            Some(c) => c.offset,
+            None => l,
+        };
+        let hidden = worked_all(&[], moves, &[3, 5], move |l| {
+            let t = graph(l);
+            let (put, stands) = place(t);
+            let a = anchor.at(local(t, mine));
+            let mut v = stands.to_vec();
+            v.extend([put[0], put[1], put[2], a[0], a[1]]);
+            v
+        });
+        f.params.insert(BEFORE.into(), hidden[0].clone());
+        f.params.insert(PUT.into(), hidden[1].clone());
+        // What is in front of it, where it is drawn, and it where that isn't.
+        let over = node(
+            "composite",
+            [("operator", Param::Text("atop".into()))],
+            [("fg", front.clone()), ("bg", pinned.clone())],
+        );
+        out.extend([(pinned, t), (front, f), (shown.clone(), over)]);
+    } else {
+        out.push((shown.clone(), t));
+    }
+    if let Some(window) = window {
+        let empty = format!("{id}/empty");
+        let mut gate = node("mix", [("t", Param::Number(1.0))], [("a", empty.clone()), ("b", shown)]);
+        gate.timing = Some(window);
+        out.extend([(empty, clear()), (id.to_string(), gate)]);
+    }
+    Ok(out)
+}
+
+/// Whether a document laid out draws what stands in front of something.
+pub(crate) fn fronts(doc: &Document) -> bool {
+    doc.nodes.values().any(is_front)
+}
+
+pub(crate) fn is_front(n: &Node) -> bool {
+    n.op == "render3d" && n.params.contains_key(BEFORE)
+}
+
+/// Finds how far each pinned layer goes, so what stands in front of it is
+/// drawn only there.
+pub(crate) fn attach(flat: &mut Flat, fonts: &mut crate::geom::Fonts, base: &std::path::Path) {
+    let mut boxes = Vec::new();
+    for (id, n) in &flat.doc.nodes {
+        let (true, Some(front)) = (n.op == "composite", n.inputs.get("fg")) else {
+            continue;
+        };
+        if !flat.doc.nodes.get(front).is_some_and(is_front) {
+            continue;
+        }
+        let pinned = n.inputs.get("bg").and_then(|p| flat.doc.nodes.get(p));
+        let Some(source) = pinned.and_then(|p| p.inputs.get("source")) else {
+            continue;
+        };
+        let mine = flat.chains.get(id).cloned().unwrap_or_default();
+        let b = crate::instances::fills(flat, source, &mine, fonts, base);
+        // (It was looked at now and then: it may go a little further.)
+        let more = [8.0 + 0.15 * (b[2] - b[0]), 8.0 + 0.15 * (b[3] - b[1])];
+        let b = vec![
+            b[0] - more[0],
+            b[1] - more[1],
+            b[2] - b[0] + 2.0 * more[0],
+            b[3] - b[1] + 2.0 * more[1],
+        ];
+        boxes.push((front.clone(), b));
+    }
+    for (front, b) in boxes {
+        if let Some(n) = flat.doc.nodes.get_mut(&front) {
+            n.params.insert(BOX.into(), Param::Vector(b));
+        }
+    }
+}
+
+/// What a front draws: where in the frame (x0, y0, x1, y1), at a local time.
+pub(crate) fn front_rect(n: &Node, t: f64) -> Option<[f64; 4]> {
+    let v = n.params.get(PUT)?.eval(t)?;
+    let [x, y, s, ax, ay] = v.as_slice() else { return None };
+    let b = n.params.get(BOX)?.eval(t)?;
+    let [bx, by, bw, bh] = b.as_slice() else { return None };
+    let at = |p: f64, anchor: f64, o: f64| o + (p - anchor) * s;
+    let (x0, x1) = (at(*bx, *ax, *x), at(bx + bw, *ax, *x));
+    let (y0, y1) = (at(*by, *ay, *y), at(by + bh, *ay, *y));
+    Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+/// What of a scene is in front of a point: what lies on the camera's side of
+/// the upright plane through it, and above the ground it stands on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Cut {
+    /// The plane's normal (toward the camera), and how far along it.
+    pub normal: [f32; 3],
+    pub along: f32,
+    /// Higher than this.
+    pub floor: f32,
+}
+
+impl Cut {
+    pub fn of(n: &Node, t: f64, cam: &Camera) -> Option<Cut> {
+        let v = n.params.get(BEFORE)?.eval(t)?;
+        let [x, y, z] = v.as_slice() else { return None };
+        let at = [*x as f32, *y as f32, *z as f32];
+        let eye = match cam.height {
+            // (Without perspective it looks the same way everywhere.)
+            Some(_) => std::array::from_fn(|k| cam.eye[k] - cam.target[k]),
+            None => std::array::from_fn::<f32, 3, _>(|k| cam.eye[k] - at[k]),
+        };
+        let flat = eye[0].hypot(eye[2]);
+        let far = flat.hypot(eye[1]).max(1e-6);
+        // Seen from right above, what is higher is in front.
+        let normal = match flat / far > 0.05 {
+            true => [eye[0] / flat, 0.0, eye[2] / flat],
+            false => [0.0, 1.0, 0.0],
+        };
+        // A little nearer than it stands: not the wall it leans on, nor the
+        // ground under its feet.
+        let little = match cam.height {
+            Some(h) => h * 1e-3,
+            None => far * 1e-3,
+        };
+        Some(Cut {
+            normal,
+            along: (0..3).map(|k| normal[k] * at[k]).sum::<f32>() + little,
+            floor: at[1] + little,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +623,86 @@ mod tests {
             "{q:?} {per}"
         );
         assert!(c.project([0.0, 0.0, 9.0], &fmt()).is_none());
+    }
+
+    fn pinned(params: &str) -> Document {
+        let text = format!(
+            r##"{{"version":1,"format":{{"width":1920,"height":1080,"fps":30,"duration":2}},"output":"all",
+            "nodes":{{"cam":{{"op":"camera","params":{{"view":"isometric","height":18,"target":{{"keys":[[0,[0,0,0]],[2,[4,0,0]]]}}}}}},
+            "house":{{"op":"mesh","items":[{{"at":[0,0,0],"size":[4,3,2]}}]}},
+            "city":{{"op":"render3d","inputs":{{"a":"house","b":"cam"}},"params":{{"background":"#ddeeff"}},"timing":{{"offset":0.5}}}},
+            "man":{{"op":"path","params":{{"d":"M-20 -100L20 -100L20 0L-20 0Z"}}}},
+            "there":{{"op":"pin3d","inputs":{{"source":"man","scene":"city"}},"params":{{"at":[1,0,-4]{params}}}}},
+            "all":{{"op":"over","inputs":["city","there"]}}}}}}"##
+        );
+        Document::from_json(&text).unwrap()
+    }
+
+    #[test]
+    fn a_person_is_hidden_by_what_stands_in_front_and_a_label_isnt() {
+        let (d, bad) = expand(&pinned(""));
+        assert!(bad.is_empty() && d.nodes["there"].op == "transform", "{bad:?}");
+        let (d, _) = expand(&pinned(r#","units":60,"behind":false"#));
+        assert_eq!(d.nodes["there"].op, "transform");
+        let (d, _) = expand(&pinned(r#","units":60"#));
+        let over = &d.nodes["there"];
+        assert_eq!(
+            (over.op.as_str(), &over.params["operator"]),
+            ("composite", &Param::Text("atop".into()))
+        );
+        assert_eq!(
+            (over.inputs["fg"].as_str(), over.inputs["bg"].as_str()),
+            ("there/front", "there/pinned")
+        );
+        let f = &d.nodes["there/front"];
+        assert!(is_front(f) && !is_front(&d.nodes["city"]));
+        assert_eq!(f.params["background"], Param::Text("#00000000".into()));
+        assert_eq!(f.inputs, d.nodes["city"].inputs);
+        // Where it is drawn: where the person is, on the scene's own clock.
+        let (mut f, p) = (f.clone(), &d.nodes["there/pinned"]);
+        f.params
+            .insert(BOX.into(), Param::Vector(vec![-20.0, -100.0, 40.0, 100.0]));
+        for t in [0.5, 1.0, 1.7] {
+            let m = ops::transform_affine(p, &d.format, t);
+            let ((x0, y0), (x1, y1)) = (m.apply(-20.0, -100.0), m.apply(20.0, 0.0));
+            let r = front_rect(&f, t - 0.5).unwrap();
+            let want = [x0, y0, x1, y1];
+            assert!((0..4).all(|k| (r[k] - want[k]).abs() < 1e-6), "{r:?} {want:?}");
+        }
+        assert_eq!(f.params[BEFORE].eval(0.0).unwrap(), [1.0, 0.0, -4.0]);
+        // In a window, it is gone outside it.
+        let mut timed = pinned(r#","units":60"#);
+        timed.nodes.get_mut("there").unwrap().timing = Some(Timing {
+            in_point: Some(1.0),
+            ..Default::default()
+        });
+        let (d, _) = expand(&timed);
+        assert_eq!(d.nodes["there"].op, "mix");
+        assert_eq!(d.nodes["there"].inputs["b"], "there/shown");
+        assert_eq!(d.nodes["there/shown"].op, "composite");
+    }
+
+    #[test]
+    fn what_is_in_front_is_on_the_cameras_side_and_above_the_ground() {
+        let front = |p: [f32; 3], cam: &Camera, at: &str| {
+            let n: Node = serde_json::from_str(&format!(r#"{{"op":"render3d","params":{{"_before":{at}}}}}"#)).unwrap();
+            let c = Cut::of(&n, 0.0, cam).unwrap();
+            (0..3).map(|k| c.normal[k] * p[k]).sum::<f32>() > c.along && p[1] > c.floor
+        };
+        // Looking along (-1, -1, -1): the camera is toward +x and +z.
+        let iso = camera(r#""view":"isometric","height":18"#);
+        let at = "[2,0,2]";
+        assert!(front([4.0, 1.0, 3.0], &iso, at));
+        assert!(!front([0.0, 1.0, 0.0], &iso, at));
+        // The wall they lean on is not, however high, nor the ground.
+        assert!(!front([1.9, 9.0, 1.9], &iso, at));
+        assert!(!front([4.0, 0.0, 3.0], &iso, at));
+        // From above: the roof over them.
+        let top = camera(r#""view":"top","height":10"#);
+        assert!(front([2.0, 3.0, 2.0], &top, at) && !front([2.0, 0.0, 2.0], &top, at));
+        // With perspective, as seen from there.
+        let near = camera(r#""position":[2,1,10]"#);
+        assert!(front([2.0, 1.0, 5.0], &near, at) && !front([2.0, 1.0, 1.0], &near, at));
     }
 
     #[test]

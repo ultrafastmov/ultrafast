@@ -140,7 +140,7 @@ impl Span {
 
 /// Holds change this much before their frame, so a frame's own time, worked
 /// out through several clocks, is never just short of it.
-const EARLY: f64 = 1e-6;
+pub const EARLY: f64 = 1e-6;
 
 /// What is wrong with a line.
 #[derive(Debug, Clone, PartialEq)]
