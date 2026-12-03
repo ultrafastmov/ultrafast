@@ -2627,7 +2627,7 @@ impl Renderer {
             let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
             let key = geom::geometry_key(&doc.nodes[&rn.id], lt, &outer);
             self.encoding = Some(gi);
-            self.geometry(&rn.id, doc, lt, outer, key)?;
+            self.geometry(&rn.id, doc, lt, outer, key, self.view.px)?;
         }
         Ok(())
     }
