@@ -212,7 +212,8 @@ impl<'a> Pieces<'a> {
         track.finish()?;
         let stem = stem(frames.start);
         let name = format!("{stem}{ENDING}");
-        std::fs::rename(self.dir.join(stem + crate::resume::UNFINISHED), self.dir.join(&name))?;
+        // On the list before it has its name: it isn't lost if this stops in
+        // between.
         if self.shelf().is_some() {
             let key = self.key(&frames);
             if let Some((shelf, _)) = &mut *self.shelf() {
@@ -220,6 +221,7 @@ impl<'a> Pieces<'a> {
                 let _ = shelf.put(&name, frames.clone(), key);
             }
         }
+        std::fs::rename(self.dir.join(stem + crate::resume::UNFINISHED), self.dir.join(&name))?;
         self.done.lock().unwrap_or_else(|e| e.into_inner()).push(frames);
         Ok(())
     }

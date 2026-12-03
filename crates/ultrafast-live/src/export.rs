@@ -450,6 +450,13 @@ impl Partial {
         }
     }
 
+    /// What was written is on the disk, also if the machine stops.
+    fn sync(&self) -> Result<(), String> {
+        let file = std::fs::File::options().write(true).open(&self.file);
+        file.and_then(|f| f.sync_data())
+            .map_err(|e| format!("{}: {e}", self.file.display()))
+    }
+
     /// The file is whole: gives it its name. Returns its size (0 where it
     /// isn't one file).
     fn finish(mut self) -> Result<u64, String> {
@@ -2185,26 +2192,30 @@ fn export_parts(
                     },
                 )?;
                 renderer = Some(r);
+                let frames = board.done(start);
                 // (NVENC's pieces are in their files.)
                 if way_now() != Some(Way::Nvenc) {
-                    part.finish()?;
-                }
-                Ok(report)
-            });
-            current.store(0, Ordering::Relaxed);
-            match result {
-                Ok(report) => {
-                    timing.add(&report.timing);
-                    let frames = board.done(start);
-                    if way_now() != Some(Way::Nvenc) && parts_kept {
+                    if parts_kept {
+                        // On the list before it has its name: it isn't lost
+                        // if this stops in between.
                         let run = on_clock(&frames);
                         let (name, key) = (name_of(run.start, Way::Other), pieces.key(&run));
-                        if let Some((s, _)) = &mut *pieces.shelf()
-                            && let Err(e) = s.put(&name, run, key)
-                        {
+                        let listed = part.sync().and_then(|()| match &mut *pieces.shelf() {
+                            Some((s, _)) => s.put(&name, run, key),
+                            None => Ok(()),
+                        });
+                        if let Err(e) = listed {
                             note(&opts, &format!("{e}: this part will not be kept"));
                         }
                     }
+                    part.finish()?;
+                }
+                Ok((report, frames))
+            });
+            current.store(0, Ordering::Relaxed);
+            match result {
+                Ok((report, frames)) => {
+                    timing.add(&report.timing);
                     finished.fetch_add(frames.end - frames.start, Ordering::Relaxed);
                     last = Some(frames.end);
                 }

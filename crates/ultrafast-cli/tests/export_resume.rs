@@ -489,6 +489,83 @@ fn a_damaged_part_is_rendered_again() {
     same_film(&out, &s.0.join("first.mp4"));
 }
 
+/// An export may be killed when a part is on the list and doesn't have its
+/// name yet. The next one uses it, and no part that is on the list but isn't
+/// there, or isn't whole. (Made with NVENC, if `card`.)
+fn listed(card: bool) {
+    if !ffmpeg() {
+        return;
+    }
+    let s = Scratch::new(&format!("listed-{card}"));
+    s.film(&shots(COLORS));
+    let export = || {
+        // (NVENC makes a part of every piece, ffmpeg one of each run of them.)
+        let workers = if card { "2" } else { "5" };
+        let mut c = s.export(&["--workers", workers, "--no-audio", "--keep-parts"]);
+        if !card {
+            c.env("ULTRAFAST_NVENC", "0");
+        }
+        said(c)
+    };
+    export();
+    let ending = if card { ".ts" } else { ".mp4" };
+    // The parts on the list, and how many frames each has.
+    let list = || -> Vec<(PathBuf, u64)> {
+        let text = std::fs::read(s.0.join("out.parts/parts.json")).unwrap();
+        let list: Value = serde_json::from_slice(&text).unwrap();
+        let parts = list["parts"].as_object().unwrap().iter();
+        parts
+            .filter(|(name, _)| name.ends_with(ending))
+            .map(|(name, p)| {
+                let at = |end: &str| p["frames"][end].as_u64().unwrap();
+                (s.0.join("out.parts").join(name), at("end") - at("start"))
+            })
+            .collect()
+    };
+    let parts = list();
+    if card && parts.is_empty() {
+        return;
+    }
+    assert!(parts.len() >= 5, "{parts:?}");
+    assert_eq!(parts.iter().map(|p| p.1).sum::<u64>(), 1200, "{parts:?}");
+    // As a kill leaves it: whole, but not by its name yet.
+    let unnamed = |part: &Path| {
+        let to = part.with_extension(format!("partial{ending}"));
+        std::fs::rename(part, &to).unwrap();
+        to
+    };
+    let cut = |part: &Path| {
+        let was = part.metadata().unwrap();
+        let f = std::fs::File::options().write(true).open(part).unwrap();
+        f.set_len(was.len() / 2).unwrap();
+        f.set_modified(was.modified().unwrap()).unwrap();
+    };
+    unnamed(&parts[0].0);
+    // Not whole, with its name and without; and not there.
+    cut(&unnamed(&parts[1].0));
+    cut(&parts[2].0);
+    std::fs::remove_file(&parts[3].0).unwrap();
+    std::fs::rename(s.0.join("out.mp4"), s.0.join("first.mp4")).unwrap();
+    let said1 = export();
+    let lost: u64 = parts[1..4].iter().map(|p| p.1).sum();
+    assert_eq!(reused(&said1), 1200 - lost, "{said1}");
+    same_film(&s.0.join("out.mp4"), &s.0.join("first.mp4"));
+    // All are there now, by their names and whole.
+    assert_eq!(s.kept(|n| n.contains(".partial.")), Vec::<PathBuf>::new());
+    assert_eq!(list().iter().map(|p| p.1).sum::<u64>(), 1200);
+    assert_eq!(reused(&export()), 1200);
+}
+
+#[test]
+fn a_listed_part_is_used_if_it_is_there_and_whole() {
+    listed(false);
+}
+
+#[test]
+fn a_listed_part_made_by_nvenc_is_used_if_it_is_there_and_whole() {
+    listed(true);
+}
+
 #[test]
 fn one_export_at_a_time_writes_a_file() {
     if !ffmpeg() {

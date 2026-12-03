@@ -436,6 +436,15 @@ fn whole_frames(file: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// The name the file of a part has until it is whole and on the list: that
+/// of `part0000500.mp4` is `part0000500.partial.mp4`.
+fn unnamed(name: &str) -> String {
+    match name.split_once('.') {
+        Some((stem, ending)) => format!("{stem}.partial.{ending}"),
+        None => format!("{name}.partial"),
+    }
+}
+
 /// Whether an export that wrote to `dir` left something to go on from.
 pub fn left(dir: &Path) -> bool {
     dir.is_dir() && (!Shelf::open(dir).manifest.parts.is_empty() || !unfinished(dir).is_empty())
@@ -462,13 +471,17 @@ impl Shelf {
     pub const HOLD: Duration = Duration::from_secs(1);
 
     /// The shelf in `dir`, with the parts whose files are still as they
-    /// were written.
+    /// were written (those an export was stopped in the middle of naming,
+    /// too).
     pub fn open(dir: &Path) -> Shelf {
         let mut manifest: Manifest = std::fs::read(dir.join(Self::LIST))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        manifest.parts.retain(|name, k| stamp(&dir.join(name)) == Some(k.file));
+        manifest.parts.retain(|name, k| {
+            let is = |name: &str| stamp(&dir.join(name)) == Some(k.file);
+            is(name) || is(&unnamed(name))
+        });
         Shelf {
             dir: dir.to_path_buf(),
             manifest,
@@ -482,6 +495,15 @@ impl Shelf {
     /// of its own, up to its last whole frame, if its frames still hold, and
     /// is taken away otherwise. `key` is a part's key now.
     pub fn begin(&mut self, stay: bool, key: impl Fn(&Range<u64>) -> String) -> Result<(), String> {
+        // Parts that were on the list and didn't get their names any more.
+        let dir = &self.dir;
+        self.manifest.parts.retain(|name, k| {
+            let to = dir.join(name);
+            if stamp(&to) != Some(k.file) {
+                let _ = std::fs::rename(dir.join(unnamed(name)), &to);
+            }
+            stamp(&to) == Some(k.file)
+        });
         let making = std::mem::take(&mut self.manifest.making);
         for (file, start) in unfinished(&self.dir) {
             let stem = file
@@ -507,8 +529,13 @@ impl Shelf {
             let key = key(&frames);
             self.manifest.parts.insert(name, Kept { frames, key, file });
         }
+        // (By its name alone, a file is no part.)
+        remove_parts(&self.dir, |n| !self.manifest.parts.contains_key(n));
         self.manifest.stay |= stay;
-        self.write()
+        self.write()?;
+        // (The first part that is made is on the list at once.)
+        self.written = None;
+        Ok(())
     }
 
     /// The part `stem` is being made: `frames`, or the first of them. `key`
@@ -552,9 +579,11 @@ impl Shelf {
         out
     }
 
-    /// Records a finished part.
+    /// Records a part that is whole and on the disk, but doesn't have its
+    /// name yet: it gets that next. So one that has its name is never lost,
+    /// and one that is recorded is the very file it was recorded as, or none.
     pub fn put(&mut self, name: &str, frames: Range<u64>, key: String) -> Result<(), String> {
-        let file = stamp(&self.dir.join(name)).ok_or_else(|| format!("{name} is gone"))?;
+        let file = stamp(&self.dir.join(unnamed(name))).ok_or_else(|| format!("{name} is gone"))?;
         self.manifest.parts.insert(name.to_string(), Kept { frames, key, file });
         let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
         self.manifest.making.remove(stem);
@@ -961,6 +990,230 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A part as it is made: `frames` of a stream, under the name it has until
+    /// it is on the list.
+    fn written(dir: &Path, name: &str, frames: u64, byte: u8) {
+        let file = std::fs::File::create(dir.join(unnamed(name))).unwrap();
+        let mut w = crate::ts::TsWriter::new(file, crate::ts::Stream::H264);
+        for i in 0..frames {
+            w.write(&[byte; 500], 90_000 + i * 1500, 90_000 + i * 1500, i == 0)
+                .unwrap();
+        }
+    }
+
+    fn named(dir: &Path, name: &str) {
+        std::fs::rename(dir.join(unnamed(name)), dir.join(name)).unwrap();
+    }
+
+    /// The files of parts in `dir`, by name.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = (std::fs::read_dir(dir).unwrap().flatten())
+            .map(|f| f.file_name().into_string().unwrap())
+            .filter(|n| n.strip_prefix("part").is_some_and(|n| n.starts_with(char::is_numeric)))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What an export finds that comes after one that stopped, of the frames
+    /// 0 to 600, with every part's key `key` now.
+    fn gone_on(dir: &Path, key: &str) -> Vec<Range<u64>> {
+        let had = left(dir);
+        let mut s = Shelf::open(dir);
+        s.begin(false, |_| key.into()).unwrap();
+        let used = s.usable(&(0..600), |_, _| true, |_| key.into());
+        assert!(had || used.is_empty(), "{used:?} where nothing was left");
+        // All it has are whole files by their names.
+        assert!(files(dir).iter().all(|n| !n.contains("partial")), "{:?}", files(dir));
+        assert_eq!(files(dir).len(), s.manifest.parts.len());
+        used
+    }
+
+    /// Wherever an export stops while it makes a part, the part is used from
+    /// when it is on the list on, and is the new one, not the one that was
+    /// there before. (One that is made in less than [`Shelf::HOLD`] may not
+    /// be on the list yet, and is made again then.)
+    #[test]
+    fn a_part_is_not_lost_wherever_an_export_stops() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-steps-{}", std::process::id()));
+        for (name, older, quick) in [
+            ("part0.ts", false, false),
+            ("part0.ts", true, false),
+            ("part0.ts", false, true),
+            ("part0.ts", true, true),
+            ("part0.mp4", false, false),
+            ("part0.mp4", true, false),
+        ] {
+            let stream = name.ends_with(".ts");
+            // Stopped before the first step, after it, and so on.
+            for steps in 0..=5 {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut s = Shelf::open(&dir);
+                s.begin(false, |_| String::new()).unwrap();
+                if older {
+                    written(&dir, name, 60, 1);
+                    s.put(name, 0..60, "old".into()).unwrap();
+                    named(&dir, name);
+                }
+                // (Exactly as many bytes as the one before it.)
+                let step: [&dyn Fn(&mut Shelf); 5] = [
+                    &|s: &mut Shelf| {
+                        if stream {
+                            s.start("part0", 0..60, "new".into()).unwrap();
+                            s.save(Duration::ZERO).unwrap();
+                        }
+                    },
+                    &|_| written(&dir, name, 30, 2),
+                    &|_| written(&dir, name, 60, 2),
+                    &|s: &mut Shelf| {
+                        if !quick {
+                            let since = Instant::now().checked_sub(Shelf::HOLD).unwrap();
+                            s.started.insert("part0".into(), since);
+                        }
+                        s.put(name, 0..60, "new".into()).unwrap()
+                    },
+                    &|_| named(&dir, name),
+                ];
+                for step in &step[..steps] {
+                    step(&mut s);
+                }
+                drop(s);
+                let want = match steps {
+                    0 | 1 => 0,
+                    // (Of a stream, what can be read of it is used.)
+                    2 if stream => 29,
+                    3 if stream => 59,
+                    2 | 3 => 0,
+                    4 if quick => 59,
+                    5 if quick => 0,
+                    _ => 60,
+                };
+                let told = format!("{name}, older {older}, quick {quick}, stopped after {steps} steps");
+                let used = gone_on(&dir, "new");
+                let frames: u64 = used.iter().map(|f| f.end - f.start).sum();
+                assert_eq!(frames, want, "{told}");
+                if want > 0 {
+                    let bytes = std::fs::read(dir.join(name)).unwrap();
+                    let has = |byte: u8| bytes.windows(99).any(|w| w == [byte; 99]);
+                    assert!(has(2) && !has(1), "{told}");
+                }
+                // The one before it is there until another takes its name.
+                let kept = older && (steps <= 1 || (!stream && steps <= 3));
+                if kept {
+                    assert_eq!(gone_on(&dir, "old"), vec![0..60], "{told}");
+                } else {
+                    assert!(gone_on(&dir, "old").is_empty(), "{told}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part that is on the list, but isn't there, or isn't what was listed,
+    /// isn't used: whether it has its name or had yet to get it.
+    #[test]
+    fn a_part_on_the_list_that_is_not_whole_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-listed-{}", std::process::id()));
+        // (One that is another is as long, and written a moment later.)
+        let gone = |f: &Path| std::fs::remove_file(f).unwrap();
+        let short = |f: &Path| {
+            let bytes = std::fs::read(f).unwrap();
+            let was = f.metadata().unwrap().modified().unwrap();
+            std::fs::write(f, &bytes[..bytes.len() / 2]).unwrap();
+            let f = std::fs::File::options().write(true).open(f).unwrap();
+            f.set_modified(was).unwrap();
+        };
+        let empty = |f: &Path| std::fs::write(f, "").unwrap();
+        let another = |f: &Path| {
+            let was = f.metadata().unwrap().modified().unwrap();
+            let f = std::fs::File::options().write(true).open(f).unwrap();
+            f.set_modified(was + Duration::from_millis(1)).unwrap();
+        };
+        let damage: [(&str, &dyn Fn(&Path)); 4] = [
+            ("gone", &gone),
+            ("short", &short),
+            ("empty", &empty),
+            ("another", &another),
+        ];
+        for name in ["part60.ts", "part60.mp4"] {
+            for has_its_name in [false, true] {
+                // (Its name is free, or that of the one before it.)
+                for older in [false, true] {
+                    for (what, damage) in damage {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let mut s = Shelf::open(&dir);
+                        s.begin(false, |_| String::new()).unwrap();
+                        let other = name.replace("60", "0");
+                        written(&dir, &other, 60, 3);
+                        s.put(&other, 0..60, "k".into()).unwrap();
+                        if older {
+                            written(&dir, name, 60, 1);
+                            s.put(name, 60..120, "k".into()).unwrap();
+                            named(&dir, name);
+                        }
+                        written(&dir, name, 60, 2);
+                        s.put(name, 60..120, "k".into()).unwrap();
+                        if has_its_name {
+                            named(&dir, name);
+                        }
+                        drop(s);
+                        let told = format!("{name} {what}, named {has_its_name}, older {older}");
+                        damage(&dir.join(match has_its_name {
+                            true => name.to_string(),
+                            false => unnamed(name),
+                        }));
+                        assert_eq!(gone_on(&dir, "k"), vec![0..60], "{told}");
+                        assert_eq!(files(&dir), [other], "{told}");
+                    }
+                }
+            }
+        }
+        // One that is whole takes the place of any other file by its name.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Shelf::open(&dir);
+        written(&dir, "part0.ts", 60, 2);
+        s.put("part0.ts", 0..60, "k".into()).unwrap();
+        std::fs::write(dir.join("part0.ts"), "something").unwrap();
+        // And by its name alone, a file is no part.
+        std::fs::write(dir.join("part120.ts"), "something").unwrap();
+        std::fs::write(dir.join("party.ts"), "something").unwrap();
+        assert_eq!(gone_on(&dir, "k"), vec![0..60]);
+        assert!(std::fs::read(dir.join("part0.ts")).unwrap().len() > 60 * 500);
+        assert!(!dir.join("part120.ts").exists() && dir.join("party.ts").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list that can't be read, or is of parts that are gone, is none.
+    #[test]
+    fn a_list_alone_is_nothing() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-nolist-{}", std::process::id()));
+        for list in [None, Some(""), Some("{\"parts\": {\"part0"), Some("[]")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = Shelf::open(&dir);
+            s.begin(false, |_| String::new()).unwrap();
+            written(&dir, "part0.ts", 60, 2);
+            s.put("part0.ts", 0..60, "k".into()).unwrap();
+            let before = std::fs::read(dir.join(Shelf::LIST)).unwrap();
+            drop(s);
+            match list {
+                // Half a new one beside it, as a machine that stops may leave.
+                None => {
+                    std::fs::write(dir.join("parts.json.new"), &before[..before.len() / 2]).unwrap();
+                    assert_eq!(gone_on(&dir, "k"), vec![0..60]);
+                    continue;
+                }
+                Some(text) => std::fs::write(dir.join(Shelf::LIST), text).unwrap(),
+            }
+            assert!(gone_on(&dir, "k").is_empty(), "{list:?}");
+            assert!(files(&dir).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// However quickly parts are made, the list waits for the disk now and
     /// then; what took long to make is on it at once.
     #[test]
@@ -975,8 +1228,9 @@ mod tests {
             s.start(&format!("part{n}"), frames.clone(), "k".into()).unwrap();
             let since = Instant::now().checked_sub(took).unwrap();
             s.started.insert(format!("part{n}"), since);
-            std::fs::write(dir.join(&name), "frames").unwrap();
+            std::fs::write(dir.join(unnamed(&name)), "frames").unwrap();
             s.put(&name, frames, "k".into()).unwrap();
+            named(&dir, &name);
         };
         // (Just written: as if for an hour.)
         s.written = Instant::now().checked_add(Duration::from_secs(3600));
@@ -1014,8 +1268,9 @@ mod tests {
             ("part100.mp4", 100..160),
             ("part160.mp4", 160..200),
         ] {
-            std::fs::write(dir.join(name), "frames").unwrap();
+            std::fs::write(dir.join(unnamed(name)), "frames").unwrap();
             s.put(name, frames, "k".into()).unwrap();
+            named(&dir, name);
         }
         // One cut short since, one with another key.
         std::fs::write(dir.join("part0.mp4"), "fr").unwrap();
