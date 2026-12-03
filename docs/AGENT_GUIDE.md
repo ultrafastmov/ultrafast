@@ -193,7 +193,9 @@ backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
   middle of. (An export that ran for less than 10 seconds may keep nothing.)
 - Edit the film in between if you like. A frame is used again only if
   rendering it would give the same picture: change one shot, and only that
-  shot's parts are rendered again. The sound is always mixed afresh.
+  shot's parts are rendered again. The sound is always mixed afresh. The film
+  looks the same as one exported in one go, but its data is not identical:
+  each part is encoded on its own.
 - `--fresh` throws away what was kept and renders everything.
 - `--keep-parts` keeps the frames of a finished export too, so after an edit
   the next export renders only what changed. They take as much disk again as
