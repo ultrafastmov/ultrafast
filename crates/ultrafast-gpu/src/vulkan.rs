@@ -57,6 +57,12 @@ const MAX_INPUTS: u32 = 16;
 const BINDING_SAMPLER: u32 = 17;
 const BINDING_PARAMS: u32 = 18;
 const EXTRA_BUFFERS: u32 = 2;
+/// Commands recorded before the GPU gets them. It starts on a long frame
+/// while the rest is being recorded; and handing over a very long one at
+/// once, the driver waits until the GPU has worked through most of it.
+const PIECE: usize = 1024;
+/// Pieces a list is handed over in at most.
+const MAX_PIECES: u32 = 256;
 
 fn err(e: impl std::fmt::Display) -> GpuError {
     GpuError::Execution(e.to_string())
@@ -220,7 +226,10 @@ struct RawBuffer {
 struct Slot {
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
+    /// For the later pieces of long lists.
+    more: Vec<vk::CommandBuffer>,
     fence: vk::Fence,
+    /// When each piece started and ended.
     queries: vk::QueryPool,
     arena: RawBuffer,
     generation: u64,
@@ -610,6 +619,14 @@ fn vk_format(f: PixelFormat) -> vk::Format {
     }
 }
 
+fn new_command_buffer(device: &ash::Device, pool: vk::CommandPool) -> Result<vk::CommandBuffer, vk::Result> {
+    let info = vk::CommandBufferAllocateInfo::default()
+        .command_pool(pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    Ok(unsafe { device.allocate_command_buffers(&info)? }[0])
+}
+
 /// A command pool with one primary command buffer and a signaled fence.
 fn new_pool(
     device: &ash::Device,
@@ -622,15 +639,7 @@ fn new_pool(
         )
     }
     .map_err(err)?;
-    let cb = unsafe {
-        device.allocate_command_buffers(
-            &vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1),
-        )
-    }
-    .map_err(err)?[0];
+    let cb = new_command_buffer(device, pool).map_err(err)?;
     let fence = unsafe {
         device.create_fence(
             &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -650,7 +659,7 @@ impl Inner {
             self.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2),
+                    .query_count(2 * MAX_PIECES),
                 None,
             )
         }
@@ -659,6 +668,7 @@ impl Inner {
         Ok(Slot {
             pool,
             cb,
+            more: Vec::new(),
             fence,
             queries,
             arena,
@@ -1758,6 +1768,8 @@ impl Device {
             written: Default::default(),
             read: Default::default(),
             queries,
+            commands: 0,
+            pieces: 0,
             submitted: false,
             retained: Vec::new(),
             #[cfg(windows)]
@@ -2215,7 +2227,8 @@ pub struct Bindings<'a> {
     pub threadgroup: Option<(u32, u32)>,
 }
 
-/// Records dispatches for one frame into one command buffer.
+/// Records one frame's commands. A long frame's are handed to the GPU in
+/// pieces as they are recorded ([`PIECE`]).
 pub struct CommandList {
     device: Device,
     slot: usize,
@@ -2230,9 +2243,14 @@ pub struct CommandList {
     written: std::collections::HashSet<u64>,
     read: std::collections::HashSet<u64>,
     queries: vk::QueryPool,
+    /// Commands recorded since the GPU was last handed some, and how many
+    /// pieces it was handed.
+    commands: usize,
+    pieces: u32,
     submitted: bool,
     /// What recording ran into (no room for a frame's data): the list is
-    /// not executed, and waiting for it gives this.
+    /// not executed (what is left of it, when the GPU was handed pieces),
+    /// and waiting for it gives this.
     failed: Option<GpuError>,
     /// Texture setup this list does (layouts, uploads).
     setup: Vec<Pending>,
@@ -2260,6 +2278,60 @@ impl CommandList {
         }
         self.read.extend(reads);
         self.written.extend(writes);
+    }
+
+    /// Counts a command about to be recorded, and hands the GPU those
+    /// before it when they are many. (What comes after waits for them where
+    /// it needs to: a barrier reaches back over all that was submitted.)
+    fn count(&mut self) {
+        self.commands += 1;
+        if self.commands <= PIECE || self.pieces + 1 >= MAX_PIECES || self.failed.is_some() {
+            return;
+        }
+        self.commands = 0;
+        let inner = self.device.inner.clone();
+        let lane = self.device.lane.clone();
+        let d = &inner.device;
+        // Without memory for another command buffer this one goes on.
+        let next = {
+            let mut ring = lane.ring.lock().unwrap();
+            let s = &mut ring.1[self.slot];
+            if s.more.len() <= self.pieces as usize {
+                match new_command_buffer(d, s.pool) {
+                    Ok(cb) => s.more.push(cb),
+                    Err(_) => return,
+                }
+            }
+            s.more[self.pieces as usize]
+        };
+        let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        if unsafe { d.begin_command_buffer(next, &once) }.is_err() {
+            return;
+        }
+        let handed = unsafe {
+            let (done, start) = (self.pieces * 2 + 1, self.pieces * 2 + 2);
+            d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
+            d.cmd_reset_query_pool(next, self.queries, start, 2);
+            d.cmd_write_timestamp(next, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, start);
+            let cbs = [self.cb];
+            d.end_command_buffer(self.cb).and_then(|()| {
+                let q = inner.queues[lane.queue].lock().unwrap();
+                d.queue_submit(
+                    *q,
+                    &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                    vk::Fence::null(),
+                )
+            })
+        };
+        self.cb = next;
+        match handed {
+            Ok(()) => {
+                self.pieces += 1;
+                let setup = std::mem::take(&mut self.setup);
+                self.retained.extend(setup.into_iter().map(Retained::Setup));
+            }
+            Err(e) => self.failed = Some(vk_err(&inner, "submitting part of a frame", e)),
+        }
     }
 
     /// Records setup and uploads of textures created since the last
@@ -2320,6 +2392,7 @@ impl CommandList {
     }
 
     pub fn dispatch_ex(&mut self, kernel: &Kernel, out: &Texture, inputs: &[&Texture], params: &[f32], b: Bindings) {
+        self.count();
         self.flush_pending();
         #[cfg(windows)]
         self.prepare_drawable(out);
@@ -2436,6 +2509,8 @@ impl CommandList {
 
     /// Runs a 3D pass: clears, draws, and resolves into `target.resolve`.
     pub fn draw_pass(&mut self, target: DrawTarget, draws: &[Draw]) {
+        self.count();
+        self.commands += draws.len();
         self.flush_pending();
         self.barrier_all();
         let inner = self.device.inner.clone();
@@ -2595,6 +2670,7 @@ impl CommandList {
         if len == 0 {
             return;
         }
+        self.count();
         self.flush_pending();
         self.retained.push(Retained::Buffer(buf.inner.clone()));
         self.hazard(&[], &[buf.inner.raw.buffer.as_raw()]);
@@ -2623,6 +2699,7 @@ impl CommandList {
                 height: d.height,
                 depth: 1,
             })];
+        self.count();
         self.flush_pending();
         self.retained.push(Retained::Texture(src.inner.clone()));
         self.retained.push(Retained::Texture(dst.inner.clone()));
@@ -2661,7 +2738,8 @@ impl CommandList {
         let s = &mut ring.1[self.slot];
         let submitted = unsafe {
             let d = &inner.device;
-            d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 1);
+            let done = self.pieces * 2 + 1;
+            d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
             let cbs = [self.cb];
             #[cfg(windows)]
             let signals = surface::signals(&self.presents);
@@ -2698,6 +2776,7 @@ impl CommandList {
             generation: s.generation,
             fence: s.fence,
             queries: s.queries,
+            pieces: self.pieces + 1,
             failed: None,
         }
     }
@@ -2715,6 +2794,7 @@ impl CommandList {
             generation,
             fence,
             queries: self.queries,
+            pieces: 0,
             failed: self.failed.take(),
         }
         // Dropped here: its slot's fence is signaled again.
@@ -2737,6 +2817,10 @@ impl Drop for CommandList {
         let mut ring = lane.ring.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut ring.1[self.slot];
         s.recording = false;
+        // What the GPU was handed already goes on using it.
+        if self.pieces > 0 {
+            s.retained = std::mem::take(&mut self.retained);
+        }
         unsafe {
             let d = &inner.device;
             let _ = d.end_command_buffer(self.cb);
@@ -2747,6 +2831,18 @@ impl Drop for CommandList {
     }
 }
 
+/// How long the GPU worked on pieces that started and ended at `spans`: they
+/// may overlap, and it may have waited between them for the next.
+fn busy(mut spans: Vec<[u64; 2]>) -> u64 {
+    spans.sort_unstable();
+    let (mut sum, mut until) = (0, 0);
+    for [start, end] in spans {
+        sum += end.saturating_sub(start.max(until));
+        until = until.max(end);
+    }
+    sum
+}
+
 pub struct Submitted {
     device: Arc<Inner>,
     lane: Arc<Lane>,
@@ -2754,6 +2850,7 @@ pub struct Submitted {
     generation: u64,
     fence: vk::Fence,
     queries: vk::QueryPool,
+    pieces: u32,
     /// It never executed, and why.
     failed: Option<GpuError>,
 }
@@ -2764,15 +2861,18 @@ impl Submitted {
         if ring.1[self.slot].generation != self.generation {
             return GpuTiming::default();
         }
-        let mut ts = [0u64; 2];
+        let mut ts = vec![[0u64; 2]; self.pieces as usize];
         let ok = unsafe {
-            self.device
-                .device
-                .get_query_pool_results(self.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64)
+            self.device.device.get_query_pool_results(
+                self.queries,
+                0,
+                ts.as_flattened_mut(),
+                vk::QueryResultFlags::TYPE_64,
+            )
         };
         match ok {
             Ok(()) => GpuTiming {
-                gpu_ms: ts[1].saturating_sub(ts[0]) as f64 * self.device.timestamp_period / 1e6,
+                gpu_ms: busy(ts) as f64 * self.device.timestamp_period / 1e6,
             },
             Err(_) => GpuTiming::default(),
         }
@@ -2803,5 +2903,21 @@ impl Submitted {
         unsafe { self.device.device.wait_for_fences(&[self.fence], true, u64::MAX) }
             .map_err(|e| vk_err(&self.device, "waiting for a frame", e))?;
         Ok(self.timing())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::busy;
+
+    #[test]
+    fn gpu_time_is_the_time_it_worked() {
+        assert_eq!(busy(vec![]), 0);
+        assert_eq!(busy(vec![[10, 20]]), 10);
+        // Overlaps count once, waits between pieces not at all.
+        assert_eq!(busy(vec![[10, 20], [15, 30], [40, 50]]), 30);
+        assert_eq!(busy(vec![[40, 50], [10, 45], [20, 30]]), 40);
+        // Clocks that go backwards.
+        assert_eq!(busy(vec![[20, 10]]), 0);
     }
 }
