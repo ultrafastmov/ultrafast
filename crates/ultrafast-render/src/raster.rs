@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The most lines that what a film with packs draws may come to at once (32
+/// bytes each).
+pub(crate) const MOST_LINES: usize = if cfg!(test) { 200_000 } else { 32_000_000 };
+
 impl Renderer {
     /// Flattened geometry for a raster node, rebuilt only when its key
     /// changes, on texels `px` frame px wide.
@@ -63,10 +67,24 @@ impl Renderer {
                 return Ok(g);
             }
         }
-        let g = Arc::new(match node.op.as_str() {
-            "text" => geom::text_node(id, node, &doc.format, t, outer, &mut self.fonts, &self.base_dir)?,
-            _ => geom::path(id, node, &doc.format, t, outer)?,
-        });
+        // (What a film with packs draws comes to only so many lines, however
+        // large its curves are drawn.)
+        let own = self.geometry.get(name).map_or(0, |(.., g)| g.count());
+        let most = match doc.holds_packs() {
+            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own)),
+            false => usize::MAX,
+        };
+        geom::most_lines(most);
+        let g = match node.op.as_str() {
+            "text" => geom::text_node(id, node, &doc.format, t, outer, &mut self.fonts, &self.base_dir),
+            _ => geom::path(id, node, &doc.format, t, outer),
+        };
+        geom::most_lines(usize::MAX);
+        let g = Arc::new(g?);
+        if g.count() >= most {
+            return Err(RenderError::TooManyLines(id.to_string(), MOST_LINES));
+        }
+        self.lines = self.lines.saturating_sub(own) + g.count();
         if let Some(m) = reveal_falls_short(node, g.units) {
             self.diagnose(id, m);
         }

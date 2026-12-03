@@ -371,6 +371,8 @@ impl Expander<'_> {
         if !doc.holds_packs() {
             return self.moved(doc);
         }
+        // (Some passes measure what they place.)
+        geom::most_lines(crate::raster::MOST_LINES);
         self.most = FROM_PACKS;
         let out = match self.moved(doc) {
             // (With the film's own nodes it may be more: it counts those only
@@ -384,6 +386,7 @@ impl Expander<'_> {
             out => out,
         };
         self.most = usize::MAX;
+        geom::most_lines(usize::MAX);
         out
     }
 

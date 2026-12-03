@@ -5,7 +5,7 @@
 //! nothing.
 
 use crate::unfinished;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::Duration;
 use ultrafast_gpu::HostMemory;
@@ -23,8 +23,12 @@ const PART: u64 = 64;
 const GONE: u64 = 64;
 /// What work with packs may always take.
 const ENOUGH: u64 = 768 << 20;
-/// And the most it may, however much is free. (Twice what the largest place of
-/// a real pack takes at 4K on a driver that runs on the CPU.)
+/// And the most it may, however much is free: so much and so much for each
+/// pixel of its picture (8 GB at 1080p), up to the ceiling. (On a driver that
+/// runs on the CPU the largest place of a real pack takes 2.5 GB at 1080p and
+/// 7.8 GB at 4K.)
+const BASE: u64 = 2 << 30;
+const A_PIXEL: u64 = 3 << 10;
 const CEILING: u64 = 16 << 30;
 /// What the program may hold then, in megabytes, said by whoever runs it
 /// (more than the ceiling or less).
@@ -32,6 +36,8 @@ const MOST_VAR: &str = "ULTRAFAST_PACK_MEMORY_MB";
 
 /// What the program may hold while it works with packs.
 static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Whether someone said so.
+static SAID: AtomicBool = AtomicBool::new(false);
 /// What it holds that work with packs did not take.
 static OTHER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,8 +110,10 @@ fn watch(begins: bool) {
     let kept = KEPT.load(Ordering::SeqCst).min(own);
     let said = std::env::var(MOST_VAR).ok().and_then(|v| v.trim().parse().ok());
     let now = Now { host, own, other: own - kept };
+    ultrafast_gpu::largest_drawn(true);
     OTHER.store(now.other, Ordering::SeqCst);
     MOST.store(most(now, said), Ordering::SeqCst);
+    SAID.store(said.is_some(), Ordering::SeqCst);
     if let Some(why) = too_much(now, MOST.load(Ordering::SeqCst)) {
         over(&why, now);
     }
@@ -124,6 +132,16 @@ fn most(now: Now, said: Option<u64>) -> u64 {
     }
 }
 
+/// What packs may take for a picture of so many pixels (until the first is
+/// drawn, as for one of 1080p).
+fn for_picture(pixels: u64) -> u64 {
+    let pixels = match pixels {
+        0 => 1920 * 1080,
+        n => n,
+    };
+    (BASE + A_PIXEL.saturating_mul(pixels)).min(CEILING)
+}
+
 fn watching() {
     while let Some(wait) = look() {
         std::thread::sleep(Duration::from_millis(wait));
@@ -137,7 +155,10 @@ fn look() -> Option<u64> {
         return Some(50);
     };
     let now = now()?;
-    let most = MOST.load(Ordering::SeqCst);
+    let mut most = MOST.load(Ordering::SeqCst);
+    if !SAID.load(Ordering::SeqCst) {
+        most = most.min(now.other + for_picture(ultrafast_gpu::largest_drawn(false)));
+    }
     if let Some(why) = too_much(now, most) {
         // (Not what is worked on next.)
         pack::during(turn, || over(&why, now));
@@ -157,8 +178,8 @@ fn too_much(now: Now, most: u64) -> Option<String> {
     let Now { host, own, other } = now;
     if own > most {
         return Some(format!(
-            "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began; {MOST_VAR} \
-             says how many megabytes, if the film is meant to be this large)",
+            "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began, or less for a \
+             small picture; {MOST_VAR} says how many megabytes, if the film is meant to be this large)",
             gb(own),
             gb(most)
         ));
@@ -288,6 +309,9 @@ mod tests {
         for said in [200, 40_000] {
             assert_eq!(most(at(20 * GB, GB, GB), Some(said)), said << 20);
         }
+        assert_eq!(for_picture(1920 * 1080), for_picture(0));
+        assert!(for_picture(320 * 180) < 5 * GB / 2 && for_picture(1920 * 1080) > 15 * GB / 2 && for_picture(1920 * 1080) < 8 * GB);
+        assert_eq!(for_picture(3840 * 2160), CEILING);
         // What work with packs took before and it still holds raises nothing,
         // however often it begins anew; what others give back does.
         for kept in [0, 4, 8, 10] {

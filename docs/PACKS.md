@@ -113,8 +113,11 @@ A film may take at most 60,000 nodes, 100,000 copies, 20 million lines and curve
 rich shots in one document), and what it takes may come to 150,000 nodes once it is laid out: a chart is eight nodes for each value, a layer is
 drawn for each camera that shows it, and what is moved over itself doubles each time. (`uf pack check` says so of a part, and drawing it fails.)
 
-While a film that uses packs is worked on, the program may hold what it held and, for packs, half of the memory that was free when it began, 16
-GB at most; `ULTRAFAST_PACK_MEMORY_MB` says another amount, larger or smaller. It also counts as too much when the computer's memory is nearly
+Curves come to more lines the larger they are drawn: what such a film draws may come to 32 million lines.
+
+While a film that uses packs is worked on, the program may hold what it held and, for packs, half of the memory that was free when it began, but
+at most 2 GB and 3 KB for each pixel of its picture (8 GB at 1080p), and 16 GB at most; `ULTRAFAST_PACK_MEMORY_MB` says another amount, larger or
+smaller. It also counts as too much when the computer's memory is nearly
 full and packs took part of it. A command then stops, says so, and leaves nothing half-written. In `uf mcp` and `uf serve`, which have several
 films, only that call or request fails (on the server with 413 `over_limit`, limit `pack_memory`), what it took is given back, and the rest goes
 on; only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched

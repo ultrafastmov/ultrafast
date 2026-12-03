@@ -109,6 +109,12 @@ pub enum RenderError {
          shows it, and each copy of what is moved over itself count)"
     )]
     TooManyNodes(usize),
+    /// Curves drawn very large, in a film that uses packs.
+    #[error(
+        "node `{0}`: what a film that uses packs draws may come to {1} lines at most, and this one to more (a curve is more lines the larger it \
+         is drawn)"
+    )]
+    TooManyLines(NodeId, usize),
     /// A frame that doesn't fit in GPU memory, with everything kept from
     /// earlier frames already let go.
     #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]
@@ -604,6 +610,8 @@ pub struct Renderer {
     /// key, placement), which turns and scales map instead of rebuilding.
     built: HashMap<NodeId, (u64, u64, ops::Affine, Arc<geom::Geometry>)>,
     bounds: HashMap<NodeId, [f32; 4]>,
+    /// The lines in `geometry`.
+    lines: usize,
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
     flat: Option<((u64, u64), Arc<ultrafast_graph::Flat>)>,
@@ -781,6 +789,7 @@ impl Renderer {
             geometry: HashMap::new(),
             built: HashMap::new(),
             bounds: HashMap::new(),
+            lines: 0,
             acc: None,
             videos: HashMap::new(),
             flat: None,
@@ -935,6 +944,7 @@ impl Renderer {
         self.images.set_device(&self.device);
         self.export = None;
         self.geometry.clear();
+        self.lines = 0;
         self.built.clear();
         self.bounds.clear();
         self.acc = None;
@@ -1408,6 +1418,7 @@ impl Renderer {
             // (outlines are flattened and glyphs drawn for their size): a
             // size renders the same however the renderer got to it.
             self.geometry.clear();
+            self.lines = 0;
             self.built.clear();
         }
         if same_view && self.seen_revision == Some((doc.instance, doc.revision)) {
@@ -1429,6 +1440,7 @@ impl Renderer {
         let plan = plan::compile(doc, chains)?;
         // Per-node caches of nodes that no longer exist are dropped.
         self.geometry.retain(|id, _| doc.nodes.contains_key(id));
+        self.lines = self.geometry.values().map(|(.., g)| g.count()).sum();
         self.built.retain(|id, _| doc.nodes.contains_key(id));
         self.bounds.retain(|id, _| doc.nodes.contains_key(id));
         if let Some(three) = self.three.as_mut()
@@ -1667,6 +1679,8 @@ impl Renderer {
     ) -> Result<(CommandList, Placed), RenderError> {
         let start = Instant::now();
         self.encoding = None;
+        let (w, h) = self.frame_size(doc);
+        ultrafast_gpu::drawing(w as u64 * h as u64);
         // (A frame that failed may not have drawn it.)
         if let Some(three) = &mut self.three {
             three.shadow_of = 0;

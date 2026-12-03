@@ -2,7 +2,7 @@
 //! up. (What a driver that runs on the CPU sets aside for pictures says little:
 //! it uses what it draws in, a small part of it.)
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Memory in bytes: all there is to this process, and what is free of it.
@@ -135,6 +135,21 @@ pub fn mind(on: bool) {
 
 pub(crate) fn minded() -> bool {
     MINDED.load(Ordering::Relaxed)
+}
+
+static PIXELS: AtomicU64 = AtomicU64::new(0);
+
+/// A picture of so many pixels is drawn.
+pub fn drawing(pixels: u64) {
+    PIXELS.fetch_max(pixels, Ordering::Relaxed);
+}
+
+/// The pixels of the largest picture drawn since this was last asked `anew`.
+pub fn largest_drawn(anew: bool) -> u64 {
+    match anew {
+        true => PIXELS.swap(0, Ordering::Relaxed),
+        false => PIXELS.load(Ordering::Relaxed),
+    }
 }
 
 /// Nothing more is given to what is being drawn, because of `why`: what asks

@@ -121,13 +121,26 @@ impl Geometry {
 /// Flattening tolerance in output pixels.
 const TOLERANCE: f64 = 0.1;
 
+thread_local! {
+    static MOST_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The most lines that one drawing made on this thread comes to from here on:
+/// it ends there. (A curve is more lines the larger it is drawn. Whoever asks
+/// for a limit has to see whether a drawing is that long.)
+pub fn most_lines(most: usize) {
+    MOST_LINES.set(most);
+}
+
 /// Appends `path` (already in output space) as closed contours: fills need
 /// every subpath closed, whether or not the data closes it.
 fn flatten_closed(path: &BezPath, weight: f32, group: u32, out: &mut Geometry) {
     let mut start = Point::ZERO;
     let mut last = Point::ZERO;
     let mut open = false;
+    let most = MOST_LINES.get().saturating_mul(8);
     kurbo::flatten(path.iter(), TOLERANCE, |el| match el {
+        _ if out.segments.len() >= most => {}
         PathEl::MoveTo(p) => {
             if open {
                 out.push(last, start, weight, group);
