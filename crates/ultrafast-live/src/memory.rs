@@ -83,6 +83,8 @@ fn watch(begins: bool) {
     /// What it took and the program still holds.
     static KEPT: AtomicU64 = AtomicU64::new(0);
     let own = ultrafast_gpu::held_memory().unwrap_or(0);
+    let film = WATCH.get().is_some_and(|(ends, _)| *ends == Ends::Film);
+    ultrafast_gpu::mind(begins && film);
     if !begins {
         KEPT.store(own.saturating_sub(OTHER.load(Ordering::SeqCst)), Ordering::SeqCst);
         ultrafast_gpu::go_on();

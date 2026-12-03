@@ -124,6 +124,19 @@ static HALT: Mutex<Option<String>> = Mutex::new(None);
 /// (Asked for every allocation.)
 static HALTED: AtomicBool = AtomicBool::new(false);
 
+static MINDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether what is drawn from here on may be told to stop. (A driver that runs
+/// on the CPU gets it in small pieces then: it takes the memory it was given
+/// only as it draws, and what it was told to draw can't be taken back.)
+pub fn mind(on: bool) {
+    MINDED.store(on, Ordering::SeqCst);
+}
+
+pub(crate) fn minded() -> bool {
+    MINDED.load(Ordering::Relaxed)
+}
+
 /// Nothing more is given to what is being drawn, because of `why`: what asks
 /// for memory or a kernel fails with it, until [`go_on`].
 pub fn halt(why: &str) {

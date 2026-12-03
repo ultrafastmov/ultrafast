@@ -13,7 +13,7 @@
 
 mod host;
 mod stats;
-pub use host::{HostMemory, go_on, halt, halted, held_memory, host_memory};
+pub use host::{HostMemory, go_on, halt, halted, held_memory, host_memory, mind};
 pub use stats::TransferStats;
 
 #[cfg(backend_metal)]

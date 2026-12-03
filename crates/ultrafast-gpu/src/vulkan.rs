@@ -1756,6 +1756,7 @@ impl Device {
             setup: Vec::new(),
             cb,
             full: Vec::new(),
+            worked: 0,
             recorded: 0,
             arena_ptr,
             arena_buf,
@@ -2225,6 +2226,9 @@ pub struct Bindings<'a> {
 /// The most commands a driver that runs on the CPU gets in one buffer: it
 /// keeps what each of them needs until it has run them all.
 const MOST_RECORDED: usize = 512;
+/// The most it gets before it has worked them off, while what is drawn may be
+/// told to stop: what it draws in takes its memory only then.
+const MOST_MINDED: usize = 16;
 
 /// Records dispatches for one frame into one command buffer (or several, if
 /// the driver runs on the CPU).
@@ -2232,8 +2236,10 @@ pub struct CommandList {
     device: Device,
     slot: usize,
     cb: vk::CommandBuffer,
-    /// Buffers of this list that are full, and the commands in `cb`.
+    /// Buffers of this list that are full, how many of them the driver has
+    /// worked off, and the commands in `cb`.
     full: Vec<vk::CommandBuffer>,
+    worked: usize,
     recorded: usize,
     arena_ptr: *mut u8,
     arena_buf: vk::Buffer,
@@ -2265,7 +2271,9 @@ impl CommandList {
     /// on the CPU. (Barriers order commands across the buffers of a list.)
     fn next_buffer_if_long(&mut self) {
         self.recorded += 1;
-        if !self.device.inner.cpu || self.recorded <= MOST_RECORDED {
+        let minded = crate::host::minded();
+        let most = if minded { MOST_MINDED } else { MOST_RECORDED };
+        if !self.device.inner.cpu || self.recorded <= most {
             return;
         }
         let inner = self.device.inner.clone();
@@ -2290,7 +2298,38 @@ impl CommandList {
             }
             self.full.push(std::mem::replace(&mut self.cb, next));
         }
+        drop(ring);
         self.recorded = 1;
+        if minded {
+            self.work_off();
+        }
+    }
+
+    /// Has the driver work off the full buffers, and asks whether to go on.
+    fn work_off(&mut self) {
+        if self.failed.is_some() {
+            return;
+        }
+        let inner = self.device.inner.clone();
+        let lane = self.device.lane.clone();
+        let fence = lane.ring.lock().unwrap().1[self.slot].fence;
+        let cbs = [vk::SubmitInfo::default().command_buffers(&self.full[self.worked..])];
+        let d = &inner.device;
+        let worked = unsafe {
+            d.reset_fences(&[fence])
+                .and_then(|()| {
+                    let q = inner.queues[lane.queue].lock().unwrap();
+                    d.queue_submit(*q, &cbs, fence)
+                })
+                .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX))
+        };
+        self.worked = self.full.len();
+        let setup = std::mem::take(&mut self.setup);
+        self.retained.extend(setup.into_iter().map(Retained::Setup));
+        let go_on = worked
+            .map_err(|e| vk_err(&inner, "drawing part of a frame", e))
+            .and_then(|()| crate::host::may_go_on());
+        self.failed = go_on.err();
     }
 
     /// Puts a barrier before the next command if it reads or overwrites
@@ -2711,7 +2750,7 @@ impl CommandList {
         let submitted = unsafe {
             let d = &inner.device;
             d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 1);
-            let cbs: Vec<vk::CommandBuffer> = self.full.iter().copied().chain([self.cb]).collect();
+            let cbs: Vec<vk::CommandBuffer> = self.full[self.worked..].iter().copied().chain([self.cb]).collect();
             #[cfg(windows)]
             let signals = surface::signals(&self.presents);
             #[cfg(not(windows))]
