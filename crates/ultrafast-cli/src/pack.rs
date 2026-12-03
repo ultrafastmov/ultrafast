@@ -5,8 +5,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use ultrafast_graph::Document;
-use ultrafast_graph::pack::{self, MANIFEST, Manifest, PARTS, Pack, SHEETS, Store};
+use ultrafast_graph::pack::{self, InUse, MANIFEST, Manifest, PARTS, Pack, SHEETS, Store};
+use ultrafast_live::unfinished::{self, Unfinished};
 use ultrafast_ops::packs;
 use ultrafast_render::Renderer;
 
@@ -23,6 +25,7 @@ pub struct Args<'a> {
 }
 
 pub fn run(a: &Args) -> Result<()> {
+    let _packs = InUse::begin();
     let arg = |k: usize, what: &str| -> Result<&String> { a.pos.get(k + 2).with_context(|| format!("missing {what}")) };
     let out = (a.flag)("--out").map(PathBuf::from);
     match a.pos.get(1).map(String::as_str) {
@@ -98,9 +101,9 @@ fn named(spec: &str) -> (&str, Option<&str>) {
 }
 
 /// A pack by its folder, or by name among those on this computer.
-fn find(spec: &str) -> Result<std::sync::Arc<Pack>> {
+fn find(spec: &str) -> Result<Arc<Pack>> {
     if Path::new(spec).join(MANIFEST).is_file() {
-        return Ok(std::sync::Arc::new(
+        return Ok(Arc::new(
             Pack::open(Path::new(spec)).map_err(anyhow::Error::msg)?,
         ));
     }
@@ -111,15 +114,20 @@ fn find(spec: &str) -> Result<std::sync::Arc<Pack>> {
 }
 
 /// A folder beside `at`, taken away when dropped.
-struct Scratch(PathBuf);
+struct Scratch(PathBuf, #[allow(dead_code)] Unfinished);
 
 impl Scratch {
     fn new(at: &Path) -> Result<Scratch> {
         std::fs::create_dir_all(at).with_context(|| at.display().to_string())?;
         for k in 0..1000 {
             let dir = at.join(format!(".adding-{}-{k}", std::process::id()));
-            if std::fs::create_dir(&dir).is_ok() {
-                return Ok(Scratch(dir));
+            if !dir.exists() {
+                let unfinished = Unfinished::of(&dir, |d| {
+                    let _ = std::fs::remove_dir_all(d);
+                });
+                if std::fs::create_dir(&dir).is_ok() {
+                    return Ok(Scratch(dir, unfinished));
+                }
             }
         }
         bail!("{}: no room for a folder in it", at.display())
@@ -461,7 +469,7 @@ fn use_in(path: &Path, spec: &str) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut doc = Document::from_json(&text)?;
     let before = doc.packs.insert(name.to_string(), p.reference());
-    std::fs::write(path, doc.to_json())?;
+    unfinished::replace(path, doc.to_json())?;
     match before {
         Some(b) if b != p.reference() => println!("{}: {name} {} (was {b})", path.display(), p.reference()),
         _ => println!("{}: {name} {}", path.display(), p.reference()),
@@ -474,10 +482,10 @@ fn freeze(path: &Path, out: Option<PathBuf>) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut doc = Document::from_json(&text)?;
-    doc.load_packs(std::sync::Arc::new(Store::beside(dir)));
+    doc.load_packs(Arc::new(Store::beside(dir)));
     let n = doc.freeze().map_err(anyhow::Error::msg)?;
     let out = out.unwrap_or_else(|| path.to_path_buf());
-    std::fs::write(&out, doc.to_json())?;
+    unfinished::replace(&out, doc.to_json())?;
     println!("{n} parts are {}'s own now: it needs no pack", out.display());
     Ok(())
 }
@@ -533,12 +541,12 @@ fn is_scene(part: &pack::Part) -> bool {
     l <= 0.0 && t <= 0.0 && r >= FRAME[0] && b >= FRAME[1] && r - l < 1.5 * FRAME[0]
 }
 
-type Parts = Vec<(String, std::sync::Arc<pack::Part>)>;
+type Parts = Vec<(String, Arc<pack::Part>)>;
 
 /// Draws pictures of a pack's parts (or of those named in `only`): pages for
 /// each group. Each picture is drawn by itself, so a large pack takes no
 /// more of the graphics card than a small one.
-fn sheet(p: &Pack, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
+fn sheet(p: &Arc<Pack>, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
     let only: Option<Vec<&str>> = only.map(|o| o.split(',').map(str::trim).collect());
     // (Groups of one name, but for their punctuation, share their pages.)
     let mut pages: Vec<(String, Vec<(String, Parts)>)> = Vec::new();
@@ -594,7 +602,7 @@ fn sheet(p: &Pack, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
 }
 
 /// A page: groups, each under its name.
-type Page<'a> = Vec<(Option<&'a str>, Cells, &'a [(String, std::sync::Arc<pack::Part>)])>;
+type Page<'a> = Vec<(Option<&'a str>, Cells, &'a [(String, Arc<pack::Part>)])>;
 
 /// The pages that groups fill.
 fn paged(groups: &[(String, Parts)]) -> Vec<Page<'_>> {
@@ -629,7 +637,7 @@ fn paged(groups: &[(String, Parts)]) -> Vec<Page<'_>> {
 }
 
 /// Draws a page: its height, and its pixels.
-fn draw(r: &mut Renderer, p: &Pack, page: &Page) -> Result<(usize, Vec<u8>)> {
+fn draw(r: &mut Renderer, p: &Arc<Pack>, page: &Page) -> Result<(usize, Vec<u8>)> {
     let mut words = Vec::new();
     let mut cells = Vec::new();
     let mut y = GAP;
@@ -685,7 +693,7 @@ fn words_document(words: &[(String, u32, u32, usize, usize)], height: usize) -> 
 }
 
 /// One part, as its picture shows it.
-fn cell_document(p: &Pack, name: &str, part: &pack::Part, size: [usize; 2]) -> Result<Document> {
+fn cell_document(p: &Arc<Pack>, name: &str, part: &pack::Part, size: [usize; 2]) -> Result<Document> {
     let m = &p.manifest;
     let pic = &part.about.picture;
     let scene = is_scene(part);
@@ -726,27 +734,23 @@ fn cell_document(p: &Pack, name: &str, part: &pack::Part, size: [usize; 2]) -> R
         shown = "placed";
     }
     nodes.insert("cell".into(), json!({ "op": "over", "inputs": ["paper", shown] }));
+    components.insert("cell".into(), json!({ "nodes": nodes, "output": "cell" }));
     let doc = json!({
         "version": 1,
         "format": { "width": format[0] as u32, "height": format[1] as u32, "fps": 30, "duration": 1 },
+        "packs": { p.name(): m.version },
         "components": components,
-        "nodes": nodes,
+        "nodes": { "cell": { "op": "cell" } },
         "output": "cell",
     });
     let mut doc = Document::from_json(&doc.to_string())?;
-    // The very pack that is drawn, wherever it is: the part, and those it
-    // uses.
-    let mut todo = vec![name.to_string()];
-    while let Some(name) = todo.pop() {
-        let key = format!("{}:{name}", p.name());
-        if doc.components.contains_key(&key) {
-            continue;
-        }
-        let part = p.part(&name).map_err(anyhow::Error::msg)?;
-        let uses = part.component.nodes.values().filter_map(|n| pack::split(&n.op));
-        todo.extend(uses.map(|(_, inner)| inner.to_string()));
-        doc.components.insert(key, part.component.clone());
+    // The very pack that is drawn, wherever it is, held to what any film
+    // that uses it is.
+    doc.load_packs(Arc::new(Store::only(p.clone())));
+    if let Some(t) = doc.pack_troubles().iter().find(|t| t.error) {
+        bail!("{}", t.message);
     }
+    doc.borrow_all();
     Ok(doc)
 }
 
@@ -907,7 +911,7 @@ mod tests {
     fn pictures_fit_what_they_show() {
         let part = |b: [f64; 4]| {
             let text = format!(r#"{{"about": "x", "bounds": {b:?}, "nodes": {{"x": {{"op": "solid"}}}}, "output": "x"}}"#);
-            std::sync::Arc::new(Part::parse(&text).unwrap())
+            Arc::new(Part::parse(&text).unwrap())
         };
         let group = |name: &str, n: usize, b: [f64; 4]| -> (String, Parts) {
             (name.into(), (0..n).map(|k| (format!("{name}{k}"), part(b))).collect())
@@ -940,9 +944,11 @@ mod tests {
         assert!(pages.len() > 1 && seen.windows(2).all(|w| w[0] != w[1]));
         // The documents that draw them are whole.
         let d = Dir::new("cells");
-        let p = Pack::open(&d.drawn("src", "1.0.0", "#ff0000")).unwrap();
+        let p = Arc::new(Pack::open(&d.drawn("src", "1.0.0", "#ff0000")).unwrap());
         for part in [p.part("ball").unwrap(), part([0.0, 0.0, 1920.0, 1080.0])] {
             let doc = cell_document(&p, "ball", &part, [300, 222]).unwrap();
+            // (Its words are none of the film's own.)
+            assert_eq!(doc.own_words(), Some(Vec::new()));
             let size = if is_scene(&part) { (1920, 1080) } else { (300, 222) };
             assert_eq!((doc.format.width, doc.format.height), size);
             assert!(doc.components.contains_key("toys:ball"));
@@ -1016,10 +1022,10 @@ mod tests {
         }
         // Code, and files it would read.
         for (node, why) in [
-            (r#"{"op": "shader", "params": {"code": "x"}}"#, "runs its own code"),
+            (r#"{"op": "shader", "params": {"code": "x"}}"#, "packs may not use `shader`"),
             (
                 r#"{"op": "image", "params": {"src": "/home/me/secret.png"}}"#,
-                "names a file",
+                "packs may not use `image`",
             ),
         ] {
             let p = format!(r#"{{"about": "x", "nodes": {{"x": {node}}}, "output": "x"}}"#);

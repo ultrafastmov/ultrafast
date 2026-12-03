@@ -166,6 +166,47 @@ fn what_is_not_the_pack_it_was_made_with_is_not_drawn() {
     assert!(Pack::open(&p.0.join("toys/1.0.0")).unwrap().print().is_none());
 }
 
+/// On a driver that runs on the CPU, pictures leave the computer half of its
+/// free memory while a film uses packs. Any other film has all there is, as
+/// ever; so has every film on a GPU, and one with a limit of its own has that.
+#[test]
+fn only_films_that_use_packs_spare_the_memory() {
+    let p = Packs::new("memory");
+    let device = Device::new().unwrap();
+    let mut r = Renderer::new(device.clone()).unwrap();
+    let total = || device.memory_state().total;
+    let all = total();
+    let packed = p.doc(json!({"o": {"op": "toys:lamp", "params": {"position": [60, 150]}}}));
+    let plain = |nodes: Value| {
+        let doc = json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 4}, "output": "o", "nodes": nodes});
+        Document::from_json(&doc.to_string()).unwrap()
+    };
+    let simple = plain(json!({"o": {"op": "solid", "params": {"color": "#102030"}}}));
+    // (One that is laid out anew, as films with parts are.)
+    let laid_out = plain(json!({"s": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}},
+        "o": {"op": "instances", "params": {"grid": [3, 2], "spacing": 12, "position": [60, 60]}, "inputs": {"source": "s"}}}));
+    for film in [&simple, &laid_out] {
+        r.render_rgba8(film, 0.0).unwrap();
+        assert_eq!(total(), all);
+    }
+    for after in [&simple, &laid_out] {
+        for film in [&packed, &packed] {
+            r.render_rgba8(film, 0.0).unwrap();
+            match device.is_cpu() && ultrafast_gpu::host_memory().is_some() {
+                true => assert!(total() < all, "{} of {all}", total()),
+                false => assert_eq!(total(), all),
+            }
+        }
+        r.render_rgba8(after, 0.0).unwrap();
+        assert_eq!(total(), all);
+    }
+    device.set_memory_limit(300 << 20);
+    for film in [&packed, &simple, &packed] {
+        r.render_rgba8(film, 0.0).unwrap();
+        assert_eq!(total(), 300 << 20);
+    }
+}
+
 /// A session that edits a document looks its parts up again.
 #[test]
 fn edits_bring_in_the_parts_they_name() {

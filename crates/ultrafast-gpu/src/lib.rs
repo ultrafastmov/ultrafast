@@ -13,7 +13,7 @@
 
 mod host;
 mod stats;
-pub use host::{HostMemory, cpu_driver_limit, held_memory, host_memory};
+pub use host::{HostMemory, half_of_free_memory, held_memory, host_memory};
 pub use stats::TransferStats;
 
 #[cfg(backend_metal)]

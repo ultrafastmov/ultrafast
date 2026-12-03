@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The format of packs this reads.
 pub const FORMAT: u32 = 1;
@@ -574,13 +575,22 @@ pub fn home() -> Option<PathBuf> {
 pub struct Store {
     roots: Vec<PathBuf>,
     open: Mutex<HashMap<PathBuf, Arc<Pack>>>,
+    only: Option<Arc<Pack>>,
 }
 
 impl Store {
     pub fn new(roots: Vec<PathBuf>) -> Store {
         Store {
             roots,
-            open: Mutex::default(),
+            ..Store::default()
+        }
+    }
+
+    /// This very pack, wherever it is, and no other.
+    pub fn only(pack: Arc<Pack>) -> Store {
+        Store {
+            only: Some(pack),
+            ..Store::default()
         }
     }
 
@@ -637,6 +647,12 @@ impl Store {
 
     /// A pack by name and version (the newest when there is none given).
     pub fn find(&self, name: &str, version: Option<&str>) -> Result<Arc<Pack>, String> {
+        if let Some(p) = &self.only {
+            return match p.name() == name && version.is_none_or(|v| v == p.manifest.version) {
+                true => Ok(p.clone()),
+                false => Err(format!("pack `{name}` can't be used here: only `{}` is", p.name())),
+            };
+        }
         let have = self.versions(name);
         let Some(version) = version.or(have.first().map(String::as_str)) else {
             let known = self.names();
@@ -715,6 +731,42 @@ impl Store {
     }
 }
 
+/// Held for as long as the program works with packs: by every film that uses
+/// one, and by whatever reads one. Programs that only do so mind the
+/// computer's memory (see [`when_used`]); others run as they always have.
+#[derive(Debug)]
+pub struct InUse(());
+
+static USES: AtomicUsize = AtomicUsize::new(0);
+static WHEN_USED: OnceLock<fn()> = OnceLock::new();
+
+impl InUse {
+    pub fn begin() -> InUse {
+        if USES.fetch_add(1, Ordering::Relaxed) == 0
+            && let Some(begun) = WHEN_USED.get()
+        {
+            begun();
+        }
+        InUse(())
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        USES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the program works with packs right now.
+pub fn any_in_use() -> bool {
+    USES.load(Ordering::Relaxed) > 0
+}
+
+/// Runs `begun` whenever the program begins to work with packs.
+pub fn when_used(begun: fn()) {
+    let _ = WHEN_USED.set(begun);
+}
+
 /// What is wrong with a pack a document uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trouble {
@@ -753,6 +805,12 @@ impl Document {
     /// The components it has from packs.
     pub fn borrowed(&self) -> &BTreeSet<String> {
         &self.borrowed
+    }
+
+    /// All its components come from packs, whatever their names: nothing
+    /// they say is what the film says itself.
+    pub fn borrow_all(&mut self) {
+        self.borrowed.extend(self.components.keys().cloned());
     }
 
     /// What is wrong with the packs it uses.
@@ -827,6 +885,11 @@ impl Document {
         }
         self.troubles.clear();
         let Some(store) = self.store.clone() else { return };
+        if !self.uses_packs() {
+            self.in_use = None;
+            return;
+        }
+        self.in_use.get_or_insert_with(|| Arc::new(InUse::begin()));
         let mut packs: HashMap<String, Result<Arc<Pack>, String>> = HashMap::new();
         for (name, written) in &self.packs {
             let found = store.named(name, written);
@@ -1049,6 +1112,7 @@ mod tests {
         assert!(d.uses_packs() && !d.packs_read());
         d.load_packs(store);
         assert_eq!(d.pack_troubles(), []);
+        assert!(d.in_use.is_some() && any_in_use());
         let names: Vec<&str> = d.borrowed().iter().map(String::as_str).collect();
         assert_eq!(names, ["toys:ball", "toys:pair"]);
         // What it writes is what was read, and equal to it.
@@ -1060,6 +1124,9 @@ mod tests {
         assert_eq!(color("a/a/dot"), Param::Text("#ff0000".into()));
         assert_eq!(color("a/b/dot"), Param::Text("#00ff00".into()));
         // An edit that uses another part finds it, with a preset of it.
+        let mut d = doc("{}", "solid");
+        d.load_packs(f.store());
+        assert!(d.in_use.is_none(), "a film without packs is none that minds them");
         let mut d = doc(&format!(r#"{{"toys": "{reference}"}}"#), "solid");
         d.load_packs(f.store());
         assert!(d.borrowed().is_empty());

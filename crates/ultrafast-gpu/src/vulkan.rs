@@ -286,6 +286,8 @@ struct Inner {
     /// The most device-local memory this process may allocate (0: whatever
     /// the GPU has).
     limit: std::sync::atomic::AtomicU64,
+    /// The same while [`Device::spare_memory`] is on and no limit is set.
+    spare: std::sync::atomic::AtomicU64,
     /// Device memory to count as other programs' ([`Device::pretend_others`]).
     others: std::sync::atomic::AtomicU64,
     timestamp_period: f64,
@@ -742,7 +744,7 @@ impl Inner {
             Dedicated::Buffer(_) => (true, AllocationScheme::GpuAllocatorManaged),
         };
         let device = location == MemoryLocation::GpuOnly;
-        let limit = self.limit.load(Ordering::Relaxed);
+        let limit = self.own_limit();
         let others = self.others.load(Ordering::Relaxed);
         if device && limit > 0 && self.live_bytes.load(Ordering::Relaxed) + requirements.size + others > limit {
             return Err(self.shortage(name, requirements.size));
@@ -793,9 +795,17 @@ impl Inner {
         let _ = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).free(a);
     }
 
+    /// The memory limit this process has (0: none of its own).
+    fn own_limit(&self) -> u64 {
+        match self.limit.load(Ordering::Relaxed) {
+            0 => self.spare.load(Ordering::Relaxed),
+            set => set,
+        }
+    }
+
     /// The GPU's memory now (see [`MemoryState`]).
     fn memory_state(&self) -> MemoryState {
-        let limit = self.limit.load(Ordering::Relaxed);
+        let limit = self.own_limit();
         let m = &self.mem_props;
         let device_heaps = || {
             (0..m.memory_heap_count as usize)
@@ -1230,11 +1240,9 @@ impl Device {
                 std::env::var("ULTRAFAST_GPU_MEMORY_MB")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
-                    .map(|mb| mb << 20)
-                    // (A driver that runs on the CPU would fill the
-                    // computer's own memory.)
-                    .unwrap_or_else(|| if cpu { crate::cpu_driver_limit() } else { 0 }),
+                    .map_or(0, |mb| mb << 20),
             ),
+            spare: Default::default(),
             others: Default::default(),
             timestamp_period: props.limits.timestamp_period as f64,
             queue_family,
@@ -1292,6 +1300,20 @@ impl Device {
     /// GPU. ULTRAFAST_GPU_MEMORY_MB sets it from the start.
     pub fn set_memory_limit(&self, bytes: u64) {
         self.inner.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// While it is on, a driver that runs on the CPU may take half of the
+    /// memory that was free when it was turned on, if no limit is set: its
+    /// pictures are in the computer's own memory. It changes nothing on a
+    /// GPU, whose pictures are in memory of its own.
+    pub fn spare_memory(&self, on: bool) {
+        let inner = &self.inner;
+        let spare = match on && inner.cpu {
+            false => 0,
+            true if inner.spare.load(Ordering::Relaxed) > 0 => return,
+            true => crate::half_of_free_memory().map_or(0, |m| inner.live_bytes.load(Ordering::Relaxed) + m),
+        };
+        inner.spare.store(spare, Ordering::Relaxed);
     }
 
     /// Counts `bytes` of the memory limit as held by other programs: what a

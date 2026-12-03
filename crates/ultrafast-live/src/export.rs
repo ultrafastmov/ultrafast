@@ -31,6 +31,7 @@ use crate::output::Rate;
 use crate::output::{Container, Quality, Settings, Target, VideoCodec};
 use crate::parts::{self, Board, Short};
 use crate::resume::{self, Shelf};
+use crate::unfinished::{self, Unfinished};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportOptions {
@@ -276,6 +277,7 @@ struct Partial {
     /// Where it goes when it is whole (None: written in place).
     to: Option<PathBuf>,
     finished: bool,
+    _unfinished: Option<Unfinished>,
 }
 
 impl Partial {
@@ -286,13 +288,16 @@ impl Partial {
                 file: path.to_path_buf(),
                 to: None,
                 finished: false,
+                _unfinished: None,
             };
         }
         let ext = path
             .extension()
             .map_or(target.container.name().into(), |e| e.to_string_lossy().into_owned());
+        let file = path.with_extension(format!("partial.{ext}"));
         Partial {
-            file: path.with_extension(format!("partial.{ext}")),
+            _unfinished: Some(Unfinished::file(&file)),
+            file,
             to: Some(path.to_path_buf()),
             finished: false,
         }
@@ -447,7 +452,14 @@ fn export_frames(
 
 /// A temporary file, taken away when nothing needs it any more, however the
 /// export ends.
-struct Temp(PathBuf);
+struct Temp(PathBuf, #[allow(dead_code)] Unfinished);
+
+impl Temp {
+    fn new(path: PathBuf) -> Temp {
+        let unfinished = Unfinished::file(&path);
+        Temp(path, unfinished)
+    }
+}
 
 /// A film's sound in a file of its own, and how loud it is.
 struct Sound {
@@ -481,7 +493,7 @@ fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path)
         return Ok(None);
     };
     static N: AtomicU64 = AtomicU64::new(0);
-    let wav = Temp(beside_dir(beside).join(format!(
+    let wav = Temp::new(beside_dir(beside).join(format!(
         ".ultrafast-export-{}-{}.wav",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -541,10 +553,8 @@ fn ffmpeg_command() -> std::process::Command {
 
 /// Runs ffmpeg with `args`, naming it in the error.
 fn run_ffmpeg(args: &[String], what: &str) -> Result<(), String> {
-    let status = ffmpeg_command()
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .status()
+    let status = unfinished::spawn(ffmpeg_command().args(args).stdin(std::process::Stdio::null()))
+        .and_then(|(mut child, _running)| child.wait())
         .map_err(|e| format!("ffmpeg is required to {what}: {e}"))?;
     if status.success() {
         Ok(())
@@ -687,10 +697,7 @@ fn export_ffmpeg(
     }
     args.extend(ffmpeg::mux_args(&t, clock.first));
     args.push(out);
-    let mut child = ffmpeg_command()
-        .args(&args)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
+    let (mut child, _running) = unfinished::spawn(ffmpeg_command().args(&args).stdin(std::process::Stdio::piped()))
         .map_err(|e| format!("cannot start ffmpeg: {e}"))?;
     let prev_mode = renderer.mode();
     renderer.set_mode(Mode::Exact);
@@ -1104,10 +1111,7 @@ mod nvenc {
             args.extend(["-tag:v", "hvc1"].map(String::from));
         }
         args.push(path.to_string_lossy().into_owned());
-        let mut child = ffmpeg_command()
-            .args(&args)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
+        let (mut child, _running) = unfinished::spawn(ffmpeg_command().args(&args).stdin(std::process::Stdio::piped()))
             .map_err(|e| failed(format!("cannot start ffmpeg to mux: {e}")))?;
         let stdin = child.stdin.take().unwrap();
         let mut ts = crate::ts::TsWriter::new(
@@ -1416,6 +1420,7 @@ pub fn export_parallel(
     let scratch = Scratch {
         dir: (!sequence).then(|| parts_dir.clone()),
         keep: parts_kept,
+        _unfinished: (!sequence && !parts_kept).then(|| Unfinished::of(&parts_dir, clear_folder)),
         _lock: lock,
     };
     if !sequence && !parts_kept {
@@ -1741,6 +1746,7 @@ pub fn export_parallel(
 struct Scratch {
     dir: Option<PathBuf>,
     keep: bool,
+    _unfinished: Option<Unfinished>,
     _lock: Option<std::fs::File>,
 }
 
@@ -1748,20 +1754,28 @@ impl Scratch {
     /// Takes the parts away.
     fn clear_parts(&self) {
         let Some(dir) = &self.dir else { return };
-        resume::remove_parts(dir, |_| true);
-        for name in ["parts.txt", "parts.json", "parts.json.new"] {
-            let _ = std::fs::remove_file(dir.join(name));
-        }
+        clear_parts(dir);
     }
 
     /// And the folder.
     fn clear(&self) {
-        self.clear_parts();
         if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join("parts.lock"));
-            let _ = std::fs::remove_dir(dir);
+            clear_folder(dir);
         }
     }
+}
+
+fn clear_parts(dir: &Path) {
+    resume::remove_parts(dir, |_| true);
+    for name in ["parts.txt", "parts.json", "parts.json.new"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+fn clear_folder(dir: &Path) {
+    clear_parts(dir);
+    let _ = std::fs::remove_file(dir.join("parts.lock"));
+    let _ = std::fs::remove_dir(dir);
 }
 
 impl Drop for Scratch {

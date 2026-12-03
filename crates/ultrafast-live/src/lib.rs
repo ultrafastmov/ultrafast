@@ -44,6 +44,7 @@ pub mod record;
 pub mod resume;
 pub mod server;
 pub mod ts;
+pub mod unfinished;
 #[cfg(all(feature = "window", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
 pub mod window;
 
@@ -541,7 +542,7 @@ impl Session {
                     .map(PathBuf::from)
                     .or_else(|| self.path.clone())
                     .ok_or("no path to save to")?;
-                std::fs::write(&path, self.doc.to_json()).map_err(|e| e.to_string())?;
+                unfinished::replace(&path, self.doc.to_json()).map_err(|e| e.to_string())?;
                 if Some(&path) == self.path.as_ref() {
                     self.mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
                 }
@@ -999,6 +1000,7 @@ pub fn png_pixels(rgba: &[u8]) -> (png::ColorType, std::borrow::Cow<'_, [u8]>) {
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let _writing = unfinished::Unfinished::file(path);
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     let (color, px) = png_pixels(rgba);

@@ -61,11 +61,10 @@ fn plain(text: &str, key: &str) -> u64 {
     line.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 
-/// What a driver that runs on the CPU may take for pictures when nothing
-/// says otherwise: half of what is free, as they are in the computer's own
-/// memory and another program may want some of it. 0: not known.
-pub fn cpu_driver_limit() -> u64 {
-    host_memory().map_or(0, |m| (m.free / 2).max(256 << 20))
+/// Half of the memory that is free, but not too little to draw anything
+/// (None where this isn't known).
+pub fn half_of_free_memory() -> Option<u64> {
+    host_memory().map(|m| (m.free / 2).max(256 << 20))
 }
 
 #[cfg(test)]
@@ -101,7 +100,7 @@ mod tests {
             let m = host_memory().unwrap();
             assert!(m.total > 0 && m.free <= m.total);
             assert!(held_memory().unwrap() > 1 << 20);
-            assert!(cpu_driver_limit() >= 256 << 20);
+            assert!(half_of_free_memory().unwrap() >= 256 << 20);
         }
     }
 }
