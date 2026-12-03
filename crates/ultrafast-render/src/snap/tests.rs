@@ -324,7 +324,7 @@ fn what_is_read_once_is_moved_whole() {
             "anchor": [0, 0], "position": {"keys": [[0, [400, 700]], [6, [1000, 730]]]}}},
         "bolt": {"op": "lightning", "params": {"start": [900, 0], "end": [960, 700], "at": 1}},
         "out": {"op": "over", "inputs": ["tree_at", "bolt"]},
-        "holds": snap(json!([{"what": "bolt.end", "to": "tree_at", "from": 1, "until": 2}]))});
+        "holds": snap(json!([{"what": "bolt.end", "to": "tree_at"}]))});
     let flat = laid(&film(nodes.clone(), json!({})));
     assert_eq!(said(nodes, json!({})), Vec::<String>::new());
     let bolt = flat.doc.nodes["bolt/__held"].inputs["source"].clone();

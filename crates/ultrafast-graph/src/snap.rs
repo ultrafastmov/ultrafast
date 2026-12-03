@@ -3,8 +3,8 @@
 //! nothing). Here is what each line says, and which one counts at a moment;
 //! where the points are is worked out once the film is laid out.
 
-use crate::{Item, Node, NodeId, Param};
-use std::collections::BTreeMap;
+use crate::{Document, Item, Node, NodeId, Param};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Lists of holds. No picture: nothing reads them.
 pub const OPS: &[&str] = &["snap", "touch"];
@@ -54,6 +54,90 @@ impl Name {
         }
         best
     }
+}
+
+/// Whether a text could be a point's name.
+pub fn may_name(s: &str) -> bool {
+    !s.is_empty() && s.len() < 200 && !s.starts_with(['$', '@', '#']) && !s.contains([' ', ','])
+}
+
+/// What a document's own lists and names tie together: where what moves goes
+/// depends on more than what it reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tie {
+    /// The node that moves (None: it can't be told, it may be any).
+    pub moves: Option<NodeId>,
+    /// What that depends on: the two things, all they are drawn from and all
+    /// they are seen through.
+    pub on: BTreeSet<NodeId>,
+    /// The line, as it is written (a name: nothing, its node says it).
+    pub said: String,
+}
+
+/// The lines of a document's own lists, and the points its nodes name. (What a
+/// component has is part of the component.)
+pub fn ties(doc: &Document) -> Vec<Tie> {
+    let nodes = &doc.nodes;
+    let named = |s: &str| Name::of(s, nodes).filter(|_| may_name(s)).map(|n| n.node);
+    let mut over: BTreeMap<&str, Vec<&NodeId>> = BTreeMap::new();
+    for (id, n) in nodes {
+        for s in n.sources() {
+            over.entry(s).or_default().push(id);
+        }
+    }
+    let around = |id: &NodeId| {
+        let mut out: BTreeSet<NodeId> = [id.clone()].into();
+        let mut up = vec![id];
+        while let Some(at) = up.pop() {
+            let more = over.get(at.as_str()).into_iter().flatten();
+            up.extend(more.filter(|r| out.insert((**r).clone())));
+        }
+        let mut down = vec![id];
+        let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+        while let Some(at) = down.pop() {
+            for s in nodes.get(at).into_iter().flat_map(Node::sources) {
+                if seen.insert(s) {
+                    down.push(s);
+                }
+            }
+        }
+        out.extend(seen.into_iter().cloned());
+        out
+    };
+    let mut out = Vec::new();
+    for (id, n) in nodes {
+        if n.op == "snap" {
+            for i in &n.items {
+                let text = |k: &str| match i.params.get(k) {
+                    Some(Param::Text(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                let moves = text("what").and_then(named);
+                let to = text("to").map(named);
+                let on = match (&moves, &to) {
+                    (Some(a), None) => around(a),
+                    (Some(a), Some(Some(b))) => around(a).into_iter().chain(around(b)).collect(),
+                    // (Shots have it, or nothing does.)
+                    _ => nodes.keys().cloned().collect(),
+                };
+                let said = serde_json::to_string(i).unwrap_or_default();
+                out.push(Tie { moves, on, said });
+            }
+            continue;
+        }
+        for p in n.params.values() {
+            let Param::Text(s) = p else { continue };
+            let Some(to) = named(s).filter(|to| to != id) else {
+                continue;
+            };
+            out.push(Tie {
+                moves: Some(id.clone()),
+                on: around(id).into_iter().chain(around(&to)).collect(),
+                said: String::new(),
+            });
+        }
+    }
+    out
 }
 
 /// What a point is stuck to.

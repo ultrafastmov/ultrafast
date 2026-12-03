@@ -159,10 +159,7 @@ pub fn can_follow(op: &str, k: &str) -> bool {
     is_point(op, k) && !READ_ONCE.contains(&(op, k))
 }
 
-/// Whether a text could be a point's name.
-pub fn may_name(s: &str) -> bool {
-    !s.is_empty() && s.len() < 200 && !s.starts_with(['$', '@', '#']) && !s.contains([' ', ','])
-}
+pub use ultrafast_graph::snap::may_name;
 
 fn all_params(s: &OpSchema) -> impl Iterator<Item = &'static P> {
     s.params.iter().chain(s.extra.iter().flat_map(|g| g.iter()))
