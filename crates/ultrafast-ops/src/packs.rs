@@ -208,12 +208,14 @@ pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec
             None => all.push((entry.group.clone(), vec![(part, entry)])),
         }
     }
-    let first = all.first().and_then(|(_, parts)| parts.first());
-    let first = first.map(|(part, _)| part.as_str()).unwrap_or("part");
     let names = format!("`\"packs\": {{\"{name}\": \"{}\"}}`", pack.reference());
-    let settings = (ask.part)(first);
+    let first_of = |group: Option<&(String, Vec<(String, Entry)>)>| -> String {
+        let part = group.and_then(|(_, parts)| parts.first());
+        part.map(|(part, _)| part.clone()).unwrap_or_else(|| "part".into())
+    };
     if let Some(groups) = groups {
         let chosen = chosen(&all, groups)?;
+        let settings = (ask.part)(&first_of(chosen.first().copied()));
         let mut md = format!("# Of the {name} pack, {}\n\n{WORDS}\n\n", m.version);
         md += &format!(
             "A document that uses them names the pack: {names}. Their settings: `{settings}` (several at once).\n"
@@ -225,6 +227,8 @@ pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec
         }
         return Ok((md, pictures));
     }
+    let first = first_of(all.first());
+    let settings = (ask.part)(&first);
     let mut md = format!("# The {name} pack, {}", m.version);
     if !m.title.is_empty() {
         md += &format!(": {}", line_of(&m.title));

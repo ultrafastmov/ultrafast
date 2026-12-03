@@ -703,7 +703,7 @@ fn cell_document(p: &Pack, name: &str, part: &pack::Part, size: [usize; 2]) -> R
     nodes.insert("cell".into(), json!({ "op": "over", "inputs": ["paper", shown] }));
     let doc = json!({
         "version": 1,
-        "format": { "width": format[0], "height": format[1], "fps": 30, "duration": 1 },
+        "format": { "width": format[0] as u32, "height": format[1] as u32, "fps": 30, "duration": 1 },
         "components": components,
         "nodes": nodes,
         "output": "cell",
@@ -913,6 +913,18 @@ mod tests {
         }
         assert_eq!(seen.len(), 73);
         assert!(pages.len() > 1 && seen.windows(2).all(|w| w[0] != w[1]));
+        // The documents that draw them are whole.
+        let d = Dir::new("cells");
+        let p = Pack::open(&d.drawn("src", "1.0.0", "#ff0000")).unwrap();
+        for part in [p.part("ball").unwrap(), part([0.0, 0.0, 1920.0, 1080.0])] {
+            let doc = cell_document(&p, "ball", &part, [300, 222]).unwrap();
+            let size = if is_scene(&part) { (1920, 1080) } else { (300, 222) };
+            assert_eq!((doc.format.width, doc.format.height), size);
+            assert!(doc.components.contains_key("toys:ball"));
+            assert!(doc.flatten().unwrap().missing.is_empty());
+        }
+        let words = [("a name".to_string(), 20, 600, 16, 30)];
+        assert_eq!(words_document(&words, 400).unwrap().format.height, 400);
         // A cell's middle is shown whole, its corners round.
         assert_eq!(rounded([50.0, 50.0], [100.0, 100.0]), 1.0);
         assert_eq!(rounded([0.5, 50.0], [100.0, 100.0]), 1.0);
