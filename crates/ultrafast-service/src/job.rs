@@ -978,6 +978,7 @@ impl Engine {
             Ok(r) => self.renderer = r,
             Err(e) => eprintln!("ultrafast-service: renderer rebuild failed: {e}"),
         }
+        ultrafast_live::memory::give_back();
         match over {
             Some(e) => out.map_err(|_| e),
             None => out,

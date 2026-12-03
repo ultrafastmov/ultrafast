@@ -61,6 +61,16 @@ pub fn end_film(last: fn(&str)) {
     }
 }
 
+/// Gives the computer what was freed: the allocator keeps it for later (after
+/// a film that took a lot, GBs of it).
+pub fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it gives up only what nobody uses.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The memory as it is.
 #[derive(Clone, Copy)]
 struct Now {

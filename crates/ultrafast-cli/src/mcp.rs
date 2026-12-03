@@ -179,6 +179,7 @@ impl Toolbox for Local {
                 // What its film took is given back: it is read anew next time.
                 let film = self.path(a).ok().and_then(|p| std::fs::canonicalize(p).ok());
                 film.map(|p| self.sessions.remove(&p));
+                ultrafast_live::memory::give_back();
                 done.map_err(|_| why)?
             }
         };
