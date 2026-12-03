@@ -1525,6 +1525,8 @@ pub const STROKE_PARAMS: &[&str] = &["stroke", "join", "cap", "dash", "dash_offs
 
 /// The param that makes a path's edge uneven.
 const ROUGH: &str = "rough";
+/// The hidden param that says how cloth hangs (see [`crate::drape`]).
+pub const DRAPE: &str = "drape";
 
 /// How often a rough edge has been drawn again by `t` (`boil` times a
 /// second).
@@ -1744,6 +1746,14 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
         }
         false => local,
     };
+    // Cloth that bends with a figure's legs.
+    if let Some(d) = node
+        .params
+        .get(DRAPE)
+        .and_then(|p| crate::drape::Drape::of(&p.eval(t)?))
+    {
+        return Ok(d.over(&local));
+    }
     Ok(local)
 }
 

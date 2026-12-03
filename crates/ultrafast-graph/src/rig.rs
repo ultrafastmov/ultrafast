@@ -10,11 +10,20 @@ use crate::computed::Motion;
 use crate::{Item, Node, Param};
 use std::collections::{BTreeMap, HashMap};
 
+mod acts;
+mod body;
+
+use acts::{Act, Stand};
+use body::{Bend, Body, End, Parts};
+
 /// Numbers [`Rig::at`] gives the whole figure, then each bone: the figure's
 /// position and scale; a bone's position (where its pivot is), rotation
 /// (degrees) and scale.
 pub const ROOT: usize = 4;
 pub const PER_BONE: usize = 5;
+/// And how each bone that is cloth hangs over the legs (as `ultrafast-geom`'s
+/// `drape` reads it), after all bones.
+pub const PER_DRAPE: usize = 15;
 
 type P = [f64; 2];
 
@@ -160,6 +169,12 @@ struct Bone {
     /// Its middle joint bends forward (+1) or back (-1).
     bend: Option<f64>,
     leg: Option<Leg>,
+    /// The top of an arm: whether it is the far one.
+    arm: Option<bool>,
+    /// A foot: how far ahead of where it turns its sole goes.
+    toe: Option<f64>,
+    /// Cloth: how much it goes with the legs, 0..1.
+    drape: f64,
     swing: f64,
     lag: f64,
     looks: Looks,
@@ -192,11 +207,9 @@ struct Pose {
 /// What is worked out when bones are placed.
 #[derive(Clone, Copy, Default)]
 struct How<'a> {
-    /// How much feet keep to the ground.
-    planted: f64,
-    /// Feet go where they stand or step.
-    steps: bool,
-    /// Arms and legs go where they reach.
+    /// Arms and legs go where they stand, step, and by what it does.
+    ends: bool,
+    /// And where they are told to reach.
     reach: bool,
     /// Only these bones (with a bone, all that hold it).
     only: Option<&'a [bool]>,
@@ -210,7 +223,11 @@ pub struct Rig {
     order: Vec<usize>,
     /// The first bone under each.
     child: Vec<Option<usize>>,
+    /// Which bones are its arms, legs and spine.
+    parts: Parts,
     poses: Vec<Pose>,
+    /// What it does, by when.
+    acts: Vec<Act>,
     params: BTreeMap<String, Param>,
     gait: Gait,
     legs: usize,
@@ -261,7 +278,7 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
-    "parent", "pivot", "tip", "bend", "leg", "swing", "lag", "looks", "blink", "mouth", "breath",
+    "parent", "pivot", "tip", "bend", "leg", "arm", "toe", "drape", "swing", "lag", "looks", "blink", "mouth", "breath",
 ];
 const POSE_KEYS: &[&str] = &["pose", "shift"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
@@ -272,12 +289,21 @@ fn is_pose(i: &Item) -> bool {
     i.params.contains_key("pose")
 }
 
+/// Whether an item is something it does.
+fn is_act(i: &Item) -> bool {
+    i.params.contains_key("do")
+}
+
+fn is_bone(i: &Item) -> bool {
+    !is_pose(i) && !is_act(i)
+}
+
 impl Rig {
     /// The rig a node says, and what is wrong with it. None when that stops
     /// it.
     pub fn of(n: &Node) -> (Option<Rig>, Vec<Wrong>) {
         let mut bad: Vec<Wrong> = Vec::new();
-        let bones: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, i)| !is_pose(i)).collect();
+        let bones: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, i)| is_bone(i)).collect();
         let ids: Vec<String> = bones.iter().map(|(k, i)| i.name(*k)).collect();
         let mut place: HashMap<&str, usize> = HashMap::new();
         for (b, id) in ids.iter().enumerate() {
@@ -316,6 +342,15 @@ impl Rig {
                     None
                 }
             });
+            let arm = match text(p, "arm") {
+                None => None,
+                Some("near") => Some(false),
+                Some("far") => Some(true),
+                Some(s) => {
+                    bad.push(wrong(id, format!("unknown arm `{s}` (near | far)"), true));
+                    None
+                }
+            };
             let looks = match (text(p, "looks"), id.as_str()) {
                 (Some("eyes"), _) => Looks::Eyes(3.0),
                 (Some("head"), _) | (None, "head") => Looks::Head,
@@ -340,6 +375,11 @@ impl Rig {
                 tip: pair(p, "tip"),
                 bend,
                 leg,
+                arm,
+                toe: number(p, "toe"),
+                drape: number(p, "drape")
+                    .unwrap_or(on(p, "drape").unwrap_or(false) as u8 as f64)
+                    .clamp(0.0, 1.0),
                 swing: number(p, "swing").unwrap_or(0.0),
                 lag: number(p, "lag").unwrap_or(0.0).clamp(0.0, 4.0),
                 looks,
@@ -434,27 +474,50 @@ impl Rig {
                 bad.push(wrong(&bone.id, why, true));
             }
         }
+        let mut acts = Vec::new();
+        for (place, item) in n.items.iter().enumerate().filter(|(_, i)| is_act(i)) {
+            let name = item.name(place);
+            match Act::of(&name, &item.params) {
+                Ok(a) => acts.push(a),
+                Err(why) => bad.push(wrong(name, why, true)),
+            }
+        }
+        acts.sort_by(|a, b| a.at.total_cmp(&b.at));
         if bad.iter().any(|w| w.error) {
             return (None, bad);
         }
-        let rig = Rig {
+        let mut rig = Rig {
             bones: out,
             order,
             child,
+            parts: Parts::default(),
             poses,
+            acts,
             params: n.params.clone(),
             gait,
             legs,
             seed: number(&n.params, "seed").unwrap_or(1.0),
         };
+        rig.parts = Parts::of(&rig.bones, &rig.child, |b| rig.lower(b));
+        for a in &rig.acts {
+            if let Some(why) = rig.lacks(a) {
+                bad.push(wrong(&a.name, why, true));
+            }
+        }
+        if bad.iter().any(|w| w.error) {
+            return (None, bad);
+        }
         (Some(rig), bad)
     }
 
     /// Whether an item of a rig may say `k`: a bone's keys, or in a pose the
     /// name of a bone.
     pub fn takes(n: &Node, item: &Item, k: &str) -> bool {
+        if is_act(item) {
+            return acts::KEYS.contains(&k);
+        }
         match is_pose(item) {
-            true => POSE_KEYS.contains(&k) || n.items.iter().enumerate().any(|(i, b)| !is_pose(b) && b.name(i) == k),
+            true => POSE_KEYS.contains(&k) || n.items.iter().enumerate().any(|(i, b)| is_bone(b) && b.name(i) == k),
             false => BONE_KEYS.contains(&k),
         }
     }
@@ -563,7 +626,8 @@ impl Rig {
     /// Whether anything about it changes with time.
     pub fn moves(&self) -> bool {
         let animated = |p: &Option<Param>| p.as_ref().is_some_and(Param::is_animated);
-        self.params.values().any(Param::is_animated)
+        !self.acts.is_empty()
+            || self.params.values().any(Param::is_animated)
             || self
                 .poses
                 .iter()
@@ -649,7 +713,12 @@ impl Rig {
                 .filter(|k| self.bones[*k].reach_at.is_some() && under(*k))
                 .find_map(|k| Some((k, of(k)?))),
         };
-        let Some((mut on, mut at)) = told else {
+        // (A hand that says where its palm is brings that.)
+        let palm = || {
+            let hand = self.child[low].filter(|_| self.bones[b].leg.is_none())?;
+            Some((hand, self.bones[hand].tip?))
+        };
+        let Some((mut on, mut at)) = told.or_else(palm) else {
             return Some((low, end));
         };
         // (A hand turns on the wrist, whatever the arm does.)
@@ -691,9 +760,37 @@ impl Rig {
         (step, moving, stride)
     }
 
+    /// How far ahead of and behind a leg's end its foot goes, for one whose
+    /// foot turns.
+    fn sole(&self, b: usize) -> Option<(f64, f64)> {
+        let foot = self.child[self.lower(b)?.0]?;
+        let (toe, heel) = match self.legs {
+            0..=2 => (0.27, 0.07),
+            _ => (0.06, 0.03),
+        };
+        let told = self.bones[foot].toe;
+        Some((told.unwrap_or(toe * self.parts.leg), heel * self.parts.leg))
+    }
+
+    /// Where a leg's end goes when its foot turns by `a` (radians): on its
+    /// toes, or (below 0) on its heel.
+    fn rolled(&self, b: usize, a: f64) -> P {
+        let Some((toe, heel)) = self.sole(b) else {
+            return [0.0; 2];
+        };
+        let from = match a > 0.0 {
+            true => [-toe, -self.parts.ankle],
+            false => [heel, -self.parts.ankle],
+        };
+        sub(turned(from, a), from)
+    }
+
     /// Where a leg's foot is, from where it stands at rest (in its own
     /// space), whether it is on the ground, and the foot's pitch.
-    fn foot(&self, leg: Leg, t: f64) -> (P, bool, f64) {
+    fn foot(&self, b: usize, t: f64) -> (P, bool, f64) {
+        let Some(leg) = self.bones[b].leg else {
+            return ([0.0; 2], true, 0.0);
+        };
         let (step, moving, stride) = self.stride(t);
         if moving <= 0.0 {
             return ([0.0; 2], true, 0.0);
@@ -703,21 +800,29 @@ impl Rig {
         let lift = self.num("lift", t, high * self.leg_length());
         let u = (step - self.gait.lands(leg)).rem_euclid(1.0);
         let half = stride * down / 2.0;
+        // It comes down on its heel, rolls, and goes up on its toes.
+        let (heel, toes) = match (self.gait, self.legs) {
+            (Gait::Walk, 0..=2) => (-0.26, 0.6),
+            (Gait::Run, 0..=2) => (-0.1, 0.8),
+            (Gait::Walk, _) => (-0.1, 0.4),
+            _ => (-0.1, 0.5),
+        };
+        let from = |x: f64, pitch: f64| add([x, 0.0], self.rolled(b, pitch));
         let (at, stands, pitch) = if u < down {
             // On the ground, it goes back just as the body goes forward.
-            let roll = smooth((u / down - 0.7) / 0.3);
-            ([half - stride * u, 0.0], true, 0.35 * roll)
+            let w = u / down;
+            let pitch = heel * (1.0 - smooth(w / 0.16)) + toes * smooth((w - 0.66) / 0.34).powf(1.2);
+            (from(half - stride * u, pitch * moving), true, pitch)
         } else {
             let v = (u - down) / (1.0 - down);
-            let x = -half + 2.0 * half * smooth(v);
-            let y = -lift * (std::f64::consts::PI * v.powf(0.8)).sin().max(0.0);
-            (
-                [x, y],
-                false,
-                0.35 * (1.0 - smooth(v * 2.2)) - 0.2 * smooth((v - 0.5) * 2.0),
-            )
+            let pitch = toes * (1.0 - smooth(v / 0.5)) + heel * smooth((v - 0.55) / 0.4);
+            let (a, z) = (from(-half, toes * moving), from(half, heel * moving));
+            let x = a[0] + (z[0] - a[0]) * smooth(v.powf(1.1));
+            let y = a[1] + (z[1] - a[1]) * smooth(v);
+            let up = lift * (std::f64::consts::PI * v.powf(0.8)).sin().max(0.0).powf(1.2);
+            ([x, y - up], false, pitch)
         };
-        ([at[0] * moving, at[1] * moving], stands, pitch * moving)
+        ([at[0] * moving, at[1] * moving.min(1.0)], stands, pitch * moving)
     }
 
     /// How far off the ground the whole figure is: only while no foot is on
@@ -745,12 +850,10 @@ impl Rig {
         high * self.leg_length() * up * up * moving
     }
 
-    /// A joint's turn (radians) and shift from poses and its own params, at
-    /// `t`.
-    fn posed(&self, t: f64) -> (Vec<f64>, Vec<P>, P) {
-        let mut turn = vec![0.0; self.bones.len()];
-        let mut shift = vec![[0.0; 2]; self.bones.len()];
-        let mut whole = [0.0; 2];
+    /// A body by its poses and its joints' own params, at `t`.
+    fn posed(&self, t: f64) -> Body {
+        let mut body = Body::new(self.bones.len());
+        let Body { turn, shift, whole, .. } = &mut body;
         let num = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
         let two = |p: &Param| match p.eval(t).as_deref() {
             Some([a, b, ..]) => [*a, *b],
@@ -766,7 +869,7 @@ impl Rig {
             }
             if let Some(s) = &p.shift {
                 let s = two(s);
-                whole = add(whole, [w * s[0], w * s[1]]);
+                *whole = add(*whole, [w * s[0], w * s[1]]);
             }
         }
         for (b, bone) in self.bones.iter().enumerate() {
@@ -787,39 +890,117 @@ impl Rig {
                 }
             }
         }
-        (turn.into_iter().map(f64::to_radians).collect(), shift, whole)
+        for a in turn.iter_mut() {
+            *a = a.to_radians();
+        }
+        body
     }
 
-    /// The bones' places at `t`. `late`: with what follows late.
-    fn solve(&self, t: f64, late: bool, how: How) -> Vec<Placed> {
-        let (turn, shift, whole) = self.posed(t);
-        let planted = match self.gait {
+    /// How much its feet keep to the ground.
+    fn planted(&self, t: f64) -> f64 {
+        match self.gait {
             Gait::None => 0.0,
             _ => self.num("planted", t, 1.0).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Where each leg ends as it stands, steps or is posed.
+    fn stands(&self, t: f64, body: &Body) -> Vec<Option<Stand>> {
+        let planted = self.planted(t);
+        let posed = (planted < 1.0).then(|| self.place(t, body, How::default()));
+        let of = |(b, bone): (usize, &Bone)| {
+            bone.leg?;
+            let (low, end) = self.lower(b)?;
+            let (off, stands, pitch) = self.foot(b, t);
+            let air = if stands { 0.0 } else { self.air(t) };
+            let step = Stand {
+                to: add(end, sub(off, [0.0, air])),
+                pitch,
+            };
+            let Some(posed) = &posed else { return Some(step) };
+            let at = &posed[low];
+            let as_posed = add(at.at, turned(sub(end, self.bones[low].pivot), at.turn));
+            let pitch = self.child[low].map_or(0.0, |f| posed[f].turn);
+            Some(Stand {
+                to: body::mid(as_posed, step.to, planted),
+                pitch: mixed(pitch, step.pitch, planted),
+            })
         };
+        self.bones.iter().enumerate().map(of).collect()
+    }
+
+    /// A body at `t`, with what it does, and leaning to what it reaches.
+    fn told(&self, t: f64, reach: bool) -> Body {
+        let (mut body, stands, bent) = self.trunk(t, reach);
+        if !stands.is_empty() {
+            self.hands(t, &mut body, &stands, bent);
+        }
+        body
+    }
+
+    /// The same before its hands are: also where its legs stand (nothing,
+    /// when it stands as it is posed), and how it bends.
+    fn trunk(&self, t: f64, reach: bool) -> (Body, Vec<Option<Stand>>, Bend) {
+        let mut body = self.posed(t);
+        let planted = self.planted(t);
+        if self.acts.is_empty() && planted <= 0.0 && !(reach && self.reaching()) {
+            return (body, Vec::new(), Bend::default());
+        }
+        let stands = self.stands(t, &body);
+        self.act(t, &mut body, &stands);
+        let bent = self.lean(t, &mut body, reach);
+        // Feet: from where they stand to where what it does puts them.
+        for (b, stand) in stands.iter().enumerate() {
+            let Some(stand) = stand else { continue };
+            // (Legs that are joints hold on to the ground as it bends.)
+            let much = planted.max(smooth(bent.much.abs() / 0.04));
+            let end = End {
+                to: stand.to,
+                much,
+                pitch: Some(stand.pitch),
+            };
+            body.ends[b] = match body.ends[b] {
+                None => (much > 0.0).then_some(end),
+                Some(e) => Some(End {
+                    to: body::mid(stand.to, e.to, e.much),
+                    much: much + (1.0 - much) * e.much,
+                    pitch: Some(mixed(stand.pitch, e.pitch.unwrap_or(stand.pitch), e.much)),
+                }),
+            };
+        }
         // How far the body sinks so that the feet on the ground stay there.
-        let mut sink = 0.0;
         if planted > 0.0 {
-            let up = self.place(t, &turn, &shift, whole, How::default());
+            let up = self.place(t, &body, How::default());
+            let mut sink = 0.0;
             for (b, bone) in self.bones.iter().enumerate() {
-                let (Some(leg), Some((low, end))) = (bone.leg, self.lower(b)) else {
+                let (Some(_), Some((low, end)), Some(foot)) = (bone.leg, self.lower(b), body.ends[b]) else {
                     continue;
                 };
-                let (off, _, _) = self.foot(leg, t);
                 let knee = self.bones[low].pivot;
                 let long = (length(sub(knee, bone.pivot)) + length(sub(end, knee))) * 0.999;
-                let d = sub(add(end, off), up[b].at);
+                let to = match self.air(t) {
+                    0.0 => foot.to,
+                    air => add(foot.to, [0.0, air]),
+                };
+                let d = sub(to, up[b].at);
                 let most = (long * long - d[0] * d[0]).max(0.0).sqrt();
                 sink = f64::max(sink, d[1] - most);
             }
             sink -= self.air(t);
-            sink *= planted;
+            body.whole[1] += sink * planted * (1.0 - body.held_up);
         }
-        let how = How {
-            planted,
-            steps: true,
-            ..how
-        };
+        (body, stands, bent)
+    }
+
+    /// Whether anything makes it lean.
+    fn reaching(&self) -> bool {
+        self.parts.arms.iter().flatten().any(|a| self.bones[*a].reach.is_some())
+    }
+
+    /// The bones' places at `t`. `late`: with what follows late.
+    fn solve(&self, t: f64, late: bool, how: How) -> Vec<Placed> {
+        let body = self.told(t, how.reach);
+        let how = How { ends: true, ..how };
         let asked = |b: usize| how.only.is_none_or(|o| o[b]);
         if late
             && self
@@ -828,14 +1009,14 @@ impl Rig {
                 .enumerate()
                 .any(|(b, bone)| bone.lag > 0.0 && asked(b))
         {
-            return self.follow(t, turn, &shift, add(whole, [0.0, sink]), how);
+            return self.follow(t, body, how);
         }
-        self.place(t, &turn, &shift, add(whole, [0.0, sink]), how)
+        self.place(t, &body, how)
     }
 
     /// The same with bones that follow late: each keeps some of where what
     /// holds it pointed, and drags behind as it is carried along.
-    fn follow(&self, t: f64, mut turn: Vec<f64>, shift: &[P], whole: P, how: How) -> Vec<Placed> {
+    fn follow(&self, t: f64, mut body: Body, how: How) -> Vec<Placed> {
         let now = self.solve(t, false, how);
         let root = |t: f64| {
             let (at, s) = self.root(t);
@@ -863,30 +1044,31 @@ impl Rig {
                 .max(10.0);
             let hangs = bone.tip.is_none_or(|tip| tip[1] >= bone.pivot[1] - 1.0);
             let drag = (carried / (reach * 4.0)).clamp(-0.6, 0.6) * if hangs { 1.0 } else { -1.0 };
-            turn[b] += held + drag;
+            body.turn[b] += held + drag;
         }
-        self.place(t, &turn, shift, whole, how)
+        self.place(t, &body, how)
     }
 
     /// Puts every bone where its joints say, hands and feet where they reach
     /// or step (see [`How`]).
-    fn place(&self, t: f64, turn: &[f64], shift: &[P], whole: P, how: How) -> Vec<Placed> {
+    fn place(&self, t: f64, body: &Body, how: How) -> Vec<Placed> {
         let mut out = vec![Placed::default(); self.bones.len()];
-        // Turns (as drawn, not from the parent) that reaching gives bones.
-        let mut held: Vec<Option<(f64, f64)>> = vec![None; self.bones.len()];
+        // Turns (as drawn, not from the parent) that limbs give their bones,
+        // one over the other.
+        let mut held: Vec<[Option<(f64, f64)>; 3]> = vec![[None; 3]; self.bones.len()];
         let breathe = self.num("breathe", t, 0.0);
         let breath = (t * std::f64::consts::TAU / 3.4 + self.seed).sin();
         let look = self.two("look", t).map(|p| self.inward(p, t));
         let much = self.num("look_amount", t, 1.0);
         let blink = self.num("blink", t, 0.0) * self.lids(t);
-        let mouth = self.open(t);
+        let mouth = self.open(t).or((body.mouth > 0.0).then_some(0.0));
         for &b in &self.order {
             if how.only.is_some_and(|o| !o[b]) {
                 continue;
             }
             let bone = &self.bones[b];
             let (at, base) = match bone.parent {
-                None => (add(bone.pivot, whole), 0.0),
+                None => (add(bone.pivot, body.whole), 0.0),
                 Some(p) => {
                     let o = &out[p];
                     let d = sub(bone.pivot, self.bones[p].pivot);
@@ -896,20 +1078,27 @@ impl Rig {
                     )
                 }
             };
-            let mut at = add(at, shift[b]);
-            let mut facing = base + turn[b];
-            if let Some((a, w)) = held[b] {
+            let mut at = add(at, body.shift[b]);
+            let mut facing = base + body.turn[b];
+            for (a, w) in held[b].into_iter().flatten() {
                 facing = mixed(facing, a, w);
             }
-            if let (Looks::Head, Some(p)) = (bone.looks, look) {
+            // (What it does looks elsewhere for a moment.)
+            let (acts, w) = body.look.unwrap_or(([0.0; 2], 0.0));
+            let looks = [look.map(|p| (p, much * (1.0 - w))), (w > 0.0).then_some((acts, w))];
+            for (p, much) in looks.into_iter().flatten() {
                 let d = sub(p, at);
-                let a = d[1].atan2(d[0].abs().max(1.0));
-                facing += (a * 0.7).clamp(-0.6, 0.5) * much;
-            }
-            if let (Looks::Eyes(far), Some(p)) = (bone.looks, look) {
-                let d = sub(p, at);
-                let l = length(d).max(1e-6);
-                at = add(at, [d[0] / l * far * much, d[1] / l * far * much]);
+                match bone.looks {
+                    Looks::Head => {
+                        let a = d[1].atan2(d[0].abs().max(1.0));
+                        facing += (a * 0.7).clamp(-0.6, 0.5) * much;
+                    }
+                    Looks::Eyes(far) => {
+                        let l = length(d).max(1e-6);
+                        at = add(at, [d[0] / l * far * much, d[1] / l * far * much]);
+                    }
+                    Looks::No => {}
+                }
             }
             let mut scale = [1.0, 1.0];
             if bone.breath != 0.0 && breathe != 0.0 {
@@ -917,12 +1106,24 @@ impl Rig {
                 scale = [1.0 + 0.004 * k, 1.0 + 0.012 * k];
             }
             if bone.blinks {
-                scale[1] *= 1.0 - 0.94 * blink.clamp(0.0, 1.0);
+                let wide = 1.0 + 0.22 * body.eyes;
+                scale[0] *= wide;
+                scale[1] *= wide * (1.0 - 0.94 * blink.clamp(0.0, 1.0));
             }
             if bone.mouth
                 && let Some(open) = mouth
             {
-                scale[1] *= 0.14 + 0.86 * open;
+                scale[1] *= 0.14 + 0.86 * open.max(body.mouth);
+            }
+            // What it does points an arm.
+            if let Some(aim) = body.aims[b].filter(|a| how.ends && a.much > 0.0) {
+                facing = mixed(facing, base + aim.upper, aim.much);
+                if let Some(low) = self.child[b] {
+                    held[low][0] = Some((base + aim.lower, aim.much));
+                    if let Some(hand) = self.child[low] {
+                        held[hand][0] = Some((base + aim.hand, aim.much));
+                    }
+                }
             }
             out[b] = Placed {
                 at,
@@ -939,42 +1140,44 @@ impl Rig {
                 let v = p.eval(t)?;
                 Some((self.inward([*v.first()?, *v.get(1)?], t), w))
             });
-            let stepped = bone.leg.filter(|_| how.steps && how.planted > 0.0).and_then(|leg| {
-                let (off, stands, pitch) = self.foot(leg, t);
-                let air = if stands { 0.0 } else { self.air(t) };
-                let (low, end) = self.lower(b)?;
-                Some((low, end, add(end, sub(off, [0.0, air])), pitch))
-            });
-            let (low, end, to, w, pitch) = match (reach, stepped) {
-                (Some((to, w)), None) => {
-                    let Some((low, end)) = self.brings(b, turn, t) else {
-                        continue;
-                    };
-                    (low, end, to, w, None)
-                }
-                // From where it steps to what it reaches.
-                (Some((to, m)), Some((_, foot, step, pitch))) => {
-                    let Some((low, end)) = self.brings(b, turn, t) else {
-                        continue;
-                    };
-                    let step = add(step, sub(end, foot));
-                    let to = [step[0] + (to[0] - step[0]) * m, step[1] + (to[1] - step[1]) * m];
-                    let w = how.planted + (1.0 - how.planted) * m;
-                    (low, end, to, w, Some((pitch, how.planted * (1.0 - m))))
-                }
-                (None, Some((low, end, to, pitch))) => (low, end, to, how.planted, Some((pitch, how.planted))),
-                (None, None) => continue,
-            };
+            let end = body.ends[b].filter(|_| how.ends);
+            if reach.is_none() && end.is_none() {
+                continue;
+            }
+            let Some((low, own)) = self.lower(b) else { continue };
             let knee = self.bones[low].pivot;
-            let (u, l) = (sub(knee, bone.pivot), sub(end, knee));
             // Elbows bend back, knees forward, unless they say.
             let bend = bone.bend.unwrap_or(if bone.leg.is_some() { 1.0 } else { -1.0 });
-            let (a1, a2) = two_bones(at, to, length(u), length(l), bend);
-            let (top, bottom) = (a1 - angle(u), a2 - angle(l));
-            out[b].turn = mixed(facing, top, w);
-            held[low] = Some((bottom, w));
-            if let (Some(pitch), Some(foot)) = (pitch, self.child[low]) {
-                held[foot] = Some(pitch);
+            let mut bring = |slot: usize, point: P, to: P, w: f64| {
+                let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
+                let (top, bottom) = two_bones(at, to, length(u), length(l), bend);
+                out[b].turn = mixed(out[b].turn, top - angle(u), w);
+                held[low][slot] = Some((bottom - angle(l), w));
+            };
+            let brought = || self.brings(b, &body.turn, t).map_or(own, |x| x.1);
+            let mut pitch = end.and_then(|e| Some((e.pitch?, e.much)));
+            match (end, reach) {
+                // A leg: from where it steps to what it reaches.
+                (Some(e), Some((to, m))) if bone.leg.is_some() => {
+                    let point = brought();
+                    let to = body::mid(add(e.to, sub(point, own)), to, m);
+                    bring(1, point, to, e.much + (1.0 - e.much) * m);
+                    pitch = pitch.map(|(a, w)| (a, w * (1.0 - m)));
+                }
+                // An arm: from what it does to what it reaches.
+                (end, reach) => {
+                    if let Some(e) = end {
+                        // (A hand brings its palm, a foot its ankle.)
+                        let point = if bone.leg.is_some() { own } else { brought() };
+                        bring(1, point, e.to, e.much);
+                    }
+                    if let Some((to, w)) = reach {
+                        bring(2, brought(), to, w);
+                    }
+                }
+            }
+            if let (Some((a, w)), Some(foot)) = (pitch, self.child[low]) {
+                held[foot][1] = Some((a, w));
             }
         }
         out
@@ -1052,10 +1255,82 @@ impl Rig {
     fn numbers(&self, t: f64, how: How) -> Vec<f64> {
         let (at, s) = self.root(t);
         let mut out = vec![at[0], at[1], s[0], s[1]];
-        for p in self.solve(t, true, how) {
+        let placed = self.solve(t, true, how);
+        for p in &placed {
             out.extend([p.at[0], p.at[1], p.turn.to_degrees(), p.scale[0], p.scale[1]]);
         }
+        for b in self.draped() {
+            out.extend(self.drape(b, t, &placed));
+        }
         out
+    }
+
+    /// The bones that are cloth over the legs, as their numbers come.
+    pub fn draped(&self) -> impl Iterator<Item = usize> {
+        let legs = !self.parts.legs.is_empty();
+        (0..self.bones.len()).filter(move |b| legs && self.bones[*b].drape > 0.0)
+    }
+
+    /// How cloth hangs: where its front and its back go.
+    fn drape(&self, b: usize, t: f64, placed: &[Placed]) -> [f64; PER_DRAPE] {
+        let (bone, at) = (&self.bones[b], &placed[b]);
+        // A place in the px the cloth is drawn in.
+        let into = |p: P| {
+            let d = turned(sub(p, at.at), -at.turn);
+            add(bone.pivot, [d[0] / at.scale[0].max(1e-6), d[1] / at.scale[1].max(1e-6)])
+        };
+        let (mut knees, mut ends) = (Vec::new(), Vec::new());
+        for &l in &self.parts.legs {
+            let Some((low, end)) = self.lower(l) else { continue };
+            let d = turned(sub(end, self.bones[low].pivot), placed[low].turn);
+            knees.push((into(placed[l].at), into(placed[low].at)));
+            ends.push(into(add(placed[low].at, d)));
+        }
+        let Some((thigh, _)) = self.leg_bones(self.parts.legs[0]) else {
+            return [0.0; PER_DRAPE];
+        };
+        // Forward of straight down.
+        let way = |from: P, to: P| (to[0] - from[0]).atan2(to[1] - from[1]);
+        let hang = at.turn;
+        // The further one, smoothly.
+        let most = |of: &dyn Fn(usize) -> f64, sign: f64| {
+            let soft = 0.12;
+            let all = (0..knees.len()).map(|i| sign * of(i));
+            sign * all.fold(sign * hang, |a, v| {
+                let w = smooth(0.5 + (v - a) / (2.0 * soft));
+                a + (v - a) * w
+            })
+        };
+        let upper = |i: usize| way(knees[i].0, knees[i].1);
+        let lower = |i: usize| way(knees[i].1, ends[i]);
+        let front = [most(&upper, 1.0), most(&lower, 1.0)];
+        let sits = self.sits(t);
+        // Sat on, its back goes under the legs.
+        let under = |of: &dyn Fn(usize) -> f64| (0..knees.len()).map(of).fold(f64::MAX, f64::min);
+        let back = [most(&upper, -1.0), most(&lower, -1.0)];
+        // (Below a knee that bends it hangs more than the shin does.)
+        let back = [back[0], back[0] + 0.4 * (back[1] - back[0])];
+        let back = [
+            back[0] + (under(&upper) - back[0]) * sits,
+            back[1] + (under(&lower) - back[1]) * sits,
+        ];
+        // The ground (y 0), in the px it is drawn in.
+        let n = turned([0.0, 1.0], -at.turn);
+        let c = {
+            let o = into([0.0, 0.0]);
+            n[0] * o[0] + n[1] * o[1]
+        };
+        let hip = self.parts.hip;
+        let (half, thick) = (0.2 * self.parts.leg, 0.13 * self.parts.leg);
+        [
+            hip[0], hip[1], thigh, front[0], front[1], back[0], back[1], sits, half, thick, n[0], n[1], c, bone.drape,
+            0.0,
+        ]
+    }
+
+    /// Whether any leg is cloth's to follow.
+    pub fn drapes(&self) -> bool {
+        self.draped().next().is_some()
     }
 }
 
@@ -1086,7 +1361,7 @@ mod tests {
     use super::*;
 
     /// A person 100 px of leg tall: hips at 100 above the ground.
-    fn person(params: &str) -> Node {
+    pub(super) fn person(params: &str) -> Node {
         serde_json::from_str(&format!(
             r#"{{"op":"rig","params":{{{params}}},"items":[
             {{"id":"hips","pivot":[0,-100],"source":"a"}},
@@ -1113,7 +1388,7 @@ mod tests {
     }
 
     /// Where a point drawn on bone `id` is in the scene.
-    fn spot(r: &Rig, id: &str, p: P, t: f64) -> P {
+    pub(super) fn spot(r: &Rig, id: &str, p: P, t: f64) -> P {
         let all = r.at(t);
         let k = r.bones().position(|b| b.0 == id).unwrap();
         let b = &all[ROOT + PER_BONE * k..][..PER_BONE];
@@ -1123,7 +1398,7 @@ mod tests {
         [all[0] + all[2] * (b[0] + d[0]), all[1] + all[3] * (b[1] + d[1])]
     }
 
-    fn close(a: P, b: P, by: f64) {
+    pub(super) fn close(a: P, b: P, by: f64) {
         assert!(length(sub(a, b)) < by, "{a:?} is not {b:?}");
     }
 
@@ -1167,10 +1442,34 @@ mod tests {
         let r = rig(r#""position":[100,500],"flip":true,"scale":2,"reach_arm":[60,250]"#);
         close(spot(&r, "fore", [0.0, -90.0], 0.0), [60.0, 250.0], 0.1);
         // Too far, it points there.
-        let r = rig(r#""reach_arm":[1000,-150]"#);
+        let r = rig(r#""reach_arm":[1000,-150],"lean":0"#);
         close(spot(&r, "fore", [0.0, -90.0], 0.0), [60.0, -150.0], 0.1);
         let half = rig(r#""reach_arm":[1000,-150],"reach_mix_arm":0"#);
         close(spot(&half, "fore", [0.0, -90.0], 0.0), [0.0, -90.0], 1e-6);
+    }
+
+    #[test]
+    fn it_leans_to_what_is_out_of_reach() {
+        for gait in ["none", "idle"] {
+            let r = |to: P| rig(&format!(r#""gait":"{gait}","reach_arm":[{},{}]"#, to[0], to[1]));
+            // Ahead, on a table, on the ground.
+            for to in [[80.0, -140.0], [70.0, -90.0], [55.0, -30.0], [40.0, -4.0]] {
+                let r = r(to);
+                close(spot(&r, "fore", [0.0, -90.0], 0.0), to, 0.2);
+                for (id, end) in [("shin_f", [0.0, 0.0]), ("shin_n", [0.0, 0.0])] {
+                    close(spot(&r, id, end, 0.0), end, 0.6);
+                }
+            }
+            // Within reach it stands as it stood.
+            close(spot(&r([40.0, -130.0]), "head", [0.0, -160.0], 0.0), [0.0, -160.0], 0.2);
+            // A little further is a little lean, however it goes.
+            let head = |x: f64| spot(&r([x, -140.0]), "head", [0.0, -160.0], 0.0);
+            for k in 0..290 {
+                let x = 30.0 + 0.2 * k as f64;
+                let d = length(sub(head(x), head(x + 0.2)));
+                assert!(d < 1.6, "at {x}: {d}");
+            }
+        }
     }
 
     /// Where a point drawn on bone `id` is, by that bone alone.
@@ -1201,24 +1500,62 @@ mod tests {
     }
 
     #[test]
-    fn one_bone_asks_for_nothing_another_reaches() {
+    fn it_does_not_lean_to_what_goes_with_it() {
         use crate::computed::{Computed, Shared};
-        struct Asked;
-        impl Motion for Asked {
-            fn at(&self, _: f64) -> Vec<f64> {
-                panic!("asked")
+        use std::sync::{Arc, OnceLock};
+        // A thing that is held 40 px beyond the head, and what it is worked
+        // out from.
+        struct Held(Arc<OnceLock<Rig>>);
+        impl Motion for Held {
+            fn at(&self, t: f64) -> Vec<f64> {
+                let r = self.0.get().unwrap();
+                alone(r, "head", [40.0, -160.0], t).to_vec()
+            }
+            fn rest(&self, _: f64) -> Vec<f64> {
+                vec![7.0; 2]
             }
         }
-        let mut n = person("");
-        let of = Shared::new(Asked);
-        n.params
-            .insert("reach_arm".into(), Param::Computed(Computed { of, from: 0, len: 2 }));
-        let r = Rig::of(&n).0.unwrap();
-        for id in ["torso", "head", "shin_n", "tail"] {
-            alone(&r, id, [0.0, 0.0], 0.5);
+        // What an arm reaches: the thing.
+        struct Reach(Arc<Shared>);
+        impl Motion for Reach {
+            fn at(&self, t: f64) -> Vec<f64> {
+                self.0.at(t).to_vec()
+            }
+            fn rest(&self, _: f64) -> Vec<f64> {
+                vec![0.0; 2]
+            }
         }
-        // Worked out whole without reaching, it isn't asked either.
-        assert_eq!(r.rest(0.0).len(), ROOT + PER_BONE * 11);
+        let whole = || {
+            let late = Arc::new(OnceLock::new());
+            let thing = Shared::new(Held(late.clone()));
+            let of = Shared::new(Reach(thing.clone()));
+            let mut n = person(r#""turn_hips":{"keys":[[0,0],[4,30]]}"#);
+            n.params
+                .insert("reach_arm".into(), Param::Computed(Computed { of, from: 0, len: 2 }));
+            let r = Rig::of(&n).0.unwrap();
+            late.set(r.clone()).ok();
+            (r, thing)
+        };
+        // Whichever is asked for first.
+        for first in [true, false] {
+            let (r, thing) = whole();
+            let t = 1.5;
+            if first {
+                thing.at(t);
+            }
+            let hand = spot(&r, "fore", [0.0, -90.0], t);
+            let at = thing.at(t);
+            let head = spot(&r, "head", [40.0, -160.0], t);
+            close(head, [at[0], at[1]], 1e-9);
+            // (Out of its reach: it points there, and that is all.)
+            let shoulder = spot(&r, "arm", [0.0, -150.0], t);
+            let (a, b) = (sub(hand, shoulder), sub([at[0], at[1]], shoulder));
+            assert!(toward(angle(a), angle(b)).abs() < 1e-6);
+            assert_eq!(thing.ring(), None);
+            close(alone(&r, "torso", [0.0, -150.0], t), shoulder, 1e-9);
+        }
+        // Worked out whole without reaching, nothing is asked.
+        assert_eq!(whole().0.rest(0.0).len(), ROOT + PER_BONE * 11);
     }
 
     #[test]
@@ -1285,7 +1622,7 @@ mod tests {
             let (mut down, mut most, mut highest) = (0, 0.0f64, 0.0f64);
             for i in 120..1080 {
                 let t = i as f64 / 120.0;
-                let (off, stands, _) = r.foot(Leg::Far, t);
+                let (off, stands, _) = r.foot(r.bone("thigh_f").unwrap(), t);
                 let p = spot(&r, "shin_f", [0.0, 0.0], t);
                 highest = highest.min(off[1]);
                 match (stands, held) {

@@ -405,6 +405,7 @@ fn merged(flat: &Flat, n: &Node, source: &str) -> Option<Node> {
         && num("boil", 0.0) == 0.0
         && !path.params.contains_key("texture")
         && !path.params.contains_key("rough")
+        && !path.params.contains_key(geom::DRAPE)
         // (Overlapping copies would cut one another out.)
         && ops::text(path, "fill_rule") != Some("evenodd");
     if !plain {

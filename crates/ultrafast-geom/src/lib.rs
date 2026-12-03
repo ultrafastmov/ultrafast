@@ -11,6 +11,7 @@
 // `Affine::mul` is a plain method.
 #![allow(clippy::type_complexity, clippy::should_implement_trait)]
 
+pub mod drape;
 pub mod fontfetch;
 pub mod geom;
 pub mod lru;

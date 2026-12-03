@@ -4,9 +4,10 @@
 
 use crate::expand::Expansion;
 use crate::looks::{Nodes, clear, node};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::rig::{PER_BONE, ROOT, Rig};
+use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, ROOT, Rig};
 use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing};
 
 pub fn used_by(doc: &Document) -> bool {
@@ -19,7 +20,7 @@ pub fn expand(doc: &Document) -> Expansion {
     let mut problems = Vec::new();
     for (id, n) in doc.nodes.iter().filter(|(_, n)| n.op == "rig") {
         match Rig::of(n) {
-            (Some(rig), _) => d.nodes.extend(nodes(id, n, rig)),
+            (Some(rig), _) => d.nodes.extend(nodes(id, n, rig, &doc.nodes)),
             (None, bad) => {
                 let why = bad.into_iter().filter(|w| w.error);
                 problems.extend(why.map(|w| (named(id, &w.at), w.why)));
@@ -37,11 +38,56 @@ fn named(id: &str, item: &str) -> String {
     }
 }
 
-fn nodes(id: &str, n: &Node, rig: Rig) -> Nodes {
+/// Whether there are paths under a node, by each node asked.
+fn has_paths(id: &str, all: &BTreeMap<NodeId, Node>, known: &mut HashMap<NodeId, bool>) -> bool {
+    if let Some(k) = known.get(id) {
+        return *k;
+    }
+    // (Nodes that read one another are said elsewhere.)
+    known.insert(id.to_string(), false);
+    let Some(n) = all.get(id) else { return false };
+    let mut has = n.op == "path";
+    for s in n.inputs.values() {
+        has |= has_paths(s, all, known);
+    }
+    known.insert(id.to_string(), has);
+    has
+}
+
+/// A copy of the art under `id` whose paths hang as `drape` says: its id.
+fn cloth(
+    id: &str,
+    under: &str,
+    drape: &Param,
+    all: &BTreeMap<NodeId, Node>,
+    known: &mut HashMap<NodeId, bool>,
+    out: &mut Nodes,
+) -> NodeId {
+    if !has_paths(id, all, known) {
+        return id.to_string();
+    }
+    let name = format!("{under}/{id}");
+    if out.contains_key(&name) {
+        return name;
+    }
+    let mut n = all[id].clone();
+    if n.op == "path" {
+        n.params.insert(crate::geom::DRAPE.into(), drape.clone());
+    }
+    out.insert(name.clone(), n.clone());
+    for s in n.inputs.values_mut() {
+        *s = cloth(s, under, drape, all, known, out);
+    }
+    out.insert(name.clone(), n);
+    name
+}
+
+fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
     let bones: Vec<(String, Option<NodeId>, [f64; 2])> = rig
         .bones()
         .map(|(name, source, pivot)| (name.to_string(), source.cloned(), pivot))
         .collect();
+    let draped: Vec<usize> = rig.draped().collect();
     // (from, len) of the numbers a param is.
     let of: Box<dyn Fn(usize, usize) -> Param> = if rig.moves() {
         let shared: Arc<Shared> = Shared::new(rig);
@@ -66,9 +112,23 @@ fn nodes(id: &str, n: &Node, rig: Rig) -> Nodes {
     });
     let mut out = Nodes::new();
     let mut shown: Vec<NodeId> = Vec::new();
+    let mut known = HashMap::new();
+    let drapes = ROOT + PER_BONE * bones.len();
     for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
-        let Some(source) = source else { continue };
+        let Some(mut source) = source else { continue };
         let at = ROOT + PER_BONE * b;
+        if let Some(k) = draped.iter().position(|d| *d == b) {
+            let hangs = of(drapes + PER_DRAPE * k, PER_DRAPE);
+            let mut art = Nodes::new();
+            source = cloth(&source, &format!("{id}/{name}"), &hangs, all, &mut known, &mut art);
+            // (On the figure's clock, as its bones are.)
+            if let Some(c) = clock {
+                for n in art.values_mut().filter(|n| n.op == "path" && n.timing.is_none()) {
+                    n.timing = Some(c);
+                }
+            }
+            out.extend(art);
+        }
         let mut t = node(
             "transform",
             [

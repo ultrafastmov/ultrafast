@@ -1,0 +1,201 @@
+//! Cloth over legs: an outline drawn hanging straight from the hips, bent so
+//! that its front goes with the leg that is further forward and its back with
+//! the one behind, or hangs.
+
+use kurbo::{BezPath, PathEl, Point, Vec2};
+
+/// The numbers a drape is.
+pub const NUMBERS: usize = 15;
+
+/// Where cloth goes, in the px it is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drape {
+    /// Where the legs turn, as drawn.
+    hip: Point,
+    thigh: f64,
+    /// Which way the front and the back of it go, above and below the knee:
+    /// radians forward of straight down.
+    front: [f64; 2],
+    back: [f64; 2],
+    /// 0..1, how much it is sat on: then its back goes with the legs too.
+    sits: f64,
+    /// Half the width of the hips, and how far the legs reach around their
+    /// middle.
+    half: f64,
+    thick: f64,
+    /// It stays on this side of the ground: x `n.x` + y `n.y` is at most `c`.
+    ground: (Vec2, f64),
+    /// 0..1, how much it follows at all.
+    much: f64,
+}
+
+/// Points a thigh's length of an edge gets.
+const FINE: f64 = 24.0;
+const MOST: f64 = 20_000.0;
+
+fn smooth(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The way one side of the cloth goes, as a curve from the hips down: places,
+/// and the angle there, at even steps.
+struct Curve {
+    from: f64,
+    step: f64,
+    at: Vec<(Point, f64)>,
+    /// 0..1, how much it lies on a leg rather than hangs.
+    on: f64,
+}
+
+impl Curve {
+    fn new(d: &Drape, way: [f64; 2], down_to: f64) -> Curve {
+        // It bends over some of its length at the hips and the knees; sharply
+        // only where it lies on a leg.
+        let on = d.sits.max(smooth(way[0].abs() / 1.2));
+        let (b, k) = (0.3 * d.thigh, (0.5 - 0.34 * on) * d.thigh);
+        let angle =
+            |s: f64| way[0] * smooth((s + b) / (2.0 * b)) + (way[1] - way[0]) * smooth((s - d.thigh + k) / (2.0 * k));
+        let (from, step) = (-b, d.thigh / 40.0);
+        let n = ((down_to - from) / step).ceil().clamp(1.0, 400.0) as usize;
+        let mut p = Point::new(d.hip.x, d.hip.y - b);
+        let mut at = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let s = from + step * i as f64;
+            at.push((p, angle(s)));
+            let a = angle(s + step / 2.0);
+            p += step * Vec2::new(a.sin(), a.cos());
+        }
+        let on = smooth(way[0].abs() / 1.2);
+        Curve { from, step, at, on }
+    }
+
+    fn at(&self, s: f64) -> (Point, f64) {
+        let x = ((s - self.from) / self.step).max(0.0);
+        let i = (x as usize).min(self.at.len() - 1);
+        let (a, b) = (self.at[i], self.at[(i + 1).min(self.at.len() - 1)]);
+        let f = x - i as f64;
+        if i + 1 >= self.at.len() {
+            let over = f * self.step;
+            return (a.0 + over * Vec2::new(a.1.sin(), a.1.cos()), a.1);
+        }
+        (a.0.lerp(b.0, f), a.1 + (b.1 - a.1) * f)
+    }
+}
+
+impl Drape {
+    pub fn of(n: &[f64]) -> Option<Drape> {
+        let [hx, hy, thigh, f0, f1, b0, b1, sits, half, thick, nx, ny, c, much, _] = *n.first_chunk::<NUMBERS>()?;
+        let all = n.iter().all(|v| v.is_finite());
+        (all && thigh > 0.0 && half > 0.0 && much > 0.0).then_some(Drape {
+            hip: Point::new(hx, hy),
+            thigh,
+            front: [f0, f1],
+            back: [b0, b1],
+            sits: sits.clamp(0.0, 1.0),
+            half,
+            thick,
+            ground: (Vec2::new(nx, ny), c),
+            much: much.min(1.0),
+        })
+    }
+
+    /// Where a point of the cloth goes.
+    fn moved(&self, p: Point, front: &Curve, back: &Curve) -> Point {
+        let down = p.y - self.hip.y;
+        if down <= front.from {
+            return p;
+        }
+        let x = p.x - self.hip.x;
+        // Which leg's it is: all of it is one or the other's by the hems.
+        let half = self.half + 0.1 * down.max(0.0);
+        let w = smooth((x / half + 1.0) / 2.0);
+        // Around the curve, close to a leg that lifts it.
+        let close = |e: f64, most: f64| e.signum() * most * (1.0 - (-e.abs() / most).exp());
+        let t = self.thigh;
+        let around = |curve: &Curve, sat: f64| {
+            let (c, a) = curve.at(down);
+            // (Its seat keeps its width; past a knee it falls.)
+            let (most, lies) = match x > 0.0 {
+                true => (
+                    1.35 - 0.5 * smooth((down - 0.7 * t) / (0.5 * t)),
+                    smooth(down / (0.5 * t) + 0.5),
+                ),
+                false => (1.1, smooth(down / (0.6 * t))),
+            };
+            let e = x + (close(x, most * self.thick) - x) * lies * curve.on.max(sat);
+            c + e * Vec2::new(a.cos(), -a.sin())
+        };
+        let a = around(front, 0.0);
+        let b = around(back, self.sits);
+        let q = b.lerp(a, w);
+        // Not into the ground.
+        let (n, c) = self.ground;
+        let over = n.x * q.x + n.y * q.y - c;
+        let q = match over > 0.0 {
+            true => q - over * n,
+            false => q,
+        };
+        p.lerp(q, self.much)
+    }
+
+    /// `path`, hanging so.
+    pub fn over(&self, path: &BezPath) -> BezPath {
+        let mut lines: Vec<PathEl> = Vec::new();
+        kurbo::flatten(path.iter(), (self.thigh / 2000.0).clamp(0.01, 0.25), |el| {
+            lines.push(el)
+        });
+        let (mut length, mut low) = (0.0, self.hip.y);
+        let (mut at, mut start) = (Point::ZERO, Point::ZERO);
+        for el in &lines {
+            match *el {
+                PathEl::MoveTo(p) => {
+                    (at, start) = (p, p);
+                    low = low.max(p.y);
+                }
+                PathEl::LineTo(p) => {
+                    length += at.distance(p);
+                    low = low.max(p.y);
+                    at = p;
+                }
+                PathEl::ClosePath => {
+                    length += at.distance(start);
+                    at = start;
+                }
+                _ => {}
+            }
+        }
+        let deep = low - self.hip.y + self.thigh / 10.0;
+        let (front, back) = (Curve::new(self, self.front, deep), Curve::new(self, self.back, deep));
+        let step = (self.thigh / FINE).max(length / MOST).max(1e-3);
+        let moved = |p: Point| self.moved(p, &front, &back);
+        let mut out = BezPath::new();
+        let line = |from: Point, to: Point, out: &mut BezPath| {
+            let n = (from.distance(to) / step).ceil().max(1.0) as usize;
+            for i in 1..=n {
+                out.line_to(moved(from.lerp(to, i as f64 / n as f64)));
+            }
+        };
+        for el in lines {
+            match el {
+                PathEl::MoveTo(p) => {
+                    (at, start) = (p, p);
+                    out.move_to(moved(p));
+                }
+                PathEl::LineTo(p) => {
+                    line(at, p, &mut out);
+                    at = p;
+                }
+                PathEl::ClosePath => {
+                    if at != start {
+                        line(at, start, &mut out);
+                    }
+                    out.close_path();
+                    at = start;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
