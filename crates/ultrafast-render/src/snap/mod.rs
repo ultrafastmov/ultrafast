@@ -162,9 +162,18 @@ pub fn used_by(doc: &Document) -> bool {
     any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
 }
 
+/// What follows the id of a thing that is held, in that of the transform over
+/// it.
+const HELD: &str = "/__held";
+
 /// The id of the transform over a thing that is held, laid out.
 pub(crate) fn held_id(prefix: &str, id: &str) -> NodeId {
-    format!("{prefix}{id}/__held")
+    format!("{prefix}{id}{HELD}")
+}
+
+/// A thing's own id, when it is that of the transform over it.
+fn thing(id: &str) -> &str {
+    id.strip_suffix(HELD).unwrap_or(id)
 }
 
 /// What a line moves.
@@ -201,6 +210,8 @@ struct Mover {
 #[derive(Clone)]
 struct Line {
     hold: Hold,
+    /// The key that says what it is stuck to.
+    key: String,
     graph: usize,
     /// What of the thing it moves.
     part: Part,
@@ -256,8 +267,9 @@ pub fn misses(doc: &Document, base: &Path) -> Vec<Problem> {
 
 /// Gives what `doc`'s lists and named points move numbers to be, and takes
 /// the lists out. None when nothing is stuck or should touch (with `inspect`
-/// there are holds all the same).
-pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)> {
+/// there are holds all the same). `written`: the document before its shots
+/// and groups were taken apart.
+pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Option<(Document, Holds)> {
     if !inspect && !used_by(doc) {
         return None;
     }
@@ -266,20 +278,20 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
     let mut movers: Vec<Mover> = Vec::new();
     let mut index: HashMap<(usize, NodeId, Kind), usize> = HashMap::new();
     let mut touches = Vec::new();
-    let mut lines: Vec<(bool, usize, Hold, Result<(usize, Name), String>)> = Vec::new();
+    let mut lines: Vec<(bool, &str, usize, Hold, Result<(usize, Name), String>)> = Vec::new();
     for g in 0..scene.graphs.len() {
         let prefix = scene.graphs[g].prefix.clone();
         for (id, n) in scene.nodes(g) {
             if snap::is_list(n) {
-                let (holds, bad) = Hold::all(&format!("{prefix}{id}"), n);
+                let (holds, bad) = Hold::all(&format!("{prefix}{id}"), &numbered(&scene, written, g, id, n));
                 problems.extend(bad.into_iter().map(|w| Problem {
                     node: w.at,
                     message: w.why,
                     error: w.error,
                 }));
                 for h in holds {
-                    let what = scene.find(g, &h.what);
-                    lines.push((n.op == "touch", g, h, what));
+                    let what = scene.moved(g, &h.what);
+                    lines.push((n.op == "touch", "to", g, h, what));
                 }
             }
             for (k, s) in named(n) {
@@ -296,11 +308,11 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
                     node: id.clone(),
                     part: Part::Point(k.clone()),
                 };
-                lines.push((false, graph, hold, Ok((g, what))));
+                lines.push((false, k.as_str(), graph, hold, Ok((g, what))));
             }
         }
     }
-    for (touch, graph, hold, what) in lines {
+    for (touch, key, graph, hold, what) in lines {
         let bad = |message: String| Problem {
             node: hold.id.clone(),
             message,
@@ -315,6 +327,7 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
         };
         let line = Line {
             hold: hold.clone(),
+            key: key.to_string(),
             graph,
             part: name.part.clone(),
         };
@@ -384,6 +397,32 @@ fn nodes_mut<'a>(d: &'a mut Document, component: Option<&str>) -> &'a mut BTreeM
         None => &mut d.nodes,
         Some(c) => &mut d.components.get_mut(c).expect("a component of a graph").nodes,
     }
+}
+
+/// A list whose lines go by their places in the list as it was written: a
+/// shot's has only those on what it shows.
+fn numbered(scene: &Scene, written: &Document, g: usize, id: &NodeId, list: &Node) -> Node {
+    let what = |i: &ultrafast_graph::Item| match i.params.get("what") {
+        Some(Param::Text(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let all = match scene.written(g) {
+        0 => written.nodes.get(id),
+        k => scene.node(k, id),
+    };
+    let all: Vec<String> = all.iter().flat_map(|n| n.items.iter().map(what)).collect();
+    let mut list = list.clone();
+    // (Lines on one thing stay together, in their order.)
+    let mut next: HashMap<String, usize> = HashMap::new();
+    for i in &mut list.items {
+        let what = what(i);
+        let from = next.get(&what).copied().unwrap_or(0);
+        if let Some(k) = (from..all.len()).find(|k| all[*k] == what) {
+            i.id.get_or_insert_with(|| k.to_string());
+            next.insert(what, k + 1);
+        }
+    }
+    list
 }
 
 /// A param of what a line moves, as it was told.
@@ -768,7 +807,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         };
         match found {
             Ok((to, top, look)) => read.push((l.hold.clone(), by, to, top, look)),
-            Err(why) => bad(format!("`to`: {why}")),
+            Err(why) => bad(format!("`{}`: {why}", l.key)),
         }
     }
     let tops: Vec<Option<NodeId>> = read.iter().map(|r| r.3.clone()).collect();
@@ -867,7 +906,7 @@ fn speed(list: &[Timing]) -> f64 {
 
 /// The point of a limb that a line sticks.
 fn by_limb(laid: &Laid, m: &Mover, l: &Line, at: Option<Spot>) -> Result<Point, String> {
-    let (g, n) = laid.scene.find(l.graph, &l.hold.what)?;
+    let (g, n) = laid.scene.moved(l.graph, &l.hold.what)?;
     let p = laid.own_point(g, &n.node, &n.part, at, 0)?;
     match &p.bone {
         Some(b) if (b.graph, &b.rig_id) == (m.graph, &m.id) => Ok(p),

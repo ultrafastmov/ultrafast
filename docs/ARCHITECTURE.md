@@ -434,6 +434,9 @@ what a line says, and which line counts at a moment). It works in two steps
   it is stuck. Let go, it stays at the depth where it was left.
 - A bone is asked for by itself (`Rig::bone_at`): a cup in one hand can be
   reached by the other. What waits for itself stops, and `check` names it.
+- A line goes into the shot or group of what it moves, and is on that clock. Its
+  other end may be there or further in; when it is around that, or in another,
+  `check` says where.
 
 `check` works the same points out without a GPU (`snap/check.rs`): how far apart
 they are in px of the frame, for each frame they are seen in. A `touch` list

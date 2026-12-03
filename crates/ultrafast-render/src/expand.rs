@@ -305,6 +305,7 @@ impl Expander<'_> {
     /// is stuck in it.
     pub fn laid_out(&mut self, doc: &Document) -> Result<(ultrafast_graph::Flat, Option<snap::Holds>), RenderError> {
         // Shots come first: everything after works inside them.
+        let written = doc;
         let shots;
         let mut doc = doc;
         if doc.uses_shots() {
@@ -347,7 +348,7 @@ impl Expander<'_> {
         }
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
-        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), self.inspect) {
+        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), written, self.inspect) {
             own = Some(next);
             holds = Some(h);
         }

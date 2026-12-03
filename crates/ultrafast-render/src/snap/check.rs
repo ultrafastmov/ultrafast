@@ -6,7 +6,7 @@ use super::solve::{self, Solved, Windows};
 use super::{Holds, Kind, Line, Mover, Problem};
 use crate::ops::Affine;
 use std::collections::BTreeSet;
-use ultrafast_graph::snap::{Hold, Stand, To};
+use ultrafast_graph::snap::{Hold, Name, Stand, To};
 use ultrafast_graph::{Flat, Format, Param, Timing};
 
 /// The most moments one line is looked at: a longer one skips some.
@@ -50,19 +50,24 @@ impl<'a> Pair<'a> {
         let scene = laid.scene;
         let clock = &scene.graphs[l.graph].chain;
         let spot = |p: &Option<Param>| p.as_ref().map(|p| Spot::new(p, clock));
-        let point = |s: &str, at: &Option<Param>| {
-            let (g, n) = scene.find(l.graph, s)?;
+        let point = |(g, n): (usize, Name), at: &Option<Param>| {
             let top = laid.top(g, &n.node);
             if laid.seen(&top) == 0 {
                 return Err(format!("`{}` is not in the picture: nothing shows it", n.node));
             }
             Ok((laid.point(g, &n.node, &n.part, spot(at))?, top))
         };
-        let (by, me) = point(&l.hold.what, &l.hold.at).map_err(|why| format!("`what`: {why}"))?;
+        let what = scene.moved(l.graph, &l.hold.what);
+        let (by, me) = what
+            .and_then(|found| point(found, &l.hold.at))
+            .map_err(|why| format!("`what`: {why}"))?;
         let (to, other) = match &l.hold.to {
             To::Place(p) => (solve::place(p, clock), None),
             To::Named(s) => {
-                let (to, top) = point(s, &l.hold.to_at).map_err(|why| format!("`to`: {why}"))?;
+                let (to, top) = scene
+                    .find(l.graph, s)
+                    .and_then(|found| point(found, &l.hold.to_at))
+                    .map_err(|why| format!("`to`: {why}"))?;
                 (to, Some(top))
             }
         };
@@ -330,6 +335,11 @@ fn warning(node: &str, message: String) -> Problem {
 }
 
 fn touch(laid: &Laid, l: &Line) -> Vec<Problem> {
+    // (Looked at where it is shown.)
+    let what = laid.scene.moved(l.graph, &l.hold.what);
+    if what.is_ok_and(|(g, n)| laid.seen(&laid.top(g, &n.node)) == 0) && laid.scene.is_spare(l.graph, &l.hold.what) {
+        return Vec::new();
+    }
     let pair = match Pair::of(laid, l) {
         Ok(p) => p,
         Err(why) => {

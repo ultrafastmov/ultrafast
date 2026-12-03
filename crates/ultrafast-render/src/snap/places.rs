@@ -3,8 +3,8 @@
 
 use crate::ops::{self, Affine};
 use crate::schema;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{Name, Part};
 use ultrafast_graph::{Document, Flat, Format, Item, Node, NodeId, Param, Timing};
@@ -87,6 +87,8 @@ pub(crate) struct Graph {
     pub chain: Vec<Timing>,
     /// The graph it is in, and the instance it is there.
     pub of: Option<(usize, NodeId)>,
+    /// What its picture reads, once that was asked.
+    reads: OnceLock<HashSet<NodeId>>,
 }
 
 /// A document by its graphs, with the names in them.
@@ -99,6 +101,9 @@ pub(crate) struct Scene {
 
 /// Components deeper than this are left to flattening (which rejects rings).
 const DEPTH: usize = 32;
+
+/// What the components that shots and groups become are called first.
+const SHOT: &str = "sequence:";
 
 impl Scene {
     pub fn of(doc: Document) -> Scene {
@@ -114,6 +119,7 @@ impl Scene {
                 component: None,
                 chain: Vec::new(),
                 of: None,
+                reads: OnceLock::new(),
             },
             0,
         );
@@ -139,6 +145,7 @@ impl Scene {
                 component: Some(component),
                 chain: chain.iter().copied().chain(timing.map(clock)).collect(),
                 of: Some((at, id.clone())),
+                reads: OnceLock::new(),
             };
             let k = self.add(g, depth + 1);
             self.inner.insert((at, id), k);
@@ -211,41 +218,183 @@ impl Scene {
             };
             let given = self.graphs[g].of.as_ref().and_then(|(up, id)| {
                 let source = self.node(*up, id)?.inputs.get(port)?;
-                Some((*up, source.clone()))
+                Some((*up, super::thing(source).to_string()))
             });
             return match given {
                 Some((up, source)) => self.find(up, &format!("{source}{part}")),
                 None => Err(format!("nothing is connected to `${port}`")),
             };
         }
-        if let Some(n) = Name::of(s, self.nodes(g)) {
-            return Ok((g, n));
-        }
-        // Shots and groups hold what only they show.
-        let mut there: Vec<(usize, Name)> = Vec::new();
-        self.in_shots(g, s, &mut there);
+        let mut there = self.means(g, s);
         match there.len() {
-            0 => {
-                let first = s.split(['.', '#']).next().unwrap_or(s);
-                let near = closest(first, self.nodes(g).keys().map(String::as_str));
-                Err(format!("there is no `{first}`{near}"))
-            }
+            0 => Err(self.missing(g, s)),
             1 => Ok(there.remove(0)),
             n => Err(format!(
-                "`{s}` is in {n} shots: put the list where only one of them shows it"
+                "`{s}` is shown {n} times, in {}: put the other end of the line with one of them",
+                self.holders(g, &there)
             )),
         }
     }
 
-    fn in_shots(&self, g: usize, s: &str, out: &mut Vec<(usize, Name)>) {
-        for (id, n) in self.nodes(g).iter().filter(|(_, n)| n.op.starts_with("sequence:")) {
-            let Some(k) = self.inside(g, id) else { continue };
-            match Name::of(s, self.nodes(k)) {
-                Some(n) => out.push((k, n)),
-                None => self.in_shots(k, s, out),
-            }
-            let _ = n;
+    /// What a line of graph `g` moves. (What is in the graph, shown or not:
+    /// shots and groups have their own copies of the lines on what they show.)
+    pub fn moved(&self, g: usize, s: &str) -> Result<(usize, Name), String> {
+        match Name::of(s, self.nodes(g)) {
+            Some(n) => Ok((g, n)),
+            None => self.find(g, s),
         }
+    }
+
+    /// Whether a line on `s` is copied to graph `g` and nothing shows `s`
+    /// there, but where another copy of the line is.
+    pub fn is_spare(&self, g: usize, s: &str) -> bool {
+        let there = self.means(self.written(g), s);
+        there.iter().any(|(k, n)| *k != g && self.shown(*k, &n.node))
+    }
+
+    /// What a name could mean in graph `g`: what that shows, else what shots
+    /// and groups in it do.
+    fn means(&self, g: usize, s: &str) -> Vec<(usize, Name)> {
+        let here: Vec<(usize, Name)> = Name::of(s, self.nodes(g)).map(|n| (g, n)).into_iter().collect();
+        if here.iter().any(|(_, n)| self.reads(g, &n.node)) {
+            return here;
+        }
+        let mut there = Vec::new();
+        self.in_shots(g, s, &mut there);
+        let (shown, hidden) = there.into_iter().partition(|(k, n)| self.shown(*k, &n.node));
+        let mut best = [shown, here, hidden].into_iter();
+        best.find(|found: &Vec<_>| !found.is_empty()).unwrap_or_default()
+    }
+
+    fn in_shots(&self, g: usize, s: &str, out: &mut Vec<(usize, Name)>) {
+        for k in self.shots(g) {
+            let found = Name::of(s, self.nodes(k));
+            let shown = found.as_ref().is_some_and(|n| self.reads(k, &n.node));
+            out.extend(found.map(|n| (k, n)));
+            if !shown {
+                self.in_shots(k, s, out);
+            }
+        }
+    }
+
+    /// The shots and groups right in a graph.
+    fn shots(&self, g: usize) -> impl Iterator<Item = usize> {
+        let made = self.nodes(g).iter().filter(|(_, n)| n.op.starts_with(SHOT));
+        made.filter_map(move |(id, _)| self.inside(g, id))
+    }
+
+    /// The graph a shot or group is in, and the instance it is there.
+    fn around(&self, g: usize) -> Option<(usize, &str)> {
+        let Graph { component, of, .. } = &self.graphs[g];
+        let (up, id) = of.as_ref()?;
+        let shot = component.as_ref().is_some_and(|c| c.starts_with(SHOT));
+        shot.then_some((*up, id.as_str()))
+    }
+
+    /// The graph what is in graph `g` was written in.
+    pub fn written(&self, g: usize) -> usize {
+        self.around(g).map_or(g, |(up, _)| self.written(up))
+    }
+
+    /// Whether graph `g`'s picture reads a node.
+    fn reads(&self, g: usize, id: &str) -> bool {
+        let all = self.graphs[g].reads.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let mut stack = vec![self.output(g)];
+            while let Some(at) = stack.pop() {
+                if let Some(n) = self.nodes(g).get(at)
+                    && seen.insert(at.clone())
+                {
+                    stack.extend(n.sources());
+                }
+            }
+            seen
+        });
+        all.contains(id)
+    }
+
+    /// Whether the film shows a node of graph `g`.
+    fn shown(&self, g: usize, id: &str) -> bool {
+        let up = self.graphs[g].of.as_ref();
+        self.reads(g, id) && up.is_none_or(|(up, at)| self.shown(*up, at))
+    }
+
+    /// Why a name means nothing in graph `g`: there is no such thing, or it is
+    /// around the shot or group this is.
+    fn missing(&self, g: usize, s: &str) -> String {
+        let mut at = g;
+        while let Some((up, id)) = self.around(at) {
+            let there = self.means(up, s);
+            if let Some((k, Name { node, .. })) = there.first() {
+                let (mine, so) = self.called(up, id);
+                return match (*k == up, self.reads(up, node)) {
+                    (true, false) => format!("`{node}` is not in the picture: nothing shows it"),
+                    (true, true) => format!("`{node}` is outside {mine}, and the other end of the line is in it: {so}"),
+                    (false, _) => format!(
+                        "`{node}` is in {}, and the other end of the line is in {mine}: {so}",
+                        self.holders(up, &there)
+                    ),
+                };
+            }
+            at = up;
+        }
+        let first = s.split(['.', '#']).next().unwrap_or(s);
+        let mut names = BTreeSet::new();
+        self.names(at, &mut names);
+        format!("there is no `{first}`{}", closest(first, names.into_iter()))
+    }
+
+    /// The names in a graph and in its shots and groups (but those made for
+    /// them).
+    fn names<'a>(&'a self, g: usize, out: &mut BTreeSet<&'a str>) {
+        out.extend(self.nodes(g).keys().map(String::as_str).filter(|id| !id.contains('/')));
+        self.shots(g).for_each(|k| self.names(k, out));
+    }
+
+    /// The shots and groups of graph `g` that things are in, as messages list
+    /// them.
+    fn holders(&self, g: usize, things: &[(usize, Name)]) -> String {
+        let mut all: Vec<String> = Vec::new();
+        for (k, _) in things {
+            let mut at = *k;
+            while let Some((up, id)) = self.around(at).filter(|_| at != g) {
+                if up == g {
+                    all.push(self.called(g, id).0);
+                }
+                at = up;
+            }
+        }
+        all.dedup();
+        match all.as_slice() {
+            [a, b, more @ ..] if !more.is_empty() => format!("{a}, {b} and {} more", more.len()),
+            all => all.join(" and "),
+        }
+    }
+
+    /// A shot or group (its instance in graph `g`), as messages name it, and
+    /// how something in it can be stuck to what isn't.
+    fn called(&self, g: usize, id: &str) -> (String, String) {
+        let nodes = self.nodes(g);
+        let made = |(i, _): &(usize, &str)| nodes.contains_key(&format!("{}/empty", &id[..*i]));
+        let Some((i, _)) = id.match_indices('/').find(made) else {
+            return (format!("`{id}`"), "put both in one".to_string());
+        };
+        let (of, name) = (&id[..i], &id[i + 1..]);
+        let over = |port: &str, what: &str| {
+            let source = nodes.get(of).and_then(|n| n.inputs.get(port));
+            source.is_some_and(|s| s.strip_prefix(of) == Some(what))
+        };
+        if name == "in" && over("fg", "/in") && over("bg", "/empty") {
+            return (
+                format!("the group `{of}`"),
+                format!("put both in one group, or name `{of}` itself (with `at`)"),
+            );
+        }
+        let shot = match name.strip_suffix("/__with") {
+            Some(name) => format!("the cover of `{name}`"),
+            None => format!("the shot `{name}`"),
+        };
+        (shot, "put both in one shot".to_string())
     }
 
     /// The transforms a camera moves its layers by, laid out, each with the
@@ -863,7 +1012,7 @@ impl<'a> Laid<'a> {
         depth: usize,
     ) -> Result<Point, String> {
         let scene = self.scene;
-        let output = scene.output(k).clone();
+        let output = super::thing(scene.output(k)).to_string();
         let component = scene.graphs[k].component.as_deref().unwrap_or_default();
         let name = match part {
             Part::Itself => return self.point_at(k, &output, part, at, depth),
