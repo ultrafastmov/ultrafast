@@ -4,7 +4,7 @@
 use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
 use crate::ops::Affine;
 use std::sync::{Arc, OnceLock};
-use ultrafast_graph::computed::{Motion, Shared};
+use ultrafast_graph::computed::{Motion, Shared, guessed};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
 use ultrafast_graph::{Computed, Format, Param, Timing};
@@ -549,7 +549,11 @@ impl Motion for Late {
     fn at(&self, t: f64) -> Vec<f64> {
         match self.0.solved.get() {
             Some(s) => s.at(t),
-            None => self.0.rest.clone(),
+            // (Asked while the film is still being laid out.)
+            None => {
+                guessed();
+                self.0.rest.clone()
+            }
         }
     }
 

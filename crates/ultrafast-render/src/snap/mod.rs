@@ -81,7 +81,7 @@ impl Given {
             let mut more = Vec::new();
             for (name, c) in &doc.components {
                 for n in c.nodes.values() {
-                    let ends = |k: &str| schema::is_point(&n.op, k) || has(&points, &n.op, k);
+                    let ends = |k: &str| schema::can_follow(&n.op, k) || has(&points, &n.op, k);
                     let of = n.params.iter().filter(|(k, _)| ends(k));
                     more.extend(of.filter_map(|(_, v)| Some((name.clone(), taken(v)?.to_string()))));
                 }
@@ -124,7 +124,7 @@ impl Given {
     /// Whether a node of `component` is given the name of a point.
     pub fn names(&self, component: &str, n: &Node) -> bool {
         n.params.iter().any(|(k, v)| {
-            schema::is_point(&n.op, k)
+            schema::can_follow(&n.op, k)
                 && taken(v).is_some_and(|p| self.0.contains(&(component.to_string(), p.to_string())))
         })
     }
@@ -146,7 +146,7 @@ impl Given {
 /// A point's name in a param of `n`: the params that hold one.
 fn named(n: &Node) -> impl Iterator<Item = (&String, &String)> {
     n.params.iter().filter_map(|(k, v)| match v {
-        Param::Text(s) if may_name(s) && schema::is_point(&n.op, k) => Some((k, s)),
+        Param::Text(s) if may_name(s) && schema::can_follow(&n.op, k) => Some((k, s)),
         _ => None,
     })
 }
@@ -449,10 +449,10 @@ fn kind_of(scene: &Scene, g: usize, name: &Name, depth: usize) -> Result<What, S
         return Ok(whole(Kind::Look));
     }
     let is_bone = n.op == "rig" && scene.rig(g, id).is_some_and(|r| r.bone(part).is_some());
-    if point && !is_bone && schema::is_point(&n.op, part) {
+    if point && !is_bone && schema::can_follow(&n.op, part) {
         return Ok(whole(Kind::Param(part.clone())));
     }
-    // (Any other point of it: the whole of it moves.)
+    // (Any other point of it, or one that is read once: the whole of it moves.)
     drawing()
 }
 
