@@ -5,7 +5,7 @@
 //! nodes expand like the document's own, wherever it is used.
 
 use std::collections::{BTreeMap, BTreeSet};
-use ultrafast_graph::{Component, Document, Param};
+use ultrafast_graph::{Component, Document, Item, Node, Param};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
@@ -33,7 +33,8 @@ pub fn per_instance(doc: &Document, takes: impl Fn(&str) -> bool) -> Option<Docu
     let mut made = BTreeMap::new();
     for (id, node) in out.nodes.iter_mut() {
         if holds.contains(&node.op) {
-            node.op = copy_for(doc, &holds, &node.op, &node.params, id, 0, &mut made);
+            let items = given_items(doc, node);
+            node.op = copy_for(doc, &holds, &node.op, &node.params, &items, id, 0, &mut made);
         }
     }
     // Every use now has its own copy; the originals' nodes could not expand.
@@ -44,11 +45,21 @@ pub fn per_instance(doc: &Document, takes: impl Fn(&str) -> bool) -> Option<Docu
     Some(out)
 }
 
+/// Takes the items an instance gives its component: the copy holds them.
+fn given_items(doc: &Document, node: &mut Node) -> Vec<Item> {
+    match doc.components.get(&node.op).is_some_and(|c| c.rest.is_some()) {
+        true => std::mem::take(&mut node.items),
+        false => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_for(
     doc: &Document,
     holds: &BTreeSet<String>,
     name: &str,
     params: &BTreeMap<String, Param>,
+    items: &[Item],
     path: &str,
     depth: usize,
     made: &mut BTreeMap<String, Component>,
@@ -66,7 +77,7 @@ fn copy_for(
     });
     let values = given.values;
     let mut copy = c.clone();
-    copy.give_rest(&given.rest);
+    copy.give_rest(&given.rest, items);
     for (id, n) in copy.nodes.iter_mut() {
         n.params = substitute(&n.params, &values);
         for i in &mut n.items {
@@ -74,7 +85,8 @@ fn copy_for(
         }
         if holds.contains(&n.op) {
             let op = n.op.clone();
-            n.op = copy_for(doc, holds, &op, &n.params, &format!("{path}/{id}"), depth + 1, made);
+            let items = given_items(doc, n);
+            n.op = copy_for(doc, holds, &op, &n.params, &items, &format!("{path}/{id}"), depth + 1, made);
         }
     }
     let named = format!("{name}@{path}");
@@ -140,6 +152,14 @@ mod tests {
         )
         .unwrap();
         let d = per_instance(&doc, |op| op == "captions").unwrap();
+        // (Its items are in the copy, once.)
+        let mut with = doc.clone();
+        with.nodes.get_mut("a").unwrap().items = serde_json::from_str(r#"[{"do": "wave", "at": 1}]"#).unwrap();
+        let mut w = per_instance(&with, |op| op == "captions").unwrap();
+        assert!(w.nodes["a"].items.is_empty());
+        assert_eq!(w.components["subs@a"].nodes["c"].items.len(), 1);
+        w.output = "a".into();
+        assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].items.len(), 1);
         let p = &d.components["subs@a"].nodes["c"].params;
         assert_eq!(p["color"], Param::Text("#f00".into()));
         assert_eq!(p["size"], Param::Number(40.0));

@@ -515,6 +515,22 @@ pub fn detail(pack: &Pack, name: &str) -> Result<String, String> {
     }
     if let Some(n) = c.rest.as_ref().and_then(|r| c.nodes.get(r)) {
         md += &format!("- and everything `{}` takes\n", n.op);
+        if n.op == "rig" {
+            let named = |poses: bool| {
+                let of = n.items.iter().filter(|i| i.params.contains_key("pose") == poses);
+                let name = |i: &ultrafast_graph::Item| match i.params.get("pose") {
+                    Some(Param::Text(t)) => t.clone(),
+                    _ => i.id.clone().unwrap_or_default(),
+                };
+                let names: Vec<String> = of.map(name).filter(|n| is_setting_name(n)).collect();
+                names.join(", ")
+            };
+            let poses = named(true);
+            if !poses.is_empty() {
+                md += &format!("- poses (`pose_<name>`, 0..1, several add up): {poses}\n");
+            }
+            md += &format!("- bones (`turn_<bone>` degrees, `reach_<bone>` a point): {}\n", named(false));
+        }
     }
     if !c.points.is_empty() {
         let names: Vec<&str> = c.points.keys().map(String::as_str).collect();

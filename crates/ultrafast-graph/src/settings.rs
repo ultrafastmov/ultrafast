@@ -1,7 +1,7 @@
 //! Settings of components: the params an instance gives values, which the
 //! nodes inside read as `"$name"` or in expressions.
 
-use crate::{Component, Param};
+use crate::{Component, Item, Param};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The setting a text reads: `open` for `"$open"`. Only `$identifier` does;
@@ -121,18 +121,24 @@ impl Component {
         Ok(given)
     }
 
-    /// Puts what an instance gives the `rest` node on it.
-    pub fn give_rest(&mut self, rest: &BTreeMap<String, Param>) {
+    /// Puts what an instance gives the `rest` node on it: params, and items
+    /// after its own.
+    pub fn give_rest(&mut self, rest: &BTreeMap<String, Param>, items: &[Item]) {
         let Some(node) = self.rest.as_ref().and_then(|r| self.nodes.get_mut(r)) else {
             return;
         };
+        let literal = |v: &Param| match v {
+            // (It is not read again inside.)
+            Param::Text(s) if s.starts_with('$') => Param::Text(format!("${s}")),
+            v => v.clone(),
+        };
         for (k, v) in rest {
-            let v = match v {
-                // (Literal text: it is not read again inside.)
-                Param::Text(s) if s.starts_with('$') => Param::Text(format!("${s}")),
-                v => v.clone(),
-            };
-            node.params.insert(k.clone(), v);
+            node.params.insert(k.clone(), literal(v));
+        }
+        for i in items {
+            let mut i = i.clone();
+            i.params.values_mut().for_each(|v| *v = literal(v));
+            node.items.push(i);
         }
     }
 }
@@ -182,6 +188,28 @@ mod tests {
         assert!(e.to_string().contains("no preset `dawn` (night, red)"), "{e}");
         let e = doc(r#""a": {"op": "lamp"}"#).flatten().unwrap_err();
         assert!(e.to_string().contains("`$size` is not defined"), "{e}");
+    }
+
+    #[test]
+    fn an_instances_items_go_after_those_of_its_rest_node() {
+        let d = Document::from_json(
+            r#"{"version": 1, "format": {"width": 8, "height": 8, "fps": 30, "duration": 2}, "output": "o",
+            "components": {
+              "man": {"output": "figure", "rest": "figure", "nodes": {"a": {"op": "shape"},
+                "figure": {"op": "rig", "items": [{"id": "body", "pivot": [0, 0], "source": "a"}]}}},
+              "king": {"output": "m", "params": {"far": 4}, "rest": "m", "nodes": {"m": {"op": "man",
+                "items": [{"pose": "proud", "body": "$far"}]}}}},
+            "nodes": {"o": {"op": "king", "params": {"far": 9}, "items": [{"do": "sit", "at": 2, "to": "$5 chair"}]}}}"#,
+        )
+        .unwrap();
+        let flat = d.flatten().unwrap().doc;
+        let items = &flat.nodes["o/m/figure"].items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id.as_deref(), Some("body"));
+        assert_eq!(items[0].source.as_deref(), Some("o/m/a"));
+        assert_eq!(items[1].params["body"], Param::Number(9.0));
+        assert_eq!(items[2].params["do"], Param::Text("sit".into()));
+        assert_eq!(items[2].params["to"], Param::Text("$5 chair".into()));
     }
 
     #[test]

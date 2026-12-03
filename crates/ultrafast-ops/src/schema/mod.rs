@@ -357,6 +357,52 @@ pub fn unread_message(doc: &Document, u: &ultrafast_graph::UnreadKey) -> String 
     format!("a node has no `{k}`{hint}; it is ignored. A node has `op`, `params`, `inputs`, `items` and `timing`")
 }
 
+/// The node that takes what `c` lists no setting for, through the components
+/// in between.
+fn rest_node<'a>(doc: &'a Document, c: &'a Component) -> Option<&'a Node> {
+    let mut node = c.nodes.get(c.rest.as_ref()?)?;
+    for _ in 0..32 {
+        let Some(inner) = component(doc, &node.op) else {
+            return Some(node);
+        };
+        node = inner.nodes.get(inner.rest.as_ref()?)?;
+    }
+    None
+}
+
+/// What is wrong with the items an instance gives its component: they are
+/// things a figure does, and poses.
+fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, String)> {
+    if node.items.is_empty() {
+        return Vec::new();
+    }
+    let Some(to) = rest_node(doc, c).filter(|to| find(&to.op).is_some_and(|s| !s.items.is_empty())) else {
+        return vec![(String::new(), format!("`{}` takes no `items`; they are ignored", node.op))];
+    };
+    let mut out = Vec::new();
+    for (place, item) in node.items.iter().enumerate() {
+        let does = item.params.contains_key("do") || item.params.contains_key("pose");
+        if item.sources().next().is_some() || !does {
+            out.push((
+                format!("#{}", item.name(place)),
+                format!("an item of `{}` says what it does (`do`) or a `pose`, and shows no node", node.op),
+            ));
+        }
+    }
+    if to.op == "rig" && out.is_empty() {
+        // What its bones have to say about them, besides what they say anyway.
+        let mut with = to.clone();
+        with.items.extend(node.items.iter().cloned());
+        let before: Vec<String> = ultrafast_graph::rig::Rig::of(to).1.into_iter().map(|w| w.why).collect();
+        for w in ultrafast_graph::rig::Rig::of(&with).1 {
+            if !before.contains(&w.why) {
+                out.push((String::new(), w.why));
+            }
+        }
+    }
+    out
+}
+
 /// Static checks agents can run before rendering: unknown ops, misspelled
 /// params (with suggestions), wrong value shapes, missing inputs, unused
 /// nodes, and keys of a node or its timing that reading it dropped.
@@ -454,6 +500,9 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 }
                 if let Err(why) = c.given(&node.params) {
                     issue(&path, "error", why);
+                }
+                for (at, why) in given_items(doc, c, node) {
+                    issue(&format!("{path}{at}"), "warning", why);
                 }
                 continue;
             }

@@ -284,10 +284,14 @@ impl Document {
                         .given(&substituted)
                         .map_err(|e| DocumentError::Component(format!("`{prefix}{id}`: {e}")))?;
                     let inner_params = given.values;
+                    let mut items = node.items.clone();
+                    for i in &mut items {
+                        i.params = substitute(&i.params, params, prefix)?;
+                    }
                     let mut own = None;
-                    if !given.rest.is_empty() {
+                    if !given.rest.is_empty() || !items.is_empty() {
                         let mut c = comp.clone();
-                        c.give_rest(&given.rest);
+                        c.give_rest(&given.rest, &items);
                         own = Some(c);
                     }
                     let nodes = own.as_ref().map_or(&comp.nodes, |c| &c.nodes);
