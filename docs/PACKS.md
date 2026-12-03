@@ -105,10 +105,10 @@ list is refused, so a setting that is added to ultrafast later is refused too, u
 - gives a path to a setting (a part's paths are its own), emoji, or letters the fonts that come with ultrafast don't have;
 - uses a part of another pack;
 - is far larger than a drawing needs: more than 10,000 nodes, 100 on top of one another, 2 million lines and curves (with all copies, dashes and
-  rough edges), 200 effects, 50,000 letters, or 200,000 keys and steps of formulas;
+  rough edges), 64 effects (weather, smoke, blurs), 50,000 letters, or 200,000 keys and steps of formulas;
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 
-A film may take at most 200,000 nodes, 20 million lines and curves and 2,500 effects from all its packs together.
+A film may take at most 200,000 nodes, 20 million lines and curves and 1,000 effects from all its packs together.
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left
 where they are, and `uf pack add` names them. Once a pack is added it doesn't change: one that was
