@@ -33,6 +33,7 @@ mod effects;
 mod expand;
 mod glyph_atlas;
 pub mod images;
+mod instances;
 pub mod kernels;
 pub mod layout;
 pub mod light;
@@ -2738,7 +2739,7 @@ impl Renderer {
         let mut carried = vec![false; plan.nodes.len()];
         for g in plan.groups.iter().filter(|g| g.kind == GroupKind::Particles) {
             let Some(rc) = &g.raster else { continue };
-            if plan.nodes[rc.node].def.name == "particles" {
+            if matches!(plan.nodes[rc.node].def.name, "particles" | "instances") {
                 rc.transforms.iter().for_each(|&t| carried[t] = true);
             }
         }
@@ -2763,7 +2764,7 @@ impl Renderer {
                 moving[i] = true;
                 continue;
             }
-            if pn.def.name == "particles" {
+            if matches!(pn.def.name, "particles" | "instances") {
                 continue;
             }
             let node = &doc.nodes[&pn.id];

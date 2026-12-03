@@ -438,6 +438,33 @@ deterministic particle system (closed form: scrub anywhere), drawn as sprites
 - `landing`: enum(stop|bounce|vanish|splash) = stop - what they do at `ground`; splash throws up droplets
 - `bounce`: number = 0.45 - 0..1, speed kept by a bounce
 
+## instances(source, behind)
+many copies of a layer: crowds, herds, grass, stars, streets. One still path is merged into one drawing; anything else is stamped from a few moments of it. Copies lower down are drawn in front; `behind` hides them where it is
+- `scatter`: vec4 - [x,y,w,h] px: `count` copies spread over it
+- `inside`: text - SVG path data: `count` copies inside it
+- `grid`: vec2 - [columns, rows], `spacing` apart from `position`
+- `along`: text - SVG path data: copies `spacing` apart along it, moving at `speed`
+- `points`: number[] - [x0,y0,x1,y1,...] places of your own
+- `count`: number = 40 (along: as many as fit) - copies
+- `spacing`: vec2|number = 100 - grid, along: px between copies
+- `position`: vec2 = [0,0] - grid: the first copy px
+- `speed`: number = 0 - along: px/s; round again at its end
+- `face`: bool = true - along: copies face the way they go
+- `turn`: bool = false - along: copies turn with the line
+- `anchor`: vec2 = [0,0] - the source's point that lands on each place (its feet) px
+- `jitter`: vec2|number = 0 - px each is moved at random
+- `scale`: vec2|number = 1 - size, or [least, most]
+- `depth`: number[] - [y far, scale there, y near, scale there]: copies farther up are smaller
+- `rotation`: vec2|number = 0 - degrees, or [least, most]
+- `flip`: number = 0 - 0..1, share that face the other way
+- `clock`: vec2|number = 0 - [least, most] s each copy is ahead, so they don't move as one
+- `moments`: number = 8 - how many different starts there are (fewer when they don't fit)
+- `colors`: text - "#eadcc0 #b44a3e": each copy is multiplied by one of them
+- `opacity`: number = 1 - 0..1
+- `sort`: bool = true - draw by height, the lowest in front
+- `box`: vec4 = all of it - [x,y,w,h] px: the part of the source to copy
+- `seed`: number = 1 - another arrangement
+
 ## fluid(dye, stir)
 ink/smoke simulation: `dye` pours color in, `stir` pushes it around; stepped once per frame (exact on export, seekable)
 - `start`: number = 0 - local time the simulation starts (blank before)

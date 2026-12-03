@@ -104,6 +104,7 @@ pub static OPS: &[OpDef] = &[
     op!("render3d", "render3d", Render3D, ["*"], 0),
     op!("particles", "particles", Particles, ["sprite"], 0),
     op!("swarm", "particles", Particles, [], 0),
+    op!("instances", "particles", Particles, ["source"], 0),
     op!("fluid", "fluid", Sim, ["dye", "stir"], 0),
     op!("feedback", "feedback", Sim, ["in0", "in1", "in2", "in3"], 0),
 ];
@@ -208,6 +209,7 @@ pub fn time_varying(def: &OpDef, node: &Node) -> bool {
     def.name == "video"
         || def.name == "particles"
         || def.name == "swarm"
+        || def.name == "instances"
         || def.form == Form::Sim
         // A shader that reads the clock animates by itself.
         || (def.name == "shader" && text(node, "code").is_some_and(|c| c.contains("time(")))
@@ -479,7 +481,8 @@ pub fn pack(
             out.extend([p.num("radius", 8.0) as f32, 1.0, 0.0, 0.0]);
         }
         // Scene objects are read directly by the 3D pass.
-        "mesh" | "light" | "camera" | "render3d" | "audio" | "particles" | "swarm" | "fluid" | "feedback" => {}
+        "mesh" | "light" | "camera" | "render3d" | "audio" | "particles" | "swarm" | "instances" | "fluid"
+        | "feedback" => {}
         "shader" => {
             let mut u = p.vecn("u", &[0.0; 16]);
             for (i, slot) in u.iter_mut().enumerate() {
@@ -600,7 +603,7 @@ pub type Rect = [f64; 4];
 pub const UNBOUNDED: Rect = [-1e9, -1e9, 1e9, 1e9];
 pub const EMPTY: Rect = [1e9, 1e9, -1e9, -1e9];
 
-fn union(a: Rect, b: Rect) -> Rect {
+pub fn union(a: Rect, b: Rect) -> Rect {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 

@@ -63,8 +63,9 @@ impl R<'_> {
     }
 }
 
-/// Where particles are born: a rectangle, or along or inside a drawn shape.
-enum Emitter {
+/// Where particles are born (and copies stand): a rectangle, or along or
+/// inside a drawn shape.
+pub(crate) enum Emitter {
     Area,
     /// Points along a line, evenly by length (from the emitter's position).
     Line(Vec<([f64; 2], f64)>),
@@ -77,20 +78,31 @@ impl Emitter {
         let Some(d) = text(node, "emitter").filter(|d| !d.trim().is_empty()) else {
             return Ok(Emitter::Area);
         };
-        let lines = crate::geom::outline(d).map_err(|e| format!("invalid SVG path data: {e}"))?;
-        if matches!(node.params.get("emitter_fill"), Some(Param::Bool(true))) {
-            let mut all = Vec::new();
-            let mut area = 0.0;
-            for t in triangles(&lines) {
-                let [a, b, c] = t;
-                area += ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0;
-                all.push((t, area));
-            }
-            return match area > 0.0 {
-                true => Ok(Emitter::Inside(all)),
-                false => Err("`emitter_fill` needs a shape with an inside".into()),
-            };
+        match node.params.get("emitter_fill") {
+            Some(Param::Bool(true)) => Emitter::inside(d),
+            _ => Emitter::line(d),
         }
+    }
+
+    /// Inside the shape `d` (SVG path data).
+    pub fn inside(d: &str) -> Result<Emitter, String> {
+        let lines = crate::geom::outline(d).map_err(|e| format!("invalid SVG path data: {e}"))?;
+        let mut all = Vec::new();
+        let mut area = 0.0;
+        for t in triangles(&lines) {
+            let [a, b, c] = t;
+            area += ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0;
+            all.push((t, area));
+        }
+        match area > 0.0 {
+            true => Ok(Emitter::Inside(all)),
+            false => Err("a shape with an inside is needed".into()),
+        }
+    }
+
+    /// Along the line `d` (SVG path data).
+    pub fn line(d: &str) -> Result<Emitter, String> {
+        let lines = crate::geom::outline(d).map_err(|e| format!("invalid SVG path data: {e}"))?;
         let mut all: Vec<([f64; 2], f64)> = Vec::new();
         let mut length = 0.0;
         for line in lines {
@@ -105,13 +117,34 @@ impl Emitter {
         }
         match length > 0.0 {
             true => Ok(Emitter::Line(all)),
-            false => Err("`emitter` has no length".into()),
+            false => Err("the line has no length".into()),
         }
+    }
+
+    /// How long its line is.
+    pub fn length(&self) -> f64 {
+        match self {
+            Emitter::Line(all) => all.last().map_or(0.0, |l| l.1),
+            _ => 0.0,
+        }
+    }
+
+    /// The point `s` px along its line, and the way it goes there.
+    pub fn along(&self, s: f64) -> ([f64; 2], [f64; 2]) {
+        let Emitter::Line(all) = self else {
+            return ([0.0; 2], [1.0, 0.0]);
+        };
+        let k = all.partition_point(|p| p.1 <= s).clamp(1, all.len() - 1);
+        let ((a, la), (b, lb)) = (all[k - 1], all[k]);
+        let len = (lb - la).max(1e-9);
+        let f = ((s - la) / len).clamp(0.0, 1.0);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        ([a[0] + d[0] * f, a[1] + d[1] * f], [d[0] / len, d[1] / len])
     }
 
     /// A birthplace: `u` picks where along (or which part), `v` and `w` where
     /// in it, all 0..1.
-    fn place(&self, u: f64, v: f64, w: f64) -> [f64; 2] {
+    pub fn place(&self, u: f64, v: f64, w: f64) -> [f64; 2] {
         match self {
             Emitter::Area => [0.0; 2],
             Emitter::Line(all) => {

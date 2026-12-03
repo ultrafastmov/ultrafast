@@ -1686,6 +1686,24 @@ fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> BezPath {
 /// Builds the geometry of a `path` node under `outer` (absorbed transforms).
 pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Result<Geometry, GeomError> {
     let r = Reader { id, node, t };
+    let local = local_path(id, node, fmt, t)?;
+    let xf = outer.mul(placement_affine(node, t));
+    let mut g = Geometry::empty();
+    match stroke_style(&r)? {
+        Some(style) => {
+            // Stroke in local space so width scales with the transform.
+            let outline = kurbo::stroke(local.iter(), &style, &kurbo::StrokeOpts::default(), TOLERANCE * 0.25);
+            flatten_closed(&(to_kurbo(xf) * outline), 1.0, 0, &mut g);
+        }
+        None => flatten_closed(&(to_kurbo(xf) * local), 1.0, 0, &mut g),
+    }
+    Ok(g)
+}
+
+/// A path's outline in its own space: morphed, trimmed and roughened, not yet
+/// stroked or placed.
+pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath, GeomError> {
+    let r = Reader { id, node, t };
     let local = match (r.text("d"), r.text("kind")) {
         _ if r.text(SHAPE).is_some() => shape_path(&r, r.text(SHAPE).unwrap_or_default(), fmt),
         (Some(d), _) => BezPath::from_svg(d).map_err(|e| r.bad("d", format!("invalid SVG path data: {e}")))?,
@@ -1726,17 +1744,7 @@ pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Resul
         }
         false => local,
     };
-    let xf = outer.mul(placement_affine(node, t));
-    let mut g = Geometry::empty();
-    match stroke_style(&r)? {
-        Some(style) => {
-            // Stroke in local space so width scales with the transform.
-            let outline = kurbo::stroke(local.iter(), &style, &kurbo::StrokeOpts::default(), TOLERANCE * 0.25);
-            flatten_closed(&(to_kurbo(xf) * outline), 1.0, 0, &mut g);
-        }
-        None => flatten_closed(&(to_kurbo(xf) * local), 1.0, 0, &mut g),
-    }
-    Ok(g)
+    Ok(local)
 }
 
 /// The variable-font instance for a `text` node: `weight` drives the

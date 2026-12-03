@@ -179,6 +179,7 @@ pub(crate) fn needs_flat(doc: &Document) -> bool {
         || PASSES.iter().any(|p| (p.used_by)(doc))
         || pushdown::wanted(doc)
         || light::used_by(doc)
+        || instances::used_by(doc)
         || !doc.components.is_empty()
 }
 
@@ -287,6 +288,11 @@ impl Renderer {
         };
         self.report_cues(std::mem::take(&mut f.cue_problems));
         self.bake_audio_drivers(&mut f.doc);
+        if instances::used_by(&f.doc) {
+            let base = self.base_dir.clone();
+            let problems = instances::attach(&mut f, &mut self.fonts, &base);
+            self.report(problems);
+        }
         if light::used_by(&f.doc) {
             let problems = light::attach(&mut f);
             self.report(problems);

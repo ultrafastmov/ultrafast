@@ -19,7 +19,12 @@ impl Renderer {
         let pn = &plan.nodes[chain.node];
         let (lt, on) = local_time(pn, self.at(t));
         let node = &doc.nodes[&pn.id];
-        let sys = if on && node.op == "swarm" {
+        let mut stamp = None;
+        let sys = if on && node.op == "instances" {
+            let (sys, s) = instances::evaluate(&pn.id, node, &doc.format, lt, t)?;
+            stamp = Some(s);
+            sys
+        } else if on && node.op == "swarm" {
             swarm::evaluate(&pn.id, node, lt, &mut self.fonts, &self.base_dir, &mut self.swarm_homes)?
         } else if on {
             particles::evaluate(&pn.id, node, lt)?
@@ -167,6 +172,12 @@ impl Renderer {
         ]);
         for m in [placed, opens, closes] {
             p.extend(m.0.map(|v| v as f32));
+        }
+        // Where copies are stamped from.
+        if let (Some(s), Some(at)) = (&stamp, &sprite) {
+            p.extend([s.columns, s.cell[0], s.cell[1], s.half[0], s.half[1]].map(|v| v as f32));
+            let d = at.tex.desc();
+            p.extend([at.origin[0], at.origin[1], at.scale, d.width as f32, d.height as f32]);
         }
         let sprite_tex = sprite.as_ref().map(|s| &s.tex).unwrap_or(&white);
         let draws = if sys.count > 0 {

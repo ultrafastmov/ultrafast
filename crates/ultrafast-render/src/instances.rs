@@ -1,0 +1,960 @@
+//! Crowds: one layer stamped many times. [`attach`] runs on the flattened
+//! document and picks how each is drawn:
+//!
+//! - One still path: its copies merged into one path, drawn once and sharp
+//!   at any zoom.
+//! - Anything else: a sheet of what it looks like at a few moments (and
+//!   facing the other way), drawn at the size copies appear, stamped from
+//!   there by the particle pass. A camera that closes in has the sheet drawn
+//!   larger.
+
+use crate::particles::{Emitter, Particles, hash};
+use crate::{RenderError, geom, ops};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use ultrafast_graph::computed::{Motion, Shared};
+use ultrafast_graph::{Computed, Document, Flat, Format, Node, NodeId, Param, Timing};
+
+/// The hidden params [`attach`] gives a stamped node: the part of its layer
+/// that is stamped (x, y, w, h), how many moments the sheet holds, whether
+/// it holds them facing the other way too, and the sheet's scale.
+const BOX: &str = "_box";
+const MOMENTS: &str = "_moments";
+const BOTH_WAYS: &str = "_both";
+const SHEET: &str = "_sheet";
+
+/// The most copies of one node.
+const MOST: usize = 20_000;
+/// Texels kept clear around each picture of a sheet (frame px).
+const PAD: f64 = 3.0;
+/// Sheets are drawn this much finer than copies appear: stamped at their own
+/// size, edges would come out half a pixel soft.
+const FINER: f64 = 1.5;
+/// Moments a sheet holds when copies start at different times.
+const DEFAULT_MOMENTS: f64 = 8.0;
+/// How many times a layer is measured to find the part it fills.
+const MEASURED: usize = 16;
+
+pub fn used_by(doc: &Document) -> bool {
+    doc.nodes.values().any(|n| n.op == "instances")
+}
+
+/// Pictures in rows, all one size, in a frame.
+struct Sheet {
+    /// A picture's size at scale 1.
+    size: [f64; 2],
+    pictures: usize,
+    frame: [f64; 2],
+}
+
+impl Sheet {
+    fn columns(&self, scale: f64) -> usize {
+        ((self.frame[0] / (self.size[0] * scale + 2.0 * PAD)).floor() as usize).max(1)
+    }
+
+    /// The scale nearest to `want` at which they all fit.
+    fn fit(&self, want: f64) -> f64 {
+        let fits = |s: f64| {
+            let (w, h) = (self.size[0] * s + 2.0 * PAD, self.size[1] * s + 2.0 * PAD);
+            let cols = (self.frame[0] / w).floor();
+            cols >= 1.0 && self.pictures.div_ceil(cols as usize) as f64 * h <= self.frame[1]
+        };
+        let mut s = want.max(1e-4);
+        while !fits(s) && s > 1e-4 {
+            s *= 0.92;
+        }
+        s
+    }
+
+    /// The middle of picture `k`.
+    fn center(&self, k: usize, scale: f64) -> [f64; 2] {
+        let cols = self.columns(scale);
+        let (w, h) = (self.size[0] * scale + 2.0 * PAD, self.size[1] * scale + 2.0 * PAD);
+        [((k % cols) as f64 + 0.5) * w, ((k / cols) as f64 + 0.5) * h]
+    }
+}
+
+struct R<'a> {
+    node: &'a Node,
+    t: f64,
+}
+
+impl R<'_> {
+    fn v(&self, name: &str) -> Option<Vec<f64>> {
+        self.node.params.get(name)?.eval(self.t).filter(|v| !v.is_empty())
+    }
+    fn n(&self, name: &str, d: f64) -> f64 {
+        self.v(name).map_or(d, |v| v[0])
+    }
+    /// Two numbers: one stands for both.
+    fn two(&self, name: &str, d: [f64; 2]) -> [f64; 2] {
+        match self.v(name).as_deref() {
+            Some([a]) => [*a, *a],
+            Some([a, b, ..]) => [*a, *b],
+            _ => d,
+        }
+    }
+    fn on(&self, name: &str, d: bool) -> bool {
+        match self.node.params.get(name) {
+            Some(Param::Bool(b)) => *b,
+            _ => d,
+        }
+    }
+    fn text(&self, name: &str) -> Option<&str> {
+        ops::text(self.node, name).filter(|s| !s.trim().is_empty())
+    }
+}
+
+/// One copy: where its anchor is, how fast that moves, its size, turn and
+/// side.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    at: [f64; 2],
+    velocity: [f64; 2],
+    scale: f64,
+    turn: f64,
+    flip: bool,
+    /// Its number, which its random choices go by.
+    i: u32,
+}
+
+/// Every copy at local time `t`, the ones drawn first first.
+fn places(node: &Node, t: f64) -> Result<Vec<Place>, (String, String)> {
+    let r = R { node, t };
+    let bad = |param: &str, why: String| (param.to_string(), why);
+    let seed = r.n("seed", 1.0) as u32;
+    let h = |i: u32, k: u32| hash(seed ^ 0x1f35, i, k);
+    let count = |default: f64| (r.n("count", default).max(0.0) as usize).min(MOST);
+    let jitter = r.two("jitter", [0.0; 2]);
+    let flips = r.n("flip", 0.0);
+    let sizes = r.two("scale", [1.0; 2]);
+    let turns = r.two("rotation", [0.0; 2]);
+    let depth = r.v("depth");
+    let mut out: Vec<Place> = Vec::new();
+    let mut add = |i: usize, at: [f64; 2], velocity: [f64; 2], facing: Option<bool>, along: f64| {
+        let i = i as u32;
+        let at = [
+            at[0] + (h(i, 1) - 0.5) * 2.0 * jitter[0],
+            at[1] + (h(i, 2) - 0.5) * 2.0 * jitter[1],
+        ];
+        // Farther up the picture is farther away.
+        let by_depth = match depth.as_deref() {
+            Some([far, small, near, large, ..]) if near != far => {
+                let u = ((at[1] - far) / (near - far)).clamp(0.0, 1.0);
+                small + (large - small) * u
+            }
+            _ => 1.0,
+        };
+        out.push(Place {
+            at,
+            velocity,
+            scale: (sizes[0] + (sizes[1] - sizes[0]) * h(i, 3)) * by_depth,
+            turn: (turns[0] + (turns[1] - turns[0]) * h(i, 4)).to_radians() + along,
+            flip: facing.unwrap_or(h(i, 5) < flips),
+            i,
+        });
+    };
+    if let Some(d) = r.text("along") {
+        let line = Emitter::line(d).map_err(|why| bad("along", why))?;
+        let length = line.length();
+        let spacing = r.two("spacing", [100.0; 2])[0].max(0.5);
+        let n = match node.params.contains_key("count") {
+            true => count(0.0),
+            false => ((length / spacing).floor().max(1.0) as usize).min(MOST),
+        };
+        let speed = r.n("speed", 0.0);
+        let (face, turn) = (r.on("face", true), r.on("turn", false));
+        for i in 0..n {
+            let s = (i as f64 * spacing + speed * t).rem_euclid(length.max(1e-6));
+            let (at, dir) = line.along(s);
+            let way = if speed < 0.0 { [-dir[0], -dir[1]] } else { dir };
+            let facing = (face && !turn).then_some(way[0] < -1e-6);
+            let along = if turn { way[1].atan2(way[0]) } else { 0.0 };
+            add(i, at, [dir[0] * speed, dir[1] * speed], facing, along);
+        }
+    } else if let Some(p) = r.v("points") {
+        for (i, p) in p.chunks_exact(2).take(MOST).enumerate() {
+            add(i, [p[0], p[1]], [0.0; 2], None, 0.0);
+        }
+    } else if let Some(d) = r.text("inside") {
+        let shape = Emitter::inside(d).map_err(|why| bad("inside", why))?;
+        for i in 0..count(40.0) {
+            let k = i as u32;
+            add(
+                i,
+                shape.place(spread(k, seed, 0), h(k, 7), h(k, 8)),
+                [0.0; 2],
+                None,
+                0.0,
+            );
+        }
+    } else if let Some(g) = r.v("grid") {
+        let (cols, rows) = (
+            g[0].max(0.0) as usize,
+            g.get(1).copied().unwrap_or(1.0).max(0.0) as usize,
+        );
+        let gap = r.two("spacing", [100.0; 2]);
+        let from = r.two("position", [0.0; 2]);
+        for i in 0..(cols * rows).min(MOST) {
+            let at = [
+                from[0] + (i % cols) as f64 * gap[0],
+                from[1] + (i / cols) as f64 * gap[1],
+            ];
+            add(i, at, [0.0; 2], None, 0.0);
+        }
+    } else if let Some([x, y, w, hh, ..]) = r.v("scatter").as_deref() {
+        for i in 0..count(40.0) {
+            let k = i as u32;
+            add(
+                i,
+                [x + spread(k, seed, 0) * w, y + spread(k, seed, 1) * hh],
+                [0.0; 2],
+                None,
+                0.0,
+            );
+        }
+    } else {
+        let why = "`instances` needs one of `scatter`, `grid`, `along`, `inside` or `points`: where copies go";
+        return Err(bad("scatter", why.into()));
+    }
+    if r.on("sort", true) {
+        // Who stands lower is nearer.
+        out.sort_by(|a, b| a.at[1].total_cmp(&b.at[1]));
+    }
+    Ok(out)
+}
+
+/// Numbers 0..1 that keep apart from one another: no clumps, no gaps.
+fn spread(i: u32, seed: u32, axis: u32) -> f64 {
+    let step = [0.754_877_666_246_693, 0.569_840_290_998_053][axis as usize];
+    (hash(seed, 17 + axis, 3) + i as f64 * step + (hash(seed ^ 0x77, i, axis) - 0.5) * 0.02).rem_euclid(1.0)
+}
+
+fn colors(node: &Node) -> Vec<[f64; 3]> {
+    let list = ops::text(node, "colors").unwrap_or("");
+    list.split([' ', ','])
+        .filter_map(ops::parse_hex)
+        .map(|c| [0, 1, 2].map(|i| ops::srgb_to_linear(c[i])))
+        .collect()
+}
+
+/// What the particle pass is told of the sheet copies are stamped from:
+/// columns, a cell's size, half a picture's (frame px).
+pub(crate) struct Stamp {
+    pub columns: f64,
+    pub cell: [f64; 2],
+    pub half: [f64; 2],
+}
+
+/// Every copy as a sprite, at local time `lt` (`t` in the composition).
+pub(crate) fn evaluate(
+    id: &str,
+    node: &Node,
+    fmt: &Format,
+    lt: f64,
+    t: f64,
+) -> Result<(Particles, Stamp), RenderError> {
+    let bad = |(param, reason): (String, String)| RenderError::BadParam {
+        node: id.into(),
+        param,
+        reason,
+    };
+    let held = |name: &str, d: Vec<f64>| node.params.get(name).and_then(|p| p.eval(t)).unwrap_or(d);
+    let b = held(BOX, vec![0.0, 0.0, fmt.width as f64, fmt.height as f64]);
+    let moments = held(MOMENTS, vec![1.0])[0].max(1.0) as usize;
+    let both = held(BOTH_WAYS, vec![0.0])[0] > 0.5;
+    let sheet = Sheet {
+        size: [b[2].max(1e-3), b[3].max(1e-3)],
+        pictures: moments * (1 + both as usize),
+        frame: [fmt.width as f64, fmt.height as f64],
+    };
+    let scale = held(SHEET, vec![1.0])[0].max(1e-4);
+    let r = R { node, t: lt };
+    let anchor = r.two("anchor", [0.0; 2]);
+    let opacity = r.n("opacity", 1.0).clamp(0.0, 1.0);
+    let off = [b[0] + b[2] / 2.0 - anchor[0], b[1] + b[3] / 2.0 - anchor[1]];
+    let tints = colors(node);
+    let mut out = Particles {
+        data: Vec::new(),
+        count: 0,
+        bounds: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+    };
+    for p in places(node, lt).map_err(bad)? {
+        let (w, h) = (b[2] * p.scale, b[3] * p.scale);
+        if !(w.abs() > 1e-4 && h.abs() > 1e-4) || opacity <= 0.0 {
+            continue;
+        }
+        let side = if p.flip { -1.0 } else { 1.0 };
+        let (sin, cos) = p.turn.sin_cos();
+        let (ox, oy) = (off[0] * p.scale * side, off[1] * p.scale);
+        let at = [p.at[0] + cos * ox - sin * oy, p.at[1] + sin * ox + cos * oy];
+        // Which moment it shows goes round the sheet, shuffled.
+        let k = (hash(0x2ab1, p.i, 9) * moments as f64) as usize % moments;
+        let cell = k + if p.flip && both { moments } else { 0 };
+        let tint = match tints.len() {
+            0 => [1.0; 3],
+            n => tints[(hash(0x9c77, p.i, 11) * n as f64) as usize % n],
+        };
+        let half = h / 2.0;
+        out.data.extend([
+            at[0] as f32,
+            at[1] as f32,
+            half as f32,
+            p.turn as f32,
+            (tint[0] * opacity) as f32,
+            (tint[1] * opacity) as f32,
+            (tint[2] * opacity) as f32,
+            opacity as f32,
+            p.velocity[0] as f32,
+            p.velocity[1] as f32,
+            (w / h - 1.0) as f32,
+            4.0 + cell as f32,
+        ]);
+        let reach = w.hypot(h) / 2.0 + 2.0;
+        let a = &mut out.bounds;
+        *a = [
+            a[0].min(at[0] - reach),
+            a[1].min(at[1] - reach),
+            a[2].max(at[0] + reach),
+            a[3].max(at[1] + reach),
+        ];
+        out.count += 1;
+    }
+    if out.count == 0 {
+        out.bounds = [0.0; 4];
+    }
+    let stamp = Stamp {
+        columns: sheet.columns(scale) as f64,
+        cell: [sheet.size[0] * scale + 2.0 * PAD, sheet.size[1] * scale + 2.0 * PAD],
+        half: [sheet.size[0] * scale / 2.0, sheet.size[1] * scale / 2.0],
+    };
+    Ok((out, stamp))
+}
+
+/// Prepares every `instances` node of a flattened document. Returns what is
+/// wrong, by node.
+pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec<(String, String)> {
+    let mut problems = Vec::new();
+    let Ok(order) = flat.doc.reachable_topo_order() else {
+        return problems;
+    };
+    // (Sources first: a crowd may be made of crowds.)
+    for id in order {
+        let Some(n) = flat.doc.nodes.get(&id).filter(|n| n.op == "instances").cloned() else {
+            continue;
+        };
+        let Some(source) = n.inputs.get("source").cloned() else {
+            problems.push((id.clone(), "`instances` needs an input `source`: what it copies".into()));
+            flat.doc.nodes.insert(id, crate::looks::clear());
+            continue;
+        };
+        if let Err((param, why)) = places(&n, 0.0) {
+            problems.push((id.clone(), format!("param `{param}`: {why}")));
+            flat.doc.nodes.insert(id, crate::looks::clear());
+            continue;
+        }
+        // Copies behind something: shown where it is not.
+        let mut at = id.clone();
+        if let Some(matte) = n.inputs.get("behind").cloned() {
+            at = format!("{id}/copies");
+            let mut cut = Node {
+                op: "mask".into(),
+                ..Default::default()
+            };
+            cut.params.insert("mode".into(), Param::Text("alpha_inverted".into()));
+            cut.inputs.insert("source".into(), at.clone());
+            cut.inputs.insert("matte".into(), matte);
+            if let Some(chain) = flat.chains.remove(&id) {
+                flat.chains.insert(at.clone(), chain);
+            }
+            flat.doc.nodes.insert(id.clone(), cut);
+        }
+        let mut n = n;
+        n.inputs.remove("behind");
+        match merged(flat, &n, &source) {
+            Some(path) => {
+                flat.doc.nodes.insert(at, path);
+            }
+            None => stamped(flat, &at, &id, n, &source, fonts, base),
+        }
+    }
+    problems
+}
+
+/// One path for all copies of a still path, when that is what they are of.
+fn merged(flat: &Flat, n: &Node, source: &str) -> Option<Node> {
+    let path = flat.doc.nodes.get(source).filter(|s| s.op == "path")?;
+    let still = |n: &Node| !n.params.values().any(Param::is_animated);
+    let r = R { node: n, t: 0.0 };
+    let num = |k: &str, d: f64| R { node: path, t: 0.0 }.n(k, d);
+    let tints = ops::text(n, "colors")
+        .unwrap_or("")
+        .split([' ', ','])
+        .filter(|s| !s.is_empty())
+        .count();
+    let moments = r.two("clock", [0.0; 2]);
+    let plain = still(n)
+        && still(path)
+        && flat.chains.get(source).is_none_or(|c| !c.iter().any(Timing::has_window))
+        && r.n("speed", 0.0) == 0.0
+        && moments[0] == moments[1]
+        && tints < 2
+        && r.n("opacity", 1.0) == 1.0
+        && num("stroke", 0.0) <= 0.0
+        && num("boil", 0.0) == 0.0
+        && !path.params.contains_key("texture")
+        && !path.params.contains_key("rough")
+        // (Overlapping copies would cut one another out.)
+        && ops::text(path, "fill_rule") != Some("evenodd");
+    if !plain {
+        return None;
+    }
+    let own = geom::local_path("instances", path, &flat.doc.format, 0.0).ok()?;
+    let placed = geom::placement_affine(path, 0.0);
+    let anchor = r.two("anchor", [0.0; 2]);
+    let mut all = kurbo::BezPath::new();
+    for p in places(n, 0.0).ok()? {
+        let side = if p.flip { -p.scale } else { p.scale };
+        let m = ops::Affine::translate(p.at[0], p.at[1])
+            .mul(ops::Affine::rotate(p.turn))
+            .mul(ops::Affine::scale(side, p.scale))
+            .mul(ops::Affine::translate(-anchor[0], -anchor[1]))
+            .mul(placed);
+        let copy = kurbo::Affine::new(m.0) * own.clone();
+        // A mirrored copy winds the other way: turned around, or it would
+        // cut out what it overlaps.
+        all.extend(match m.det() < 0.0 {
+            true => copy.reverse_subpaths(),
+            false => copy,
+        });
+    }
+    let mut out = path.clone();
+    for k in [
+        "kind",
+        "to",
+        "morph",
+        "position",
+        "anchor",
+        "scale",
+        "rotation",
+        "trim_start",
+        "trim_end",
+    ] {
+        out.params.remove(k);
+    }
+    out.params.insert("d".into(), Param::Text(all.to_svg()));
+    if tints == 1 {
+        out.params.insert("color".into(), n.params["colors"].clone());
+    }
+    Some(out)
+}
+
+/// How much the cameras over a node zoom, the most of them.
+struct Zoom {
+    /// The transforms from it to the picture, by each way there.
+    ways: Vec<Vec<(Node, Vec<Timing>)>>,
+    fmt: Format,
+    /// The largest copy.
+    size: f64,
+    sheet: Sheet,
+}
+
+impl Zoom {
+    /// The sheet's scale at `t`: as large as copies appear, in steps, so it
+    /// is not drawn again at every moment of a push.
+    fn scale(&self, t: f64) -> f64 {
+        let zoom = self
+            .ways
+            .iter()
+            .map(|way| {
+                way.iter()
+                    .filter_map(|(n, chain)| {
+                        let t = ultrafast_graph::resolve_chain(chain, t)?;
+                        Some(ops::transform_affine(n, &self.fmt, t).det().abs().sqrt())
+                    })
+                    .product::<f64>()
+            })
+            .fold(1e-3, f64::max);
+        let want = (zoom * self.size * FINER).max(1e-3);
+        self.sheet.fit((2.0 * want.log2()).ceil().exp2().sqrt())
+    }
+}
+
+impl Motion for Zoom {
+    /// The sheet's scale, then each picture's middle.
+    fn at(&self, t: f64) -> Vec<f64> {
+        let s = self.scale(t);
+        let mut out = vec![s, s, -s, s];
+        for k in 0..self.sheet.pictures {
+            out.extend(self.sheet.center(k, s));
+        }
+        out
+    }
+}
+
+/// Every way from `id` to the output, as the transforms on it.
+fn ways_up(flat: &Flat, id: &str) -> Vec<Vec<(Node, Vec<Timing>)>> {
+    let mut readers: HashMap<&str, Vec<&NodeId>> = HashMap::new();
+    for (r, n) in &flat.doc.nodes {
+        for s in n.inputs.values() {
+            readers.entry(s).or_default().push(r);
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<(&str, Vec<(Node, Vec<Timing>)>)> = vec![(id, Vec::new())];
+    let mut steps = 0;
+    while let Some((at, way)) = stack.pop() {
+        steps += 1;
+        // (A layer read in very many places: the first of them say enough.)
+        if steps > 4000 || out.len() >= 32 {
+            break;
+        }
+        if at == flat.doc.output {
+            out.push(way.clone());
+        }
+        for r in readers.get(at).into_iter().flatten() {
+            let n = &flat.doc.nodes[*r];
+            let mut way = way.clone();
+            if n.op == "transform" {
+                let chain = flat.chains.get(*r).cloned().unwrap_or_default();
+                way.push((n.clone(), chain));
+            }
+            stack.push((r, way));
+        }
+    }
+    out
+}
+
+/// The sheet `at` is stamped from, and `at` as the node that stamps it.
+fn stamped(flat: &mut Flat, at: &str, id: &str, mut n: Node, source: &str, fonts: &mut geom::Fonts, base: &Path) {
+    let fmt = flat.doc.format;
+    let frame = [fmt.width as f64, fmt.height as f64];
+    let r = R { node: &n, t: 0.0 };
+    let clock = r.two("clock", [0.0; 2]);
+    let mut moments = match clock[0] == clock[1] {
+        true => 1,
+        false => r.n("moments", DEFAULT_MOMENTS).clamp(1.0, 64.0) as usize,
+    };
+    let some_flip = n
+        .params
+        .get("flip")
+        .is_some_and(|p| p.is_animated() || p.eval(0.0).is_some_and(|v| v[0] > 0.0));
+    let faces = r.text("along").is_some() && r.on("face", true) && !r.on("turn", false);
+    let both = some_flip || faces;
+    // The part of the source that is stamped: as given, or all it fills.
+    let mine = flat.chains.get(at).cloned().unwrap_or_default();
+    let area = match r.v("box").as_deref() {
+        Some([x, y, w, h, ..]) => [*x, *y, *w, *h],
+        _ => {
+            let b = fills(flat, source, &mine, fonts, base);
+            [b[0], b[1], b[2] - b[0], b[3] - b[1]]
+        }
+    };
+    let area = [area[0], area[1], area[2].max(1.0), area[3].max(1.0)];
+    // The largest any copy is, over a while.
+    let size = (0..8)
+        .filter_map(|i| places(&n, fmt.duration * i as f64 / 7.0).ok())
+        .flatten()
+        .map(|p| p.scale.abs())
+        .fold(0.0, f64::max)
+        .max(1e-3);
+    let sheet = |moments: usize| Sheet {
+        size: [area[2], area[3]],
+        pictures: moments * (1 + both as usize),
+        frame,
+    };
+    let ways = ways_up(flat, id);
+    let mut zoom = Zoom {
+        ways,
+        fmt,
+        size,
+        sheet: sheet(moments),
+    };
+    // Fewer moments rather than soft ones: at its largest, a copy keeps at
+    // least this much of its sharpness.
+    let widest = (0..=24)
+        .map(|i| fmt.duration * i as f64 / 24.0)
+        .map(|t| {
+            let way = |w: &Vec<(Node, Vec<Timing>)>| {
+                w.iter()
+                    .filter_map(|(n, c)| {
+                        Some(
+                            ops::transform_affine(n, &fmt, ultrafast_graph::resolve_chain(c, t)?)
+                                .det()
+                                .abs()
+                                .sqrt(),
+                        )
+                    })
+                    .product::<f64>()
+            };
+            zoom.ways.iter().map(way).fold(1e-3, f64::max)
+        })
+        .fold(1e-3, f64::max)
+        * size;
+    while moments > 2 && zoom.sheet.fit(widest) < 0.75 * widest {
+        moments -= 1;
+        zoom.sheet = sheet(moments);
+    }
+    let pictures = zoom.sheet.pictures;
+    let moving = zoom
+        .ways
+        .iter()
+        .flatten()
+        .any(|(n, c)| n.is_animated() || c.iter().any(Timing::has_window));
+    // (from, len) of the numbers a param is.
+    let of: Box<dyn Fn(usize, usize) -> Param> = if moving {
+        let shared: Arc<Shared> = Shared::new(zoom);
+        Box::new(move |from, len| {
+            Param::Computed(Computed {
+                of: shared.clone(),
+                from,
+                len,
+            })
+        })
+    } else {
+        let all = zoom.at(0.0);
+        Box::new(move |from, len| match len {
+            1 => Param::Number(all[from]),
+            _ => Param::Vector(all[from..from + len].to_vec()),
+        })
+    };
+    let mut layers: Vec<NodeId> = Vec::new();
+    for k in 0..pictures {
+        let (moment, flip) = (k % moments, k >= moments);
+        let u = if moments > 1 {
+            moment as f64 / moments as f64
+        } else {
+            0.0
+        };
+        let ahead = clock[0] + (clock[1] - clock[0]) * u;
+        let top = later(flat, source, &mine, ahead, &format!("{id}/m{moment}"));
+        let put = format!("{id}/p{k}");
+        let mut t = Node {
+            op: "transform".into(),
+            ..Default::default()
+        };
+        let mid = [area[0] + area[2] / 2.0, area[1] + area[3] / 2.0];
+        t.params.insert("anchor".into(), Param::Vector(mid.to_vec()));
+        t.params.insert("position".into(), of(4 + 2 * k, 2));
+        t.params.insert("scale".into(), of(if flip { 2 } else { 0 }, 2));
+        t.inputs.insert("source".into(), top);
+        flat.doc.nodes.insert(put.clone(), t);
+        layers.push(put);
+    }
+    let mut over = layers[0].clone();
+    for (k, l) in layers.iter().enumerate().skip(1) {
+        let up = if k + 1 == layers.len() {
+            format!("{id}/sheet")
+        } else {
+            format!("{id}/sheet{k}")
+        };
+        let mut o = Node {
+            op: "over".into(),
+            ..Default::default()
+        };
+        o.inputs.insert("fg".into(), l.clone());
+        o.inputs.insert("bg".into(), over);
+        flat.doc.nodes.insert(up.clone(), o);
+        over = up;
+    }
+    n.inputs = BTreeMap::from([("source".to_string(), over)]);
+    n.params.insert(BOX.into(), Param::Vector(area.to_vec()));
+    n.params.insert(MOMENTS.into(), Param::Number(moments as f64));
+    n.params.insert(BOTH_WAYS.into(), Param::Number(both as u8 as f64));
+    n.params.insert(SHEET.into(), of(0, 1));
+    flat.doc.nodes.insert(at.to_string(), n);
+}
+
+/// `source` with all under it `ahead` seconds later on its clock (as it is,
+/// when that is 0). Returns its id.
+fn later(flat: &mut Flat, source: &str, mine: &[Timing], ahead: f64, name: &str) -> NodeId {
+    if ahead == 0.0 {
+        return source.to_string();
+    }
+    let mut under: Vec<NodeId> = vec![source.to_string()];
+    let mut seen: HashSet<NodeId> = under.iter().cloned().collect();
+    let mut k = 0;
+    while k < under.len() {
+        for s in flat
+            .doc
+            .nodes
+            .get(&under[k])
+            .into_iter()
+            .flat_map(|n| n.inputs.values())
+        {
+            if seen.insert(s.clone()) {
+                under.push(s.clone());
+            }
+        }
+        k += 1;
+    }
+    let named = |id: &str| format!("{name}/{id}");
+    for id in &under {
+        let Some(mut n) = flat.doc.nodes.get(id).cloned() else {
+            continue;
+        };
+        for s in n.inputs.values_mut() {
+            if seen.contains(s) {
+                *s = named(s);
+            }
+        }
+        // Its own clock is moved: inside the windows it shares with the
+        // copies, which stay.
+        let mut chain = flat.chains.get(id).cloned().unwrap_or_default();
+        let shared = chain.iter().zip(mine).take_while(|(a, b)| a == b).count();
+        chain.insert(
+            shared,
+            Timing {
+                offset: -ahead,
+                ..Default::default()
+            },
+        );
+        flat.chains.insert(named(id), chain);
+        flat.doc.nodes.insert(named(id), n);
+    }
+    named(source)
+}
+
+/// The part of the plane `source` fills, over its first while.
+fn fills(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
+    let doc = &flat.doc;
+    let frame = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
+    // From when it is on screen.
+    let start: f64 = mine
+        .iter()
+        .fold((0.0, 1.0, 0.0), |(start, speed, shown): (f64, f64, f64), c| {
+            let shown = c.in_point.map_or(shown, |v| shown.max(start + v / speed.max(1e-6)));
+            (
+                start + c.offset / speed.max(1e-6),
+                speed * c.speed.abs().max(1e-6),
+                shown,
+            )
+        })
+        .2;
+    let span = doc.format.duration.clamp(0.1, 8.0);
+    let mut all = ops::EMPTY;
+    for i in 0..MEASURED {
+        let t = start + span * i as f64 / MEASURED as f64;
+        let mut known = HashMap::new();
+        all = ops::union(all, filled(flat, source, t, fonts, base, &mut known));
+    }
+    if all[0] > all[2] || all[1] > all[3] {
+        return frame;
+    }
+    // What has no end is cut to the frame.
+    let cut = |v: f64, f: f64| if v.abs() >= 1e8 { f } else { v };
+    let all = [
+        cut(all[0], frame[0]),
+        cut(all[1], frame[1]),
+        cut(all[2], frame[2]),
+        cut(all[3], frame[3]),
+    ];
+    [all[0] - 1.0, all[1] - 1.0, all[2] + 1.0, all[3] + 1.0]
+}
+
+fn filled(
+    flat: &Flat,
+    id: &str,
+    t: f64,
+    fonts: &mut geom::Fonts,
+    base: &Path,
+    known: &mut HashMap<NodeId, ops::Rect>,
+) -> ops::Rect {
+    if let Some(r) = known.get(id) {
+        return *r;
+    }
+    known.insert(id.to_string(), ops::EMPTY);
+    let Some(n) = flat.doc.nodes.get(id) else {
+        return ops::EMPTY;
+    };
+    let fmt = &flat.doc.format;
+    let Ok(def) = ops::resolve(id, n) else {
+        return ops::UNBOUNDED;
+    };
+    let Ok(ports) = ops::connected_ports(def, id, n) else {
+        return ops::UNBOUNDED;
+    };
+    let ins: Vec<ops::Rect> = ports
+        .iter()
+        .map(|p| filled(flat, &n.inputs[p], t, fonts, base, known))
+        .collect();
+    let chain = flat.chains.get(id).map_or(&[][..], Vec::as_slice);
+    let r = match ultrafast_graph::resolve_chain(chain, t) {
+        None => ops::passthrough(def, ins.len()).map_or(ops::EMPTY, |k| ins[k]),
+        Some(lt) => match n.op.as_str() {
+            "path" | "text" => {
+                let g = match n.op.as_str() {
+                    "path" => geom::path(id, n, fmt, lt, ops::Affine::IDENTITY),
+                    _ => geom::text_node(id, n, fmt, lt, ops::Affine::IDENTITY, fonts, base),
+                };
+                match g {
+                    Ok(g) if !g.is_empty() && g.bounds[0] <= g.bounds[2] => g.bounds.map(|v| v as f64),
+                    _ => ops::EMPTY,
+                }
+            }
+            "instances" => evaluate(id, n, fmt, lt, t).map_or(ops::EMPTY, |(p, _)| p.bounds),
+            "blur" => {
+                let far = 3.0 * n.params.get("radius").and_then(|p| p.eval(lt)).map_or(8.0, |v| v[0]);
+                match ins.first() {
+                    Some(b) if b[0] <= b[2] => [b[0] - far, b[1] - far, b[2] + far, b[3] + far],
+                    _ => ops::EMPTY,
+                }
+            }
+            _ => ops::bounds(def, n, fmt, lt, &ins, None),
+        },
+    };
+    known.insert(id.to_string(), r);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(params: &str) -> Node {
+        serde_json::from_str(&format!(r#"{{"op":"instances","params":{{{params}}}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn copies_spread_and_stand_in_order() {
+        let n = node(r#""scatter":[100,200,800,100],"count":60,"scale":[0.5,1],"flip":0.5"#);
+        let p = places(&n, 0.0).unwrap();
+        assert_eq!(p.len(), 60);
+        assert!(p.windows(2).all(|w| w[0].at[1] <= w[1].at[1]));
+        assert!(
+            p.iter()
+                .all(|p| (100.0..=900.0).contains(&p.at[0]) && (200.0..=300.0).contains(&p.at[1]))
+        );
+        assert!(p.iter().all(|p| (0.5..=1.0).contains(&p.scale)));
+        let flipped = p.iter().filter(|p| p.flip).count();
+        assert!((18..=42).contains(&flipped), "{flipped}");
+        // No two on top of one another, as random places would be.
+        let near = |a: &Place, b: &Place| (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]);
+        let least = (0..60)
+            .flat_map(|i| (0..i).map(move |j| (i, j)))
+            .map(|(i, j)| near(&p[i], &p[j]))
+            .fold(f64::MAX, f64::min);
+        assert!(least > 8.0, "{least}");
+        assert_eq!(format!("{p:?}"), format!("{:?}", places(&n, 9.0).unwrap()));
+    }
+
+    #[test]
+    fn rows_lines_and_points() {
+        let g = places(
+            &node(r#""grid":[3,2],"spacing":[10,20],"position":[5,5],"sort":false"#),
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(g.iter().map(|p| p.at).collect::<Vec<_>>()[4], [15.0, 25.0]);
+        let l = node(r#""along":"M0 0H100V100","spacing":50,"speed":20"#);
+        let at = |t: f64| places(&l, t).unwrap();
+        assert_eq!(at(0.0).len(), 4);
+        let mut xs: Vec<[f64; 2]> = at(1.0).iter().map(|p| p.at).collect();
+        xs.sort_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1])));
+        assert_eq!(xs, [[20.0, 0.0], [70.0, 0.0], [100.0, 20.0], [100.0, 70.0]]);
+        // Round again at the end, at the speed of the walk.
+        assert!(at(1.0).iter().any(|p| p.velocity == [20.0, 0.0]));
+        assert!(at(9.0).iter().all(|p| p.at[0] <= 100.0 && p.at[1] <= 100.0));
+        // Walking left, they face left.
+        let back = places(&node(r#""along":"M100 0H0","spacing":50,"speed":20"#), 0.0).unwrap();
+        assert!(back.iter().all(|p| p.flip));
+        let p = places(&node(r#""points":[1,2,3,4]"#), 0.0).unwrap();
+        assert_eq!((p.len(), p[1].at), (2, [3.0, 4.0]));
+        assert!(places(&node(""), 0.0).is_err());
+    }
+
+    #[test]
+    fn nearer_is_larger() {
+        let p = places(&node(r#""points":[0,100,0,150,0,200],"depth":[100,0.2,200,1]"#), 0.0).unwrap();
+        let s: Vec<f64> = p.iter().map(|p| p.scale).collect();
+        assert!(
+            (s[0] - 0.2).abs() < 1e-9 && (s[1] - 0.6).abs() < 1e-9 && (s[2] - 1.0).abs() < 1e-9,
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn a_sheet_holds_all_its_pictures() {
+        for (size, pictures, want) in [
+            ([80.0, 200.0], 8, 1.0),
+            ([600.0, 700.0], 12, 1.0),
+            ([30.0, 40.0], 16, 3.0),
+        ] {
+            let s = Sheet {
+                size,
+                pictures,
+                frame: [1920.0, 1080.0],
+            };
+            let k = s.fit(want);
+            assert!(k <= want);
+            for i in 0..pictures {
+                let c = s.center(i, k);
+                assert!(c[0] - size[0] * k / 2.0 >= 0.0 && c[0] + size[0] * k / 2.0 <= 1920.0);
+                assert!(c[1] - size[1] * k / 2.0 >= 0.0 && c[1] + size[1] * k / 2.0 <= 1080.0);
+            }
+        }
+    }
+
+    fn flat(json: &str) -> Flat {
+        Document::from_json(json).unwrap().flatten().unwrap()
+    }
+
+    fn attached(nodes: &str) -> Flat {
+        let mut f = flat(&format!(
+            r##"{{"version":1,"format":{{"width":1920,"height":1080,"fps":30,"duration":4}},"output":"o","nodes":{{{nodes}}}}}"##
+        ));
+        let problems = attach(&mut f, &mut geom::Fonts::new(), Path::new("."));
+        assert!(problems.is_empty(), "{problems:?}");
+        f
+    }
+
+    #[test]
+    fn one_still_path_is_merged() {
+        let f = attached(
+            r##""blade":{"op":"path","params":{"d":"M0 0 L4 0 L2 -30 Z","color":"#3a7a2a","toon":false}},
+            "o":{"op":"instances","inputs":{"source":"blade"},"params":{"scatter":[0,600,1920,200],"count":500,"flip":0.5}}"##,
+        );
+        assert_eq!(f.doc.nodes["o"].op, "path");
+        assert!(f.doc.nodes["o"].inputs.is_empty());
+        let Param::Text(d) = &f.doc.nodes["o"].params["d"] else {
+            panic!()
+        };
+        assert_eq!(geom::outline(d).unwrap().len(), 500);
+    }
+
+    #[test]
+    fn others_are_stamped_from_a_sheet() {
+        let f = attached(
+            r##""body":{"op":"path","params":{"d":"M-20 -80h40v80h-40Z","rotation":{"keys":[[0,-9],[1,9]]}}},
+            "head":{"op":"path","params":{"kind":"circle","center":[0,-95],"radius":15}},"man":{"op":"over","inputs":["body","head"]},
+            "o":{"op":"instances","inputs":{"source":"man"},"params":{"scatter":[0,600,1920,200],"count":50,"clock":[0,1],"moments":4,"flip":0.5}}"##,
+        );
+        let o = &f.doc.nodes["o"];
+        assert_eq!(o.op, "instances");
+        let b = o.params[BOX].eval(0.0).unwrap();
+        // All of it, with a little room.
+        assert!(b[0] < -20.0 && b[1] < -109.0 && b[1] > -114.0 && b[2] < 70.0, "{b:?}");
+        assert_eq!(o.params[MOMENTS], Param::Number(4.0));
+        // Four moments each way: one second's walk, a quarter apart.
+        assert!(f.doc.nodes.contains_key("o/p7") && !f.doc.nodes.contains_key("o/p8"));
+        assert_eq!(f.chains["o/m2/body"][0].offset, -0.5);
+        let scale = |k: &str| f.doc.nodes[k].params["scale"].eval(0.0).unwrap();
+        let s = scale("o/p0")[0];
+        assert!(s >= FINER);
+        assert_eq!(scale("o/p4"), [-s, s]);
+        f.doc.reachable_topo_order().unwrap();
+    }
+
+    #[test]
+    fn a_camera_that_closes_in_draws_the_sheet_larger() {
+        let f = attached(
+            r##""a":{"op":"path","params":{"kind":"circle","radius":20,"center":[0,0]}},"b":{"op":"path","params":{"kind":"star","radius":9,"center":[0,0]}},
+            "s":{"op":"over","inputs":["a","b"]},"c":{"op":"instances","inputs":{"source":"s"},"params":{"scatter":[0,0,900,900],"count":9}},
+            "o":{"op":"transform","inputs":{"source":"c"},"params":{"scale":{"keys":[[0,1],[2,6]]}}}"##,
+        );
+        let s = |t: f64| f.doc.nodes["c"].params[SHEET].eval(t).unwrap()[0];
+        assert!(s(0.0) >= FINER && s(0.0) < FINER * 1.42, "{}", s(0.0));
+        assert!(s(2.0) >= 6.0 * FINER && s(2.0) < 6.0 * FINER * 1.42, "{}", s(2.0));
+    }
+}

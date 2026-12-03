@@ -359,6 +359,17 @@ size. A table says what each shader's numbers are; colors are packed into one
 number each. Embers, splashes, drips and breath are particles, lightning is
 paths. All are functions of time, under way at time 0.
 
+### Crowds
+
+`instances` stamps one layer many times (`instances.rs`, on the flattened
+document, before light and transforms travel down). One still path becomes one
+path that holds every copy. Anything else is drawn into a sheet: the layer at
+a few moments, and mirrored, side by side in one picture, each moved and
+scaled by a transform, so its paths are drawn sharp at the size copies appear.
+The particle pass stamps copies from the sheet. The sheet grows in steps as
+cameras close in, and holds fewer moments when they don't fit. A mirrored copy
+has a picture of its own, so light on it comes from the same side.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

@@ -279,6 +279,7 @@ export type OpName =
   | "render3d"
   | "swarm"
   | "particles"
+  | "instances"
   | "fluid"
   | "feedback"
   | "sky"
@@ -382,6 +383,7 @@ export const OPS: readonly OpName[] = [
   "render3d",
   "swarm",
   "particles",
+  "instances",
   "fluid",
   "feedback",
   "sky",
@@ -1573,6 +1575,67 @@ export interface ParticlesNode {
   params?: ParticlesParams;
   /** Port name to the id of the node feeding it. */
   inputs?: { sprite?: string };
+  timing?: Timing;
+}
+
+/** Params of `instances`. */
+export interface InstancesParams {
+  /** SVG path data: copies `spacing` apart along it, moving at `speed` */
+  along?: Param<string>;
+  /** the source's point that lands on each place (its feet) px. Default: [0,0]. */
+  anchor?: Param<number | [number, number]>;
+  /** [x,y,w,h] px: the part of the source to copy. Default: all of it. */
+  box?: Param<number | [number, number, number, number]>;
+  /** [least, most] s each copy is ahead, so they don't move as one. Default: 0. */
+  clock?: Param<number | [number, number]>;
+  /** "#eadcc0 #b44a3e": each copy is multiplied by one of them */
+  colors?: Param<string>;
+  /** copies. Default: 40 (along: as many as fit). */
+  count?: Param<number>;
+  /** [y far, scale there, y near, scale there]: copies farther up are smaller */
+  depth?: Param<number[]>;
+  /** along: copies face the way they go. Default: true. */
+  face?: Param<boolean>;
+  /** 0..1, share that face the other way. Default: 0. */
+  flip?: Param<number>;
+  /** [columns, rows], `spacing` apart from `position` */
+  grid?: Param<number | [number, number]>;
+  /** SVG path data: `count` copies inside it */
+  inside?: Param<string>;
+  /** px each is moved at random. Default: 0. */
+  jitter?: Param<number | [number, number]>;
+  /** how many different starts there are (fewer when they don't fit). Default: 8. */
+  moments?: Param<number>;
+  /** 0..1. Default: 1. */
+  opacity?: Param<number>;
+  /** [x0,y0,x1,y1,...] places of your own */
+  points?: Param<number[]>;
+  /** grid: the first copy px. Default: [0,0]. */
+  position?: Param<number | [number, number]>;
+  /** degrees, or [least, most]. Default: 0. */
+  rotation?: Param<number | [number, number]>;
+  /** size, or [least, most]. Default: 1. */
+  scale?: Param<number | [number, number]>;
+  /** [x,y,w,h] px: `count` copies spread over it */
+  scatter?: Param<number | [number, number, number, number]>;
+  /** another arrangement. Default: 1. */
+  seed?: Param<number>;
+  /** draw by height, the lowest in front. Default: true. */
+  sort?: Param<boolean>;
+  /** grid, along: px between copies. Default: 100. */
+  spacing?: Param<number | [number, number]>;
+  /** along: px/s; round again at its end. Default: 0. */
+  speed?: Param<number>;
+  /** along: copies turn with the line. Default: false. */
+  turn?: Param<boolean>;
+}
+
+/** A `instances` node. */
+export interface InstancesNode {
+  op: "instances";
+  params?: InstancesParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { behind?: string; source?: string };
   timing?: Timing;
 }
 
@@ -3276,6 +3339,7 @@ export type Node =
   | Render3dNode
   | SwarmNode
   | ParticlesNode
+  | InstancesNode
   | FluidNode
   | FeedbackNode
   | SkyNode
@@ -3379,6 +3443,7 @@ export interface OpParams {
   render3d: Render3dParams;
   swarm: SwarmParams;
   particles: ParticlesParams;
+  instances: InstancesParams;
   fluid: FluidParams;
   feedback: FeedbackParams;
   sky: SkyParams;

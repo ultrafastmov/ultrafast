@@ -524,6 +524,9 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                     "path" | "shader" | "raymarch" | "mesh" | "particles" | "fluid" | "feedback" | "stack"
                 );
                 for p in schema.ports {
+                    if (node.op.as_str(), *p) == ("instances", "behind") {
+                        continue;
+                    }
                     if !optional && !node.inputs.contains_key(*p) {
                         issue(&path, "error", format!("missing input `{p}`"));
                     }
@@ -843,7 +846,7 @@ fn visible(doc: &Document, id: &str, depth: usize) -> (f64, f64) {
     // 3D) show only in their own window, whatever their inputs do.
     let generator = matches!(
         n.op.as_str(),
-        "particles" | "raymarch" | "render3d" | "swarm" | "fluid" | "feedback"
+        "particles" | "instances" | "raymarch" | "render3d" | "swarm" | "fluid" | "feedback"
     );
     let own = n
         .timing

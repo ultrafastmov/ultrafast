@@ -8,9 +8,12 @@
 // maps from the particles' space to frame px, (x, y) -> (a x + c y + e,
 // b x + d y + f) as a b c d e f: [9] at the frame's time, [15] as the shutter
 // opens, [21] as it closes.
+// For copies (shape 4 and up), the sheet they are stamped from: [27] columns,
+// [28] a cell's size, [30] half a picture's, [32] its origin, all frame px,
+// [34] frame px per texel, [35] its size in texels.
 // Particle: center (2), half size (1), rotation (1), color premultiplied
 // linear (4), velocity in px/s (2), stretch (1), shape (1: 0 circle,
-// 1 square, 2 spark, 3 sprite).
+// 1 square, 2 spark, 3 sprite, 4 + picture of the sheet).
 //
 // Under motion blur a particle draws its own blur: the quad covers its path
 // over the shutter (centered on where it is at the frame's time) and the
@@ -91,6 +94,32 @@ POut vs_particle(uint vid: SV_VertexID) {
     return o;
 }
 
+// Picture `shape - 4` of the sheet at `t` (-1..1 across it), over one texel
+// of the frame (`aa` of the copy's own px).
+float4 picture_at(float2 t, float2 ext, float shape, float aa) {
+    float2 edge = 1.0 + aa / ext;
+    if (any(abs(t) > edge)) return float4(0.0);
+    int k = int(shape - 3.5);
+    int cols = max(int(P[27] + 0.5), 1);
+    float2 cell = float2(P[28], P[29]);
+    float2 mid = (float2(k % cols, k / cols) + 0.5) * cell;
+    float2 half_px = float2(P[30], P[31]);
+    float2 most = cell * 0.5 - 0.5 * P[34];
+    // Smaller than it was drawn: the average of what a texel covers.
+    float2 step_t = aa / ext;
+    float2 ratio = step_t * half_px / P[34];
+    int n = clamp(int(ceil(max(ratio.x, ratio.y) - 0.2)), 1, 4);
+    float4 sum = float4(0.0);
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < n; i++) {
+            float2 o = (float2(i, j) + 0.5) / float(n) - 0.5;
+            float2 at = mid + clamp((t + o * step_t) * half_px, -most, most) - float2(P[32], P[33]);
+            sum += T0.SampleLevel(S, at / P[34] / float2(P[35], P[36]), 0);
+        }
+    }
+    return sum / float(n * n);
+}
+
 // The shape at `q` (px from its center, its own space): coverage with one
 // texel (`aa` of those px) of antialiasing, or the sprite's color.
 float4 shape_at(float2 q, float2 sx, float2 ext, float shape, float aa) {
@@ -105,6 +134,7 @@ float4 shape_at(float2 q, float2 sx, float2 ext, float shape, float aa) {
         return float4(saturate(0.5 - max(d.x, d.y) / aa));
     }
     float2 t = uv / ext;
+    if (shape > 3.5) return picture_at(t, ext, shape, aa);
     if (any(abs(t) > 1.0)) return float4(0.0);
     return T0.SampleLevel(S, t * 0.5 + 0.5, 0);
 }

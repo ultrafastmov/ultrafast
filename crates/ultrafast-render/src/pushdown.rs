@@ -86,7 +86,7 @@ fn passes(n: &Node) -> bool {
 
 /// Drawn at the size it ends up, under any transform.
 fn sharp(op: &str) -> bool {
-    matches!(op, "text" | "path" | "particles" | "swarm")
+    matches!(op, "text" | "path" | "particles" | "swarm" | "instances")
 }
 
 /// Whether `id` is a text, path or particles, or transforms stacked on one.
