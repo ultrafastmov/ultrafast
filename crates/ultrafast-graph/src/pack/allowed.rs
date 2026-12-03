@@ -15,6 +15,10 @@ pub enum Words {
     /// A plain word or a few (modes, palettes): nothing that a path or an
     /// address is made of.
     Word,
+    /// The name of a thing of the scene, or of a point or a bone of it
+    /// (`log`, `log.grip`, `man#hand_near`), or a plain word. (Only in the
+    /// items of figures, which read no files.)
+    Name,
     /// The commands of a path.
     Path,
     /// Letters that are drawn, of those the fonts that come with ultrafast
@@ -37,6 +41,7 @@ impl Words {
         match self {
             Words::Color => s.split([' ', ',']).all(is_color_at),
             Words::Word => s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_ ,#+-".contains(c)),
+            Words::Name => Words::Word.fit(s) || is_name_of_a_thing(s),
             Words::Path => s.chars().all(|c| "MmLlHhVvCcSsQqTtAaZz0123456789eE+-., \n\r\t".contains(c)),
             Words::Letters => s.chars().all(is_letter),
             Words::Font => FONTS.contains(&s),
@@ -49,6 +54,7 @@ impl Words {
         match self {
             Words::Color => "it may hold colors (#aabbcc) and nothing else",
             Words::Word => "it may hold a plain word and nothing else",
+            Words::Name => "it may hold a plain word, or the name of a thing (log.grip, man#hand_near), and nothing else",
             Words::Path => "it may hold a path's commands and nothing else",
             Words::Letters => "it may hold plain letters and nothing else (no styling, no emoji)",
             Words::Font => "names a font that doesn't come with ultrafast: only those that do (ultrafast:sans, mono, serif, \
@@ -71,6 +77,22 @@ fn is_color_at(s: &str) -> bool {
             .strip_prefix('#')
             .is_some_and(|h| matches!(h.len(), 3 | 4 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
 }
+
+/// `thing`, `thing.point` or `thing#bone`: plain names, with one `.` or `#`
+/// between two, and nothing that could be a file.
+fn is_name_of_a_thing(s: &str) -> bool {
+    let plain = |n: &str| !n.is_empty() && n.len() <= 48 && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+    let parts: Vec<&str> = s.split(['.', '#']).collect();
+    let last = parts.last().unwrap_or(&"").to_ascii_lowercase();
+    let file = FILES.contains(&last.as_str());
+    (1..=3).contains(&parts.len()) && parts.iter().all(|n| plain(n)) && !(file && s.contains('.'))
+}
+
+/// Endings of files: no point of a thing is called so.
+const FILES: &[&str] = &[
+    "ttf", "otf", "ttc", "otc", "woff", "woff2", "dfont", "json", "png", "jpg", "jpeg", "webp", "gif", "svg", "mp4", "mov", "webm", "mkv", "wav",
+    "mp3", "ogg", "flac", "aac", "m4a", "glb", "gltf", "obj", "cube", "srt", "vtt", "txt", "pdf", "exe", "dll", "so", "sh",
+];
 
 /// A letter that the fonts that come with ultrafast have, and that styles
 /// nothing.
@@ -240,6 +262,15 @@ mod tests {
         }
         for p in PATHS.iter().filter(|p| !matches!(**p, "Inter" | "Noto Sans")) {
             assert!(!Words::Word.fit(p) && !Words::Path.fit(p), "{p}");
+        }
+        for p in PATHS.iter().filter(|p| !matches!(**p, "Inter" | "Noto Sans")) {
+            assert!(!Words::Name.fit(p), "{p}");
+        }
+        for not in ["..", ".", "a..b", "a.", ".a", "a/b", "a.b.c.d", "a.TTF", "a#b.otf", "~.x", "a.b c", "a:b", "a.b\n"] {
+            assert!(!Words::Name.fit(not), "{not:?}");
+        }
+        for name in ["log", "log.grip", "man#hand_near", "stool.top", "cup#handle.rim", "wood-pile.top", "pick_up", ""] {
+            assert!(Words::Name.fit(name), "{name}");
         }
         for styled in ["[x]{font=\"/a.ttf\"}", "[x]{font='Inter, /a.ttf'}", "{}", "\u{1f600}", "\u{4e2d}", "a\u{202e}b", "a\0"] {
             assert!(!Words::Letters.fit(styled), "{styled:?}");

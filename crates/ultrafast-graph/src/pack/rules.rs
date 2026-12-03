@@ -147,7 +147,7 @@ pub fn slots(c: &Component, inner: &mut dyn FnMut(&str) -> Slots) -> Slots {
                 if let Param::Text(s) = v
                     && let Some(name) = named(s)
                 {
-                    settings.entry(name.to_string()).or_default().insert(Words::Word);
+                    settings.entry(name.to_string()).or_default().insert(Words::Name);
                 }
             }
         }
@@ -287,7 +287,7 @@ fn all_words(part: &Part, inner: &mut dyn FnMut(&str) -> Slots, out: &mut Vec<(S
                 if let Param::Text(s) = v
                     && named(s).is_none()
                 {
-                    say(format!("{id}#{}.{k}", item.name(i)), &[Words::Word].into(), s);
+                    say(format!("{id}#{}.{k}", item.name(i)), &[Words::Name].into(), s);
                 }
             }
         }
