@@ -595,10 +595,12 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 match ultrafast_graph::pack::split(&node.op) {
                     // (What is wrong with a pack that was looked for is said.)
                     Some(_) if doc.packs_read() => {}
+                    // (A server's tools that only read a film: it is checked
+                    // where it is drawn.)
                     Some((pack, _)) => issue(
                         &path,
-                        "error",
-                        format!("`{}`: pack `{pack}` was not looked for here", node.op),
+                        "info",
+                        format!("`{}`: pack `{pack}` is not looked for here", node.op),
                     ),
                     None => issue(&path, "error", format!("unknown op `{}`", node.op)),
                 }

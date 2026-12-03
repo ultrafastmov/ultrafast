@@ -85,6 +85,8 @@ const MOST_COPIES: f64 = 20_000.0;
 const MOST_MERGED: u64 = 4_000_000;
 const MOST_DASHES: f64 = 100_000.0;
 const MOST_ROUGH: f64 = 40_000.0;
+/// The nodes a chart comes to for each of its values.
+const MADE_OF_A_VALUE: u64 = 8;
 
 impl Size {
     /// That of a part that uses itself, or parts in parts without end.
@@ -134,6 +136,9 @@ impl Size {
             values: held(n),
             ..Size::default()
         };
+        if n.op == "block" {
+            s.nodes += MADE_OF_A_VALUE * listed(n);
+        }
         match n.op.as_str() {
             "path" | "shape" => {
                 s.pieces = pieces(n);
@@ -188,7 +193,12 @@ impl Size {
             let n = &nodes[id];
             let (below, times, path, text) = under.get(id).copied().unwrap_or_default();
             let part = inner(&n.op).map(|p| p.plus(given(n)));
-            let own = part.unwrap_or_else(|| Size::of_node(n, path, text));
+            let mut own = part.unwrap_or_else(|| Size::of_node(n, path, text));
+            if n.op == "camera2d" {
+                // (Each camera shows every layer of its scene by itself.)
+                let scene = n.inputs.get("scene").and_then(|s| nodes.get(s));
+                own.nodes += scene.map_or(0, |s| s.items.len() as u64);
+            }
             let here = (below.saturating_add(own.layers), times.saturating_add(own.copies));
             layers = layers.max(here.0);
             copied = copied.max(here.1);
@@ -291,6 +301,19 @@ fn given(n: &Node) -> Size {
         spoken: letters,
         ..Size::default()
     }
+}
+
+/// How long the lists are that a node is given (the values and labels of a
+/// chart).
+fn listed(n: &Node) -> u64 {
+    let long = |v: &Param| match v {
+        Param::Vector(v) => v.len(),
+        Param::Animated { keys, .. } => keys.iter().map(|k| k.v.len()).max().unwrap_or(0),
+        Param::Text(t) => 1 + t.matches(',').count(),
+        _ => 0,
+    };
+    let lists = ["values", "labels"].map(|k| n.params.get(k).map_or(0, long));
+    lists.into_iter().max().unwrap_or(0) as u64
 }
 
 /// The numbers a node's params and items hold, and the letters of its
@@ -553,6 +576,20 @@ mod tests {
         assert_eq!(drawn(r#"{"op": "path", "params": {"d": "M0 0h9"}}"#), (0, 0));
         let rig = size(r#"{"op": "rig", "items": [{"id": "a"}, {"id": "b"}]}"#);
         assert_eq!((rig.nodes, rig.effects), (5, 0));
+        // A chart is several for each value, and a camera one for each layer.
+        for (values, nodes) in [("[1, 2, 3]", 25), (r#"{"keys": [[0, [1, 2, 3, 4]], [1, [4, 3, 2, 1]]]}"#, 33)] {
+            let chart = format!(r#"{{"op": "block", "params": {{"kind": "bar_chart", "values": {values}, "labels": "a,b"}}}}"#);
+            assert_eq!(size(&chart).nodes, nodes, "{values}");
+        }
+        let layers: Vec<String> = (0..50).map(|i| format!(r#"{{"id": "i{i}", "source": "a"}}"#)).collect();
+        let scene = format!(r#"{{"a": {{"op": "solid"}}, "s": {{"op": "scene2d", "items": [{}]}}}}"#, layers.join(","));
+        let mut graph: BTreeMap<NodeId, Node> = serde_json::from_str(&scene).unwrap();
+        let count = |g: &BTreeMap<NodeId, Node>| Size::of(g, &mut |_| None).nodes;
+        assert_eq!(count(&graph), 1 + 101);
+        for k in 0..10 {
+            graph.insert(format!("c{k}"), node(r#"{"op": "camera2d", "inputs": {"scene": "s"}}"#));
+        }
+        assert_eq!(count(&graph), 1 + 101 + 10 * 51);
         assert_eq!(size(r#"{"op": "text", "params": {"text": "hello"}}"#).letters, 5);
         for (copies_, params) in [
             (40, r#"{"scatter": [0, 0, 9, 9]}"#),

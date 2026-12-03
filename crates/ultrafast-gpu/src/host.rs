@@ -2,6 +2,9 @@
 //! up. (What a driver that runs on the CPU sets aside for pictures says little:
 //! it uses what it draws in, a small part of it.)
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
 /// Memory in bytes: all there is to this process, and what is free of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemory {
@@ -60,6 +63,42 @@ fn kilobytes(text: &str, key: &str) -> Option<u64> {
 fn plain(text: &str, key: &str) -> u64 {
     let line = text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' '));
     line.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
+static HALT: Mutex<Option<String>> = Mutex::new(None);
+/// (Asked for every allocation.)
+static HALTED: AtomicBool = AtomicBool::new(false);
+
+/// Nothing more is given to what is being drawn, because of `why`: what asks
+/// for memory or a kernel fails with it, until [`go_on`].
+pub fn halt(why: &str) {
+    *halt_reason() = Some(why.to_string());
+    HALTED.store(true, Ordering::SeqCst);
+}
+
+/// What is drawn next gets what it asks for again.
+pub fn go_on() {
+    HALTED.store(false, Ordering::SeqCst);
+    *halt_reason() = None;
+}
+
+/// Why nothing more is given (see [`halt`]).
+pub fn halted() -> Option<String> {
+    if !HALTED.load(Ordering::SeqCst) {
+        return None;
+    }
+    halt_reason().clone()
+}
+
+pub(crate) fn may_go_on() -> Result<(), crate::GpuError> {
+    match halted() {
+        Some(why) => Err(crate::GpuError::Halted(why)),
+        None => Ok(()),
+    }
+}
+
+fn halt_reason() -> MutexGuard<'static, Option<String>> {
+    HALT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ mod draw3d;
 mod draw_particles;
 mod effects;
 mod expand;
+#[cfg(test)]
+mod expand_tests;
 mod flat3d;
 mod glyph_atlas;
 pub mod images;
@@ -66,6 +68,7 @@ pub use ultrafast_geom::{fontfetch, geom, lru, markup};
 pub use ultrafast_ops::{builtins, ops, schema};
 
 use draw3d::scene_key;
+pub use expand::laid_out_nodes;
 pub(crate) use expand::needs_flat;
 use images::ImageCache;
 use kernels::{KernelState, Kernels};
@@ -100,6 +103,12 @@ pub enum RenderError {
     TooManyInputs { node: NodeId, count: usize },
     #[error("kernel setup failed: {0}")]
     Setup(String),
+    /// What a film takes from packs comes to too much when it is laid out.
+    #[error(
+        "what it takes from packs comes to more than {0} nodes when it is laid out, the most it may (a chart's bars, a layer for each camera that \
+         shows it, and each copy of what is moved over itself count)"
+    )]
+    TooManyNodes(usize),
     /// A frame that doesn't fit in GPU memory, with everything kept from
     /// earlier frames already let go.
     #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]

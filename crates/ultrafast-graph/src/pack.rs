@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// The format of packs this reads.
 pub const FORMAT: u32 = 1;
@@ -731,40 +731,115 @@ impl Store {
     }
 }
 
-/// Held for as long as the program works with packs: by every film that uses
-/// one, and by whatever reads one. Programs that only do so mind the
-/// computer's memory (see [`when_used`]); others run as they always have.
+/// Held for as long as something uses packs: by every film that does, and by
+/// whatever reads one. A program minds the computer's memory while it works
+/// with them (see [`when_used`]); others run as they always have.
 #[derive(Debug)]
 pub struct InUse(());
 
-static USES: AtomicUsize = AtomicUsize::new(0);
-static WHEN_USED: OnceLock<fn()> = OnceLock::new();
-
 impl InUse {
     pub fn begin() -> InUse {
-        if USES.fetch_add(1, Ordering::Relaxed) == 0
-            && let Some(begun) = WHEN_USED.get()
-        {
-            begun();
-        }
+        TURNS.change(|uses| {
+            uses.count += 1;
+            uses.rests = false;
+        });
         InUse(())
     }
 }
 
 impl Drop for InUse {
     fn drop(&mut self) {
-        USES.fetch_sub(1, Ordering::Relaxed);
+        TURNS.change(|uses| uses.count -= 1);
     }
 }
 
-/// Whether the program works with packs right now.
-pub fn any_in_use() -> bool {
-    USES.load(Ordering::Relaxed) > 0
+/// Runs `told` with true before the program begins to work with packs, and
+/// with false after it ended. (`told` must use no pack itself.)
+pub fn when_used(told: fn(bool)) {
+    let _ = TURNS.told.set(told);
 }
 
-/// Runs `begun` whenever the program begins to work with packs.
-pub fn when_used(begun: fn()) {
-    let _ = WHEN_USED.set(begun);
+/// Films that use packs only lie there from here on: the program works on
+/// something else, or waits. (For a program that keeps several films: see
+/// [`Document::work_on`].)
+pub fn rest() {
+    TURNS.change(|uses| uses.rests = true);
+}
+
+/// The number of this turn of work with packs, while there is one: the next
+/// has another.
+pub fn turn() -> Option<u64> {
+    TURNS.now()
+}
+
+/// Runs `f` if the program works with packs in this same `turn` and, while
+/// `f` runs, it does not end.
+pub fn during(turn: u64, f: impl FnOnce()) {
+    TURNS.during(turn, f);
+}
+
+static TURNS: Turns = Turns::new();
+
+/// When a program works with packs.
+struct Turns {
+    uses: Mutex<Uses>,
+    /// How often it began or ended: while it works, this is odd.
+    times: AtomicU64,
+    told: OnceLock<fn(bool)>,
+}
+
+struct Uses {
+    /// How much uses packs.
+    count: usize,
+    /// It only lies there.
+    rests: bool,
+}
+
+impl Turns {
+    const fn new() -> Turns {
+        Turns {
+            uses: Mutex::new(Uses { count: 0, rests: false }),
+            times: AtomicU64::new(0),
+            told: OnceLock::new(),
+        }
+    }
+
+    fn uses(&self) -> MutexGuard<'_, Uses> {
+        self.uses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change(&self, to: impl FnOnce(&mut Uses)) {
+        let mut uses = self.uses();
+        to(&mut uses);
+        let works = uses.count > 0 && !uses.rests;
+        if works == self.now().is_some() {
+            return;
+        }
+        let tell = |begins| {
+            if let Some(told) = self.told.get() {
+                told(begins);
+            }
+        };
+        // (Whoever minds it is ready before it begins.)
+        if works {
+            tell(true);
+        }
+        self.times.fetch_add(1, Ordering::SeqCst);
+        if !works {
+            tell(false);
+        }
+    }
+
+    fn now(&self) -> Option<u64> {
+        Some(self.times.load(Ordering::SeqCst)).filter(|n| n % 2 == 1)
+    }
+
+    fn during(&self, turn: u64, f: impl FnOnce()) {
+        let _uses = self.uses();
+        if self.now() == Some(turn) {
+            f();
+        }
+    }
 }
 
 /// What is wrong with a pack a document uses.
@@ -801,6 +876,12 @@ impl Document {
     /// its nodes don't say so any more).
     pub fn holds_packs(&self) -> bool {
         self.in_use.is_some()
+    }
+
+    /// The program works on this film from here on, whatever films it keeps
+    /// besides: with packs if this one uses any.
+    pub fn work_on(&self) {
+        TURNS.change(|uses| uses.rests = self.in_use.is_none());
     }
 
     /// The packs it looks in.
@@ -1111,6 +1192,45 @@ mod tests {
         .unwrap()
     }
 
+    /// Work with packs begins and ends with the films it is work on, not
+    /// with those that only lie there.
+    #[test]
+    fn work_with_packs_has_turns() {
+        static TOLD: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        let t = Turns::new();
+        t.told.set(|begins| TOLD.lock().unwrap().push(begins)).unwrap();
+        let told = || std::mem::take(&mut *TOLD.lock().unwrap());
+        let (more, fewer) = (|u: &mut Uses| (u.count, u.rests) = (u.count + 1, false), |u: &mut Uses| u.count -= 1);
+        let rests = |r| move |u: &mut Uses| u.rests = r;
+        assert_eq!(t.now(), None);
+        // One film, then a second beside it: one turn.
+        t.change(more);
+        let first = t.now().unwrap();
+        t.change(more);
+        assert_eq!((t.now(), told()), (Some(first), vec![true]));
+        // They lie there while something else is worked on.
+        t.change(rests(true));
+        assert_eq!((t.now(), told()), (None, vec![false]));
+        t.during(first, || panic!("that turn is over"));
+        // Closing one of them begins nothing; work on the other does.
+        t.change(fewer);
+        assert_eq!((t.now(), told()), (None, vec![]));
+        t.change(rests(false));
+        let second = t.now().unwrap();
+        assert!(second != first && told() == [true]);
+        let mut ran = false;
+        t.during(first, || panic!("that turn is over"));
+        t.during(second, || ran = true);
+        assert!(ran);
+        // The last one closed ends it; another opened begins anew.
+        t.change(fewer);
+        assert_eq!((t.now(), told()), (None, vec![false]));
+        t.change(rests(false));
+        assert_eq!((t.now(), told()), (None, vec![]));
+        t.change(more);
+        assert!(t.now().is_some() && told() == [true]);
+    }
+
     #[test]
     fn parts_join_a_document_and_are_never_written_into_it() {
         let f = Folder::new("join");
@@ -1122,7 +1242,7 @@ mod tests {
         assert!(d.uses_packs() && !d.packs_read());
         d.load_packs(store);
         assert_eq!(d.pack_troubles(), []);
-        assert!(d.holds_packs() && d.flatten().unwrap().doc.holds_packs() && any_in_use());
+        assert!(d.holds_packs() && d.flatten().unwrap().doc.holds_packs() && turn().is_some());
         let names: Vec<&str> = d.borrowed().iter().map(String::as_str).collect();
         assert_eq!(names, ["toys:ball", "toys:pair"]);
         // What it writes is what was read, and equal to it.

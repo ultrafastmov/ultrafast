@@ -245,3 +245,32 @@ fn edits_bring_in_the_parts_they_name() {
     .unwrap();
     assert!(doc.borrowed().is_empty());
 }
+
+/// A drawing laid over itself, moved, `n` times: each time doubles it.
+fn doubled(n: usize) -> Value {
+    let mut nodes = serde_json::Map::new();
+    nodes.insert("x0".into(), json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z", "color": "#c00000"}}));
+    for i in 1..=n {
+        nodes.insert(format!("t{i}"), json!({"op": "transform", "inputs": {"source": format!("x{}", i - 1)}, "params": {"position": [i, 1]}}));
+        nodes.insert(format!("x{i}"), json!({"op": "over", "inputs": {"fg": format!("t{i}"), "bg": format!("x{}", i - 1)}}));
+    }
+    json!({"about": "x", "nodes": nodes, "output": format!("x{n}")})
+}
+
+/// What would double without end is refused before it fills the memory.
+#[test]
+fn what_doubles_itself_is_refused_at_once() {
+    let p = Packs::new("much");
+    p.write("endless", doubled(45));
+    p.write("twice", doubled(5));
+    let film = |op: &str| p.doc(json!({"a": {"op": op}, "sky": {"op": "solid"}, "o": {"op": "over", "inputs": ["sky", "a"]}}));
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let begun = std::time::Instant::now();
+    let doc = film("toys:endless");
+    assert!(doc.pack_troubles().iter().all(|t| !t.error), "{:?}", doc.pack_troubles());
+    let e = r.render_rgba8(&doc, 0.0).err().expect("refused").to_string();
+    assert!(e.contains("comes to more than 150000 nodes"), "{e}");
+    assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
+    let px = r.render_rgba8(&film("toys:twice"), 0.0).unwrap().0;
+    assert_eq!(at(&px, 4, 4), [0xc0, 0, 0, 255]);
+}

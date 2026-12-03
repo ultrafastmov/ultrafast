@@ -110,10 +110,15 @@ list is refused, so a setting that is added to ultrafast later is refused too, u
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 
 A film may take at most 60,000 nodes, 100,000 copies, 20 million lines and curves and 500 effects from all its packs together (about twenty
-rich shots in one document). On Linux, while a film
-uses packs, the program holds at most what it held and half of the memory that was free when it began (`ULTRAFAST_PACK_MEMORY_MB` says another
-amount). At more, or when the computer's memory is nearly full, it stops, says so, and leaves nothing half-written. Films without packs run as
-they always have.
+rich shots in one document), and what it takes may come to 150,000 nodes once it is laid out: a chart is eight nodes for each value, a layer is
+drawn for each camera that shows it, and what is moved over itself doubles each time. (`uf pack check` says so of a part, and drawing it fails.)
+
+While a film that uses packs is worked on, the program may hold what it held and, for packs, half of the memory that was free when it began, 12
+GB at most; `ULTRAFAST_PACK_MEMORY_MB` says another amount, larger or smaller. It also counts as too much when the computer's memory is nearly
+full and packs took part of it. A command then stops, says so, and leaves nothing half-written. In `uf mcp` and `uf serve`, which have several
+films, only that call or request fails (on the server with 413 `over_limit`, limit `pack_memory`), what it took is given back, and the rest goes
+on; only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched
+nowhere, and run as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (Linux only.)
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left
 where they are, and `uf pack add` names them. Once a pack is added it doesn't change: one that was

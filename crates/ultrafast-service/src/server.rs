@@ -18,7 +18,8 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -49,6 +50,31 @@ pub trait Mount: Send + Sync {
 }
 
 type Work = Box<dyn FnOnce(&mut Engine) + Send>;
+
+/// The servers in this process, and whether it is about to end.
+static SERVERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+fn ending() -> Result<(), ApiError> {
+    if !ENDING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let why = "the server is stopping: a film that uses packs took too much of the computer's memory. Send the request again when the server \
+               is back";
+    Err(ApiError::new(503, "unavailable", why))
+}
+
+/// This process is about to end: every request that waits for the GPU is
+/// answered (503).
+pub fn end_all(_why: &str) {
+    ENDING.store(true, Ordering::SeqCst);
+    let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+    let open = || servers.iter().filter_map(Weak::upgrade).map(|s| s.open.load(Ordering::SeqCst)).sum::<usize>();
+    let until = Instant::now() + Duration::from_millis(500);
+    while open() > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 #[derive(Default)]
 struct Lanes {
@@ -223,6 +249,7 @@ impl Shared {
         if self.failed.load(Ordering::SeqCst) {
             return Err(ApiError::new(503, "unavailable", "the GPU could not be initialized"));
         }
+        ending()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         {
             let mut lanes = self.lanes.lock().unwrap();
@@ -234,8 +261,15 @@ impl Shared {
             }));
         }
         self.wake.notify_one();
-        rx.recv()
-            .map_err(|_| ApiError::new(503, "unavailable", "the renderer stopped"))
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(done) => return Ok(done),
+                Err(RecvTimeoutError::Timeout) => ending()?,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ApiError::new(503, "unavailable", "the renderer stopped"));
+                }
+            }
+        }
     }
 
     fn main_store(&self) -> &dyn Store {
@@ -1058,6 +1092,8 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
         work_us: AtomicU64::new(0),
         cfg,
     });
+    SERVERS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shared));
+    ultrafast_live::memory::end_film(end_all);
     let cfg = &shared.cfg;
     announce_key(cfg);
     log(serde_json::json!({
@@ -1134,6 +1170,8 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
                 shared.busy.store(true, Ordering::SeqCst);
                 let t = Instant::now();
                 next(&mut engine);
+                // (Whatever film it was, it is worked on no longer.)
+                ultrafast_graph::pack::rest();
                 shared.worked(t.elapsed());
                 engine.cache.trim(&[]);
                 shared.busy.store(false, Ordering::SeqCst);

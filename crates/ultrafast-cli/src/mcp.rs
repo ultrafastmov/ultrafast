@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ultrafast_graph::Document;
-use ultrafast_graph::pack::Store;
+use ultrafast_graph::pack::{self, Store};
 use ultrafast_live::Session;
 use ultrafast_mcp::core;
 use ultrafast_mcp::rpc::{Info, Roots, Toolbox, json_text, text};
@@ -123,8 +123,11 @@ impl Local {
             self.sessions.insert(key.clone(), s);
         }
         let s = self.sessions.get_mut(&key).unwrap();
-        // Pick up edits made to the file by anyone.
+        // Pick up edits made to the file by anyone. (Work on it is work with
+        // packs if it uses any, before the edits or after.)
+        s.doc.work_on();
         s.poll_file();
+        s.doc.work_on();
         Ok(s)
     }
 
@@ -166,7 +169,19 @@ impl Toolbox for Local {
     }
 
     fn call(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        let mut out = self.run(name, a)?;
+        let done = self.run(name, a);
+        let too_much = ultrafast_gpu::halted();
+        // (The films stay; none is worked on.)
+        pack::rest();
+        let mut out = match too_much {
+            None => done?,
+            Some(why) => {
+                // What its film took is given back: it is read anew next time.
+                let film = self.path(a).ok().and_then(|p| std::fs::canonicalize(p).ok());
+                film.map(|p| self.sessions.remove(&p));
+                done.map_err(|_| why)?
+            }
+        };
         // A driver that renders on the CPU makes every render many times
         // slower. The server's stderr reaches the client's log, not the
         // agent: say it in the results of the tools that render.
@@ -436,6 +451,7 @@ pub fn serve() -> Result<()> {
         skills: ultrafast_mcp::skills::wanted(),
     };
     let info = Info::new(ultrafast_mcp::tools::instructions(false));
+    ultrafast_live::memory::end_film(ultrafast_mcp::rpc::fail_running);
     ultrafast_mcp::rpc::serve_stdio(&mut server, &info)?;
     Ok(())
 }

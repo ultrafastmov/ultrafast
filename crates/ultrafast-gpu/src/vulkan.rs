@@ -734,6 +734,7 @@ impl Inner {
         location: MemoryLocation,
         dedicated: Dedicated,
     ) -> Result<Allocation, GpuError> {
+        crate::host::may_go_on()?;
         let big = requirements.size >= DEDICATED_BYTES;
         let (linear, allocation_scheme) = match dedicated {
             Dedicated::Image(i) if big => (false, AllocationScheme::DedicatedImage(i)),
@@ -2168,6 +2169,7 @@ fn spirv_local_sizes(words: &[u32]) -> Vec<(String, [u32; 3])> {
 
 impl Library {
     pub fn kernel(&self, name: &str) -> Result<Kernel, GpuError> {
+        crate::host::may_go_on()?;
         // Slang names a module's only entry point `main` in SPIR-V.
         let sizes = &self.inner.local_sizes;
         let (spv_name, local) = sizes

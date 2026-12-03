@@ -1,0 +1,328 @@
+//! Minds the computer's memory while a program works with packs: a stranger's
+//! pack may ask for more than there is, and a computer whose memory is full
+//! stands still and ends other programs first. Work on films without packs
+//! runs as it always has: it is not watched, and what it takes counts for
+//! nothing.
+
+use crate::unfinished;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
+use std::time::Duration;
+use ultrafast_gpu::HostMemory;
+use ultrafast_graph::pack;
+
+/// Less than this share of the memory left is too little, for a program that
+/// holds `OWN` of it: it is the one to stop.
+const LEFT: u64 = 16;
+const OWN: u64 = 8;
+/// Less than this is, for every program whose work with packs took `PART` of
+/// it: ten of them fill it as well as one.
+const LAST: u64 = 32;
+const PART: u64 = 64;
+/// So little that a film which was told to stop is no longer waited for.
+const GONE: u64 = 64;
+/// What work with packs may always take.
+const ENOUGH: u64 = 768 << 20;
+/// And the most it may, however much is free.
+const CEILING: u64 = 12 << 30;
+/// What the program may hold then, in megabytes, said by whoever runs it
+/// (more than the ceiling or less).
+const MOST_VAR: &str = "ULTRAFAST_PACK_MEMORY_MB";
+
+/// What the program may hold while it works with packs.
+static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// What it holds that work with packs did not take.
+static OTHER: AtomicU64 = AtomicU64::new(0);
+
+/// What ends when a film with packs takes too much.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    Program,
+    Film,
+}
+
+static WATCH: OnceLock<(Ends, fn(&str))> = OnceLock::new();
+
+/// This program ends when a film with packs takes too much memory. `last`
+/// hears why just before, to tell whoever waits for it.
+pub fn end_program(last: fn(&str)) {
+    if WATCH.set((Ends::Program, last)).is_ok() {
+        pack::when_used(watch);
+    }
+}
+
+/// The film alone ends (see [`ultrafast_gpu::halt`]), in a program that has
+/// others. Only if it takes more all the same, until next to nothing is left,
+/// the program does, as [`end_program`] says.
+pub fn end_film(last: fn(&str)) {
+    if WATCH.set((Ends::Film, last)).is_ok() {
+        pack::when_used(watch);
+    }
+}
+
+/// The memory as it is.
+#[derive(Clone, Copy)]
+struct Now {
+    host: HostMemory,
+    own: u64,
+    /// Of `own`, what work with packs did not take.
+    other: u64,
+}
+
+fn now() -> Option<Now> {
+    Some(Now {
+        host: ultrafast_gpu::host_memory()?,
+        own: ultrafast_gpu::held_memory().unwrap_or(0),
+        other: OTHER.load(Ordering::SeqCst),
+    })
+}
+
+/// Work with packs begins or ends.
+fn watch(begins: bool) {
+    /// What it took and the program still holds.
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    let own = ultrafast_gpu::held_memory().unwrap_or(0);
+    if !begins {
+        KEPT.store(own.saturating_sub(OTHER.load(Ordering::SeqCst)), Ordering::SeqCst);
+        ultrafast_gpu::go_on();
+        return;
+    }
+    let Some(host) = ultrafast_gpu::host_memory() else { return };
+    let kept = KEPT.load(Ordering::SeqCst).min(own);
+    let said = std::env::var(MOST_VAR).ok().and_then(|v| v.trim().parse().ok());
+    let now = Now { host, own, other: own - kept };
+    OTHER.store(now.other, Ordering::SeqCst);
+    MOST.store(most(now, said), Ordering::SeqCst);
+    if let Some(why) = too_much(now, MOST.load(Ordering::SeqCst)) {
+        over(&why, now);
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("memory".into()).spawn(watching);
+    });
+}
+
+/// What the program may hold: what was said, or what it holds besides and,
+/// for packs, half of what is free or theirs already.
+fn most(now: Now, said: Option<u64>) -> u64 {
+    match said {
+        Some(mb) => mb << 20,
+        None => now.other + ((now.host.free + now.own - now.other) / 2).clamp(ENOUGH, CEILING),
+    }
+}
+
+fn watching() {
+    while let Some(wait) = look() {
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+}
+
+/// Ends what must end. How long until it looks again, in milliseconds (None:
+/// the memory isn't known here).
+fn look() -> Option<u64> {
+    let Some(turn) = pack::turn() else {
+        return Some(50);
+    };
+    let now = now()?;
+    let most = MOST.load(Ordering::SeqCst);
+    if let Some(why) = too_much(now, most) {
+        // (Not what is worked on next.)
+        pack::during(turn, || over(&why, now));
+    }
+    // (Memory fills by a few GB a second, and more if several programs fill it.)
+    let near = now.own.saturating_sub(now.other) > most.saturating_sub(now.other) / 4;
+    Some(match now.host.free {
+        free if free < now.host.total / 8 => 4,
+        free if near || free < now.host.total / 4 => 20,
+        _ => 50,
+    })
+}
+
+/// Why work with packs should end.
+fn too_much(now: Now, most: u64) -> Option<String> {
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    let Now { host, own, other } = now;
+    if own > most {
+        return Some(format!(
+            "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began; {MOST_VAR} \
+             says how many megabytes, if the film is meant to be this large)",
+            gb(own),
+            gb(most)
+        ));
+    }
+    let theirs = own.saturating_sub(other);
+    let full = host.free < host.total / LEFT && own > host.total / OWN || host.free < host.total / LAST;
+    (full && theirs > host.total / PART).then(|| {
+        format!(
+            "this program holds {}, and only {} of the computer's {} are left",
+            gb(own),
+            gb(host.free),
+            gb(host.total)
+        )
+    })
+}
+
+/// Whether a film that was told to stop is no longer waited for.
+fn no_time(now: Now) -> bool {
+    now.host.free < now.host.total / GONE && now.own.saturating_sub(now.other) > now.host.total / PART
+}
+
+fn over(why: &str, now: Now) {
+    let Some((ends, last)) = WATCH.get() else { return };
+    let said = format!(
+        "stopped before the computer runs out of memory: {why}. A pack's part can be larger than it looks: draw smaller (--size), with fewer \
+         --workers, or leave parts out to find the one. Nothing half-written is left behind"
+    );
+    match ends {
+        Ends::Film if ultrafast_gpu::halted().is_none() => ultrafast_gpu::halt(&said),
+        Ends::Film if !no_time(now) => {}
+        _ => stop(&said, *last),
+    }
+}
+
+fn stop(said: &str, last: fn(&str)) -> ! {
+    // Programs this one started (ffmpeg) end with it: on their own they would
+    // make a file of what they were given.
+    end(&children());
+    unfinished::take_away_then(|| {
+        end(&children());
+        eprintln!("\nError: {said}");
+        last(said);
+        // (At once: other threads are still asking for memory.)
+        #[cfg(unix)]
+        unsafe {
+            libc::_exit(1)
+        }
+        #[cfg(not(unix))]
+        std::process::exit(1)
+    })
+}
+
+/// The programs this one started (Linux, the only place that is watched).
+fn children() -> Vec<i32> {
+    let own = std::process::id().to_string();
+    let parent = |dir: &std::path::Path| {
+        let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+        // (Its name, in brackets, may hold anything.)
+        Some(stat.rsplit(')').next()?.split_whitespace().nth(1)?.to_string())
+    };
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let id = |f: &std::fs::DirEntry| f.file_name().to_string_lossy().parse::<i32>().ok();
+    all.filter_map(|f| id(&f).filter(|_| parent(&f.path()).as_deref() == Some(&own)))
+        .collect()
+}
+
+/// Ends them, and waits (not long) until they are gone.
+#[cfg(unix)]
+fn end(programs: &[i32]) {
+    for id in programs {
+        // SAFETY: a signal to a child of this process.
+        unsafe { libc::kill(*id, libc::SIGKILL) };
+    }
+    // SAFETY: a wait for a child of this process, which may be gone already.
+    let gone = |id: &i32| unsafe { libc::waitpid(*id, std::ptr::null_mut(), libc::WNOHANG) } != 0;
+    for _ in 0..100 {
+        if programs.iter().all(gone) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn end(_: &[i32]) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_it_started_ends_with_it() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let id = child.id() as i32;
+        assert!(children().contains(&id));
+        end(&[id]);
+        assert!(!children().contains(&id));
+        let _ = child.wait();
+    }
+
+    const GB: u64 = 1 << 30;
+
+    fn at(free: u64, own: u64, other: u64) -> Now {
+        let host = HostMemory { total: 48 * GB, free };
+        Now { host, own, other }
+    }
+
+    #[test]
+    fn packs_take_half_of_what_is_free_and_leave_the_computer_some() {
+        // What it holds and half of what is free, or what was said.
+        assert_eq!(most(at(20 * GB, GB, GB), None), 11 * GB);
+        assert_eq!(most(at(0, GB, GB), None), GB + ENOUGH);
+        assert_eq!(most(at(40 * GB, GB, GB), None), GB + CEILING);
+        for said in [200, 40_000] {
+            assert_eq!(most(at(20 * GB, GB, GB), Some(said)), said << 20);
+        }
+        // What work with packs took before and it still holds raises nothing,
+        // however often it begins anew; what others give back does.
+        for kept in [0, 4, 8, 10] {
+            assert_eq!(most(at((20 - kept) * GB, (1 + kept) * GB, GB), None), 11 * GB, "{kept}");
+        }
+        assert_eq!(most(at(22 * GB, GB, GB), None), 12 * GB);
+        // What films without packs took is no part of it.
+        assert_eq!(most(at(20 * GB, 11 * GB, 11 * GB), None), 21 * GB);
+        let stops = |free: u64, own: u64, most: u64| too_much(at(free, own, GB), most);
+        assert_eq!(stops(20 * GB, 15 * GB, 16 * GB), None);
+        assert!(stops(19 * GB, 17 * GB, 16 * GB).unwrap().contains("it may hold 16.0 GB"));
+        // Others may have filled the rest since: it stops if it holds much.
+        assert!(stops(2 * GB, 15 * GB, 16 * GB).unwrap().contains("only 2.0 GB"));
+        assert_eq!(stops(2 * GB, 3 * GB, 16 * GB), None, "another program filled it");
+        assert_eq!(too_much(at(2 * GB, 15 * GB, 14 * GB + GB / 2), 16 * GB), None, "a film without packs filled it");
+        // Nearly all of it: whoever works with packs, if that took any of it.
+        assert!(stops(GB, 3 * GB, 16 * GB).unwrap().contains("only 1.0 GB"));
+        assert_eq!(stops(GB, GB + GB / 2, 16 * GB), None, "it took next to nothing of it");
+        assert_eq!(too_much(at(0, 15 * GB, 15 * GB), 16 * GB), None, "a film without packs took it");
+        assert!(!no_time(at(GB, 15 * GB, GB)) && no_time(at(GB / 2, 15 * GB, GB)) && !no_time(at(0, 15 * GB, 15 * GB)));
+        // A small computer, or a container.
+        let host = HostMemory { total: 4 * GB, free: 4 * GB / 20 };
+        let small = |own: u64| too_much(Now { host, own, other: 0 }, 8 * GB);
+        assert!(small(3 * GB).is_some() && small(4 * GB / 10).is_none());
+    }
+
+    /// The program itself, which keeps what it took each time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn beginning_again_and_again_allows_no_more() {
+        const MB: u64 = 1 << 20;
+        let room = || ultrafast_gpu::host_memory().unwrap().free + ultrafast_gpu::held_memory().unwrap();
+        // What it may hold, and what there is but for other programs: they take
+        // and give back meanwhile, so just before and just after.
+        let begin = || {
+            let before = room();
+            watch(true);
+            let after = room();
+            (MOST.load(Ordering::SeqCst), before.min(after), before.max(after))
+        };
+        let others = |least: u64, room: u64| room.saturating_sub(least) / 2 + 40 * MB;
+        let mut kept = Vec::new();
+        let mut take = || kept.push(std::hint::black_box(vec![1u8; (24 * MB) as usize]));
+        let (first, least, _) = begin();
+        for n in 1..=8 {
+            // (Taken while it works with packs.)
+            take();
+            watch(false);
+            let (now, _, room) = begin();
+            assert!(now <= first + others(least, room), "{n}: {now} after {first}");
+        }
+        // Taken by something else, it is no part of it.
+        watch(false);
+        let (then, least, _) = begin();
+        let other = OTHER.load(Ordering::SeqCst);
+        watch(false);
+        (0..8).for_each(|_| take());
+        let (now, _, room) = begin();
+        watch(false);
+        let more = OTHER.load(Ordering::SeqCst) - other;
+        assert!(more > 150 * MB && now <= then + more + others(least, room), "{now} after {then}, {more} more");
+    }
+}

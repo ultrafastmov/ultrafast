@@ -16,6 +16,8 @@ pub(crate) struct Expander<'a> {
     pub diagnostics: &'a mut Vec<Diagnostic>,
     /// What is stuck is asked for, though nothing may be.
     pub inspect: bool,
+    /// More nodes than this are too many.
+    pub most: usize,
 }
 
 /// What is kept from one document to the next.
@@ -211,6 +213,57 @@ fn expand_everywhere(
     Some((out, problems))
 }
 
+/// The most nodes that what a film takes from packs may come to, laid out:
+/// each takes memory before anything is drawn. (The largest place of a real
+/// pack comes to 17,000. The film's own nodes may be as many as they are.)
+pub(crate) const FROM_PACKS: usize = if cfg!(test) { 4_000 } else { 150_000 };
+
+/// Whether `doc` comes to no more than `most` nodes, with every component
+/// where it is used (counted, not made).
+fn fits(doc: &Document, most: usize) -> Result<(), RenderError> {
+    fn come<'a>(
+        doc: &'a Document,
+        nodes: &'a BTreeMap<String, ultrafast_graph::Node>,
+        known: &mut HashMap<&'a str, usize>,
+        deep: usize,
+    ) -> usize {
+        let mut sum = 0usize;
+        for n in nodes.values() {
+            let own = match doc.components.get_key_value(n.op.as_str()) {
+                // (What uses itself is refused where it is flattened.)
+                Some((name, c)) if deep < 64 => match known.get(name.as_str()) {
+                    Some(k) => *k,
+                    None => {
+                        let k = come(doc, &c.nodes, known, deep + 1);
+                        known.insert(name, k);
+                        k
+                    }
+                },
+                _ => 1,
+            };
+            sum = sum.saturating_add(own);
+        }
+        sum
+    }
+    if most == usize::MAX || come(doc, &doc.nodes, &mut HashMap::new(), 0) <= most {
+        return Ok(());
+    }
+    Err(RenderError::TooManyNodes(FROM_PACKS))
+}
+
+/// `doc` with nothing in place of what it has from packs.
+fn without_packs(doc: &Document) -> Document {
+    let mut d = doc.clone();
+    for name in doc.borrowed() {
+        if let Some(c) = d.components.get_mut(name) {
+            c.nodes = BTreeMap::from([("nothing".to_string(), clear_layer())]);
+            c.output = "nothing".into();
+            c.points.clear();
+        }
+    }
+    d
+}
+
 /// Whether rendering `doc` goes through [`Renderer::flattened`].
 pub(crate) fn needs_flat(doc: &Document) -> bool {
     doc.needs_flatten()
@@ -276,15 +329,7 @@ impl Renderer {
             self.fonts.set_own(self.flat_own.clone());
             return Ok(f);
         }
-        let (mut f, _) = self.expander().laid_out(doc)?;
-        if light::used_by(&f.doc) {
-            let problems = light::attach(&mut f);
-            self.expander().report(problems);
-        }
-        if pushdown::wanted(&f.doc) {
-            pushdown::distribute(&mut f);
-        }
-        let f = Arc::new(f);
+        let f = Arc::new(self.expander().to_plan(doc)?);
         self.flat = Some((key, f.clone()));
         self.flat_own = self.fonts.own();
         Ok(f)
@@ -298,11 +343,64 @@ impl Renderer {
             kept: &mut self.kept,
             diagnostics: &mut self.diagnostics,
             inspect: false,
+            most: usize::MAX,
         }
     }
 }
 
+/// How many nodes `doc` comes to when it is laid out, without drawing it. An
+/// error if it can't be, or if what it takes from packs comes to too many.
+pub fn laid_out_nodes(doc: &Document, base_dir: &Path) -> Result<usize, RenderError> {
+    let (mut fonts, mut kept, mut diagnostics) = (geom::Fonts::new(), Kept::default(), Vec::new());
+    let mut x = Expander {
+        device: None,
+        base_dir,
+        fonts: &mut fonts,
+        kept: &mut kept,
+        diagnostics: &mut diagnostics,
+        inspect: false,
+        most: usize::MAX,
+    };
+    x.to_plan(doc).map(|f| f.doc.nodes.len())
+}
+
 impl Expander<'_> {
+    /// The document as it is planned (see [`Expander::moved`]), no larger than
+    /// it may be.
+    fn to_plan(&mut self, doc: &Document) -> Result<ultrafast_graph::Flat, RenderError> {
+        if !doc.holds_packs() {
+            return self.moved(doc);
+        }
+        self.most = FROM_PACKS;
+        let out = match self.moved(doc) {
+            // (With the film's own nodes it may be more: it counts those only
+            // when it must.)
+            Err(RenderError::TooManyNodes(_)) => {
+                self.most = usize::MAX;
+                let own = self.moved(&without_packs(doc)).map_or(0, |f| f.doc.nodes.len());
+                self.most = FROM_PACKS.saturating_add(own);
+                self.moved(doc)
+            }
+            out => out,
+        };
+        self.most = usize::MAX;
+        out
+    }
+
+    /// The document laid out, what is lit by its light and every transform on
+    /// what it moves.
+    fn moved(&mut self, doc: &Document) -> Result<ultrafast_graph::Flat, RenderError> {
+        let (mut f, _) = self.laid_out(doc)?;
+        if light::used_by(&f.doc) {
+            let problems = light::attach(&mut f, self.most).ok_or(RenderError::TooManyNodes(FROM_PACKS))?;
+            self.report(problems);
+        }
+        if pushdown::wanted(&f.doc) && !pushdown::distribute(&mut f, self.most) {
+            return Err(RenderError::TooManyNodes(FROM_PACKS));
+        }
+        Ok(f)
+    }
+
     /// The document with every node turned into what it stands for and every
     /// component expanded, its transforms where they were written; and what
     /// is stuck in it.
@@ -373,6 +471,7 @@ impl Expander<'_> {
             let d = own.as_ref().unwrap_or(doc);
             if (pass.used_by)(d) {
                 let next = (pass.run)(self, d);
+                fits(&next, self.most)?;
                 own = Some(next);
             }
         }
@@ -401,6 +500,7 @@ impl Expander<'_> {
         if flat3d::fronts(&f.doc) {
             flat3d::attach(&mut f, self.fonts, self.base_dir);
         }
+        fits(&f.doc, self.most)?;
         Ok((f, holds))
     }
 

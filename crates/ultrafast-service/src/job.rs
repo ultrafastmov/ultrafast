@@ -80,6 +80,8 @@ enum Target {
 
 /// The packs documents may use parts of: those on this server.
 fn packs() -> std::sync::Arc<ultrafast_graph::pack::Store> {
+    // (A film that takes too much ends alone; what others are drawn goes on.)
+    ultrafast_live::memory::end_film(crate::server::end_all);
     std::sync::Arc::new(ultrafast_graph::pack::Store::of_computer())
 }
 
@@ -935,29 +937,50 @@ impl Engine {
     }
 
     /// Runs `f`; a panic (a bug, or the GPU lost) rebuilds the renderer and
-    /// fails the request instead of the instance.
+    /// fails the request instead of the instance. So does a film with packs
+    /// that takes too much memory (`ultrafast_live::memory`): the new renderer
+    /// holds nothing of it.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Renderer) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut self.renderer))) {
-            Ok(r) => r,
+        let too_much = || {
+            let why = ultrafast_gpu::halted()?;
+            Some(ApiError::new(413, "over_limit", why).with("limit", "pack_memory"))
+        };
+        // (While it was read and checked.)
+        let before = too_much();
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match before {
+            Some(e) => Err(e),
+            None => f(&mut self.renderer),
+        }));
+        let over = too_much();
+        let out = match out {
+            Ok(out) if over.is_none() => return out,
+            Ok(out) => out,
             Err(panic) => {
                 let msg = panic
                     .downcast_ref::<String>()
                     .cloned()
                     .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_else(|| "panic".into());
-                match Device::new()
-                    .map_err(|e| e.to_string())
-                    .and_then(|d| Renderer::new(d).map_err(|e| e.to_string()))
-                {
-                    Ok(r) => self.renderer = r,
-                    Err(e) => eprintln!("ultrafast-service: renderer rebuild failed: {e}"),
-                }
                 Err(ApiError::new(
                     500,
                     "render_failed",
                     format!("render failed: {msg} (renderer rebuilt)"),
                 ))
             }
+        };
+        // (Nothing of it is worked on from here on: what is made anew may have
+        // memory.)
+        ultrafast_graph::pack::rest();
+        match Device::new()
+            .map_err(|e| e.to_string())
+            .and_then(|d| Renderer::new(d).map_err(|e| e.to_string()))
+        {
+            Ok(r) => self.renderer = r,
+            Err(e) => eprintln!("ultrafast-service: renderer rebuild failed: {e}"),
+        }
+        match over {
+            Some(e) => out.map_err(|_| e),
+            None => out,
         }
     }
 }
