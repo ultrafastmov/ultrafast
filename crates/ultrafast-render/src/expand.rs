@@ -219,8 +219,8 @@ pub(crate) fn needs_flat(doc: &Document) -> bool {
         || pushdown::wanted(doc)
         || light::used_by(doc)
         || instances::used_by(doc)
-        || snap::used_by(doc)
         || !doc.components.is_empty()
+        || snap::used_by(doc)
 }
 
 /// Loudness of `pcm` in a band, 120 values per second, with an instant
