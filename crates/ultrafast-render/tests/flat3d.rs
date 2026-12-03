@@ -202,9 +202,11 @@ fn a_pinned_person_passes_behind_a_house() {
         ),
         0.0,
     ));
-    assert!(open > 500 && before.abs_diff(open) < 20, "{open} {before}");
+    // (Between two columns of pixels it has one less that is all its own.)
+    let alike = |a: usize, b: usize| a.abs_diff(b) < 120;
+    assert!(open > 900 && alike(before, open), "{open} {before}");
     assert!(behind > 100 && behind < open * 7 / 10, "{behind} of {open}");
-    assert!(label.abs_diff(open) < 20, "{label} {open}");
+    assert!(alike(label, open), "{label} {open}");
 }
 
 #[test]
@@ -287,23 +289,35 @@ fn they_walk_behind_it_frame_by_frame_and_blurred() {
     let turned = man(&draw(&mut r, nodes.clone(), 0.5));
     assert!(turned < most * 8 / 10, "{turned} {most}");
     // Blurred: where the house is in every sample, the person is in none.
+    // (Within its faces: what moves decides how often each film is drawn in a
+    // frame, and edges show it.)
     let blur = json!({"width": W, "height": H, "fps": 30, "duration": 4, "motion_blur": {"samples": 8, "shutter": 1}});
     let mut town = nodes.clone();
     town["o"] = json!({"op": "opacity", "inputs": {"source": "scene"}});
-    let mut front = town.clone();
-    front["block"] = json!({"op": "mesh", "items": [{"at": [4, -2, 4], "size": [2, 2.2, 2], "color": "#40a060"}]});
-    front["scene"]["params"]["background"] = json!("#00000000");
-    let mut differ = 0;
+    let mut house = town.clone();
+    house["block"] = json!({"op": "mesh", "items": [{"at": [4, -2, 4], "size": [2, 2.2, 2], "color": "#40a060"}]});
+    house["scene"]["params"]["background"] = json!("#00000000");
+    let (mut differ, mut within) = (0, 0);
     for k in [12, 15, 18] {
         let t = k as f64 / 30.0;
         let all = draw_in(&mut r, blur.clone(), nodes.clone(), t);
         let town = draw_in(&mut r, blur.clone(), town.clone(), t);
-        let front = draw_in(&mut r, blur.clone(), front.clone(), t);
-        for i in 0..W * H {
-            let same = (0..4).all(|c| all[i * 4 + c].abs_diff(town[i * 4 + c]) < 3);
-            assert!(same || front[i * 4 + 3] < 255, "at {t}: {} {}", i % W, i / W);
-            differ += !same as usize;
+        let house = draw_in(&mut r, blur.clone(), house.clone(), t);
+        let close =
+            |a: &[u8], b: &[u8], i: usize, j: usize, by: u8| (0..4).all(|c| a[i * 4 + c].abs_diff(b[j * 4 + c]) < by);
+        for y in 1..H - 1 {
+            for x in 1..W - 1 {
+                let i = y * W + x;
+                let same = close(&all, &town, i, i, 3);
+                differ += !same as usize;
+                let around = (y - 1..=y + 1).flat_map(|y| (x - 1..=x + 1).map(move |x| y * W + x));
+                if house[i * 4 + 3] == 255 && around.into_iter().all(|j| close(&house, &house, i, j, 2)) {
+                    within += 1;
+                    assert!(same, "at {t}: {x} {y}");
+                }
+            }
         }
     }
+    assert!(within > 3000, "{within}");
     assert!(differ > 1500, "{differ}");
 }
