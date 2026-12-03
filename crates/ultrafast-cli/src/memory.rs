@@ -3,8 +3,8 @@
 //! a computer whose memory is full stands still and ends other programs first.
 //! Films without packs run as they always have: nothing is watched.
 
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::Duration;
 use ultrafast_gpu::HostMemory;
 use ultrafast_graph::pack;
@@ -31,7 +31,11 @@ fn watch() {
     let Some(m) = ultrafast_gpu::host_memory() else { return };
     let own = ultrafast_gpu::held_memory().unwrap_or(0);
     let said = std::env::var(MOST_VAR).ok().and_then(|v| v.trim().parse().ok());
-    MOST.store(most(m, own, said), Ordering::Relaxed);
+    // (What it held before it ever did: what it has taken since is no reason
+    // to let it take more.)
+    static FIRST: OnceLock<u64> = OnceLock::new();
+    let first = *FIRST.get_or_init(|| own);
+    MOST.store(most(m, own, first, said), Ordering::Relaxed);
     look();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -39,11 +43,12 @@ fn watch() {
     });
 }
 
-/// What it may hold: what was said, or what it holds and half of what is free.
-fn most(m: HostMemory, own: u64, said: Option<u64>) -> u64 {
+/// What it may hold: what was said, or what it held at `first` and half of
+/// what is free but for what it has taken since.
+fn most(m: HostMemory, own: u64, first: u64, said: Option<u64>) -> u64 {
     match said {
         Some(mb) => mb << 20,
-        None => own + (m.free / 2).max(ENOUGH),
+        None => first + ((m.free + own.saturating_sub(first)) / 2).max(ENOUGH),
     }
 }
 
@@ -166,9 +171,16 @@ mod tests {
         let gb = |n: u64| n << 30;
         let m = |free: u64| HostMemory { total: gb(48), free };
         // What it holds and half of what is free, or what was said.
-        assert_eq!(most(m(gb(30)), gb(1), None), gb(16));
-        assert_eq!(most(m(0), gb(1), None), gb(1) + ENOUGH);
-        assert_eq!(most(m(gb(30)), gb(1), Some(200)), 200 << 20);
+        assert_eq!(most(m(gb(30)), gb(1), gb(1), None), gb(16));
+        assert_eq!(most(m(0), gb(1), gb(1), None), gb(1) + ENOUGH);
+        assert_eq!(most(m(gb(30)), gb(1), gb(1), Some(200)), 200 << 20);
+        // What it has taken since the first time raises nothing, however
+        // often it begins anew; what others give back does.
+        for kept in [0, 4, 8, 14] {
+            assert_eq!(most(m(gb(30 - kept)), gb(1 + kept), gb(1), None), gb(16), "{kept}");
+        }
+        assert_eq!(most(m(gb(40)), gb(1), gb(1), None), gb(21));
+        assert_eq!(most(m(gb(30)), gb(1) / 2, gb(1), None), gb(16), "it holds less than at first");
         let stops = |free: u64, own: u64, most: u64| too_much(m(free), own, most);
         assert_eq!(stops(gb(20), gb(15), gb(16)), None);
         assert!(stops(gb(19), gb(17), gb(16)).unwrap().contains("it may hold 16.0 GB"));
