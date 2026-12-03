@@ -258,6 +258,33 @@ fn each_camera_sees_it_held() {
     }
 }
 
+/// A thing that is taken before its shot comes on has the size it has for the
+/// camera that would have been on, wherever the cut is.
+#[test]
+fn where_the_cut_is_changes_nothing() {
+    let drawn = |cut: f64, listed: [&str; 2]| {
+        let held = snap(json!([{"what": "cup_at", "to": "man.hand_near", "from": 0.5, "until": 1.5}]));
+        let nodes = with(
+            scene(held, json!({})),
+            json!({
+                "wide": {"op": "camera2d", "inputs": {"scene": "world"}, "timing": {"out": 2}, "params": {"zoom": 1.2}},
+                "close": {"op": "camera2d", "inputs": {"scene": "world"}, "timing": {"in": 2}, "params": {"zoom": 2, "look": [900, 700]}},
+                // (The one that is listed first is found first.)
+                "shot": {"op": "over", "inputs": listed},
+                "paper": {"op": "solid", "params": {"color": "#202020"}},
+                "out": {"op": "over", "inputs": {"fg": "shot", "bg": "paper"}, "timing": {"in": cut, "out": 6}}}),
+        );
+        let flat = laid(&film(nodes, json!({})));
+        [[0.0, 0.0], [10.0, 0.0]].map(|p| lands_by(&flat, "cup", "close/", p, 4.0))
+    };
+    for listed in [["wide", "close"], ["close", "wide"]] {
+        let (on, off) = (drawn(0.2, listed), drawn(3.0, listed));
+        for k in 0..2 {
+            assert!(far(on[k], off[k]) < 1e-9, "{listed:?}: {on:?} {off:?}");
+        }
+    }
+}
+
 /// Points that are a param: a light, a shadow's foot, a glow's middle.
 #[test]
 fn params_take_the_place_of_points() {

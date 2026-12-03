@@ -88,8 +88,22 @@ pub struct Tie {
     pub said: String,
 }
 
-/// The lines of a document's own lists, and the points its nodes name. (What a
-/// component has is part of the component.)
+/// Whether the lists of a component, or of those in it, name what it is given
+/// (`$cup`).
+fn names_given(doc: &Document, component: &str, depth: usize) -> bool {
+    let Some(c) = doc.components.get(component).filter(|_| depth < 16) else {
+        return false;
+    };
+    let given = |p: &Param| matches!(p, Param::Text(s) if s.starts_with('$'));
+    c.nodes.values().any(|n| {
+        let list = n.op == "snap" && n.items.iter().any(|i| i.params.values().any(given));
+        list || names_given(doc, &n.op, depth + 1)
+    })
+}
+
+/// The lines of a document's own lists, the points its nodes name, and the
+/// instances whose lists name what they are given. (What else a component has
+/// is part of the component.)
 pub fn ties(doc: &Document) -> Vec<Tie> {
     let nodes = &doc.nodes;
     let named = |s: &str| Name::of(s, nodes).filter(|_| may_name(s)).map(|n| n.node);
@@ -138,6 +152,16 @@ pub fn ties(doc: &Document) -> Vec<Tie> {
                 out.push(Tie { moves, on, said });
             }
             continue;
+        }
+        if !n.inputs.is_empty() && names_given(doc, &n.op, 0) {
+            out.push(Tie {
+                moves: Some(id.clone()),
+                on: around(id)
+                    .into_iter()
+                    .chain(n.inputs.values().flat_map(around))
+                    .collect(),
+                said: String::new(),
+            });
         }
         for p in n.params.values() {
             let Param::Text(s) = p else { continue };
@@ -452,6 +476,38 @@ mod tests {
         assert_eq!(of("shot.1.cup.lip"), is("shot.1.cup", Part::Point("lip".into())));
         assert_eq!(of("dog.nose"), None);
         assert_eq!(of("cup."), None);
+    }
+
+    #[test]
+    fn what_is_given_to_lists_ties_too() {
+        let doc = |to: &str| {
+            Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 3}, "output": "film",
+                "components": {
+                    "holder": {"output": "arm", "inputs": ["thing"], "nodes": {
+                        "arm": {"op": "path", "params": {"kind": "circle", "radius": 5, "center": [10, 10]}},
+                        "list": {"op": "snap", "items": [{"what": "arm", "to": to}]}}},
+                    "outer": {"output": "in", "inputs": ["thing"], "nodes": {
+                        "in": {"op": "holder", "inputs": {"thing": "$thing"}}}}},
+                "nodes": {
+                    "cup": {"op": "path", "params": {"kind": "circle", "radius": 2, "center": [10, 10]}},
+                    "moved": {"op": "transform", "inputs": {"source": "cup"}, "params": {"position": [30, 10]}},
+                    "who": {"op": "outer", "inputs": {"thing": "cup"}},
+                    "other": {"op": "path", "params": {"kind": "circle", "radius": 2, "center": [10, 10]}},
+                    "all": {"op": "over", "inputs": ["moved", "who"]},
+                    "film": {"op": "over", "inputs": ["all", "other"]}}})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let found = ties(&doc("$thing"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].moves.as_deref(), Some("who"));
+        // (What moves the cup where it is seen counts, though `who` doesn't
+        // read it.)
+        let on: Vec<&str> = found[0].on.iter().map(String::as_str).collect();
+        assert_eq!(on, ["all", "cup", "film", "moved", "who"]);
+        assert!(ties(&doc("arm")).is_empty());
     }
 
     #[test]

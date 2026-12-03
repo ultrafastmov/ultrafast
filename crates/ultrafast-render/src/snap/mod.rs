@@ -751,7 +751,18 @@ fn ways(laid: &Laid, me: &str, others: &[Option<NodeId>]) -> (Vec<Windows>, Vec<
         });
         windows[k].push(laid.windows(me, way));
     }
-    (windows, seen)
+    (apart(windows), seen)
+}
+
+/// Windows without those every way is behind (its shot's own): they don't
+/// tell ways apart, and a hold may begin or end while they are shut.
+fn apart(mut ways: Vec<Windows>) -> Vec<Windows> {
+    let all: Vec<Vec<Vec<Timing>>> = ways.iter().flatten().cloned().collect();
+    let everywhere = |c: &Vec<Timing>| all.iter().all(|w| w.contains(c));
+    for w in ways.iter_mut().flatten() {
+        w.retain(|c| !everywhere(c));
+    }
+    ways
 }
 
 /// What a mover needs to know. None when it is not in the picture, or no line
