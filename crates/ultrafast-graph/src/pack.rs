@@ -53,6 +53,23 @@ pub fn is_name(s: &str) -> bool {
     (1..=48).contains(&s.len()) && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.chars().all(ok)
 }
 
+/// The name of a picture of a group's parts (`page` from 1).
+pub fn sheet_name(group: &str, page: usize) -> String {
+    let words: Vec<String> = group
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let slug = match words.is_empty() {
+        true => "parts".to_string(),
+        false => words.join("-"),
+    };
+    match page {
+        0 | 1 => format!("sheet-{slug}.png"),
+        n => format!("sheet-{slug}.{n}.png"),
+    }
+}
+
 /// Whether `s` is a version: three numbers, and after a `-` what kind of
 /// trial it is (`1.2.0`, `1.3.0-draft2`).
 pub fn is_version(s: &str) -> bool {
@@ -446,6 +463,21 @@ impl Pack {
         out
     }
 
+    /// Pictures of the parts of one group.
+    pub fn sheets_of(&self, group: &str) -> Vec<PathBuf> {
+        let own = sheet_name(group, 1);
+        let own = own.trim_end_matches(".png");
+        let of = |p: &PathBuf| {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            match stem.strip_prefix(own) {
+                Some("") => true,
+                Some(rest) => rest.strip_prefix('.').is_some_and(|n| n.parse::<u32>().is_ok()),
+                None => false,
+            }
+        };
+        self.sheets().into_iter().filter(of).collect()
+    }
+
     /// Why this ultrafast may not draw it as it was meant, if it is older
     /// than the pack asks for.
     fn too_new(&self) -> Option<String> {
@@ -460,25 +492,21 @@ impl Pack {
         })
     }
 
-    /// How many nodes each part stands for, with every part it uses (the
-    /// most a number holds, if it uses itself or is beyond counting).
-    pub fn sizes(&self) -> BTreeMap<String, u64> {
-        fn size(pack: &Pack, name: &str, known: &mut BTreeMap<String, u64>, open: &mut Vec<String>) -> u64 {
+    /// What each part comes to, with every part it uses.
+    pub fn sizes(&self) -> BTreeMap<String, Size> {
+        fn size(pack: &Pack, name: &str, known: &mut BTreeMap<String, Size>, open: &mut Vec<String>) -> Size {
             if let Some(n) = known.get(name) {
                 return *n;
             }
             if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
-                return u64::MAX;
+                return Size::ENDLESS;
             }
-            let Ok(part) = pack.read(name) else { return 0 };
+            let Ok(part) = pack.read(name) else { return Size::default() };
             open.push(name.to_string());
-            let mut total = 0u64;
-            for n in part.component.nodes.values() {
-                total = total.saturating_add(match split(&n.op) {
-                    Some((_, inner)) => size(pack, inner, known, open),
-                    None => 1,
-                });
-            }
+            let total = Size::of(&part.component.nodes, &mut |op| match split(op) {
+                Some((_, inner)) => size(pack, inner, known, open),
+                None => Size::ONE,
+            });
             open.pop();
             known.insert(name.to_string(), total);
             total
@@ -491,22 +519,89 @@ impl Pack {
     }
 }
 
-/// How many nodes a component stands for, with every component in it.
-fn stands_for(
+/// What a part comes to, with every part it uses: how many nodes, and how
+/// many on top of one another.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Size {
+    pub nodes: u64,
+    pub layers: u64,
+}
+
+impl Size {
+    const ONE: Size = Size { nodes: 1, layers: 1 };
+    /// That of a part that uses itself, or is beyond counting.
+    const ENDLESS: Size = Size { nodes: u64::MAX, layers: u64::MAX };
+
+    /// That of a graph, where `of` says what an op comes to.
+    fn of(nodes: &BTreeMap<NodeId, Node>, of: &mut dyn FnMut(&str) -> Size) -> Size {
+        let own: BTreeMap<&str, Size> = nodes.iter().map(|(id, n)| (id.as_str(), of(&n.op))).collect();
+        // Sources first, each with what is under it. (Nodes in a ring are
+        // never reached: checks say what is wrong with them.)
+        let mut waits: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (id, n) in nodes {
+            let sources: Vec<&str> = n.sources().map(String::as_str).filter(|s| own.contains_key(s)).collect();
+            waits.insert(id, sources.len());
+            for s in sources {
+                readers.entry(s).or_default().push(id);
+            }
+        }
+        let mut todo: Vec<&str> = waits.iter().filter(|(_, n)| **n == 0).map(|(id, _)| *id).collect();
+        let mut under: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut layers = 0;
+        while let Some(id) = todo.pop() {
+            let here = under.get(id).copied().unwrap_or(0).saturating_add(own[id].layers);
+            layers = layers.max(here);
+            for r in readers.get(id).into_iter().flatten() {
+                let below = under.entry(r).or_default();
+                *below = here.max(*below);
+                let left = waits.entry(r).or_default();
+                *left -= 1;
+                if *left == 0 {
+                    todo.push(r);
+                }
+            }
+        }
+        Size {
+            nodes: own.values().fold(0, |sum, s| sum.saturating_add(s.nodes)),
+            layers,
+        }
+    }
+
+    /// Why a part of this size can't be used.
+    pub fn too_much(&self) -> Option<String> {
+        use rules::{DEEPEST, MAX_PART_LAYERS, MAX_PART_NODES};
+        match self {
+            Size { nodes: u64::MAX, .. } => {
+                Some(format!("it uses itself, or parts in parts more than {DEEPEST} deep"))
+            }
+            Size { nodes, .. } if *nodes > MAX_PART_NODES => {
+                Some(format!("it stands for {nodes} nodes (at most {MAX_PART_NODES})"))
+            }
+            Size { layers, .. } if *layers > MAX_PART_LAYERS => {
+                Some(format!("{layers} of its nodes are on top of one another (at most {MAX_PART_LAYERS})"))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What a component comes to, with every component in it.
+fn size_of(
     all: &BTreeMap<String, Component>,
     name: &str,
-    known: &mut HashMap<String, u64>,
+    known: &mut HashMap<String, Size>,
     open: &mut Vec<String>,
-) -> u64 {
-    if let Some(n) = known.get(name) {
-        return *n;
+) -> Size {
+    if let Some(s) = known.get(name) {
+        return *s;
     }
-    let Some(c) = all.get(name) else { return 1 };
+    let Some(c) = all.get(name) else { return Size::ONE };
     if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
-        return u64::MAX;
+        return Size::ENDLESS;
     }
     open.push(name.to_string());
-    let sum = c.nodes.values().fold(0u64, |sum, n| sum.saturating_add(stands_for(all, &n.op, known, open)));
+    let sum = Size::of(&c.nodes, &mut |op| size_of(all, op, known, open));
     open.pop();
     known.insert(name.to_string(), sum);
     sum
@@ -833,23 +928,15 @@ impl Document {
         }
         // One that stands for more than a computer holds is not there.
         let mut known = HashMap::new();
-        let mut big: Vec<String> = Vec::new();
-        for op in &self.borrowed {
-            if stands_for(&self.components, op, &mut known, &mut Vec::new()) > rules::MAX_PART_NODES {
-                big.push(op.clone());
-            }
-        }
-        for op in big {
+        let sizes = self.borrowed.iter().map(|op| (op, size_of(&self.components, op, &mut known, &mut Vec::new())));
+        let big: Vec<(String, String)> = sizes.filter_map(|(op, s)| Some((op.clone(), s.too_much()?))).collect();
+        for (op, why) in big {
             self.borrowed.remove(&op);
             self.components.remove(&op);
             self.troubles.push(Trouble {
                 node: users.remove(&op).unwrap_or_default(),
                 error: true,
-                message: format!(
-                    "`{op}` can't be used: it stands for more than {} nodes, or parts in parts more than {} deep",
-                    rules::MAX_PART_NODES,
-                    rules::DEEPEST
-                ),
+                message: format!("`{op}` can't be used: {why}"),
             });
         }
         // A pack that is named and not used may still be wrong.
@@ -1174,19 +1261,73 @@ mod tests {
         );
         let p = f.store().find("bomb", None).unwrap();
         let sizes = p.sizes();
-        assert_eq!(sizes["p0"], 1);
-        assert_eq!(sizes["p3"], 64);
-        assert_eq!(sizes["p40"], u64::MAX);
-        assert_eq!(sizes["ring"], u64::MAX);
+        assert_eq!(sizes["p0"], Size::ONE);
+        assert_eq!(sizes["p3"].nodes, 64);
+        assert_eq!(sizes["p40"], Size::ENDLESS);
+        assert_eq!(sizes["ring"], Size::ENDLESS);
         // Used all the same, it is refused instead of filling the memory.
-        for part in ["bomb:p40", "bomb:ring"] {
+        for (part, why) in [
+            ("bomb:p10", "stands for 1048576 nodes"),
+            ("bomb:p40", "it uses itself, or parts in parts"),
+            ("bomb:ring", "it uses itself, or parts in parts"),
+        ] {
             let mut d = doc(r#"{"bomb": "1.0.0"}"#, part);
             d.load_packs(f.store());
             assert!(d.borrowed().iter().all(|b| b != part));
             let missing = d.flatten().unwrap().missing;
-            assert!(missing[0].1.contains("more than 50000 nodes"), "{missing:?}");
+            assert!(missing[0].1.contains(why), "{missing:?}");
             // Written into a document of its own, it is refused as well.
             assert!(d.freeze().is_err());
+        }
+    }
+
+    /// Thousands of effects on top of one another keep a computer busy for
+    /// minutes.
+    #[test]
+    fn a_part_stacks_only_so_many_effects() {
+        let f = Folder::new("stack");
+        f.write("deep/1.0.0/pack.json", r#"{"pack": 1, "name": "deep", "version": "1.0.0"}"#);
+        let chain = |n: usize, op: &str| {
+            let blurs: Vec<String> = (1..n)
+                .map(|i| format!(r#""n{i}": {{"op": "{op}", "inputs": {{"source": "n{}"}}}}"#, i - 1))
+                .collect();
+            format!(r#"{{"nodes": {{"n0": {{"op": "solid"}}, {}}}, "output": "n{}"}}"#, blurs.join(", "), n - 1)
+        };
+        f.write("deep/1.0.0/parts/some.json", &chain(40, "blur"));
+        f.write("deep/1.0.0/parts/many.json", &chain(400, "blur"));
+        // Parts in parts count as well.
+        f.write(
+            "deep/1.0.0/parts/step.json",
+            r#"{"inputs": ["source"], "nodes": {"a": {"op": "blur", "inputs": {"source": "$source"}},
+                "b": {"op": "blur", "inputs": {"source": "a"}}}, "output": "b"}"#,
+        );
+        f.write("deep/1.0.0/parts/steps.json", &chain(200, ":step"));
+        // Many beside one another are not on top of one another.
+        let row: Vec<String> = (0..900).map(|i| format!(r#""n{i}": {{"op": "solid"}}"#)).collect();
+        let names: Vec<String> = (0..900).map(|i| format!(r#""n{i}""#)).collect();
+        f.write(
+            "deep/1.0.0/parts/row.json",
+            &format!(
+                r#"{{"nodes": {{{}, "o": {{"op": "over", "inputs": [{}]}}}}, "output": "o"}}"#,
+                row.join(", "),
+                names.join(", ")
+            ),
+        );
+        let sizes = f.store().find("deep", None).unwrap().sizes();
+        let size = |nodes: u64, layers: u64| Size { nodes, layers };
+        assert_eq!(sizes["some"], size(40, 40));
+        assert_eq!(sizes["many"], size(400, 400));
+        assert_eq!(sizes["steps"], size(399, 399));
+        assert_eq!(sizes["row"], size(901, 2));
+        let refused = |part: &str| {
+            let mut d = doc(r#"{"deep": "1.0.0"}"#, part);
+            d.load_packs(f.store());
+            d.flatten().unwrap().missing.first().map(|(_, why)| why.clone())
+        };
+        assert_eq!(refused("deep:some"), None);
+        assert_eq!(refused("deep:row"), None);
+        for part in ["deep:many", "deep:steps"] {
+            assert!(refused(part).unwrap().contains("on top of one another (at most 300)"), "{part}");
         }
     }
 

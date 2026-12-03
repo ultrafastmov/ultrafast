@@ -370,6 +370,28 @@ fn rest_node<'a>(doc: &'a Document, c: &'a Component) -> Option<&'a Node> {
     None
 }
 
+/// What a node gives a component, with each preset it may name: in a
+/// component, its `preset` may be a setting, which has a default and what
+/// the component's own presets say.
+fn given_presets(doc: &Document, prefix: &str, node: &Node) -> Vec<std::collections::BTreeMap<String, Param>> {
+    use ultrafast_graph::settings::{PRESET, named};
+    let mut params = node.params.clone();
+    let Some(Param::Text(s)) = params.get(PRESET) else { return vec![params] };
+    let Some(setting) = named(s) else { return vec![params] };
+    let own = doc.components.get(prefix.trim_end_matches('/'));
+    let said = own.into_iter().flat_map(|c| {
+        let presets = c.presets.values().filter_map(|p| p.get(setting));
+        c.params.get(setting).into_iter().chain(presets)
+    });
+    let said: Vec<Param> = said.filter(|v| !matches!(v, Param::Text(s) if named(s).is_some())).cloned().collect();
+    params.remove(PRESET);
+    let mut out = vec![params.clone()];
+    for v in said {
+        out.push(params.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(PRESET.to_string(), v)]).collect());
+    }
+    out
+}
+
 /// What is wrong with the items an instance gives its component: they are
 /// things a figure does, and poses.
 fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, String)> {
@@ -498,8 +520,10 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                         );
                     }
                 }
-                if let Err(why) = c.given(&node.params) {
-                    issue(&path, "error", why);
+                for params in given_presets(doc, &prefix, node) {
+                    if let Err(why) = c.given(&params) {
+                        issue(&path, "error", why);
+                    }
                 }
                 for (at, why) in given_items(doc, c, node) {
                     issue(&format!("{path}{at}"), "warning", why);

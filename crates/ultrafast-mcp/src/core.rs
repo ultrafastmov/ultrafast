@@ -266,9 +266,14 @@ pub fn pack_text(
     if built_in.contains(name) {
         return ops_pack(vocab, name, look).map(|md| (md, Vec::new()));
     }
-    let (plain, version) = match name.split_once('@') {
-        Some((n, v)) => (n, Some(v)),
+    // `name`, `name@version`, and `/` with some of its groups.
+    let (spec, groups) = match name.split_once('/') {
+        Some((n, g)) => (n, Some(g)),
         None => (name, None),
+    };
+    let (plain, version) = match spec.split_once('@') {
+        Some((n, v)) => (n, Some(v)),
+        None => (spec, None),
     };
     let known = store.names();
     if !known.contains(plain) {
@@ -276,12 +281,18 @@ pub fn pack_text(
         return Err(format!("no pack `{name}` (there is: {})", all.join(", ")));
     }
     let pack = store.find(plain, version)?;
-    let first = pack.names().into_iter().next().unwrap_or_default();
-    let look = match tool {
-        "uf ops" => format!("uf ops {plain}:{first}"),
-        tool => format!(r#"{tool} {{"ops": ["{plain}:{first}"]}}"#),
+    let command = tool == "uf ops";
+    let ask = packs::Ask {
+        part: &|part| match command {
+            true => format!("uf ops {plain}:{part}"),
+            false => format!(r#"{tool} {{"ops": ["{plain}:{part}"]}}"#),
+        },
+        group: &|group| match command {
+            true => format!(r#"uf ops --pack "{spec}/{group}""#),
+            false => format!(r#"{tool} {{"pack": "{spec}/{group}"}}"#),
+        },
     };
-    Ok((packs::list(&pack, &look), pack.sheets()))
+    packs::list(&pack, groups, &ask)
 }
 
 /// Every op on one line: its name, input ports and what it does. `lookup`
