@@ -478,6 +478,27 @@ pub(crate) fn sample_vals(
     })
 }
 
+/// [`sample`] into `out`, as many values as fit: how many there are.
+pub(crate) fn sample_to(
+    keys: &[Key],
+    t: f64,
+    interp: Option<Interp>,
+    space: Option<KeySpace>,
+    out: &mut [f64],
+) -> Option<usize> {
+    Some(match place(keys, t)? {
+        Place::On(i) => crate::vals::put(&keys[i].v, out),
+        Place::After(i, u) => {
+            let n = keys[i].v.len().min(keys[i + 1].v.len());
+            let b = Between::new(keys, i, u, interp, space);
+            for (k, v) in out.iter_mut().take(n).enumerate() {
+                *v = b.value(k);
+            }
+            n
+        }
+    })
+}
+
 /// Samples a key list at `t`. Keys are assumed sorted by time.
 pub(crate) fn sample(keys: &[Key], t: f64, interp: Option<Interp>, space: Option<KeySpace>) -> Option<Vec<f64>> {
     Some(match place(keys, t)? {

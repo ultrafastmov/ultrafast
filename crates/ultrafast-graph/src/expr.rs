@@ -11,6 +11,7 @@
 //! smoothstep step saw tri square noise (smooth value noise, about -1..1)
 //! hash (0..1) wiggle(freq, amp[, seed]).
 
+use crate::Vals;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,8 +22,46 @@ enum Ast {
     Cue(String),
     Neg(Box<Ast>),
     Bin(char, Box<Ast>, Box<Ast>),
-    Call(String, Vec<Ast>),
+    Call(Func, Vec<Ast>),
 }
+
+/// A function's name, looked up as the expression is parsed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Func {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Abs,
+    Sign,
+    Floor,
+    Ceil,
+    Round,
+    Fract,
+    Sqrt,
+    Exp,
+    Ln,
+    Log10,
+    Pow,
+    Min,
+    Max,
+    Clamp,
+    Mix,
+    Smoothstep,
+    Step,
+    Saw,
+    Tri,
+    Square,
+    Noise,
+    Hash,
+    Wiggle,
+}
+
+/// The most arguments a function takes.
+const MAX_ARGS: usize = 8;
 
 /// One or more expressions (a vector param has one per component). A
 /// malformed expression still loads (so the document opens); it evaluates
@@ -70,10 +109,25 @@ impl<'de> Deserialize<'de> for Expr {
 
 impl Expr {
     pub fn eval(&self, t: f64) -> Vec<f64> {
-        self.ast
-            .iter()
-            .map(|a| a.as_ref().map(|a| eval(a, t)).unwrap_or(0.0))
-            .collect()
+        self.eval_vals(t).to_vec()
+    }
+
+    /// Component `i`.
+    fn value(&self, i: usize, t: f64) -> f64 {
+        self.ast[i].as_ref().map(|a| eval(a, t)).unwrap_or(0.0)
+    }
+
+    /// Like [`Expr::eval`], without allocating for up to 16 values.
+    pub fn eval_vals(&self, t: f64) -> Vals {
+        Vals::from_fn(self.ast.len(), |i| self.value(i, t))
+    }
+
+    /// [`Expr::eval`] into `out`, as many values as fit: how many there are.
+    pub fn eval_to(&self, t: f64, out: &mut [f64]) -> usize {
+        for (i, v) in out.iter_mut().take(self.ast.len()).enumerate() {
+            *v = self.value(i, t);
+        }
+        self.ast.len()
     }
 
     /// The cues it names (`@fire`).
@@ -272,11 +326,11 @@ impl P<'_> {
                             }
                         }
                     }
-                    let (lo, hi) = arity(&name).ok_or_else(|| format!("unknown function `{name}`"))?;
+                    let (f, lo, hi) = func(&name).ok_or_else(|| format!("unknown function `{name}`"))?;
                     if args.len() < lo || args.len() > hi {
                         return Err(format!("`{name}` takes {lo}..{hi} arguments, got {}", args.len()));
                     }
-                    return Ok(Ast::Call(name, args));
+                    return Ok(Ast::Call(f, args));
                 }
                 match name.as_str() {
                     "t" => Ok(Ast::Var('t')),
@@ -292,17 +346,43 @@ impl P<'_> {
     }
 }
 
-fn arity(name: &str) -> Option<(usize, usize)> {
-    Some(match name {
-        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "sign" | "floor" | "ceil" | "round" | "fract"
-        | "sqrt" | "exp" | "ln" | "log10" | "saw" | "tri" | "square" => (1, 1),
-        "noise" | "hash" => (1, 2),
-        "atan2" | "pow" | "step" => (2, 2),
-        "min" | "max" => (2, 8),
-        "clamp" | "mix" | "smoothstep" => (3, 3),
-        "wiggle" => (2, 3),
+/// A function by its name, and how many arguments it takes (from, to).
+fn func(name: &str) -> Option<(Func, usize, usize)> {
+    use Func::*;
+    let (f, args) = match name {
+        "sin" => (Sin, (1, 1)),
+        "cos" => (Cos, (1, 1)),
+        "tan" => (Tan, (1, 1)),
+        "asin" => (Asin, (1, 1)),
+        "acos" => (Acos, (1, 1)),
+        "atan" => (Atan, (1, 1)),
+        "abs" => (Abs, (1, 1)),
+        "sign" => (Sign, (1, 1)),
+        "floor" => (Floor, (1, 1)),
+        "ceil" => (Ceil, (1, 1)),
+        "round" => (Round, (1, 1)),
+        "fract" => (Fract, (1, 1)),
+        "sqrt" => (Sqrt, (1, 1)),
+        "exp" => (Exp, (1, 1)),
+        "ln" => (Ln, (1, 1)),
+        "log10" => (Log10, (1, 1)),
+        "saw" => (Saw, (1, 1)),
+        "tri" => (Tri, (1, 1)),
+        "square" => (Square, (1, 1)),
+        "noise" => (Noise, (1, 2)),
+        "hash" => (Hash, (1, 2)),
+        "atan2" => (Atan2, (2, 2)),
+        "pow" => (Pow, (2, 2)),
+        "step" => (Step, (2, 2)),
+        "min" => (Min, (2, MAX_ARGS)),
+        "max" => (Max, (2, MAX_ARGS)),
+        "clamp" => (Clamp, (3, 3)),
+        "mix" => (Mix, (3, 3)),
+        "smoothstep" => (Smoothstep, (3, 3)),
+        "wiggle" => (Wiggle, (2, 3)),
         _ => return None,
-    })
+    };
+    Some((f, args.0, args.1))
 }
 
 fn parse(s: &str) -> Result<Ast, String> {
@@ -351,49 +431,51 @@ fn eval(a: &Ast, t: f64) -> f64 {
             }
         }
         Ast::Call(f, args) => {
-            let v: Vec<f64> = args.iter().map(|a| eval(a, t)).collect();
+            let mut all = [0.0; MAX_ARGS];
+            for (v, a) in all.iter_mut().zip(args) {
+                *v = eval(a, t);
+            }
+            let v = &all[..args.len()];
             let a0 = v[0];
-            match f.as_str() {
-                "sin" => a0.sin(),
-                "cos" => a0.cos(),
-                "tan" => a0.tan(),
-                "asin" => a0.asin(),
-                "acos" => a0.acos(),
-                "atan" => a0.atan(),
-                "atan2" => a0.atan2(v[1]),
-                "abs" => a0.abs(),
-                "sign" => a0.signum(),
-                "floor" => a0.floor(),
-                "ceil" => a0.ceil(),
-                "round" => a0.round(),
-                "fract" => a0 - a0.floor(),
-                "sqrt" => a0.max(0.0).sqrt(),
-                "exp" => a0.exp(),
-                "ln" => a0.ln(),
-                "log10" => a0.log10(),
-                "pow" => a0.powf(v[1]),
-                "min" => v.iter().cloned().fold(f64::INFINITY, f64::min),
-                "max" => v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                "clamp" => a0.clamp(v[1].min(v[2]), v[2].max(v[1])),
-                "mix" => a0 + (v[1] - a0) * v[2],
-                "smoothstep" => {
+            match f {
+                Func::Sin => a0.sin(),
+                Func::Cos => a0.cos(),
+                Func::Tan => a0.tan(),
+                Func::Asin => a0.asin(),
+                Func::Acos => a0.acos(),
+                Func::Atan => a0.atan(),
+                Func::Atan2 => a0.atan2(v[1]),
+                Func::Abs => a0.abs(),
+                Func::Sign => a0.signum(),
+                Func::Floor => a0.floor(),
+                Func::Ceil => a0.ceil(),
+                Func::Round => a0.round(),
+                Func::Fract | Func::Saw => a0 - a0.floor(),
+                Func::Sqrt => a0.max(0.0).sqrt(),
+                Func::Exp => a0.exp(),
+                Func::Ln => a0.ln(),
+                Func::Log10 => a0.log10(),
+                Func::Pow => a0.powf(v[1]),
+                Func::Min => v.iter().cloned().fold(f64::INFINITY, f64::min),
+                Func::Max => v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                Func::Clamp => a0.clamp(v[1].min(v[2]), v[2].max(v[1])),
+                Func::Mix => a0 + (v[1] - a0) * v[2],
+                Func::Smoothstep => {
                     let u = ((v[2] - a0) / (v[1] - a0)).clamp(0.0, 1.0);
                     u * u * (3.0 - 2.0 * u)
                 }
-                "step" => (v[1] >= a0) as u8 as f64,
-                "saw" => a0 - a0.floor(),
-                "tri" => 1.0 - (2.0 * (a0 - a0.floor()) - 1.0).abs(),
-                "square" => {
+                Func::Step => (v[1] >= a0) as u8 as f64,
+                Func::Tri => 1.0 - (2.0 * (a0 - a0.floor()) - 1.0).abs(),
+                Func::Square => {
                     if a0 - a0.floor() < 0.5 {
                         1.0
                     } else {
                         -1.0
                     }
                 }
-                "noise" => noise(a0, v.get(1).copied().unwrap_or(0.0)),
-                "hash" => hash(a0, v.get(1).copied().unwrap_or(0.0)),
-                "wiggle" => wiggle(t, a0, v[1], v.get(2).copied().unwrap_or(0.0)),
-                _ => 0.0,
+                Func::Noise => noise(a0, v.get(1).copied().unwrap_or(0.0)),
+                Func::Hash => hash(a0, v.get(1).copied().unwrap_or(0.0)),
+                Func::Wiggle => wiggle(t, a0, v[1], v.get(2).copied().unwrap_or(0.0)),
             }
         }
     }
