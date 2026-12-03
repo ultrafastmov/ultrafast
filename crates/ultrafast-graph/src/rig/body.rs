@@ -269,7 +269,7 @@ impl Rig {
                 (add(at, turned(sub(bone.pivot, self.bones[p].pivot), t)), t)
             }
         };
-        (add(at, body.shift[b]), base + turn)
+        (add(at, body.shift[b]), base * (1.0 - bone.hang) + turn)
     }
 
     /// How far it leans (radians) and where its hips go when it is bent so.

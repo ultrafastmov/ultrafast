@@ -184,6 +184,8 @@ struct Bone {
     toe: Option<f64>,
     /// Cloth: how much it goes with the legs, 0..1.
     drape: f64,
+    /// How much it hangs straight down, however what holds it is turned.
+    hang: f64,
     swing: f64,
     lag: f64,
     looks: Looks,
@@ -299,7 +301,8 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
-    "parent", "pivot", "tip", "bend", "leg", "arm", "toe", "drape", "swing", "lag", "looks", "blink", "mouth", "breath",
+    "parent", "pivot", "tip", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink", "mouth",
+    "breath",
 ];
 const POSE_KEYS: &[&str] = &["pose", "shift"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
@@ -402,6 +405,9 @@ impl Rig {
                 toe: number(p, "toe"),
                 drape: number(p, "drape")
                     .unwrap_or(on(p, "drape").unwrap_or(false) as u8 as f64)
+                    .clamp(0.0, 1.0),
+                hang: number(p, "hang")
+                    .unwrap_or(on(p, "hang").unwrap_or(false) as u8 as f64)
                     .clamp(0.0, 1.0),
                 swing: number(p, "swing").unwrap_or(0.0),
                 lag: number(p, "lag").unwrap_or(0.0).clamp(0.0, 4.0),
@@ -1147,7 +1153,7 @@ impl Rig {
                 }
             };
             let mut at = add(at, body.shift[b]);
-            let mut facing = base + body.turn[b];
+            let mut facing = base * (1.0 - bone.hang) + body.turn[b];
             for (a, w) in held[b].into_iter().flatten() {
                 facing = mixed(facing, a, w);
             }
@@ -1771,6 +1777,20 @@ mod tests {
         assert!((turn(0.5)).abs() < 1e-9);
         assert!(turn(1.12) < 25.0, "{}", turn(1.12));
         assert!((turn(2.0) - 40.0).abs() < 1e-6, "{}", turn(2.0));
+    }
+
+    #[test]
+    fn what_hangs_hangs_straight_down() {
+        let mut n = person(r#""turn_torso":50"#);
+        n.items[10].params.insert("parent".into(), Param::Text("torso".into()));
+        n.items[10].params.remove("lag");
+        let turn = |n: &Node| {
+            let r = Rig::of(n).0.unwrap();
+            r.at(0.0)[ROOT + PER_BONE * r.bone("tail").unwrap() + 2]
+        };
+        assert!((turn(&n) - 50.0).abs() < 1e-9);
+        n.items[10].params.insert("hang".into(), Param::Number(0.8));
+        assert!((turn(&n) - 10.0).abs() < 1e-9);
     }
 
     #[test]

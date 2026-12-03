@@ -161,6 +161,12 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "",
             "a pose: its name; its other keys are bones and the degrees each turns",
         ),
+        (
+            "hang",
+            "number",
+            "0",
+            "a bone: 0..1, how much it hangs straight down however what holds it leans (a cape, a braid, a sword)",
+        ),
         ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
         (
             "do",
