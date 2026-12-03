@@ -155,6 +155,23 @@ pub const KEYS: &[&str] = &[
 ];
 
 impl Hold {
+    /// `what` stuck to `to`, always.
+    pub fn always(id: &str, what: &str, to: &str) -> Hold {
+        Hold {
+            id: id.to_string(),
+            what: what.to_string(),
+            at: None,
+            to: To::Named(to.to_string()),
+            to_at: None,
+            when: Span::ALWAYS,
+            turn: None,
+            size: false,
+            offset: None,
+            along: None,
+            within: None,
+        }
+    }
+
     /// The holds a list says, and what is wrong with it.
     pub fn all(id: &str, n: &Node) -> (Vec<Hold>, Vec<Wrong>) {
         let (mut out, mut bad) = (Vec::new(), Vec::new());
@@ -168,7 +185,7 @@ impl Hold {
         (out, bad)
     }
 
-    fn of(id: &str, i: &Item) -> Result<Hold, String> {
+    pub fn of(id: &str, i: &Item) -> Result<Hold, String> {
         let text = |k: &str| match i.params.get(k) {
             Some(Param::Text(s)) => Some(s.clone()),
             _ => None,

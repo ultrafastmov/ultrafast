@@ -477,27 +477,36 @@ impl Rig {
         self.bones[b].tip.or_else(next).unwrap_or(self.bones[b].pivot)
     }
 
+    /// Where a bone turns, at rest.
+    pub fn pivot(&self, b: usize) -> P {
+        self.bones[b].pivot
+    }
+
     /// The name of a bone.
     pub fn name(&self, b: usize) -> &str {
         &self.bones[b].id
     }
 
-    /// The top of the arm or leg that bone `b` ends: its lower bone, or the
-    /// hand or foot under that.
+    /// The top of the arm or leg that bone `b` is under: its lower bone, the
+    /// hand or foot, or what that holds.
     pub fn limb(&self, b: usize) -> Option<usize> {
-        let up = |b: usize| self.bones[b].parent;
-        let is_top = |top: usize, low: usize| {
+        // (low, top) from the bone up.
+        let mut pairs = Vec::new();
+        let mut low = b;
+        while let Some(top) = self.bones[low].parent {
+            pairs.push((low, top));
+            low = top;
+        }
+        let told = |top: usize| {
             let t = &self.bones[top];
             let named = ["arm", "leg", "thigh"].iter().any(|n| t.id.starts_with(n));
-            let told = t.leg.is_some() || t.bend.is_some() || t.reach.is_some();
-            self.child[top] == Some(low) && (named || told || self.bones[low].tip.is_some())
+            named || t.leg.is_some() || t.bend.is_some() || t.reach.is_some()
         };
-        let low = up(b).and_then(|top| is_top(top, b).then_some(top));
-        low.or_else(|| {
-            let low = up(b)?;
-            let top = up(low)?;
-            (self.child[low] == Some(b) && is_top(top, low)).then_some(top)
-        })
+        let first = |(low, top): &(usize, usize)| self.child[*top] == Some(*low);
+        // (`arm_near_fore` is an arm's name too: the topmost counts.)
+        let by_name = pairs.iter().rev().find(|p| told(p.1) && first(p));
+        let by_tip = || pairs.iter().find(|p| self.bones[p.0].tip.is_some() && first(p));
+        by_name.or_else(by_tip).map(|p| p.1)
     }
 
     /// Where what is drawn on bone `b` (rest px) is at `t` in the scene the
@@ -505,6 +514,15 @@ impl Rig {
     /// (a x + c y + e, b x + d y + f). Asks only for what that bone depends
     /// on: what another arm reaches for may follow this one.
     pub fn bone_at(&self, b: usize, t: f64) -> [f64; 6] {
+        self.one(b, t, true)
+    }
+
+    /// [`Rig::bone_at`] as it is posed, reaching for nothing.
+    pub fn bone_posed(&self, b: usize, t: f64) -> [f64; 6] {
+        self.one(b, t, false)
+    }
+
+    fn one(&self, b: usize, t: f64, reach: bool) -> [f64; 6] {
         let mut only = vec![false; self.bones.len()];
         let mut on = Some(b);
         while let Some(k) = on {
@@ -512,7 +530,7 @@ impl Rig {
             on = self.bones[k].parent;
         }
         let how = How {
-            reach: true,
+            reach,
             only: Some(&only),
             ..Default::default()
         };
@@ -613,23 +631,33 @@ impl Rig {
     /// bone and the point, as the lower bone carries it at rest.
     fn brings(&self, b: usize, turn: &[f64], t: f64) -> Option<(usize, P)> {
         let (low, end) = self.lower(b)?;
-        let hand = self.child[low];
         let of = |b: usize| match self.bones[b].reach_at.as_ref()?.eval(t)?.as_slice() {
             [x, y, ..] => Some([*x, *y]),
             _ => None,
         };
-        let (on, at) = match (of(b), hand.and_then(of), of(low)) {
-            (Some(at), _, _) => (hand.unwrap_or(low), at),
-            (None, Some(at), _) => (hand.unwrap_or(low), at),
-            (None, None, Some(at)) => (low, at),
-            (None, None, None) => (low, end),
+        // Told by the limb, it is on its last bone; else on the one named.
+        let under = |k: usize| {
+            let mut at = Some(k);
+            while let Some(k) = at.filter(|k| *k != low) {
+                at = self.bones[k].parent;
+            }
+            at.is_some()
+        };
+        let told = match of(b) {
+            Some(p) => Some((self.child[low].unwrap_or(low), p)),
+            None => (0..self.bones.len())
+                .filter(|k| self.bones[*k].reach_at.is_some() && under(*k))
+                .find_map(|k| Some((k, of(k)?))),
+        };
+        let Some((mut on, mut at)) = told else {
+            return Some((low, end));
         };
         // (A hand turns on the wrist, whatever the arm does.)
-        let pivot = self.bones[on].pivot;
-        let at = match on == low {
-            true => at,
-            false => add(pivot, turned(sub(at, pivot), turn[on])),
-        };
+        while on != low {
+            let pivot = self.bones[on].pivot;
+            at = add(pivot, turned(sub(at, pivot), turn[on]));
+            on = self.bones[on].parent?;
+        }
         Some((low, at))
     }
 
@@ -1203,6 +1231,20 @@ mod tests {
         for id in ["hips", "torso", "head", "arm", "thigh_n", "tail"] {
             assert_eq!(of(id), None, "{id}");
         }
+        // However many bones it has, its top is the same.
+        let long: Node = serde_json::from_str(
+            r#"{"op":"rig","items":[{"id":"torso","pivot":[0,-100]},{"id":"arm_near","parent":"torso","pivot":[0,-90]},
+            {"id":"arm_near_fore","parent":"arm_near","pivot":[0,-60]},{"id":"hand","parent":"arm_near_fore","pivot":[0,-30],"tip":[0,-24]},
+            {"id":"thumb","parent":"hand","pivot":[2,-28]},{"id":"upper","parent":"torso","pivot":[0,-90]},
+            {"id":"lower","parent":"upper","pivot":[0,-60],"tip":[0,-30]}]}"#,
+        )
+        .unwrap();
+        let l = Rig::of(&long).0.unwrap();
+        let of = |id: &str| l.limb(l.bone(id).unwrap()).map(|b| l.name(b));
+        for id in ["arm_near_fore", "hand", "thumb"] {
+            assert_eq!(of(id), Some("arm_near"), "{id}");
+        }
+        assert_eq!((of("lower"), of("arm_near"), of("torso")), (Some("upper"), None, None));
         assert_eq!(r.end(r.bone("fore").unwrap()), [0.0, -90.0]);
         assert_eq!(r.end(r.bone("arm").unwrap()), [0.0, -120.0]);
         assert_eq!(r.end(r.bone("head").unwrap()), [0.0, -160.0]);
