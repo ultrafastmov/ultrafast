@@ -341,6 +341,16 @@ painted by the same pass, with no light. `fill`, `feather` and an outline
 smooth random field fixed in the shape's space, before it is flattened, so
 shapes that share an edge stay joined.
 
+### Particles
+
+A particle's state is worked out from its seed, number and the time, so any
+frame renders in any order. It keeps the place and throw its emitter had when
+it was born. Transforms over particles are applied to them as they are drawn
+(as to paths), so a zoom draws each at its final size. Under motion blur each
+blurs itself along its path in the frame, the camera's move included, whether
+or not anything else moves. `ground` is solved for each particle, so a bounce
+or a splash needs no memory between frames.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

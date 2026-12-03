@@ -1467,6 +1467,8 @@ export interface SwarmNode {
 export interface ParticlesParams {
   /** how particles combine. Default: over. */
   blend?: Param<"over" | "add">;
+  /** 0..1, speed kept by a bounce. Default: 0.45. */
+  bounce?: Param<number>;
   /** color at death. Default: color_start. */
   color_end?: Param<Color>;
   /** color at birth. Default: #ffffff. */
@@ -1479,6 +1481,10 @@ export interface ParticlesParams {
   emit_end?: Param<number>;
   /** emission start, s (negative pre-warms). Default: 0. */
   emit_start?: Param<number>;
+  /** SVG path data to emit along instead (moved by `position`: set that to [0,0] to use it as drawn) */
+  emitter?: Param<string>;
+  /** emit inside `emitter`, not along it. Default: false. */
+  emitter_fill?: Param<boolean>;
   /** emitter rectangle px. Default: [0,0]. */
   emitter_size?: Param<number | [number, number]>;
   /** fraction of life fading in. Default: 0.1. */
@@ -1487,11 +1493,15 @@ export interface ParticlesParams {
   fade_out?: Param<number>;
   /** px/s^2. Default: [0,300]. */
   gravity?: Param<number | [number, number]>;
+  /** y where particles land, px */
+  ground?: Param<number>;
+  /** what they do at `ground`; splash throws up droplets. Default: stop. */
+  landing?: Param<"stop" | "bounce" | "vanish" | "splash">;
   /** lifetime range, s. Default: [1.5,2.5]. */
   life?: Param<number | [number, number]>;
   /** cap on particles alive. Default: 5000. */
   max?: Param<number>;
-  /** emitter center px. Default: [960,540]. */
+  /** emitter center px; as it moves, what it threw stays behind. Default: [960,540]. */
   position?: Param<number | [number, number]>;
   /** particles emitted per second. Default: 60. */
   rate?: Param<number>;

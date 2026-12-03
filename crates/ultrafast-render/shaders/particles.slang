@@ -4,7 +4,10 @@
 //
 // Draw ABI: P params, V particles (12 floats each), T0 sprite, S sampler.
 // Params: [4..6] region origin (frame px), [6..8] target size (texels),
-// [8] shutter span in seconds under motion blur (0: none).
+// [8] shutter span in seconds under motion blur (0: none), then three affine
+// maps from the particles' space to frame px, (x, y) -> (a x + c y + e,
+// b x + d y + f) as a b c d e f: [9] at the frame's time, [15] as the shutter
+// opens, [21] as it closes.
 // Particle: center (2), half size (1), rotation (1), color premultiplied
 // linear (4), velocity in px/s (2), stretch (1), shape (1: 0 circle,
 // 1 square, 2 spark, 3 sprite).
@@ -18,12 +21,17 @@ StructuredBuffer<float> V;
 Texture2D<float4> T0;
 SamplerState S;
 
+float2 map_dir(uint o, float2 v) {
+    return float2(P[o] * v.x + P[o + 2] * v.y, P[o + 1] * v.x + P[o + 3] * v.y);
+}
+float2 map_point(uint o, float2 v) { return map_dir(o, v) + float2(P[o + 4], P[o + 5]); }
+
 struct POut {
     float4 pos : SV_Position;
-    float2 off : TEXCOORD0;    // px from the particle's center, frame axes
+    float2 off : TEXCOORD0;    // px from the particle's center, its own space
     float4 color : COLOR0;
     float4 axes : TEXCOORD1;   // the shape's own x axis (xy) and its half extents (zw)
-    float3 motion : TEXCOORD2; // path over the shutter (xy, px) and tap count
+    float3 motion : TEXCOORD2; // path over the shutter (xy, px, its own space) and tap count
     float shape : TEXCOORD3;
 };
 
@@ -43,24 +51,35 @@ POut vs_particle(uint vid: SV_VertexID) {
     // Sparks stretch along their velocity; others rotate.
     float2 sx = shape > 1.5 && shape < 2.5 ? normalize(vel + float2(1e-6, 0.0)) : float2(cos(rot), sin(rot));
     float2 ext = float2(half_size * (1.0 + stretch), half_size);
-    float2 path = vel * P[8];
-    float len = length(path);
+    // Its path over the shutter in the frame, and that back in its own space.
+    float det = P[9] * P[12] - P[10] * P[11];
+    float zoom = sqrt(max(abs(det), 1e-12));
+    float2 moved = float2(0.0);
+    if (P[8] > 0.0) {
+        float2 half_path = vel * P[8] * 0.5;
+        moved = map_point(21, center + half_path) - map_point(15, center - half_path);
+    }
+    float len = length(moved);
+    float2 path = float2(P[12] * moved.x - P[11] * moved.y, P[9] * moved.y - P[10] * moved.x) / (abs(det) > 1e-12 ? det : 1e-12);
     // The quad: the shape's own when still; its path's when moving (aligned
-    // with the motion, as long as the path plus the shape's reach).
+    // with the motion, as long as the path plus the shape's reach). One
+    // texel and more around it, in the shape's own px.
+    float around = 1.0 / zoom;
     float2 ax, half2;
     if (len > 0.5) {
-        ax = path / len;
+        float long = length(path);
+        ax = path / long;
         float reach = length(ext);
-        half2 = float2(reach + len * 0.5, reach) + 1.0;
+        half2 = float2(reach + long * 0.5, reach) + around;
     } else {
         ax = sx;
-        half2 = ext + 1.0;
+        half2 = ext + around;
         path = float2(0.0);
         len = 0.0;
     }
     float2 ay = float2(-ax.y, ax.x);
     float2 off = ax * c.x * half2.x + ay * c.y * half2.y;
-    float2 local = center + off - float2(P[4], P[5]);
+    float2 local = map_point(9, center + off) - float2(P[4], P[5]);
     float2 size = float2(P[6], P[7]);
     POut o;
     o.pos = float4(local.x / size.x * 2.0 - 1.0, 1.0 - local.y / size.y * 2.0, 0.0, 1.0);
@@ -72,18 +91,18 @@ POut vs_particle(uint vid: SV_VertexID) {
     return o;
 }
 
-// The shape at `q` (px from its center, frame axes): coverage with one
-// texel (P[1] frame px) of antialiasing, or the sprite's color.
-float4 shape_at(float2 q, float2 sx, float2 ext, float shape) {
+// The shape at `q` (px from its center, its own space): coverage with one
+// texel (`aa` of those px) of antialiasing, or the sprite's color.
+float4 shape_at(float2 q, float2 sx, float2 ext, float shape, float aa) {
     float2 uv = float2(dot(q, sx), dot(q, float2(-sx.y, sx.x)));
     if (shape < 0.5 || (shape > 1.5 && shape < 2.5)) {
         // Circle / spark (ellipse): signed distance in px.
         float d = (length(uv / ext) - 1.0) * min(ext.x, ext.y);
-        return float4(saturate(0.5 - d / P[1]));
+        return float4(saturate(0.5 - d / aa));
     }
     if (shape < 1.5) {
         float2 d = abs(uv) - ext;
-        return float4(saturate(0.5 - max(d.x, d.y) / P[1]));
+        return float4(saturate(0.5 - max(d.x, d.y) / aa));
     }
     float2 t = uv / ext;
     if (any(abs(t) > 1.0)) return float4(0.0);
@@ -96,9 +115,10 @@ float4 fs_particle(POut i) : SV_Target {
     float2 ext = i.axes.zw;
     int n = int(i.motion.z + 0.5);
     float4 acc = float4(0.0);
+    float aa = P[1] / sqrt(max(abs(P[9] * P[12] - P[10] * P[11]), 1e-12));
     for (int k = 0; k < n; k++) {
         float f = n > 1 ? (float(k) + 0.5) / float(n) - 0.5 : 0.0;
-        acc += shape_at(i.off - i.motion.xy * f, sx, ext, i.shape);
+        acc += shape_at(i.off - i.motion.xy * f, sx, ext, i.shape, aa);
     }
     acc /= float(n);
     // Sprites carry their own color; other shapes their coverage.

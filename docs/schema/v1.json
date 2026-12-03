@@ -6695,6 +6695,20 @@
                     ],
                     "description": "how particles combine. Default: over."
                   },
+                  "bounce": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, speed kept by a bounce. Default: 0.45."
+                  },
                   "color_end": {
                     "anyOf": [
                       {
@@ -6779,6 +6793,34 @@
                     ],
                     "description": "emission start, s (negative pre-warms). Default: 0."
                   },
+                  "emitter": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "SVG path data to emit along instead (moved by `position`: set that to [0,0] to use it as drawn)"
+                  },
+                  "emitter_fill": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "emit inside `emitter`, not along it. Default: false."
+                  },
                   "emitter_size": {
                     "anyOf": [
                       {
@@ -6859,6 +6901,39 @@
                     ],
                     "description": "px/s^2. Default: [0,300]."
                   },
+                  "ground": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "y where particles land, px"
+                  },
+                  "landing": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "stop",
+                          "bounce",
+                          "vanish",
+                          "splash"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "what they do at `ground`; splash throws up droplets. Default: stop."
+                  },
                   "life": {
                     "anyOf": [
                       {
@@ -6923,7 +6998,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "emitter center px. Default: [960,540]."
+                    "description": "emitter center px; as it moves, what it threw stays behind. Default: [960,540]."
                   },
                   "rate": {
                     "anyOf": [

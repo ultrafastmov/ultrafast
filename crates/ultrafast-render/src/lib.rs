@@ -2254,7 +2254,15 @@ impl Renderer {
         let sampled: Vec<bool> = phase.iter().map(|p| p % 2 == 1).collect();
         if !(0..ng).any(|g| sampled[g] && live[g]) {
             report.mb_samples = 1;
-            return self.encode_groups(active, doc, t, list, report);
+            // (Particles blur themselves, whatever else moves.)
+            let drawn = |g: usize| plan.groups[g].kind == GroupKind::Particles && live[g];
+            if (0..ng).any(drawn) {
+                let crosses = vec![false; ng];
+                self.mb_frame = Some(MbFrame { crosses, span });
+            }
+            let done = self.encode_groups(active, doc, t, list, report);
+            self.mb_frame = None;
+            return done;
         }
         // Where outputs are read at any instant of the shutter: one region
         // for the whole frame, so layers that hold still are drawn once.
@@ -2725,8 +2733,16 @@ impl Renderer {
     /// (grain) count as still.
     fn moving_nodes(&self, plan: &Plan, doc: &Document, t0: f64, t1: f64) -> Vec<bool> {
         let mut moving = vec![false; plan.nodes.len()];
+        // A camera over particles is in the blur each draws of itself.
+        let mut carried = vec![false; plan.nodes.len()];
+        for g in plan.groups.iter().filter(|g| g.kind == GroupKind::Particles) {
+            let Some(rc) = &g.raster else { continue };
+            if plan.nodes[rc.node].def.name == "particles" {
+                rc.transforms.iter().for_each(|&t| carried[t] = true);
+            }
+        }
         for (i, pn) in plan.nodes.iter().enumerate() {
-            if pn.is_static || plan.overlay[i] {
+            if pn.is_static || plan.overlay[i] || carried[i] {
                 continue;
             }
             // Simulations step on the first sample (as seeks replay them),
@@ -3173,7 +3189,8 @@ impl Renderer {
             // Raster geometry identity: node params, absorbed transforms, time.
             // A raster chain shows while its raster node is active; a timed
             // transform outside its window passes it through unmoved.
-            let raster_geo = g.raster.as_ref().map(|rc| {
+            let drawn_path = g.raster.as_ref().filter(|_| g.kind == GroupKind::Raster);
+            let raster_geo = drawn_path.map(|rc| {
                 // Built on the device grid: the view's density times the
                 // transforms the raster absorbed (curves flattened and glyphs
                 // drawn for that size).
@@ -3188,7 +3205,7 @@ impl Renderer {
                 };
                 (rc.node, outer, key, lt, on)
             });
-            let lit = match (&g.raster, raster_geo) {
+            let lit = match (drawn_path, raster_geo) {
                 (Some(rc), Some((rn, _, _, _, true)))
                     if plan.nodes[rn].lit.is_some() || doc.nodes.get(&plan.nodes[rn].id).is_some_and(texture::on) =>
                 {

@@ -413,8 +413,10 @@ deterministic particle system (closed form: scrub anywhere), drawn as sprites
 - `rate`: number = 60 - particles emitted per second
 - `max`: number = 5000 - cap on particles alive
 - `life`: vec2 = [1.5,2.5] - lifetime range, s
-- `position`: vec2 = [960,540] - emitter center px
+- `position`: vec2 = [960,540] - emitter center px; as it moves, what it threw stays behind
 - `emitter_size`: vec2 = [0,0] - emitter rectangle px
+- `emitter`: text - SVG path data to emit along instead (moved by `position`: set that to [0,0] to use it as drawn)
+- `emitter_fill`: bool = false - emit inside `emitter`, not along it
 - `direction`: number = -90 - degrees (-90 = up)
 - `spread`: number = 30 - cone angle, degrees
 - `speed`: vec2 = [200,400] - initial speed range, px/s
@@ -432,6 +434,9 @@ deterministic particle system (closed form: scrub anywhere), drawn as sprites
 - `blend`: enum(over|add) = over - how particles combine
 - `emit_start`: number = 0 - emission start, s (negative pre-warms)
 - `emit_end`: number = forever - emission end, s
+- `ground`: number - y where particles land, px
+- `landing`: enum(stop|bounce|vanish|splash) = stop - what they do at `ground`; splash throws up droplets
+- `bounce`: number = 0.45 - 0..1, speed kept by a bounce
 
 ## fluid(dye, stir)
 ink/smoke simulation: `dye` pours color in, `stir` pushes it around; stepped once per frame (exact on export, seekable)

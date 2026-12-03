@@ -1,6 +1,7 @@
 //! Deterministic particle systems: every particle's state is a closed-form
 //! function of (seed, index, time), so any frame renders in any order and
-//! scrubbing or editing never needs a simulation history.
+//! scrubbing or editing never needs a simulation history. Each particle keeps
+//! the place and throw its emitter had when it was born.
 
 use crate::RenderError;
 use crate::ops::{parse_hex, srgb_to_linear, text};
@@ -62,6 +63,214 @@ impl R<'_> {
     }
 }
 
+/// Where particles are born: a rectangle, or along or inside a drawn shape.
+enum Emitter {
+    Area,
+    /// Points along a line, evenly by length (from the emitter's position).
+    Line(Vec<([f64; 2], f64)>),
+    /// Triangles that fill a shape, each with the area up to its end.
+    Inside(Vec<([[f64; 2]; 3], f64)>),
+}
+
+impl Emitter {
+    fn of(node: &Node) -> Result<Emitter, String> {
+        let Some(d) = text(node, "emitter").filter(|d| !d.trim().is_empty()) else {
+            return Ok(Emitter::Area);
+        };
+        let lines = crate::geom::outline(d).map_err(|e| format!("invalid SVG path data: {e}"))?;
+        if matches!(node.params.get("emitter_fill"), Some(Param::Bool(true))) {
+            let mut all = Vec::new();
+            let mut area = 0.0;
+            for t in triangles(&lines) {
+                let [a, b, c] = t;
+                area += ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0;
+                all.push((t, area));
+            }
+            return match area > 0.0 {
+                true => Ok(Emitter::Inside(all)),
+                false => Err("`emitter_fill` needs a shape with an inside".into()),
+            };
+        }
+        let mut all: Vec<([f64; 2], f64)> = Vec::new();
+        let mut length = 0.0;
+        for line in lines {
+            for (k, p) in line.iter().enumerate() {
+                // (Between lines nothing is born: no length is added.)
+                if k > 0 {
+                    let q = line[k - 1];
+                    length += (p[0] - q[0]).hypot(p[1] - q[1]);
+                }
+                all.push((*p, length));
+            }
+        }
+        match length > 0.0 {
+            true => Ok(Emitter::Line(all)),
+            false => Err("`emitter` has no length".into()),
+        }
+    }
+
+    /// A birthplace: `u` picks where along (or which part), `v` and `w` where
+    /// in it, all 0..1.
+    fn place(&self, u: f64, v: f64, w: f64) -> [f64; 2] {
+        match self {
+            Emitter::Area => [0.0; 2],
+            Emitter::Line(all) => {
+                let at = u * all.last().map_or(0.0, |l| l.1);
+                let k = all.partition_point(|p| p.1 < at).clamp(1, all.len() - 1);
+                let ((a, la), (b, lb)) = (all[k - 1], all[k]);
+                let f = if lb > la {
+                    ((at - la) / (lb - la)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+            }
+            Emitter::Inside(all) => {
+                let at = u * all.last().map_or(0.0, |l| l.1);
+                let k = all.partition_point(|p| p.1 < at).min(all.len() - 1);
+                let [a, b, c] = all[k].0;
+                let (mut v, mut w) = (v, w);
+                if v + w > 1.0 {
+                    (v, w) = (1.0 - v, 1.0 - w);
+                }
+                let of = |i: usize| a[i] + (b[i] - a[i]) * v + (c[i] - a[i]) * w;
+                [of(0), of(1)]
+            }
+        }
+    }
+}
+
+/// Triangles that fill closed lines.
+fn triangles(lines: &[Vec<[f64; 2]>]) -> Vec<[[f64; 2]; 3]> {
+    use lyon_tessellation::geometry_builder::{BuffersBuilder, VertexBuffers};
+    use lyon_tessellation::{FillOptions, FillTessellator, FillVertex, math, path::Path};
+    let mut path = Path::builder();
+    for line in lines {
+        let of = |p: [f64; 2]| math::point(p[0] as f32, p[1] as f32);
+        path.begin(of(line[0]));
+        line[1..].iter().for_each(|p| {
+            path.line_to(of(*p));
+        });
+        path.end(true);
+    }
+    let mut out: VertexBuffers<[f64; 2], u32> = VertexBuffers::new();
+    let done = FillTessellator::new().tessellate_path(
+        &path.build(),
+        &FillOptions::non_zero(),
+        &mut BuffersBuilder::new(&mut out, |v: FillVertex| {
+            let p = v.position();
+            [p.x as f64, p.y as f64]
+        }),
+    );
+    if done.is_err() {
+        return Vec::new();
+    }
+    let at = |i: u32| out.vertices[i as usize];
+    out.indices
+        .chunks_exact(3)
+        .map(|t| [at(t[0]), at(t[1]), at(t[2])])
+        .collect()
+}
+
+/// How a particle flies: where it starts, how fast, and what bends its way.
+#[derive(Clone, Copy)]
+struct Flight {
+    p: [f64; 2],
+    v: [f64; 2],
+    gravity: [f64; 2],
+    drag: f64,
+}
+
+impl Flight {
+    /// Its place and velocity after `age` seconds. Linear drag has an exact
+    /// closed form; without drag it is ballistic.
+    fn at(&self, age: f64) -> ([f64; 2], [f64; 2]) {
+        let one = |k: usize| {
+            let (p, v, g) = (self.p[k], self.v[k], self.gravity[k]);
+            if self.drag > 1e-6 {
+                let e = (-self.drag * age).exp();
+                let f = (1.0 - e) / self.drag;
+                (p + v * f + g * (age - f) / self.drag, v * e + g * f)
+            } else {
+                (p + v * age + 0.5 * g * age * age, v + g * age)
+            }
+        };
+        let (x, y) = (one(0), one(1));
+        ([x.0, y.0], [x.1, y.1])
+    }
+
+    /// When, up to `most`, it comes down onto the line at `y`.
+    fn lands(&self, y: f64, most: f64) -> Option<f64> {
+        let above = |t: f64| y - self.at(t).0[1];
+        // It starts above the line (or leaves it upward): the first time it
+        // is below is between two of these.
+        let steps = 48;
+        let mut last = 0.0;
+        for i in 1..=steps {
+            let t = most * i as f64 / steps as f64;
+            if above(t) < 0.0 {
+                if above(last) < 0.0 {
+                    return (last == 0.0).then_some(0.0);
+                }
+                let (mut a, mut b) = (last, t);
+                for _ in 0..30 {
+                    let m = (a + b) / 2.0;
+                    if above(m) < 0.0 { b = m } else { a = m }
+                }
+                return Some(a);
+            }
+            last = t;
+        }
+        None
+    }
+}
+
+/// What happens where particles meet the ground.
+#[derive(Clone, Copy, PartialEq)]
+enum Landing {
+    Stop,
+    Bounce,
+    Vanish,
+    Splash,
+}
+
+/// Droplets a splash throws up, and how long they live (s).
+const DROPLETS: u32 = 4;
+const DROPLET_LIFE: f64 = 0.28;
+/// Bounces followed before a particle lies still.
+const BOUNCES: usize = 6;
+
+/// A particle's way, with the ground in it: where it is at `age`, and how
+/// long since it hit for good (a splash).
+fn landed(f: Flight, age: f64, life: f64, ground: f64, how: Landing, bounce: f64) -> ([f64; 2], [f64; 2], Option<f64>) {
+    let mut f = f;
+    let mut from = 0.0;
+    for _ in 0..=BOUNCES {
+        let Some(hit) = f.lands(ground, life - from) else { break };
+        let at = from + hit;
+        if age <= at {
+            break;
+        }
+        let (p, v) = f.at(hit);
+        match how {
+            Landing::Stop => return ([p[0], ground], [0.0; 2], None),
+            Landing::Vanish | Landing::Splash => return ([p[0], ground], v, Some(age - at)),
+            Landing::Bounce => {
+                let up = -v[1].abs() * bounce;
+                if up.abs() < 8.0 {
+                    return ([p[0], ground], [0.0; 2], None);
+                }
+                f.p = [p[0], ground];
+                f.v = [v[0] * (0.5 + 0.5 * bounce), up];
+                from = at;
+            }
+        }
+    }
+    let (p, v) = f.at(age - from);
+    let p = [p[0], if from > 0.0 { p[1].min(ground) } else { p[1] }];
+    (p, v, None)
+}
+
 /// Evaluates every particle alive at local time `t`.
 pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError> {
     let r = R { node, t };
@@ -74,11 +283,6 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
     let rate = r.n("rate", 60.0).max(0.0);
     let max = r.n("max", 5000.0).clamp(0.0, 200_000.0) as usize;
     let life = r.v("life", &[1.5, 2.5]);
-    let pos = r.v("position", &[960.0, 540.0]);
-    let area = r.v("emitter_size", &[0.0, 0.0]);
-    let dir = r.n("direction", -90.0).to_radians();
-    let spread = r.n("spread", 30.0).to_radians();
-    let speed = r.v("speed", &[200.0, 400.0]);
     let gravity = r.v("gravity", &[0.0, 300.0]);
     let drag = r.n("drag", 0.0).max(0.0);
     let size = r.v("size", &[8.0, 2.0]);
@@ -103,26 +307,94 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
             ));
         }
     };
+    let emitter = Emitter::of(node).map_err(|why| bad("emitter", why))?;
+    let ground = node
+        .params
+        .get("ground")
+        .and_then(|p| p.eval(t))
+        .and_then(|v| v.first().copied());
+    let how = match text(node, "landing").unwrap_or("stop") {
+        "stop" => Landing::Stop,
+        "bounce" => Landing::Bounce,
+        "vanish" => Landing::Vanish,
+        "splash" => Landing::Splash,
+        o => {
+            return Err(bad(
+                "landing",
+                format!("unknown landing `{o}` (stop | bounce | vanish | splash)"),
+            ));
+        }
+    };
+    let bounce = r.n("bounce", 0.45).clamp(0.0, 1.0);
+    // A particle keeps what its emitter was when it was born: where, how big
+    // and which way it threw.
+    let born = |t: f64| {
+        let r = R { node, t };
+        (
+            r.v("position", &[960.0, 540.0]),
+            r.v("emitter_size", &[0.0, 0.0]),
+            r.n("direction", -90.0).to_radians(),
+            r.n("spread", 30.0).to_radians(),
+            r.v("speed", &[200.0, 400.0]),
+        )
+    };
+    let moving = ["position", "emitter_size", "direction", "spread", "speed"]
+        .iter()
+        .any(|k| node.params.get(*k).is_some_and(Param::is_animated));
+    let still = born(t);
     let max_life = life[0].max(life[1]);
-    let mut data = Vec::new();
-    let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    // What is thrown up lives on after what hit the ground.
+    let splash = how == Landing::Splash && ground.is_some();
+    let after = if splash { DROPLET_LIFE } else { 0.0 };
+    let mut out = Particles {
+        data: Vec::new(),
+        count: 0,
+        bounds: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+    };
+    let none = Particles {
+        data: Vec::new(),
+        count: 0,
+        bounds: [0.0; 4],
+    };
     if rate <= 0.0 {
-        return Ok(Particles {
-            data,
-            count: 0,
-            bounds: [0.0, 0.0, 0.0, 0.0],
-        });
+        return Ok(none);
     }
-    let first = (((t - max_life - emit_start) * rate).floor().max(0.0)) as u64;
+    let first = (((t - max_life - after - emit_start) * rate).floor().max(0.0)) as u64;
     let last_emitted = ((t.min(emit_end) - emit_start) * rate).floor();
     if last_emitted < 0.0 {
-        return Ok(Particles {
-            data,
-            count: 0,
-            bounds: [0.0, 0.0, 0.0, 0.0],
-        });
+        return Ok(none);
     }
     let last = last_emitted as u64;
+    let mut add = |p: [f64; 2], v: [f64; 2], s: f64, rot: f64, col: [f64; 4]| {
+        let half = (s / 2.0).max(0.05);
+        let alpha = col[3].clamp(0.0, 1.0);
+        let lin = |x: f64| srgb_to_linear(x.clamp(0.0, 1.0)) * alpha;
+        let st = stretch * v[0].hypot(v[1]) / 400.0;
+        out.data.extend([
+            p[0] as f32,
+            p[1] as f32,
+            half as f32,
+            rot as f32,
+            lin(col[0]) as f32,
+            lin(col[1]) as f32,
+            lin(col[2]) as f32,
+            alpha as f32,
+            v[0] as f32,
+            v[1] as f32,
+            st as f32,
+            shape,
+        ]);
+        let reach = half * (1.0 + st) + 2.0;
+        let b = &mut out.bounds;
+        *b = [
+            b[0].min(p[0] - reach),
+            b[1].min(p[1] - reach),
+            b[2].max(p[0] + reach),
+            b[3].max(p[1] + reach),
+        ];
+        out.count += 1;
+        out.count
+    };
     let mut count = 0;
     for i in first..=last {
         if count >= max {
@@ -133,70 +405,75 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
         let spawn = emit_start + (i as f64 + h(0)) / rate;
         let lifetime = life[0] + (life[1] - life[0]) * h(1);
         let age = t - spawn;
-        if age < 0.0 || age >= lifetime || spawn > emit_end {
+        if age < 0.0 || age >= lifetime + after || spawn > emit_end {
+            continue;
+        }
+        let here;
+        let (pos, area, dir, spread, speed) = match moving {
+            true => {
+                here = born(spawn);
+                &here
+            }
+            false => &still,
+        };
+        let a = dir + (h(2) - 0.5) * spread;
+        let sp = speed[0] + (speed[1] - speed[0]) * h(3);
+        let from = emitter.place(h(9), h(10), h(11));
+        let flight = Flight {
+            p: [
+                pos[0] + from[0] + (h(4) - 0.5) * area[0],
+                pos[1] + from[1] + (h(5) - 0.5) * area[1],
+            ],
+            v: [a.cos() * sp, a.sin() * sp],
+            gravity: [gravity[0], gravity[1]],
+            drag,
+        };
+        let (p, v, hit) = match ground {
+            Some(y) => landed(flight, age.min(lifetime), lifetime, y, how, bounce),
+            None => {
+                let (p, v) = flight.at(age.min(lifetime));
+                (p, v, None)
+            }
+        };
+        let full = |u: f64| (size[0] + (size[1] - size[0]) * u) * (1.0 - jitter * h(6));
+        let color = |u: f64, fade: f64| -> [f64; 4] {
+            let mut c: [f64; 4] = std::array::from_fn(|k| c0[k] + (c1[k] - c0[k]) * u);
+            c[3] = (c[3] * fade).clamp(0.0, 1.0);
+            c
+        };
+        if let Some(since) = hit {
+            // (Its time on the ground is counted on, past its life too.)
+            let since = since + (age - lifetime).max(0.0);
+            if how == Landing::Splash && since < DROPLET_LIFE {
+                let u = since / DROPLET_LIFE;
+                for d in 0..DROPLETS {
+                    let g = |k: u32| hash(seed ^ 0x51ab, ii.wrapping_mul(DROPLETS).wrapping_add(d), k);
+                    let a = (-90.0 + (g(0) - 0.5) * 120.0).to_radians();
+                    let s = v[1].abs().clamp(60.0, 900.0) * (0.12 + 0.2 * g(1));
+                    let f = Flight {
+                        p,
+                        v: [a.cos() * s + v[0] * 0.1, a.sin() * s],
+                        gravity: [0.0, 900.0],
+                        drag: 0.0,
+                    };
+                    let (q, w) = f.at(since);
+                    count = add(q, w, full(1.0) * (0.35 + 0.35 * g(2)), 0.0, color(1.0, 1.0 - u * u));
+                }
+            }
+            continue;
+        }
+        if age >= lifetime {
             continue;
         }
         let u = age / lifetime;
-        let a = dir + (h(2) - 0.5) * spread;
-        let sp = speed[0] + (speed[1] - speed[0]) * h(3);
-        let (v0x, v0y) = (a.cos() * sp, a.sin() * sp);
-        let p0x = pos[0] + (h(4) - 0.5) * area[0];
-        let p0y = pos[1] + (h(5) - 0.5) * area[1];
-        // Linear drag has an exact closed form; without drag it is ballistic.
-        let (px, py, vx, vy) = if drag > 1e-6 {
-            let e = (-drag * age).exp();
-            let f = (1.0 - e) / drag;
-            let g = (age - f) / drag;
-            (
-                p0x + v0x * f + gravity[0] * g,
-                p0y + v0y * f + gravity[1] * g,
-                v0x * e + gravity[0] * f,
-                v0y * e + gravity[1] * f,
-            )
-        } else {
-            (
-                p0x + v0x * age + 0.5 * gravity[0] * age * age,
-                p0y + v0y * age + 0.5 * gravity[1] * age * age,
-                v0x + gravity[0] * age,
-                v0y + gravity[1] * age,
-            )
-        };
-        let s = (size[0] + (size[1] - size[0]) * u) * (1.0 - jitter * h(6));
-        let half = (s / 2.0).max(0.05);
         let rot = (h(7) * 360.0 + (spin[0] + (spin[1] - spin[0]) * h(8)) * age).to_radians();
         let fade = (u / fade_in).min(1.0) * ((1.0 - u) / fade_out).min(1.0);
-        let col: Vec<f64> = (0..4).map(|k| c0[k] + (c1[k] - c0[k]) * u).collect();
-        let alpha = (col[3] * fade).clamp(0.0, 1.0);
-        let lin = |x: f64| srgb_to_linear(x.clamp(0.0, 1.0)) * alpha;
-        let speed_now = (vx * vx + vy * vy).sqrt();
-        let st = stretch * speed_now / 400.0;
-        data.extend([
-            px as f32,
-            py as f32,
-            half as f32,
-            rot as f32,
-            lin(col[0]) as f32,
-            lin(col[1]) as f32,
-            lin(col[2]) as f32,
-            alpha as f32,
-            vx as f32,
-            vy as f32,
-            st as f32,
-            shape,
-        ]);
-        let reach = half * (1.0 + st) + 2.0;
-        bounds = [
-            bounds[0].min(px - reach),
-            bounds[1].min(py - reach),
-            bounds[2].max(px + reach),
-            bounds[3].max(py + reach),
-        ];
-        count += 1;
+        count = add(p, v, full(u), rot, color(u, fade));
     }
-    if count == 0 {
-        bounds = [0.0, 0.0, 0.0, 0.0];
+    if out.count == 0 {
+        out.bounds = [0.0; 4];
     }
-    Ok(Particles { data, count, bounds })
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -211,5 +488,83 @@ mod tests {
         assert_eq!(a.data, b.data);
         // About one second of particles alive at 100/s.
         assert!((90..=110).contains(&a.count), "{}", a.count);
+    }
+
+    fn node(params: &str) -> Node {
+        serde_json::from_str(&format!(r#"{{"op":"particles","params":{{{params}}}}}"#)).unwrap()
+    }
+
+    /// (x, y) of every particle.
+    fn places(n: &Node, t: f64) -> Vec<[f32; 2]> {
+        let p = evaluate("p", n, t).unwrap();
+        p.data.chunks_exact(STRIDE).map(|d| [d[0], d[1]]).collect()
+    }
+
+    #[test]
+    fn a_moving_emitter_leaves_its_particles_behind() {
+        let n =
+            node(r#""position":{"keys":[[0,[0,0]],[2,[200,0]]]},"rate":50,"life":[1,1],"speed":[0,0],"gravity":[0,0]"#);
+        let at = places(&n, 1.5);
+        let xs: Vec<f32> = at.iter().map(|p| p[0]).collect();
+        let (lo, hi) = (
+            xs.iter().copied().fold(f32::MAX, f32::min),
+            xs.iter().copied().fold(0.0, f32::max),
+        );
+        // Born over the last second: from where the emitter was, to where it is.
+        assert!((50.0..56.0).contains(&lo) && (144.0..=150.0).contains(&hi), "{lo} {hi}");
+    }
+
+    #[test]
+    fn emitters_along_a_line_and_inside_a_shape() {
+        let n = node(
+            r#""emitter":"M0 0 H100 V50","position":[10,20],"rate":400,"life":[1,1],"speed":[0,0],"gravity":[0,0]"#,
+        );
+        let at = places(&n, 1.0);
+        assert!(
+            at.iter()
+                .all(|[x, y]| (*y - 20.0).abs() < 1e-3 || (*x - 110.0).abs() < 1e-3)
+        );
+        // Evenly by length: two thirds of it is the first side.
+        let first = at.iter().filter(|p| (p[1] - 20.0).abs() < 1e-3).count() as f64 / at.len() as f64;
+        assert!((first - 2.0 / 3.0).abs() < 0.06, "{first}");
+        let n = node(
+            r#""emitter":"M0 0 L100 0 L0 100 Z","emitter_fill":true,"position":[0,0],"rate":600,"life":[1,1],"speed":[0,0],"gravity":[0,0]"#,
+        );
+        let at = places(&n, 1.0);
+        assert!(at.iter().all(|[x, y]| *x >= -0.01 && *y >= -0.01 && x + y <= 100.01));
+        assert!(at.iter().any(|p| p[0] > 70.0) && at.iter().any(|p| p[1] > 70.0));
+        assert!(evaluate("p", &node(r#""emitter":"M0 0""#), 1.0).is_err());
+    }
+
+    #[test]
+    fn particles_land_bounce_and_splash() {
+        let of = |landing: &str| {
+            node(&format!(
+                r#""position":[0,0],"rate":80,"life":[2,2],"speed":[0,0],"gravity":[0,800],"ground":100,"landing":"{landing}""#
+            ))
+        };
+        // Half a second to the ground: what is older lies on it.
+        let stopped = places(&of("stop"), 2.0);
+        assert!(stopped.iter().filter(|p| p[1] == 100.0).count() > 100);
+        assert!(stopped.iter().all(|p| p[1] <= 100.0));
+        let gone = places(&of("vanish"), 2.0);
+        assert!(gone.len() < 50 && gone.iter().all(|p| p[1] < 100.0), "{}", gone.len());
+        let splash = places(&of("splash"), 2.0);
+        assert!(splash.len() > gone.len() + 40, "{} {}", splash.len(), gone.len());
+        let bounced = places(&of("bounce"), 2.0);
+        assert!(bounced.iter().all(|p| p[1] <= 100.0 + 1e-3));
+        let at = |age: f64| {
+            let f = Flight {
+                p: [0.0; 2],
+                v: [0.0; 2],
+                gravity: [0.0, 800.0],
+                drag: 0.0,
+            };
+            landed(f, age, 2.0, 100.0, Landing::Bounce, 0.5)
+        };
+        assert!((at(0.4).0[1] - 64.0).abs() < 1e-6);
+        // It leaves the ground at half the 400 px/s it came with.
+        let (p, v, _) = at(0.6);
+        assert!((v[1] + 120.0).abs() < 1.0 && (p[1] - 84.0).abs() < 0.5, "{p:?} {v:?}");
     }
 }

@@ -1,12 +1,12 @@
 //! Transforms pushed down through composites, so a camera over a whole
-//! composition keeps type and vectors sharp.
+//! composition keeps type, vectors and particles sharp.
 //!
 //! A `transform` over a composite resamples the composite's pixels: zoom a
 //! camera in on a scene and its type goes soft. But an affine transform of
 //! a pixelwise composite equals the composite of the transformed layers
 //! (T(over(a, b)) = over(T(a), T(b)), and likewise for blends, masks and
-//! color ops), and a transform directly on a text, path or shape node is
-//! absorbed into its geometry and drawn at full resolution. So before
+//! color ops), and a transform directly on a text, path, shape or particles
+//! node is absorbed into its geometry and drawn at full resolution. So before
 //! planning, each such transform is copied down onto the layers of the
 //! composite it moves. It goes through three more ops, each in its own way:
 //!
@@ -84,13 +84,18 @@ fn passes(n: &Node) -> bool {
     }
 }
 
-/// Whether `id` is a text or path, or transforms stacked on one.
+/// Drawn at the size it ends up, under any transform.
+fn sharp(op: &str) -> bool {
+    matches!(op, "text" | "path" | "particles" | "swarm")
+}
+
+/// Whether `id` is a text, path or particles, or transforms stacked on one.
 fn drawn(nodes: &BTreeMap<NodeId, Node>, id: &str) -> bool {
     let mut at = id;
     // (No further than a chain can be: a document may hold a loop.)
     for _ in 0..=nodes.len() {
         match nodes.get(at) {
-            Some(n) if matches!(n.op.as_str(), "text" | "path") => return true,
+            Some(n) if sharp(&n.op) => return true,
             Some(n) if n.op == "transform" => match n.inputs.get("source") {
                 Some(s) => at = s,
                 None => return false,
@@ -115,8 +120,8 @@ pub fn under(n: &Node) -> impl Iterator<Item = &str> {
 struct Below {
     /// Text, paths or shapes, through composites and transforms.
     vector: bool,
-    /// Text or paths (drawn into textures), through anything a transform
-    /// passes.
+    /// Text, paths or particles (drawn into textures), through anything a
+    /// transform passes.
     raster: bool,
     /// Textures a kernel evaluating it binds.
     textures: usize,
@@ -156,7 +161,7 @@ fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
     };
     let ins: Vec<Below> = n.inputs.values().map(|s| below(nodes, s, known)).collect();
     let move_or_mix = distributes(&n.op) || n.op == "transform";
-    let raster = matches!(n.op.as_str(), "text" | "path");
+    let raster = sharp(&n.op);
     let reads_texture = matches!(n.op.as_str(), "image" | "lut");
     let in_kernel = move_or_mix
         || matches!(

@@ -88,8 +88,8 @@ pub enum GroupKind {
     Sim,
 }
 
-/// A raster node plus the transforms stacked directly on it, which are
-/// applied to the geometry before rasterization instead of resampling.
+/// A raster or particle node plus the transforms stacked directly on it,
+/// which are applied to what it draws instead of resampling it.
 #[derive(Debug, Clone)]
 pub struct RasterChain {
     pub node: usize,
@@ -291,12 +291,13 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         weight[i] += nodes[i].inputs.iter().map(|&s| weight[s]).sum::<usize>();
     }
 
-    // Raster nodes absorb the chain of transforms stacked on them. Chain
-    // members other than the head are never materialized or inlined.
+    // Raster nodes (and particles) absorb the chain of transforms stacked on
+    // them. Chain members other than the head are never materialized or
+    // inlined.
     let mut chain_head = vec![usize::MAX; n];
     let mut in_chain = vec![false; n];
     for i in 0..n {
-        if nodes[i].def.form != Form::Raster {
+        if !matches!(nodes[i].def.form, Form::Raster | Form::Particles) {
             continue;
         }
         let mut head = i;
@@ -338,7 +339,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 // Scene objects are data, never textures; 3D passes always are.
                 match nodes[i].def.form {
                     Form::Object => break 'own false,
-                    Form::Render3D | Form::Particles | Form::Sim => break 'own true,
+                    Form::Render3D | Form::Sim => break 'own true,
                     _ => {}
                 }
                 if chain_head[i] != usize::MAX {
@@ -429,17 +430,27 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             continue;
         }
         let g = groups.len();
-        let group = if nodes[root].def.form == Form::Particles {
+        // What a chain ends in, and the transforms from it to this root.
+        let chain = (chain_head[root] != usize::MAX).then(|| {
+            let r = chain_head[root];
+            let mut transforms = Vec::new();
+            let mut cur = r;
+            while cur != root {
+                cur = consumers[cur][0];
+                transforms.push(cur);
+            }
+            (r, transforms)
+        });
+        let group = if let Some((r, transforms)) = chain.clone().filter(|(r, _)| nodes[*r].def.form == Form::Particles)
+        {
+            let mut members = vec![r];
+            members.extend(&transforms);
             Group {
                 kind: GroupKind::Particles,
                 root,
                 is_static: false,
-                nodes: vec![root],
-                textures: nodes[root]
-                    .inputs
-                    .iter()
-                    .map(|&s| TexSource::Group(group_of[s]))
-                    .collect(),
+                nodes: members,
+                textures: nodes[r].inputs.iter().map(|&s| TexSource::Group(group_of[s])).collect(),
                 params: Vec::new(),
                 pad_textures: false,
                 runs: Vec::new(),
@@ -447,7 +458,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 output: usize::MAX,
                 key: String::new(),
                 body: String::new(),
-                raster: None,
+                raster: Some(RasterChain { node: r, transforms }),
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Sim {
@@ -516,14 +527,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 raster: None,
                 coarse: None,
             }
-        } else if chain_head[root] != usize::MAX {
-            let r = chain_head[root];
-            let mut transforms = Vec::new();
-            let mut cur = r;
-            while cur != root {
-                cur = consumers[cur][0];
-                transforms.push(cur);
-            }
+        } else if let Some((r, transforms)) = chain {
             let mut members = vec![r];
             members.extend(&transforms);
             Group {

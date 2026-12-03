@@ -15,7 +15,8 @@ impl Renderer {
         t: f64,
         list: &mut CommandList,
     ) -> Result<Placed, RenderError> {
-        let pn = &plan.nodes[g.root];
+        let chain = g.raster.as_ref().expect("particles and the transforms over them");
+        let pn = &plan.nodes[chain.node];
         let (lt, on) = local_time(pn, self.at(t));
         let node = &doc.nodes[&pn.id];
         let sys = if on && node.op == "swarm" {
@@ -82,12 +83,25 @@ impl Renderer {
             (Some(f), None) if !self.mb_full => f.span,
             _ => 0.0,
         };
+        // The transforms over them put them in the frame: at its time, and
+        // where the shutter opens and closes.
+        let place = |t: f64| absorbed(plan, doc, &chain.transforms, self.at(t));
+        let placed = place(t);
+        let [opens, closes] = match span > 0.0 {
+            true => [place(t - span / 2.0), place(t + span / 2.0)],
+            false => [placed; 2],
+        };
         let reach = if span > 0.0 {
+            let half = span / 2.0;
             sys.data
                 .chunks_exact(12)
-                .map(|d| (d[8] as f64).hypot(d[9] as f64))
+                .map(|d| {
+                    let [x, y, vx, vy] = [d[0], d[1], d[8], d[9]].map(|v| v as f64);
+                    let (x0, y0) = opens.apply(x - vx * half, y - vy * half);
+                    let (x1, y1) = closes.apply(x + vx * half, y + vy * half);
+                    (x1 - x0).hypot(y1 - y0)
+                })
                 .fold(0.0, f64::max)
-                * span
                 / 2.0
                 + 1.0
         } else {
@@ -97,11 +111,16 @@ impl Renderer {
         // frame, in device texels (px frame px each).
         let px = self.view.px as f64;
         let (fw, fh) = (self.view.w as f64, self.view.h as f64);
+        let [bx0, by0, bx1, by1] = sys.bounds;
+        let corners = [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)].map(|(x, y)| placed.apply(x, y));
+        let b = corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, c| {
+            [b[0].min(c.0), b[1].min(c.1), b[2].max(c.0), b[3].max(c.1)]
+        });
         let b = [
-            (sys.bounds[0] - reach) / px,
-            (sys.bounds[1] - reach) / px,
-            (sys.bounds[2] + reach) / px,
-            (sys.bounds[3] + reach) / px,
+            (b[0] - reach) / px,
+            (b[1] - reach) / px,
+            (b[2] + reach) / px,
+            (b[3] + reach) / px,
         ];
         let r = if sys.count == 0 {
             [0.0, 0.0, 1.0, 1.0]
@@ -146,6 +165,9 @@ impl Renderer {
             (desc.height as f64 * px) as f32,
             span as f32,
         ]);
+        for m in [placed, opens, closes] {
+            p.extend(m.0.map(|v| v as f32));
+        }
         let sprite_tex = sprite.as_ref().map(|s| &s.tex).unwrap_or(&white);
         let draws = if sys.count > 0 {
             vec![ultrafast_gpu::Draw {

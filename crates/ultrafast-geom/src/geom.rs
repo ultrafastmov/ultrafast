@@ -1826,6 +1826,21 @@ fn polylines(p: &BezPath) -> Vec<Vec<Point>> {
     out
 }
 
+/// The lines of SVG path data `d`, one per subpath; a closed one ends where
+/// it began.
+pub fn outline(d: &str) -> Result<Vec<Vec<[f64; 2]>>, String> {
+    let path = BezPath::from_svg(d).map_err(|e| e.to_string())?;
+    let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
+    kurbo::flatten(path.iter(), 0.2, |el| match (el, out.last_mut()) {
+        (PathEl::MoveTo(q), _) => out.push(vec![[q.x, q.y]]),
+        (PathEl::LineTo(q), Some(line)) => line.push([q.x, q.y]),
+        (PathEl::ClosePath, Some(line)) => line.push(line[0]),
+        _ => {}
+    });
+    out.retain(|line| line.len() > 1);
+    Ok(out)
+}
+
 fn signed_area(c: &[Point]) -> f64 {
     (0..c.len())
         .map(|i| {
