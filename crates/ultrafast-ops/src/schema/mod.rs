@@ -13,7 +13,7 @@ mod simulate;
 mod three;
 
 use serde_json::{Value, json};
-use ultrafast_graph::{Document, Param};
+use ultrafast_graph::{Component, Document, Node, Param};
 
 /// (name, type, default, description)
 type P = (&'static str, &'static str, &'static str, &'static str);
