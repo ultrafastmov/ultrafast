@@ -10813,9 +10813,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "iris and zoom center px. Default: frame center."
@@ -11387,9 +11384,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "title/quote/stat: top of the block; lower_third: bottom-left; end_card: center. Default: per kind."
@@ -12035,9 +12029,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "top-left of the panel. Default: centered."
@@ -12346,9 +12337,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the block's anchor goes. Default: [0,0]."
@@ -12648,9 +12636,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "center of the caption block (moved into `safe` if it would cross it). Default: [w/2, 0.72 h]."
@@ -14673,9 +14658,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the other end px. Default: [w, 0.8h]."
@@ -14758,9 +14740,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "one end of the line px. Default: [0, 0.8h]."
@@ -14951,9 +14930,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it strikes px. Default: [0.5w, 0.7h]."
@@ -15036,9 +15012,6 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
-                      },
-                      {
-                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it starts px. Default: [0.55w, 0]."

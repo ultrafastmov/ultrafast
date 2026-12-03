@@ -2089,7 +2089,7 @@ export interface TransitionParams {
   /** start, seconds. Default: 0. */
   at?: Param<number | Cue>;
   /** iris and zoom center px. Default: frame center. */
-  center?: Param<number | [number, number] | PointName>;
+  center?: Param<number | [number, number]>;
   /** dip color; wipe and dissolve edge glow color (dissolve: ember #ff9a4a). Default: #000000. */
   color?: Param<Color>;
   /** degrees: 0 moves rightward, 90 downward. Default: 0. */
@@ -2174,7 +2174,7 @@ export interface BlockParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** title/quote/stat: top of the block; lower_third: bottom-left; end_card: center. Default: per kind. */
-  position?: Param<number | [number, number] | PointName>;
+  position?: Param<number | [number, number]>;
   /** stat, bar and line values */
   prefix?: Param<string>;
   /** quote */
@@ -2268,7 +2268,7 @@ export interface CodeParams {
   /** px inside the panel. Default: 1.4 x size. */
   padding?: Param<number>;
   /** top-left of the panel. Default: centered. */
-  position?: Param<number | [number, number] | PointName>;
+  position?: Param<number | [number, number]>;
   /** panel corner radius px. Default: 0.55 x size. */
   radius?: Param<number>;
   /** px. Default: 30 at 1080p. */
@@ -2305,7 +2305,7 @@ export interface StackParams {
   /** px between children. Default: 24. */
   gap?: Param<number>;
   /** where the block's anchor goes. Default: [0,0]. */
-  position?: Param<number | [number, number] | PointName>;
+  position?: Param<number | [number, number]>;
 }
 
 /** A `stack` node. */
@@ -2363,7 +2363,7 @@ export interface CaptionsParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** center of the caption block (moved into `safe` if it would cross it). Default: [w/2, 0.72 h]. */
-  position?: Param<number | [number, number] | PointName>;
+  position?: Param<number | [number, number]>;
   /** area pages stay inside: auto is clear of the social apps' buttons and captions on a vertical frame (what `review --safe social` checks) and a 4% margin otherwise; none places them exactly at position. Default: auto. */
   safe?: Param<"auto" | "social" | "margin" | "none">;
   /** px. Default: 6.5% of the short side. */
@@ -2722,7 +2722,7 @@ export interface SplashesParams {
   /** px the line is thick. Default: 6. */
   depth?: Param<number>;
   /** the other end px. Default: [w, 0.8h]. */
-  end?: Param<number | [number, number] | PointName>;
+  end?: Param<number | [number, number]>;
   /** how high they jump. Default: 1. */
   height?: Param<number>;
   /** droplets per second. Default: 260. */
@@ -2732,7 +2732,7 @@ export interface SplashesParams {
   /** px. Default: 3.2. */
   size?: Param<number>;
   /** one end of the line px. Default: [0, 0.8h]. */
-  start?: Param<number | [number, number] | PointName>;
+  start?: Param<number | [number, number]>;
 }
 
 /** A `splashes` node. */
@@ -2772,7 +2772,7 @@ export interface LightningParams {
   /** bolt color. Default: #f4f7ff. */
   color?: Param<Color>;
   /** where it strikes px. Default: [0.5w, 0.7h]. */
-  end?: Param<number | [number, number] | PointName>;
+  end?: Param<number | [number, number]>;
   /** 0..1, how much the whole frame lights up. Default: 0.35. */
   flash?: Param<number>;
   /** branches. Default: 4. */
@@ -2782,7 +2782,7 @@ export interface LightningParams {
   /** another bolt. Default: 1. */
   seed?: Param<number>;
   /** where it starts px. Default: [0.55w, 0]. */
-  start?: Param<number | [number, number] | PointName>;
+  start?: Param<number | [number, number]>;
   /** px at its start. Default: 8. */
   thickness?: Param<number>;
 }
