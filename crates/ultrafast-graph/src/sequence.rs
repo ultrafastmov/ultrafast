@@ -286,8 +286,8 @@ impl Expander<'_> {
             Component {
                 nodes: inside,
                 output: source.clone(),
-                params: BTreeMap::new(),
                 inputs: ports.iter().cloned().collect(),
+                ..Default::default()
             },
         );
         nodes.insert(
