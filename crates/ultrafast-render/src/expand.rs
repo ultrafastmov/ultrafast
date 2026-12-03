@@ -242,7 +242,9 @@ impl Renderer {
         if let Some((k, f)) = &self.flat
             && *k == key
         {
-            return Ok(f.clone());
+            let f = f.clone();
+            self.fonts.set_own(self.flat_own.clone());
+            return Ok(f);
         }
         let mut doc = doc;
         // (A document that came with no file of its own.)
@@ -253,6 +255,10 @@ impl Renderer {
             read = d;
             doc = &read;
         }
+        // What the film names itself: nothing a pack says has a font file
+        // opened, or a font fetched.
+        let own_words = doc.own_words().map(Arc::new);
+        self.fonts.set_own(own_words.clone());
         // Shots come first: everything after works inside them.
         let shots;
         if doc.uses_shots() {
@@ -324,6 +330,7 @@ impl Renderer {
         }
         let f = Arc::new(f);
         self.flat = Some((key, f.clone()));
+        self.flat_own = own_words;
         Ok(f)
     }
 

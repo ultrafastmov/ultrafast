@@ -780,6 +780,36 @@ impl Document {
         Ok(n)
     }
 
+    /// The words the film says itself, apart from what packs say in it: None
+    /// if it uses none. (Whatever reads a file or an address by its name can
+    /// ask whether the film names it.)
+    pub fn own_words(&self) -> Option<Vec<String>> {
+        if self.borrowed.is_empty() {
+            return None;
+        }
+        fn add(out: &mut Vec<String>, v: &Param) {
+            v.each(&mut |v| {
+                // (Longer ones are paths: no name is that long.)
+                if let Param::Text(s) = v
+                    && s.len() <= 20_000
+                {
+                    out.push(s.clone());
+                }
+            });
+        }
+        let mut out = Vec::new();
+        let own: Vec<&Component> = self.own_components().map(|(_, c)| c).collect();
+        let nodes = self.nodes.values().chain(own.iter().flat_map(|c| c.nodes.values()));
+        for n in nodes {
+            n.params.values().for_each(|v| add(&mut out, v));
+            n.items.iter().flat_map(|i| i.params.values()).for_each(|v| add(&mut out, v));
+        }
+        for c in own {
+            c.params.values().chain(c.presets.values().flatten().map(|(_, v)| v)).for_each(|v| add(&mut out, v));
+        }
+        Some(out)
+    }
+
     /// What it takes from packs, all in all.
     pub fn taken_from_packs(&self) -> Size {
         let mut known = HashMap::new();
@@ -1541,6 +1571,30 @@ mod tests {
         assert_eq!(troubles(&block(r#""kind": "stat", "number": "42", "title_font": "ultrafast:wide""#), &[]), "");
         let open = one(r#""n": {"op": "text", "params": {"text": "$t", "font": "$f"}}"#, r#""params": {"t": "hi", "f": ""},"#);
         assert_eq!(troubles(&open, &[]), "");
+    }
+
+    #[test]
+    fn a_films_own_words_are_told_from_a_packs() {
+        let f = Folder::new("own");
+        f.write("toys/1.0.0/pack.json", r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#);
+        let sign = r#"{"params": {"text": "theirs", "font": ""},
+            "nodes": {"n": {"op": "text", "params": {"text": "$text", "font": "$font", "prefix": "pack words"}}}, "output": "n"}"#;
+        f.write("toys/1.0.0/parts/sign.json", sign);
+        let mut d = Document::from_json(
+            r#"{"version": 1, "format": {"width": 64, "height": 64, "fps": 30, "duration": 1}, "packs": {"toys": "1.0.0"},
+                "components": {"shot": {"params": {"face": "fonts/Own.ttf"}, "presets": {"b": {"face": "Second"}},
+                  "nodes": {"s": {"op": "toys:sign", "params": {"font": "$face", "text": "[hi]{font='mine.otf'}"}}}, "output": "s"}},
+                "nodes": {"o": {"op": "shot", "params": {"face": "/abs/Given.ttc"}},
+                  "r": {"op": "rig", "items": [{"id": "a", "what": "cup"}]}}, "output": "o"}"#,
+        )
+        .unwrap();
+        assert_eq!(d.own_words(), None, "no packs yet");
+        d.load_packs(f.store());
+        let words = d.own_words().unwrap();
+        for own in ["fonts/Own.ttf", "Second", "/abs/Given.ttc", "[hi]{font='mine.otf'}", "cup"] {
+            assert!(words.iter().any(|w| w == own), "{own}: {words:?}");
+        }
+        assert!(words.iter().all(|w| w != "pack words" && w != "theirs"), "{words:?}");
     }
 
     /// What a real pack comes to, next to the limits:

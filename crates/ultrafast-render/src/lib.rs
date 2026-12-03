@@ -593,6 +593,8 @@ pub struct Renderer {
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
     flat: Option<((u64, u64), Arc<ultrafast_graph::Flat>)>,
+    /// The film's own words, with `flat` (see [`geom::Fonts::set_own`]).
+    flat_own: Option<Arc<Vec<String>>>,
     /// Loudness envelopes of soundtracks driving params (120 per second,
     /// normalized), by file, band and release.
     envelopes: HashMap<String, Option<Arc<Vec<f32>>>>,
@@ -771,6 +773,7 @@ impl Renderer {
             acc: None,
             videos: HashMap::new(),
             flat: None,
+            flat_own: None,
             envelopes: HashMap::new(),
             swarm_homes: HashMap::new(),
             three: None,
@@ -1624,6 +1627,7 @@ impl Renderer {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
+            self.fonts.set_own(None);
             None
         };
         let chains = flat.as_ref().map(|f| &f.chains);
@@ -1664,6 +1668,7 @@ impl Renderer {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
+            self.fonts.set_own(None);
             None
         };
         let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);
