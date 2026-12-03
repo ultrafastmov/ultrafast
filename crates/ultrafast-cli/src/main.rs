@@ -63,6 +63,8 @@ usage:
                                              transparency
   ultrafast sheet  <doc.json> [--at T,T,...] [--count N] [--columns C] [--out sheet.png]
                                              labeled contact sheet of frames, to review motion at a glance
+                                             (render, sheet and export take --shot NAME: one shot of a
+                                             `sequence`, times counted from its start)
   ultrafast frames <doc.json> --out-dir DIR [--every N] [--size 720p|1080p|4k|WxH | --scale S] [--alpha]
                                              every Nth frame as a PNG, like `render` (--alpha keeps
                                              transparency)
@@ -469,6 +471,8 @@ fn main() -> Result<()> {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(0.0);
+            // With a shot, times count from its start.
+            let t = t + named_shot(&flag, &path, &doc)?.map_or(0.0, |s| s.0);
             let out = flag("--out").unwrap_or_else(|| "frame.png".into());
             let size = still_size(&flag, &doc)?;
             let start = Instant::now();
@@ -496,12 +500,14 @@ fn main() -> Result<()> {
             let path = doc_path()?;
             let mut session = ultrafast_live::Session::load(&path).map_err(anyhow::Error::msg)?;
             warn_params(&session.doc);
+            let (from, to) = named_shot(&flag, &path, &session.doc)?.unwrap_or((0.0, session.doc.format.duration));
             let times: Vec<f64> = match flag("--at") {
-                Some(at) => parse_times(&at)?,
+                Some(at) => parse_times(&at)?.into_iter().map(|t| from + t).collect(),
                 None => {
                     let n: usize = flag("--count").map(|s| s.parse()).transpose()?.unwrap_or(9).max(1);
-                    let d = session.doc.format.duration;
-                    (0..n).map(|i| d * (i as f64 + 0.5) / n as f64).collect()
+                    (0..n)
+                        .map(|i| from + (to - from) * (i as f64 + 0.5) / n as f64)
+                        .collect()
                 }
             };
             let fmt = session.doc.format;
@@ -1563,6 +1569,28 @@ fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
 /// node), so fused kernels compile in the background mid-run.
 /// Renders `frames` frames from `from` with every group timed on its own,
 /// and prints where the GPU time goes.
+/// `--shot NAME`: when that shot of the film's sequence starts and ends.
+fn named_shot(flag: &dyn Fn(&str) -> Option<String>, path: &Path, doc: &Document) -> Result<Option<(f64, f64)>> {
+    let Some(name) = flag("--shot") else {
+        return Ok(None);
+    };
+    let mut doc = doc.clone();
+    doc.load_cues(path.parent().unwrap_or(Path::new(".")))
+        .map_err(anyhow::Error::msg)?;
+    let shots = doc.shots();
+    let Some(s) = shots.iter().find(|s| s.id == name) else {
+        match shots.is_empty() {
+            true => bail!("--shot {name}: the document's output is not a `sequence`"),
+            false => bail!(
+                "no shot `{name}` (the shots: {})",
+                shots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    };
+    let fps = doc.format.fps;
+    Ok(Some((s.first as f64 / fps, s.end as f64 / fps)))
+}
+
 fn profile(path: &Path, doc: Document, frames: u64, from: f64, json: bool) -> Result<()> {
     let mut r = renderer(path)?;
     let p = r.profile_frames(&doc, frames, from)?;

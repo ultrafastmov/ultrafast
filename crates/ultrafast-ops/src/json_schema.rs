@@ -184,6 +184,7 @@ pub fn json_schema() -> Value {
                 "additionalProperties": { "$ref": "#/$defs/component" },
             },
             "cues": { "$ref": "#/$defs/cues" },
+            "mix": { "$ref": "#/$defs/mix" },
             "output": { "type": "string", "description": "id of the node to render" },
             "meta": { "type": "object", "description": "free-form notes and tool data; not rendered" },
         },
@@ -385,6 +386,34 @@ pub fn json_schema() -> Value {
                 "type": "object",
                 "description": "moments by name: @name is one",
                 "additionalProperties": { "$ref": "#/$defs/time" },
+            },
+        },
+    });
+    schema["$defs"]["mix"] = json!({
+        "type": "object",
+        "description": "how the sounds are mixed; its other keys are buses, the groups `audio` nodes name in `bus`",
+        "properties": {
+            "loudness": { "type": "number", "description": "of the whole film, LUFS (-14 for YouTube)" },
+            "true_peak": { "type": "number", "maximum": 0, "description": "the most its peaks reach, dBTP. Default: -1." },
+        },
+        "additionalProperties": { "$ref": "#/$defs/bus" },
+    });
+    schema["$defs"]["bus"] = json!({
+        "type": "object",
+        "description": "sounds leveled together",
+        "properties": {
+            "loudness": { "type": "number", "description": "LUFS, before it dips. Default: as it is." },
+            "gain_db": { "type": "number", "description": "louder or softer than that. Default: 0." },
+            "duck": {
+                "type": "object",
+                "required": ["under"],
+                "description": "it dips while another bus is heard",
+                "properties": {
+                    "under": { "type": "string", "description": "the bus it makes room for" },
+                    "by": { "type": "number", "description": "dB down. Default: 9." },
+                    "attack": { "type": "number", "description": "seconds to go down. Default: 0.06." },
+                    "release": { "type": "number", "description": "seconds to come back. Default: 0.7." },
+                },
             },
         },
     });

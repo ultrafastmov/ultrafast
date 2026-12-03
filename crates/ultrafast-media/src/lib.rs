@@ -26,6 +26,7 @@ pub mod audio;
 pub mod beats;
 #[cfg(not(all(target_os = "macos", not(feature = "vulkan"))))]
 pub mod ffmpeg;
+pub mod loudness;
 #[cfg(all(target_os = "macos", not(feature = "vulkan")))]
 pub mod macos;
 #[cfg(target_os = "linux")]

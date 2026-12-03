@@ -75,6 +75,25 @@ export type Animated =
   | AnimatedOscillate
   | AnimatedAudio;
 
+/** sounds leveled together */
+export interface Bus {
+  /** it dips while another bus is heard */
+  duck?: {
+    /** seconds to go down. Default: 0.06. */
+    attack?: number;
+    /** dB down. Default: 9. */
+    by?: number;
+    /** seconds to come back. Default: 0.7. */
+    release?: number;
+    /** the bus it makes room for */
+    under: string;
+  };
+  /** louder or softer than that. Default: 0. */
+  gain_db?: number;
+  /** LUFS, before it dips. Default: as it is. */
+  loudness?: number;
+}
+
 export type Color = HexColor | [number, number, number] | [number, number, number, number];
 
 export interface Component {
@@ -181,6 +200,15 @@ export interface Key {
 /** a key written short: [t, v], [t, v, ease] or [t, v, ease, ease_in] */
 export type KeyTuple = [Time, number | number[] | HexColor] | [Time, number | number[] | HexColor, Ease] | [Time, number | number[] | HexColor, Ease, Ease];
 
+/** how the sounds are mixed; its other keys are buses, the groups `audio` nodes name in `bus` */
+export interface Mix {
+  /** of the whole film, LUFS (-14 for YouTube) */
+  loudness?: number;
+  /** the most its peaks reach, dBTP. Default: -1. */
+  true_peak?: number;
+  [key: string]: unknown;
+}
+
 /** seconds, or a word cue */
 export type Time = number | Cue;
 
@@ -241,6 +269,10 @@ export type OpName =
   | "tile"
   | "displace"
   | "blur"
+  | "scene2d"
+  | "camera2d"
+  | "sequence"
+  | "group"
   | "mesh"
   | "light"
   | "camera"
@@ -318,6 +350,10 @@ export const OPS: readonly OpName[] = [
   "tile",
   "displace",
   "blur",
+  "scene2d",
+  "camera2d",
+  "sequence",
+  "group",
   "mesh",
   "light",
   "camera",
@@ -1126,6 +1162,74 @@ export interface BlurNode {
   timing?: Timing;
 }
 
+/** Params of `scene2d`. */
+export interface Scene2dParams {
+}
+
+/** A `scene2d` node. */
+export interface Scene2dNode {
+  op: "scene2d";
+  params?: Scene2dParams;
+  timing?: Timing;
+}
+
+/** Params of `camera2d`. */
+export interface Camera2dParams {
+  /** blur px per unit of depth away from `focus`. Default: 0. */
+  aperture?: Param<number>;
+  /** slow wander px, keeps a still shot alive. Default: 0. */
+  drift?: Param<number>;
+  /** the depth that is sharp. Default: 1. */
+  focus?: Param<number>;
+  /** air: layers farther than the subject fade toward it */
+  haze?: Param<Color>;
+  /** 0..1, how far the farthest fades. Default: 0.35. */
+  haze_amount?: Param<number>;
+  /** the world point at the frame's center px. Default: frame center. */
+  look?: Param<number | [number, number]>;
+  /** degrees. Default: 0. */
+  roll?: Param<number>;
+  /** another drift and shake. Default: 1. */
+  seed?: Param<number>;
+  /** handheld or impact shake px; animate it down to 0. Default: 0. */
+  shake?: Param<number>;
+  /** keys of it move by ratio, so a push feels even. Default: 1. */
+  zoom?: Param<number>;
+}
+
+/** A `camera2d` node. */
+export interface Camera2dNode {
+  op: "camera2d";
+  params?: Camera2dParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { scene?: string };
+  timing?: Timing;
+}
+
+/** Params of `sequence`. */
+export interface SequenceParams {
+}
+
+/** A `sequence` node. */
+export interface SequenceNode {
+  op: "sequence";
+  params?: SequenceParams;
+  timing?: Timing;
+}
+
+/** Params of `group`. */
+export interface GroupParams {
+}
+
+/** A `group` node. */
+export interface GroupNode {
+  op: "group";
+  params?: GroupParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { source?: string };
+  timing?: Timing;
+}
+
 /** Params of `mesh`. */
 export interface MeshParams {
   /** primitive text: alignment. Default: center. */
@@ -1853,12 +1957,22 @@ export interface SvgNode {
 
 /** Params of `audio`. */
 export interface AudioParams {
+  /** the same as `from`; seconds, or a word cue. Default: 0. */
+  at?: Param<number | Cue>;
+  /** the group of the document's `mix` it belongs to */
+  bus?: Param<string>;
   /** seconds it plays from `from` (0: until the source ends). Default: 0. */
   duration?: Param<number>;
+  /** seconds it rises over. Default: 0. */
+  fade_in?: Param<number>;
+  /** seconds it falls over, to where it ends. Default: 0. */
+  fade_out?: Param<number>;
   /** local seconds the sound starts at (silent before). Default: 0. */
   from?: Param<number | Cue>;
   /** linear, animatable. Default: 1. */
   gain?: Param<number>;
+  /** dB louder or softer, animatable. Default: 0. */
+  gain_db?: Param<number>;
   /** playback speed with the pitch kept (time stretched). Default: 1. */
   rate?: Param<number>;
   /** any media file with audio */
@@ -2454,6 +2568,10 @@ export type Node =
   | TileNode
   | DisplaceNode
   | BlurNode
+  | Scene2dNode
+  | Camera2dNode
+  | SequenceNode
+  | GroupNode
   | MeshNode
   | LightNode
   | CameraNode
@@ -2531,6 +2649,10 @@ export interface OpParams {
   tile: TileParams;
   displace: DisplaceParams;
   blur: BlurParams;
+  scene2d: Scene2dParams;
+  camera2d: Camera2dParams;
+  sequence: SequenceParams;
+  group: GroupParams;
   mesh: MeshParams;
   light: LightParams;
   camera: CameraParams;
@@ -2628,6 +2750,7 @@ export interface Document {
   format: Format;
   /** free-form notes and tool data; not rendered */
   meta?: Meta;
+  mix?: Mix;
   /** every node by id */
   nodes: Record<string, AnyNode>;
   /** id of the node to render */

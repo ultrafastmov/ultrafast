@@ -22,6 +22,7 @@
 
 pub mod autofaces;
 pub mod blocks;
+mod camera2d;
 pub mod captions;
 mod charts;
 pub mod code;

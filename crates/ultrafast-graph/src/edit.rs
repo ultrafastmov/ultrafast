@@ -1,5 +1,5 @@
 use crate::cues::WrittenTiming;
-use crate::{Component, Cues, Document, DocumentError, Format, Item, ItemRef, Node, NodeId, Param};
+use crate::{Component, Cues, Document, DocumentError, Format, Item, ItemRef, Mix, Node, NodeId, Param};
 use serde::{Deserialize, Serialize};
 
 /// A single serializable mutation of a [`Document`].
@@ -91,6 +91,10 @@ pub enum Edit {
     SetCues {
         cues: Option<Cues>,
     },
+    /// Sets (or with `null`, clears) how the sounds are mixed.
+    SetMix {
+        mix: Option<Mix>,
+    },
     /// Defines, replaces, or with `null` removes a component.
     SetComponent {
         name: String,
@@ -142,6 +146,7 @@ pub fn parse_edits(v: &serde_json::Value) -> Result<Vec<Edit>, String> {
                     "remove_item" => "{node, item}",
                     "move_item" => "{node, item, to}",
                     "set_cues" => "{cues}",
+                    "set_mix" => "{mix}",
                     "set_component" => "{name, component}",
                     _ => "",
                 };
@@ -314,6 +319,14 @@ impl Document {
                     Change::Structure
                 }
             }
+            Edit::SetMix { mix } => {
+                if self.mix == *mix {
+                    Change::None
+                } else {
+                    self.mix = mix.clone();
+                    Change::Params
+                }
+            }
             Edit::SetComponent { name, component } => {
                 let prev = match component {
                     Some(c) => self.components.insert(name.clone(), c.clone()),
@@ -349,6 +362,9 @@ impl Document {
         }
         if self.cues != to.cues {
             out.push(Edit::SetCues { cues: to.cues.clone() });
+        }
+        if self.mix != to.mix {
+            out.push(Edit::SetMix { mix: to.mix.clone() });
         }
         for (name, c) in &to.components {
             if self.components.get(name) != Some(c) {

@@ -18,6 +18,7 @@ linear, radial or conic gradient
 - `center`: vec2 = frame center - radial/conic center px
 - `radius`: number = max(w,h)/2 - radial radius px
 - `angle`: number = 0 - conic start angle, degrees
+- `steps`: number = 0 - 2+: that many flat bands instead of a smooth blend
 
 ## shape
 analytic rectangle / rounded rect / ellipse (SDF, antialiased)
@@ -282,6 +283,28 @@ displace source by a map's red/green
 ## blur(source)
 gaussian blur
 - `radius`: number = 8 - sigma px
+
+## scene2d
+a world of flat layers at different depths, listed back to front, for `camera2d` to look at
+
+## camera2d(scene)
+a camera over a `scene2d`: layers slide and zoom by their depth, paths stay sharp, shaders follow; a cut-in is one more camera on the same scene
+- `look`: vec2 = frame center - the world point at the frame's center px
+- `zoom`: number = 1 - keys of it move by ratio, so a push feels even
+- `roll`: number = 0 - degrees
+- `drift`: number = 0 - slow wander px, keeps a still shot alive
+- `shake`: number = 0 - handheld or impact shake px; animate it down to 0
+- `seed`: number = 1 - another drift and shake
+- `haze`: color - air: layers farther than the subject fade toward it
+- `haze_amount`: number = 0.35 - 0..1, how far the farthest fades
+- `focus`: number = 1 - the depth that is sharp
+- `aperture`: number = 0 - blur px per unit of depth away from `focus`
+
+## sequence
+shots one after another, each on a clock that starts at 0: moving a shot moves all of it, sounds too; cuts land on whole frames
+
+## group(source)
+part of a picture on its own clock: its `timing` (window, offset, speed, loop) reaches everything under it
 
 ## mesh(texture)
 3D mesh (scene object for render3d)
@@ -603,6 +626,11 @@ sound mixed into exports
 - `from`: number = 0 - local seconds the sound starts at (silent before)
 - `duration`: number = 0 - seconds it plays from `from` (0: until the source ends)
 - `rate`: number = 1 - playback speed with the pitch kept (time stretched)
+- `at`: number = 0 - the same as `from`; seconds, or a word cue
+- `gain_db`: number = 0 - dB louder or softer, animatable
+- `fade_in`: number = 0 - seconds it rises over
+- `fade_out`: number = 0 - seconds it falls over, to where it ends
+- `bus`: text - the group of the document's `mix` it belongs to
 
 ## drop_shadow(source)
 soft shadow under the source (color, opacity, offset, radius)

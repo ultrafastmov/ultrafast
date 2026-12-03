@@ -14,6 +14,8 @@ mod edit;
 pub mod expr;
 mod flatten;
 mod items;
+pub mod mix;
+pub mod sequence;
 mod timing;
 mod vals;
 
@@ -24,6 +26,7 @@ pub use curve::{Ease, Interp, Key, KeySpace};
 pub use edit::{Change, Edit, EditError, parse_edits};
 pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef};
+pub use mix::Mix;
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
@@ -447,6 +450,9 @@ pub struct Document {
     /// Where its word cues look (see [`cues`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cues: Option<Cues>,
+    /// How its sounds are mixed (see [`mix`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<Mix>,
     /// Bumped on every applied edit batch. Not serialized.
     #[serde(skip)]
     pub revision: u64,
@@ -612,6 +618,7 @@ impl PartialEq for Document {
             && self.nodes == o.nodes
             && self.components == o.components
             && self.cues == o.cues
+            && self.mix == o.mix
     }
 }
 
@@ -801,6 +808,7 @@ impl Document {
             nodes,
             components: BTreeMap::new(),
             cues: None,
+            mix: None,
             revision: 0,
             structure_revision: 0,
             instance: 0,

@@ -72,6 +72,7 @@ pub fn summary(edits: &[Edit]) -> String {
         Edit::RemoveItem { node, item } => format!("- {node}#{item}"),
         Edit::MoveItem { node, item, to } => format!("{node}#{item} moved to {to}"),
         Edit::SetCues { .. } => "cues changed".into(),
+        Edit::SetMix { .. } => "mix changed".into(),
         Edit::SetComponent { name, .. } => format!("component {name}"),
     };
     let mut parts: Vec<String> = edits.iter().take(2).map(one).collect();

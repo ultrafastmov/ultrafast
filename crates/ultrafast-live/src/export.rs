@@ -25,6 +25,7 @@ use ultrafast_media::Writer;
 use ultrafast_render::{Mode, Readback, Renderer};
 
 use crate::ffmpeg::{self, Pixels};
+use crate::master::Loudness;
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), target_os = "linux", windows))]
 use crate::output::Rate;
 use crate::output::{Container, Quality, Settings, Target, VideoCodec};
@@ -109,6 +110,9 @@ pub struct ExportReport {
     pub bytes: u64,
     /// Frames taken from parts kept from earlier (of `frames`).
     pub reused: u64,
+    /// How loud its sound is (of a document with a `mix`; of the whole film,
+    /// whatever part was exported).
+    pub loudness: Option<Loudness>,
     /// What was written: container, codecs, size and frame rate.
     pub target: Target,
 }
@@ -445,6 +449,12 @@ fn export_frames(
 /// export ends.
 struct Temp(PathBuf);
 
+/// A film's sound in a file of its own, and how loud it is.
+struct Sound {
+    wav: Temp,
+    loudness: Option<Loudness>,
+}
+
 impl std::ops::Deref for Temp {
     type Target = Path;
     fn deref(&self) -> &Path {
@@ -462,7 +472,7 @@ impl Drop for Temp {
 /// float WAV beside `beside`, the file being written (None when it has no
 /// sound). Beside it rather than in `$TMPDIR`, which many systems keep in
 /// memory: ten minutes of sound is 230 MB.
-fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path) -> Result<Option<Temp>, String> {
+fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path) -> Result<Option<Sound>, String> {
     let rate = ultrafast_media::audio::RATE as f64;
     let a = (from * rate).round() as usize;
     let b = (to * rate).round() as usize;
@@ -477,7 +487,10 @@ fn audio_wav(base: &Path, doc: &Document, (from, to): (f64, f64), beside: &Path)
         N.fetch_add(1, Ordering::Relaxed)
     )));
     write_wav_f32(&wav, &mix.render(a, b.saturating_sub(a))).map_err(|e| e.to_string())?;
-    Ok(Some(wav))
+    Ok(Some(Sound {
+        wav,
+        loudness: mix.loudness,
+    }))
 }
 
 /// The folder of `beside`, for a temporary file that goes with it: the
@@ -560,7 +573,7 @@ fn write_sidecar(
         return Ok(());
     }
     let out = sidecar_path(path, t);
-    let Some(wav) = audio_wav(base, doc, clock.span(), &out)? else {
+    let Some(Sound { wav, .. }) = audio_wav(base, doc, clock.span(), &out)? else {
         return Ok(());
     };
     let args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i"]
@@ -578,7 +591,8 @@ fn write_sidecar(
 /// Sound alone: the mix, encoded; nothing rendered.
 fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Clock) -> Result<ExportReport, String> {
     let start = Instant::now();
-    let wav = audio_wav(base, doc, clock.span(), path)?.ok_or("the document has no sound to export")?;
+    let Sound { wav, loudness } =
+        audio_wav(base, doc, clock.span(), path)?.ok_or("the document has no sound to export")?;
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i"]
         .map(String::from)
         .to_vec();
@@ -599,6 +613,7 @@ fn export_audio(base: &Path, doc: &Document, path: &Path, t: Target, clock: Cloc
         workers: 0,
         bytes: 0,
         reused: 0,
+        loudness,
         target: t,
     })
 }
@@ -637,10 +652,12 @@ fn export_ffmpeg(
     } else {
         path.to_string_lossy().into_owned()
     };
-    let wav = match t.audio {
+    let sound = match t.audio {
         Some(_) => audio_wav(renderer.base_dir(), doc, clock.span(), Path::new(&out))?,
         None => None,
     };
+    let loudness = sound.as_ref().and_then(|s| s.loudness);
+    let wav = sound.map(|s| s.wav);
     let mut args: Vec<String> = [
         "-hide_banner",
         "-loglevel",
@@ -743,6 +760,7 @@ fn export_ffmpeg(
         workers: 1,
         bytes: 0,
         reused: 0,
+        loudness,
         target: t,
     })
 }
@@ -937,6 +955,7 @@ mod metal {
             workers: 1,
             bytes: 0,
             reused: 0,
+            loudness: mix.as_ref().and_then(|m| m.loudness),
             target: t,
         })
     }
@@ -1051,11 +1070,13 @@ mod nvenc {
         // ffmpeg only muxes: the video stream is copied as NVENC wrote it,
         // in a transport stream that gives each frame its times (with
         // B-frames, decode order is not display order).
-        let wav = if t.audio.is_some() {
+        let sound = if t.audio.is_some() {
             audio_wav(renderer.base_dir(), doc, clock.span(), path).map_err(failed)?
         } else {
             None
         };
+        let loudness = sound.as_ref().and_then(|s| s.loudness);
+        let wav = sound.map(|s| s.wav);
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "-"]
             .map(String::from)
             .to_vec();
@@ -1239,6 +1260,7 @@ mod nvenc {
             workers: 1,
             bytes: 0,
             reused: 0,
+            loudness,
             target: t,
         })
     }
@@ -1412,7 +1434,14 @@ pub fn export_parallel(
     let film = own.as_ref().unwrap_or(doc);
     // What earlier exports left that still holds.
     let whole = 0..clock.total;
-    let keys = parts_kept.then(|| resume::Keys::new(film, &base, &target, &device.name()));
+    // Shot by shot, so one that changes is rendered again alone.
+    let by_shot = (parts_kept && film.uses_shots()).then(|| {
+        let mut d = film.clone();
+        // (Words that can't be read are reported where it renders.)
+        let _ = d.load_cues(&base);
+        d.with_shots().doc
+    });
+    let keys = parts_kept.then(|| resume::Keys::new(by_shot.as_ref().unwrap_or(film), &base, &target, &device.name()));
     let key_of = |frames: &std::ops::Range<u64>| {
         keys.as_ref()
             .map(|k| k.part(clock.time(frames.start), clock.time(frames.end - 1)))
@@ -1631,6 +1660,7 @@ pub fn export_parallel(
     let readbacks = stats.readbacks;
     timing.upload_bytes = stats.upload_bytes;
     progress(clock.total, clock.total);
+    let mut loudness = None;
     if sequence {
         write_sidecar(&base, doc, path, &target, clock, &opts.settings)?;
     } else {
@@ -1642,11 +1672,13 @@ pub fn export_parallel(
             .map(|r| format!("file '{}'\n", file_of(r.start).file_name().unwrap().to_string_lossy()))
             .collect();
         std::fs::write(&list, entries).map_err(|e| e.to_string())?;
-        let wav = if target.audio.is_some() {
+        let sound = if target.audio.is_some() {
             audio_wav(&base, doc, clock.span(), path)?
         } else {
             None
         };
+        loudness = sound.as_ref().and_then(|s| s.loudness);
+        let wav = sound.map(|s| s.wav);
         let mut args: Vec<String> = [
             "-hide_banner",
             "-loglevel",
@@ -1698,6 +1730,7 @@ pub fn export_parallel(
         workers: most_active,
         bytes,
         reused,
+        loudness,
         target,
     })
 }

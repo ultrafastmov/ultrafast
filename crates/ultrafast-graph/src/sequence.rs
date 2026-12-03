@@ -1,0 +1,893 @@
+//! Shots: a `sequence` plays a list of them, a `group` is one part of a
+//! picture on a clock of its own.
+//!
+//! What a shot shows, with everything under it, becomes a component, and the
+//! shot an instance of it that starts at 0. So moving a shot moves all of it,
+//! its sounds too, and a node two shots read is there once for each clock. A
+//! sequence is then those instances laid over one another in windows that
+//! start and end on whole frames.
+//!
+//! This runs before everything else reads the document, and uses no GPU: the
+//! renderer, the sound mixer and `check` see the same shots.
+
+use crate::cues::CueProblem;
+use crate::flatten::{Component, Reader};
+use crate::{Document, Item, Node, NodeId, Param, Timing};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Ops this expands.
+pub const OPS: &[&str] = &["sequence", "group"];
+
+/// Sequences inside sequences, no deeper than this.
+const DEPTH: usize = 16;
+
+/// Windows open and close this much before their frame, so a frame's own
+/// time, worked out through several clocks, is never just short of it.
+const EARLY: f64 = 1e-6;
+
+/// One shot of the film's outermost sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    /// Its item's id, or its place (from 0).
+    pub id: String,
+    /// Its frames: from `first` up to, not including, `end`.
+    pub first: u64,
+    pub end: u64,
+    /// It lies over the shot under it.
+    pub over: bool,
+}
+
+/// What is wrong with a sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Problem {
+    /// `sequence` or `sequence#shot`.
+    pub node: NodeId,
+    pub error: bool,
+    pub message: String,
+}
+
+/// A document with its sequences and groups turned into what they stand for.
+pub struct Expanded {
+    pub doc: Document,
+    pub shots: Vec<Shot>,
+    pub problems: Vec<Problem>,
+    pub cue_problems: Vec<(NodeId, CueProblem)>,
+}
+
+fn uses(nodes: &BTreeMap<NodeId, Node>) -> bool {
+    nodes.values().any(|n| OPS.contains(&n.op.as_str()))
+}
+
+impl Document {
+    /// Whether it has sequences or groups.
+    pub fn uses_shots(&self) -> bool {
+        uses(&self.nodes) || self.components.values().any(|c| uses(&c.nodes))
+    }
+
+    /// The document with every sequence and group turned into what it stands
+    /// for. (Cues are read where a shot's clock is known; load their words
+    /// first.)
+    pub fn with_shots(&self) -> Expanded {
+        let mut x = Expander {
+            fps: self.format.fps.max(1e-6),
+            duration: self.format.duration,
+            made: BTreeMap::new(),
+            problems: Vec::new(),
+            shots: Vec::new(),
+            reader: Reader {
+                cues: self.cues.as_ref(),
+                problems: Vec::new(),
+            },
+            main: self.output.clone(),
+        };
+        let mut d = self.clone();
+        x.graph(&mut d.nodes, "", Some(&[]), 0);
+        // (A component's instances each have a clock of their own, so cues
+        // in it wait for them.)
+        for (name, c) in d.components.iter_mut() {
+            if uses(&c.nodes) {
+                x.graph(&mut c.nodes, &format!("{name}/"), None, 0);
+            }
+        }
+        d.components.extend(x.made);
+        Expanded {
+            doc: d,
+            shots: x.shots,
+            problems: x.problems,
+            cue_problems: x.reader.problems,
+        }
+    }
+
+    /// The shots of the sequence the film is, in order (none when its output
+    /// is no sequence).
+    pub fn shots(&self) -> Vec<Shot> {
+        if self.uses_shots() {
+            self.with_shots().shots
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+struct Expander<'a> {
+    fps: f64,
+    duration: f64,
+    made: BTreeMap<String, Component>,
+    problems: Vec<Problem>,
+    shots: Vec<Shot>,
+    reader: Reader<'a>,
+    /// The node whose shots are the film's.
+    main: NodeId,
+}
+
+/// A shot as it is placed.
+struct Placed {
+    start: f64,
+    end: f64,
+    over: bool,
+}
+
+fn num(i: &Item, name: &str) -> Option<f64> {
+    i.params.get(name)?.eval(0.0)?.first().copied()
+}
+
+fn text<'a>(i: &'a Item, name: &str) -> Option<&'a str> {
+    match i.params.get(name) {
+        Some(Param::Text(s)) => Some(s),
+        _ => None,
+    }
+}
+
+fn node<const P: usize, const I: usize>(op: &str, params: [(&str, Param); P], inputs: [(&str, NodeId); I]) -> Node {
+    Node {
+        op: op.to_string(),
+        params: params.map(|(k, v)| (k.to_string(), v)).into(),
+        inputs: inputs.map(|(k, v)| (k.to_string(), v)).into(),
+        ..Default::default()
+    }
+}
+
+fn clear() -> Node {
+    node("solid", [("color", Param::Text("#00000000".into()))], [])
+}
+
+/// `top` over `under`, shown only from `start` up to `end`.
+fn shown(top: &str, under: &str, start: f64, end: f64) -> Node {
+    let mut n = node("over", [], [("fg", top.to_string()), ("bg", under.to_string())]);
+    n.timing = Some(Timing {
+        in_point: Some(start - EARLY),
+        out_point: end.is_finite().then_some(end - EARLY),
+        ..Default::default()
+    });
+    n
+}
+
+/// Everything `from` reads, itself included.
+fn under(nodes: &BTreeMap<NodeId, Node>, from: &[&NodeId]) -> BTreeSet<NodeId> {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<&NodeId> = from.to_vec();
+    while let Some(id) = stack.pop() {
+        let Some((id, n)) = nodes.get_key_value(id) else {
+            continue;
+        };
+        if seen.insert(id.clone()) {
+            stack.extend(n.sources());
+        }
+    }
+    seen
+}
+
+impl Expander<'_> {
+    fn problem(&mut self, node: String, error: bool, message: impl Into<String>) {
+        self.problems.push(Problem {
+            node,
+            error,
+            message: message.into(),
+        });
+    }
+
+    /// Expands the sequences and groups of one graph, named `prefix` in
+    /// messages, on the clock `chain` (when there is one).
+    fn graph(&mut self, nodes: &mut BTreeMap<NodeId, Node>, prefix: &str, chain: Option<&[Timing]>, depth: usize) {
+        let ids: Vec<NodeId> = nodes
+            .iter()
+            .filter(|(_, n)| OPS.contains(&n.op.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if depth >= DEPTH {
+            for id in ids {
+                let why = "sequences nest too deeply (or one holds itself)";
+                self.problem(format!("{prefix}{id}"), true, why);
+                nodes.insert(id, clear());
+            }
+            return;
+        }
+        // What each shows is taken from the graph as it was written.
+        let written = nodes.clone();
+        let mut taken: BTreeSet<NodeId> = BTreeSet::new();
+        let mut sounds: BTreeSet<NodeId> = BTreeSet::new();
+        for id in &ids {
+            let n = &written[id];
+            taken.extend(under(&written, &[id]));
+            sounds.extend(n.items.iter().flat_map(|i| i.sounds.iter().cloned()));
+            match n.op.as_str() {
+                "group" => self.group(id, n, &written, nodes, prefix, chain, depth),
+                _ => self.sequence(id, n, &written, nodes, prefix, chain, depth),
+            }
+        }
+        // A shot's sounds play on its clock, and nowhere else.
+        nodes.retain(|id, _| !sounds.contains(id));
+        // Parts only shots read are in their components now.
+        if prefix.is_empty() && depth == 0 {
+            // (What anything left reads stays, shown or not.)
+            let left: Vec<&NodeId> = nodes
+                .keys()
+                .filter(|id| !taken.contains(*id) || **id == self.main)
+                .collect();
+            let kept = under(nodes, &left);
+            nodes.retain(|id, n| n.op == "audio" || kept.contains(id));
+        }
+    }
+
+    /// Makes what `source` shows a component, and `at` the instance of it on
+    /// `clock`.
+    #[allow(clippy::too_many_arguments)]
+    fn instance(
+        &mut self,
+        at: &str,
+        source: &NodeId,
+        sounds: &[NodeId],
+        clock: Timing,
+        written: &BTreeMap<NodeId, Node>,
+        nodes: &mut BTreeMap<NodeId, Node>,
+        prefix: &str,
+        chain: Option<&[Timing]>,
+        depth: usize,
+    ) {
+        let mut from = vec![source];
+        from.extend(sounds);
+        let mut inside: BTreeMap<NodeId, Node> = under(written, &from)
+            .into_iter()
+            .map(|id| (id.clone(), written[&id].clone()))
+            .collect();
+        // What the graph it is in is given, it is given too.
+        let mut ports = BTreeSet::new();
+        let mut params = BTreeSet::new();
+        let refer = |p: &Param, params: &mut BTreeSet<String>| {
+            if let Param::Text(s) = p
+                && let Some(r) = s.strip_prefix('$').filter(|r| !r.starts_with('$'))
+            {
+                params.insert(r.to_string());
+            }
+        };
+        if !prefix.is_empty() {
+            for n in inside.values() {
+                ports.extend(n.sources().filter_map(|s| s.strip_prefix('$')).map(String::from));
+                n.params.values().for_each(|p| refer(p, &mut params));
+                let items = n.items.iter().flat_map(|i| i.params.values());
+                items.for_each(|p| refer(p, &mut params));
+            }
+        }
+        let own: Option<Vec<Timing>> = chain.map(|c| c.iter().copied().chain([clock]).collect());
+        let named = format!("{prefix}{at}");
+        if let Some(own) = &own {
+            // This is its only instance: its cues can be read now.
+            for (id, n) in inside.iter_mut() {
+                self.read(n, &format!("{named}/{id}"), own);
+            }
+        }
+        self.graph(&mut inside, &format!("{named}/"), own.as_deref(), depth + 1);
+        let name = format!("sequence:{named}");
+        self.made.insert(
+            name.clone(),
+            Component {
+                nodes: inside,
+                output: source.clone(),
+                params: BTreeMap::new(),
+                inputs: ports.iter().cloned().collect(),
+            },
+        );
+        nodes.insert(
+            at.to_string(),
+            Node {
+                op: name,
+                params: params
+                    .into_iter()
+                    .map(|p| (p.clone(), Param::Text(format!("${p}"))))
+                    .collect(),
+                inputs: ports.into_iter().map(|p| (p.clone(), format!("${p}"))).collect(),
+                timing: (clock != Timing::default()).then_some(clock),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Reads a node's cues on the clock `chain`.
+    fn read(&mut self, n: &mut Node, id: &str, chain: &[Timing]) {
+        n.timing = self.reader.timing(n, id, chain);
+        n.timing_cues = None;
+        let own: Vec<Timing> = chain.iter().copied().chain(n.timing).collect();
+        self.reader.params(&mut n.params, id, &own);
+        // (A sequence's shots start on the clock it is on.)
+        for item in &mut n.items {
+            self.reader.params(&mut item.params, id, &own);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group(
+        &mut self,
+        id: &NodeId,
+        n: &Node,
+        written: &BTreeMap<NodeId, Node>,
+        nodes: &mut BTreeMap<NodeId, Node>,
+        prefix: &str,
+        chain: Option<&[Timing]>,
+        depth: usize,
+    ) {
+        let Some(source) = n.inputs.get("source") else {
+            self.problem(format!("{prefix}{id}"), true, "`group` needs an input `source`");
+            nodes.insert(id.clone(), clear());
+            return;
+        };
+        let mut n = n.clone();
+        if let Some(chain) = chain {
+            self.read(&mut n, &format!("{prefix}{id}"), chain);
+        }
+        let t = n.timing.unwrap_or_default();
+        let clock = Timing {
+            in_point: None,
+            out_point: None,
+            ..t
+        };
+        let inner = format!("{id}/in");
+        self.instance(&inner, source, &[], clock, written, nodes, prefix, chain, depth);
+        let empty = format!("{id}/empty");
+        nodes.insert(empty.clone(), clear());
+        let mut top = node("over", [], [("fg", inner), ("bg", empty)]);
+        top.timing = t.has_window().then_some(Timing {
+            in_point: t.in_point,
+            out_point: t.out_point,
+            ..Default::default()
+        });
+        nodes.insert(id.clone(), top);
+    }
+
+    fn on_frame(&self, t: f64) -> f64 {
+        (t * self.fps).round() / self.fps
+    }
+
+    /// Where each shot is, on the sequence's clock.
+    fn place(&mut self, id: &str, items: &[Item], prefix: &str) -> Vec<Placed> {
+        let frame = 1.0 / self.fps;
+        let mut out: Vec<Placed> = Vec::new();
+        // The shots that aren't laid over another, by place.
+        let mut base: Vec<usize> = Vec::new();
+        for (k, i) in items.iter().enumerate() {
+            let over = matches!(i.params.get("over"), Some(Param::Bool(true)));
+            let before = base.last().map(|b| (out[*b].start, out[*b].end));
+            let start = match (num(i, "start"), before) {
+                (Some(s), _) => s,
+                (None, None) => 0.0,
+                (None, Some((s, _))) if over => s,
+                (None, Some((_, e))) if e.is_finite() => e,
+                (None, Some(_)) => {
+                    let why = "says neither when it starts nor how long the shot before it lasts";
+                    self.problem(format!("{prefix}{id}#{}", i.name(k)), true, why);
+                    0.0
+                }
+            };
+            let start = self.on_frame(start);
+            let end = match (num(i, "end"), num(i, "duration")) {
+                (Some(e), _) => self.on_frame(e),
+                (None, Some(d)) => self.on_frame(start + d),
+                (None, None) => f64::INFINITY,
+            };
+            let end = if end.is_finite() { end.max(start + frame) } else { end };
+            if !over {
+                if let Some(b) = base.last().copied() {
+                    if start < out[b].start + frame / 2.0 {
+                        let (it, was) = (i.name(k), items[b].name(b));
+                        let why = format!(
+                            "starts at {start:.3} s, not after `{was}` before it ({:.3} s)",
+                            out[b].start
+                        );
+                        self.problem(format!("{prefix}{id}#{it}"), true, why);
+                    }
+                    if out[b].end < start - frame / 2.0 {
+                        let why = format!(
+                            "nothing shows from {:.3} s, where `{}` ends, until it starts at {start:.3} s",
+                            out[b].end,
+                            items[b].name(b)
+                        );
+                        self.problem(format!("{prefix}{id}#{}", i.name(k)), false, why);
+                    }
+                    out[b].end = out[b].end.min(start.max(out[b].start + frame));
+                }
+                base.push(k);
+            }
+            out.push(Placed { start, end, over });
+        }
+        // A cut-in that doesn't say how long it lasts ends with the shot
+        // under it.
+        for k in 0..out.len() {
+            if out[k].over && !out[k].end.is_finite() {
+                let s = out[k].start;
+                out[k].end = base
+                    .iter()
+                    .map(|b| out[*b].end)
+                    .find(|e| *e > s + frame / 2.0)
+                    .unwrap_or(f64::INFINITY);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sequence(
+        &mut self,
+        id: &NodeId,
+        n: &Node,
+        written: &BTreeMap<NodeId, Node>,
+        nodes: &mut BTreeMap<NodeId, Node>,
+        prefix: &str,
+        chain: Option<&[Timing]>,
+        depth: usize,
+    ) {
+        let mut n = n.clone();
+        if let Some(chain) = chain {
+            self.read(&mut n, &format!("{prefix}{id}"), chain);
+        }
+        // Its own `timing` is its shots' clock.
+        let t = n.timing.unwrap_or_default();
+        let clock = Timing {
+            in_point: None,
+            out_point: None,
+            ..t
+        };
+        if clock != Timing::default() || t.has_window() {
+            let why = "a sequence starts at 0 and plays its shots; put it in a `group` to move it in time";
+            self.problem(format!("{prefix}{id}"), true, why);
+        }
+        let items: Vec<(usize, &Item)> = n.items.iter().enumerate().collect();
+        for (k, i) in &items {
+            if i.source.is_none() {
+                self.problem(
+                    format!("{prefix}{id}#{}", i.name(*k)),
+                    true,
+                    "a shot needs a `source`: the node it shows",
+                );
+            }
+        }
+        let shots: Vec<Item> = items
+            .iter()
+            .filter(|(_, i)| i.source.is_some())
+            .map(|(k, i)| {
+                let mut i = (*i).clone();
+                // (Its name stays the place it was written at.)
+                i.id.get_or_insert_with(|| k.to_string());
+                i
+            })
+            .collect();
+        let placed = self.place(id, &shots, prefix);
+        let film = prefix.is_empty() && depth == 0 && *id == self.main;
+        if film {
+            let frame = |t: f64| (t.min(self.duration) * self.fps).round().max(0.0) as u64;
+            self.shots = shots
+                .iter()
+                .zip(&placed)
+                .map(|(i, p)| Shot {
+                    id: i.id.clone().unwrap_or_default(),
+                    first: frame(p.start),
+                    end: frame(p.end),
+                    over: p.over,
+                })
+                .collect();
+            for (i, p) in shots.iter().zip(&placed) {
+                if p.start > self.duration - 0.5 / self.fps {
+                    let it = format!("{id}#{}", i.id.clone().unwrap_or_default());
+                    let why = format!(
+                        "starts at {:.3} s, after the film ends ({:.3} s)",
+                        p.start, self.duration
+                    );
+                    self.problem(it, false, why);
+                }
+            }
+        }
+        for (i, p) in shots.iter().zip(&placed) {
+            let speed = num(i, "speed").unwrap_or(1.0);
+            // Its clock reads `from` when it starts.
+            let from = num(i, "from").unwrap_or(0.0);
+            let offset = if speed != 0.0 { p.start - from / speed } else { p.start };
+            let clock = Timing {
+                offset,
+                speed,
+                ..Default::default()
+            };
+            let at = format!("{id}/{}", i.id.clone().unwrap_or_default());
+            let source = i.source.as_ref().expect("a shot's source");
+            self.instance(&at, source, &i.sounds, clock, written, nodes, prefix, chain, depth);
+        }
+        // Shots, one after another; then what is laid over them.
+        let mut top = format!("{id}/empty");
+        nodes.insert(top.clone(), clear());
+        let base: Vec<usize> = (0..shots.len()).filter(|k| !placed[*k].over).collect();
+        let mut covers: Vec<(usize, f64)> = Vec::new();
+        for (b, k) in base.iter().copied().enumerate() {
+            let (i, p) = (&shots[k], &placed[k]);
+            let it = format!("{id}/{}", i.id.clone().unwrap_or_default());
+            let into = |j: usize| -> f64 {
+                let kind = text(&shots[j], "transition").unwrap_or("cut");
+                let long = num(&shots[j], "transition_time").unwrap_or(0.5).max(0.0);
+                if kind == "cut" || kind == "cover" {
+                    0.0
+                } else {
+                    self.on_frame(long)
+                }
+            };
+            // It stays under the next one's transition.
+            let end = match base.get(b + 1) {
+                Some(next) if p.end.is_finite() && placed[*next].start <= p.end + 1e-9 => p.end + into(*next),
+                _ => p.end,
+            };
+            let long = into(k);
+            let kind = text(i, "transition").unwrap_or("cut");
+            let below = top.clone();
+            top = format!("{it}/__cut");
+            if long > 0.0 && b > 0 {
+                let mut t = node(
+                    "transition",
+                    [
+                        ("kind", Param::Text(kind.into())),
+                        ("at", Param::Number(p.start)),
+                        ("duration", Param::Number(long)),
+                    ],
+                    [("a", below), ("b", it.clone())],
+                );
+                for k in ["direction", "softness", "color", "ease", "glow", "grain", "center"] {
+                    if let Some(v) = i.params.get(k) {
+                        t.params.insert(k.to_string(), v.clone());
+                    }
+                }
+                let mix = format!("{it}/__mix");
+                nodes.insert(mix.clone(), t);
+                let empty = format!("{id}/empty");
+                nodes.insert(top.clone(), shown(&mix, &empty, f64::MIN / 2.0, end));
+            } else {
+                if long > 0.0 {
+                    let why = "nothing comes before the first shot to go from: it starts with a cut";
+                    self.problem(format!("{prefix}{id}#{}", i.id.clone().unwrap_or_default()), false, why);
+                }
+                nodes.insert(top.clone(), shown(&it, &below, p.start, end));
+            }
+            if kind == "cover" {
+                covers.push((k, num(i, "transition_time").unwrap_or(0.5).max(0.0)));
+            }
+        }
+        for k in (0..shots.len()).filter(|k| placed[*k].over) {
+            let it = format!("{id}/{}", shots[k].id.clone().unwrap_or_default());
+            let below = top.clone();
+            top = format!("{it}/__cut");
+            nodes.insert(top.clone(), shown(&it, &below, placed[k].start, placed[k].end));
+        }
+        for (k, long) in covers {
+            let i = &shots[k];
+            let name = i.id.clone().unwrap_or_default();
+            let Some(with) = &i.with else {
+                let why = "`cover` needs `with`: the node that passes over the cut";
+                self.problem(format!("{prefix}{id}#{name}"), true, why);
+                continue;
+            };
+            // It is halfway through at the cut, on a clock of its own.
+            let (start, end) = (
+                self.on_frame(placed[k].start - long / 2.0),
+                self.on_frame(placed[k].start + long / 2.0),
+            );
+            let clock = Timing {
+                offset: start,
+                ..Default::default()
+            };
+            let at = format!("{id}/{name}/__with");
+            self.instance(&at, with, &[], clock, written, nodes, prefix, chain, depth);
+            let below = top.clone();
+            top = format!("{id}/{name}/__cover");
+            nodes.insert(top.clone(), shown(&at, &below, start, end));
+        }
+        // The sequence itself is the top of them.
+        let last = nodes.remove(&top).expect("the top of a sequence");
+        nodes.insert(id.clone(), last);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timing::resolve_chain;
+    use serde_json::{Value as Json, json};
+
+    fn doc(nodes: Json) -> Document {
+        let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 10},
+            "output": "film", "nodes": nodes});
+        Document::from_json(&text.to_string()).unwrap()
+    }
+
+    /// Three layers, each one shot's.
+    fn film(items: Json) -> Document {
+        let key = json!({"keys": [[0, 0], [10, 10]]});
+        doc(json!({
+            "a": {"op": "solid"}, "b": {"op": "blur", "inputs": {"source": "dot"}, "params": {"radius": key}},
+            "c": {"op": "solid"}, "dot": {"op": "shape", "params": {"radius": key}},
+            "film": {"op": "sequence", "items": items}}))
+    }
+
+    /// The node on top of the film at a frame (what the windows leave open).
+    fn on_top(d: &Document, frame: u64) -> String {
+        let flat = d.flatten().unwrap();
+        let t = frame as f64 / 30.0;
+        let mut at = flat.doc.output.clone();
+        loop {
+            let n = &flat.doc.nodes[&at];
+            if n.op != "over" {
+                return at;
+            }
+            let open = flat.chains.get(&at).is_none_or(|c| resolve_chain(c, t).is_some());
+            at = n.inputs[if open { "fg" } else { "bg" }].clone();
+        }
+    }
+
+    /// What a node's own clock reads at a frame.
+    fn clock(d: &Document, id: &str, frame: u64) -> f64 {
+        let flat = d.flatten().unwrap();
+        resolve_chain(
+            flat.chains.get(id).map(Vec::as_slice).unwrap_or(&[]),
+            frame as f64 / 30.0,
+        )
+        .unwrap()
+    }
+
+    fn problems(d: &Document) -> Vec<String> {
+        let p = d.with_shots().problems;
+        p.into_iter().map(|p| format!("{}: {}", p.node, p.message)).collect()
+    }
+
+    #[test]
+    fn shots_follow_one_another_on_whole_frames() {
+        // 1.01 s is not on a frame: the cut is at frame 30.
+        let d = film(
+            json!([{"id": "open", "source": "a"}, {"id": "mid", "source": "b", "start": 1.01},
+            {"id": "end", "source": "c", "start": 2}]),
+        );
+        assert_eq!(problems(&d), Vec::<String>::new());
+        let seen: Vec<String> = [0, 29, 30, 59, 60, 299].iter().map(|f| on_top(&d, *f)).collect();
+        assert_eq!(
+            seen,
+            [
+                "film/open/a",
+                "film/open/a",
+                "film/mid/b",
+                "film/mid/b",
+                "film/end/c",
+                "film/end/c"
+            ]
+        );
+        let shots: Vec<(String, u64, u64)> = d.shots().into_iter().map(|s| (s.id, s.first, s.end)).collect();
+        let want = [("open", 0, 30), ("mid", 30, 60), ("end", 60, 300)];
+        assert_eq!(shots, want.map(|(i, a, b)| (i.to_string(), a, b)));
+    }
+
+    #[test]
+    fn a_shot_has_its_own_clock_all_the_way_down() {
+        let d = film(json!([{"id": "open", "source": "a", "duration": 2},
+            {"id": "mid", "source": "b", "from": 4, "speed": 0.5}]));
+        // (It starts where the one before it ends.)
+        for id in ["film/mid/b", "film/mid/dot"] {
+            assert!((clock(&d, id, 60) - 4.0).abs() < 1e-9, "{id}");
+            assert!((clock(&d, id, 90) - 4.5).abs() < 1e-9, "{id}");
+        }
+    }
+
+    #[test]
+    fn every_frame_of_a_film_shows_one_shot() {
+        // A frame rate that thirds and seventeenths do not divide.
+        let mut items = vec![];
+        for k in 0..25 {
+            items.push(json!({"id": format!("s{k}"), "source": "a", "start": k as f64 * 0.3711}));
+        }
+        let d = film(json!(items));
+        let shots = d.shots();
+        for f in 0..300 {
+            let of: Vec<&Shot> = shots.iter().filter(|s| (s.first..s.end).contains(&f)).collect();
+            assert_eq!(of.len(), 1, "frame {f}");
+            assert_eq!(on_top(&d, f), format!("film/{}/a", of[0].id), "frame {f}");
+        }
+    }
+
+    #[test]
+    fn what_two_shots_read_is_there_for_each() {
+        let d = film(json!([{"id": "x", "source": "b", "duration": 1}, {"id": "y", "source": "b"}]));
+        assert!((clock(&d, "film/x/dot", 15) - 0.5).abs() < 1e-9);
+        assert!((clock(&d, "film/y/dot", 45) - 0.5).abs() < 1e-9);
+        // And not where only shots read it.
+        assert!(!d.flatten().unwrap().doc.nodes.contains_key("dot"));
+    }
+
+    #[test]
+    fn a_cut_in_lies_over_the_shot_under_it() {
+        let d = film(
+            json!([{"id": "wide", "source": "a"}, {"id": "close", "source": "c", "over": true, "start": 1, "duration": 0.5},
+            {"id": "next", "source": "b", "start": 3}]),
+        );
+        let seen: Vec<String> = [29, 30, 44, 45, 90].iter().map(|f| on_top(&d, *f)).collect();
+        assert_eq!(
+            seen,
+            [
+                "film/wide/a",
+                "film/close/c",
+                "film/close/c",
+                "film/wide/a",
+                "film/next/b"
+            ]
+        );
+        // Without a length it ends with the shot under it.
+        let d = film(
+            json!([{"id": "wide", "source": "a"}, {"id": "close", "source": "c", "over": true, "start": 1},
+            {"id": "next", "source": "b", "start": 3}]),
+        );
+        assert_eq!(on_top(&d, 89), "film/close/c");
+        assert_eq!(on_top(&d, 90), "film/next/b");
+    }
+
+    #[test]
+    fn transitions_and_covers() {
+        let d = film(json!([{"id": "x", "source": "a"},
+            {"id": "y", "source": "b", "start": 2, "transition": "wipe", "transition_time": 0.5, "direction": 90},
+            {"id": "z", "source": "c", "start": 4, "transition": "cover", "with": "dot", "transition_time": 1}]));
+        assert_eq!(problems(&d), Vec::<String>::new());
+        let flat = d.flatten().unwrap();
+        let t = &flat.doc.nodes["film/y/__mix"];
+        assert_eq!(t.op, "transition");
+        assert_eq!(t.params["at"], Param::Number(2.0));
+        assert_eq!(t.params["direction"], Param::Number(90.0));
+        assert_eq!(t.inputs["b"], "film/y/b");
+        // The shot before it stays under it until it is over.
+        let x = &flat.chains["film/x/__cut"][0];
+        assert!((x.out_point.unwrap() - 2.5).abs() < 1e-5);
+        // The cover passes over the cut, halfway through at it.
+        assert_eq!(on_top(&d, 104), "film/y/__mix");
+        assert_eq!(on_top(&d, 105), "film/z/__with/dot");
+        assert_eq!(on_top(&d, 134), "film/z/__with/dot");
+        assert_eq!(on_top(&d, 135), "film/z/c");
+        assert!((clock(&d, "film/z/__with/dot", 120) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sounds_move_with_their_shot_and_play_once() {
+        let d = doc(json!({
+            "a": {"op": "solid"}, "b": {"op": "solid"}, "door": {"op": "audio"}, "music": {"op": "audio"},
+            "film": {"op": "sequence", "items": [{"id": "x", "source": "a"},
+                {"id": "y", "source": "b", "start": 2, "sounds": ["door"]}]}}));
+        let flat = d.flatten().unwrap();
+        let audio: Vec<&String> = flat
+            .doc
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.op == "audio")
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(audio, ["film/y/door", "music"]);
+        assert!((clock(&d, "film/y/door", 60)).abs() < 1e-9);
+        // It may ring on past the cut: no window closes it.
+        assert!(flat.chains["film/y/door"].iter().all(|t| !t.has_window()));
+    }
+
+    #[test]
+    fn a_group_moves_a_part_of_a_picture_whole() {
+        let d = doc(json!({
+            "dot": {"op": "shape", "params": {"radius": {"keys": [[0, 0], [10, 10]]}}},
+            "soft": {"op": "blur", "inputs": {"source": "dot"}},
+            "film": {"op": "group", "inputs": {"source": "soft"}, "timing": {"in": 2, "out": 9, "offset": 2}}}));
+        assert_eq!(on_top(&d, 59), "film/empty");
+        assert_eq!(on_top(&d, 60), "film/in/soft");
+        assert_eq!(on_top(&d, 270), "film/empty");
+        assert!((clock(&d, "film/in/dot", 90) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn what_anything_left_reads_stays() {
+        let d = doc(json!({
+            "dot": {"op": "shape"}, "unused": {"op": "blur", "inputs": {"source": "dot"}},
+            "film": {"op": "group", "inputs": {"source": "dot"}}}));
+        let flat = d.flatten().unwrap();
+        assert!(flat.doc.nodes.contains_key("dot") && flat.doc.nodes.contains_key("film/in/dot"));
+    }
+
+    #[test]
+    fn sequences_inside_shots_have_the_shots_clock() {
+        let d = doc(json!({
+            "a": {"op": "solid"}, "b": {"op": "solid"},
+            "scene": {"op": "sequence", "items": [{"id": "one", "source": "a"}, {"id": "two", "source": "b", "start": 0.7}]},
+            "film": {"op": "sequence", "items": [{"id": "x", "source": "a"}, {"id": "y", "source": "scene", "start": 1.3}]}}));
+        assert_eq!(problems(&d), Vec::<String>::new());
+        let seen: Vec<String> = [38, 39, 59, 60].iter().map(|f| on_top(&d, *f)).collect();
+        assert_eq!(
+            seen,
+            [
+                "film/x/a",
+                "film/y/scene/one/a",
+                "film/y/scene/one/a",
+                "film/y/scene/two/b"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sequence_works_inside_a_component() {
+        let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 10}, "output": "film",
+            "components": {"act": {"params": {"r": 5}, "inputs": ["under"], "output": "s", "nodes": {
+                "dot": {"op": "shape", "params": {"radius": "$r"}},
+                "both": {"op": "over", "inputs": {"fg": "dot", "bg": "$under"}},
+                "s": {"op": "sequence", "items": [{"id": "one", "source": "dot"}, {"id": "two", "source": "both", "start": 1}]}}}},
+            "nodes": {"sky": {"op": "solid"},
+                "film": {"op": "act", "inputs": {"under": "sky"}, "params": {"r": 9}, "timing": {"offset": 2}}}});
+        let d = Document::from_json(&text.to_string()).unwrap();
+        assert_eq!(problems(&d), Vec::<String>::new());
+        let flat = d.flatten().unwrap();
+        assert_eq!(flat.doc.nodes["film/s/two/dot"].params["radius"], Param::Number(9.0));
+        assert_eq!(flat.doc.nodes["film/s/two/both"].inputs["bg"], "sky");
+        assert!((clock(&d, "film/s/two/dot", 90)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cues_place_shots_and_read_on_their_clocks() {
+        let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 10}, "output": "film",
+            "cues": {"names": {"cut": 3.0, "fire": 4.5}},
+            "nodes": {"a": {"op": "solid"},
+                "b": {"op": "solid", "params": {"color": {"keys": [["@fire", [0, 0, 0]], ["@fire+1", [1, 1, 1]]]}}},
+                "film": {"op": "sequence", "items": [{"id": "x", "source": "a"}, {"id": "y", "source": "b", "start": "@cut"}]}}});
+        let d = Document::from_json(&text.to_string()).unwrap();
+        let x = d.with_shots();
+        assert!(x.cue_problems.is_empty(), "{:?}", x.cue_problems);
+        assert_eq!(x.shots[1].first, 90);
+        let flat = d.flatten().unwrap();
+        let Param::Animated { keys, .. } = &flat.doc.nodes["film/y/b"].params["color"] else {
+            panic!("keys")
+        };
+        // A cue is film time; the shot's clock starts at 3 s.
+        assert_eq!(keys.iter().map(|k| k.t).collect::<Vec<_>>(), [1.5, 2.5]);
+    }
+
+    #[test]
+    fn what_is_wrong_is_said() {
+        let has = |d: &Document, what: &str| {
+            let p = problems(d);
+            assert!(p.iter().any(|m| m.contains(what)), "{what}: {p:?}");
+        };
+        has(
+            &film(json!([{"id": "x", "source": "a", "start": 2}, {"id": "y", "source": "b", "start": 1}])),
+            "film#y: starts at 1.000 s, not after `x`",
+        );
+        has(
+            &film(json!([{"id": "x", "source": "a", "duration": 1}, {"id": "y", "source": "b", "start": 2}])),
+            "film#y: nothing shows from 1.000 s",
+        );
+        has(
+            &film(json!([{"id": "x", "source": "a"}, {"id": "y", "source": "b"}])),
+            "film#y: says neither when it starts",
+        );
+        has(&film(json!([{"id": "x"}])), "film#x: a shot needs a `source`");
+        has(
+            &film(json!([{"source": "a"}, {"source": "b", "start": 11}])),
+            "film#1: starts at 11.000 s, after the film ends",
+        );
+        has(
+            &film(json!([{"source": "a"}, {"source": "b", "start": 1, "transition": "cover"}])),
+            "film#1: `cover` needs `with`",
+        );
+        // A film without sequences is left alone.
+        let d = doc(json!({"film": {"op": "solid"}}));
+        assert!(!d.uses_shots() && d.shots().is_empty());
+    }
+}

@@ -37,6 +37,10 @@ const PASSES: &[ExpandPass] = &[
         run: Renderer::pass_looks,
     },
     ExpandPass {
+        used_by: |d| uses_op(d, camera2d::OPS),
+        run: Renderer::pass_cameras,
+    },
+    ExpandPass {
         used_by: |d| uses_op(d, &["captions"]),
         run: Renderer::pass_captions,
     },
@@ -65,6 +69,8 @@ const PER_INSTANCE: &[&str] = &[
     "lottie",
     "light_pool",
     "cast_shadow",
+    "scene2d",
+    "camera2d",
 ];
 
 /// An empty layer.
@@ -205,6 +211,27 @@ impl Renderer {
         {
             return Ok(f.clone());
         }
+        // Shots come first: everything after works inside them.
+        let shots;
+        let mut doc = doc;
+        if doc.uses_shots() {
+            let mut d = doc.clone();
+            let failed = d.load_cues(&self.base_dir).err();
+            let x = d.with_shots();
+            self.report(
+                x.problems
+                    .into_iter()
+                    .filter(|p| p.error)
+                    .map(|p| (p.node, p.message))
+                    .collect(),
+            );
+            match failed {
+                Some(message) => self.diagnose("", message),
+                None => self.report_cues(x.cue_problems),
+            }
+            shots = x.doc;
+            doc = &shots;
+        }
         // Components whose nodes expand from their params get a copy per
         // instance with the instance's values in, so those nodes expand
         // wherever they are.
@@ -315,6 +342,10 @@ impl Renderer {
 
     fn pass_transitions(&mut self, doc: &Document) -> Document {
         self.everywhere(doc, transitions::used_by, transitions::expand)
+    }
+
+    fn pass_cameras(&mut self, doc: &Document) -> Document {
+        self.everywhere(doc, camera2d::used_by, camera2d::expand)
     }
 
     fn pass_looks(&mut self, doc: &Document) -> Document {

@@ -35,6 +35,7 @@ pub mod audio_mix;
 pub mod estimate;
 pub mod export;
 pub mod ffmpeg;
+pub mod master;
 pub mod output;
 pub mod parts;
 #[cfg(all(feature = "audio", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]

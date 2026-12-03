@@ -88,6 +88,7 @@ of the edits). The script is a list of steps:
 {"edit": "remove_item", "node": "film", "item": "hut"}
 {"edit": "move_item", "node": "film", "item": "hut", "to": 0}
 {"edit": "set_cues", "cues": {"src": "vo/timeline.json"}}                 (null clears)
+{"edit": "set_mix", "mix": {"loudness": -14, "voice": {"loudness": -16}}}  (null clears)
 {"edit": "set_component", "name": "lower_third", "component": {...}}      (null removes)
 ```
 

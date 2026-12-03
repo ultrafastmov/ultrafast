@@ -45,6 +45,7 @@ impl Document {
         // Audio drivers are baked into keyframes on the flattened copy, and
         // an `over`'s layers become a chain of two-input `over`s there.
         !self.components.is_empty()
+            || self.uses_shots()
             || self.nodes.values().any(|n| {
                 n.timing.is_some()
                     || n.params.values().any(|p| matches!(p, Param::Audio { .. }))
@@ -54,6 +55,12 @@ impl Document {
     }
 
     pub fn flatten(&self) -> Result<Flat, DocumentError> {
+        if self.uses_shots() {
+            let x = self.with_shots();
+            let mut flat = x.doc.flatten()?;
+            flat.cue_problems.extend(x.cue_problems);
+            return Ok(flat);
+        }
         let mut nodes = BTreeMap::new();
         let mut chains = HashMap::new();
         let mut stack = Vec::new();
@@ -82,6 +89,7 @@ impl Document {
             instance: self.instance,
             short_keys: self.short_keys,
             cues: self.cues.clone(),
+            mix: self.mix.clone(),
             ..Document::of_graph(self.version, self.format, output, nodes)
         };
         // Flattened nodes carry no timing of their own: it lives in chains.
@@ -326,9 +334,9 @@ impl Document {
 }
 
 /// Reads cues as seconds on the clock of the node they are in.
-struct Reader<'a> {
-    cues: Option<&'a Cues>,
-    problems: Vec<(NodeId, CueProblem)>,
+pub(crate) struct Reader<'a> {
+    pub cues: Option<&'a Cues>,
+    pub problems: Vec<(NodeId, CueProblem)>,
 }
 
 impl Reader<'_> {
@@ -354,7 +362,7 @@ impl Reader<'_> {
     }
 
     /// A node's timing, in the time of the graph it lives in (`chain`).
-    fn timing(&mut self, node: &Node, id: &str, chain: &[Timing]) -> Option<Timing> {
+    pub fn timing(&mut self, node: &Node, id: &str, chain: &[Timing]) -> Option<Timing> {
         let mut t = node.timing?;
         if let Some(c) = node.timing_cues.as_deref() {
             if let Some(c) = &c.in_point {
@@ -370,7 +378,7 @@ impl Reader<'_> {
         Some(t)
     }
 
-    fn params(&mut self, params: &mut BTreeMap<String, Param>, id: &str, chain: &[Timing]) {
+    pub fn params(&mut self, params: &mut BTreeMap<String, Param>, id: &str, chain: &[Timing]) {
         for (k, p) in params.iter_mut() {
             if let Some(read) = p.with_cues(k, &mut |c| self.time(c, id, chain)) {
                 *p = read;

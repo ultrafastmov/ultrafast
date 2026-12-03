@@ -1,0 +1,126 @@
+//! `sequence` and `group`, in pixels.
+
+use serde_json::{Value, json};
+use ultrafast_gpu::Device;
+use ultrafast_graph::Document;
+use ultrafast_render::Renderer;
+
+const W: usize = 64;
+const H: usize = 64;
+
+fn doc(nodes: Value, blur: bool) -> Document {
+    let mut format = json!({"width": W, "height": H, "fps": 30, "duration": 4});
+    if blur {
+        format["motion_blur"] = json!({"samples": 8, "shutter": 0.5});
+    }
+    let text = json!({"version": 1, "format": format, "output": "film", "nodes": nodes});
+    Document::from_json(&text.to_string()).unwrap()
+}
+
+fn renderer() -> Renderer {
+    Renderer::new(Device::new().unwrap()).unwrap()
+}
+
+fn draw(r: &mut Renderer, d: &Document, frame: usize) -> Vec<u8> {
+    let px = r.render_rgba8(d, frame as f64 / 30.0).unwrap().0;
+    assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
+    px
+}
+
+fn at(px: &[u8], x: usize, y: usize) -> [u8; 4] {
+    px[(y * W + x) * 4..][..4].try_into().unwrap()
+}
+
+/// A red and a blue shot; a green dot crosses the blue one in its first second.
+fn shots(items: Value) -> Value {
+    json!({
+        "red": {"op": "solid", "params": {"color": "#ff0000"}},
+        "blue": {"op": "solid", "params": {"color": "#0000ff"}},
+        "dot": {"op": "path", "params": {"d": "M-8 -8h16v16h-16Z", "color": "#00ff00",
+            "position": {"keys": [[0, [0, 32]], [1, [64, 32]]]}}},
+        "scene": {"op": "over", "inputs": {"fg": "dot", "bg": "blue"}},
+        "film": {"op": "sequence", "items": items}})
+}
+
+#[test]
+fn cuts_are_clean_under_motion_blur() {
+    let mut r = renderer();
+    let d = doc(
+        shots(json!([{"id": "a", "source": "red"}, {"id": "b", "source": "scene", "start": 1.01}])),
+        true,
+    );
+    let (last, first) = (draw(&mut r, &d, 29), draw(&mut r, &d, 30));
+    assert!(last.chunks(4).all(|p| p == [255, 0, 0, 255]));
+    // No red is left in the new shot's first frame.
+    assert!(first.chunks(4).all(|p| p[0] == 0 && p[3] == 255));
+}
+
+#[test]
+fn moving_a_shot_moves_everything_in_it() {
+    let mut r = renderer();
+    let at_one = doc(
+        shots(json!([{"source": "red"}, {"source": "scene", "start": 1}])),
+        false,
+    );
+    let at_two = doc(
+        shots(json!([{"source": "red"}, {"source": "scene", "start": 2}])),
+        false,
+    );
+    for f in [0, 7, 15] {
+        assert!(
+            draw(&mut r, &at_one, 30 + f) == draw(&mut r, &at_two, 60 + f),
+            "frame {f}"
+        );
+    }
+    // Half a second into the shot the dot is halfway across.
+    assert_eq!(at(&draw(&mut r, &at_two, 75), 32, 32), [0, 255, 0, 255]);
+}
+
+#[test]
+fn transitions_and_cut_ins_show() {
+    let mut r = renderer();
+    let d = doc(
+        shots(
+            json!([{"source": "red"}, {"source": "blue", "start": 1, "transition": "crossfade", "transition_time": 1},
+            {"source": "scene", "over": true, "start": 3, "duration": 0.5}]),
+        ),
+        false,
+    );
+    let mid = at(&draw(&mut r, &d, 45), 32, 32);
+    assert!(mid[0] > 60 && mid[2] > 60, "{mid:?}");
+    assert_eq!(at(&draw(&mut r, &d, 62), 32, 32), [0, 0, 255, 255]);
+    // The cut-in's dot is a quarter of the way over at 3.25 s.
+    let px = draw(&mut r, &d, 98);
+    assert_eq!(at(&px, 17, 32), [0, 255, 0, 255]);
+    assert_eq!(at(&draw(&mut r, &d, 106), 17, 32), [0, 0, 255, 255]);
+}
+
+#[test]
+fn cameras_lights_and_looks_work_inside_shots() {
+    let mut r = renderer();
+    let nodes = json!({
+        "red": {"op": "solid", "params": {"color": "#ff0000"}},
+        "art": {"op": "path", "params": {"d": "M30 30h4v4h-4Z", "tones": "#ffffff #0000ff #00ff00"}},
+        "pool": {"op": "light_pool", "params": {"center": [32, 32], "radius": 30, "squash": 1, "color": "#400000"}},
+        "world": {"op": "scene2d", "items": [{"source": "pool"}, {"source": "art"}]},
+        "lit": {"op": "toon", "inputs": {"source": "world"}, "params": {"angle": 180, "lit_width": 0.5, "shade_width": 1}},
+        "cam": {"op": "camera2d", "inputs": {"scene": "lit"}, "params": {"zoom": {"keys": [[0, 1], [1, 8]]}}},
+        "film": {"op": "sequence", "items": [{"source": "red"}, {"source": "cam", "start": 1}]}});
+    let d = doc(nodes, false);
+    // A second into the shot: 8 times, 32 px wide, from 16 to 48.
+    let px = draw(&mut r, &d, 60);
+    assert_eq!(at(&px, 17, 32), [0, 255, 0, 255]);
+    assert_eq!(at(&px, 32, 32), [255, 255, 255, 255]);
+    assert_eq!(at(&px, 45, 32), [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_group_is_empty_outside_its_window() {
+    let mut r = renderer();
+    let mut nodes = shots(json!([]));
+    nodes["film"] = json!({"op": "group", "inputs": {"source": "dot"}, "timing": {"in": 1, "out": 2, "offset": 1}});
+    let d = doc(nodes, false);
+    assert!(draw(&mut r, &d, 29).iter().all(|v| *v == 0));
+    assert_eq!(at(&draw(&mut r, &d, 45), 32, 32), [0, 255, 0, 255]);
+    assert!(draw(&mut r, &d, 60).iter().all(|v| *v == 0));
+}

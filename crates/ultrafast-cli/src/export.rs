@@ -239,10 +239,15 @@ fn export(
 ) -> Result<()> {
     let doc = crate::load(path)?;
     crate::warn_params(&doc);
+    // With a shot, times count from its start, and it ends where it ends.
+    let shot = crate::named_shot(flag, path, &doc)?;
+    let (from, to) = shot.map_or((0.0, None), |(a, b)| (a, Some(b)));
+    let start: f64 = flag("--from").map(|s| s.parse()).transpose()?.unwrap_or(0.0);
+    let end: Option<f64> = flag("--to").map(|s| s.parse()).transpose()?;
     let opts = ExportOptions {
         settings: crate::export_settings(flag, has)?,
-        start: flag("--from").map(|s| s.parse()).transpose()?.unwrap_or(0.0),
-        end: flag("--to").map(|s| s.parse()).transpose()?,
+        start: from + start,
+        end: end.map(|t| from + t).or(to),
         deadline: None,
         cancel: Some(&STOP),
         memory_wait: crate::memory_wait(),
@@ -310,8 +315,18 @@ fn export(
     Ok(())
 }
 
-/// Size, memory and time, a line each.
+/// Loudness, size, memory and time, a line each.
 fn details(voice: &Voice, rep: &ExportReport, note: &str) {
+    if let Some(l) = &rep.loudness {
+        let limited = match l.limited {
+            x if x > 0.05 => format!(", peaks turned down by up to {x:.1} dB"),
+            _ => String::new(),
+        };
+        voice.out(match l.integrated {
+            Some(i) => format!("  sound {i:.1} LUFS, peaks at {:.1} dBTP{limited}", l.true_peak),
+            None => "  sound: silence".to_string(),
+        });
+    }
     if rep.frames == 0 {
         return;
     }

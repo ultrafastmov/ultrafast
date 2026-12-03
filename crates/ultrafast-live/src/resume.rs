@@ -57,7 +57,10 @@ impl<'a> Keys<'a> {
         // (Where its cues look, and the words there.)
         h.update(&content(&serde_json::to_value(&doc.cues).unwrap_or_default(), dir));
         let base = *h.finalize().as_bytes();
-        let components = content(&serde_json::to_value(&doc.components).unwrap_or_default(), dir);
+        let mut components = HashMap::new();
+        for name in doc.components.keys() {
+            component(doc, name, dir, &mut components);
+        }
         let nodes = doc
             .nodes
             .iter()
@@ -65,8 +68,8 @@ impl<'a> Keys<'a> {
             .map(|(id, n)| {
                 let mut h = blake3::Hasher::new();
                 h.update(&content(&serde_json::to_value(n).unwrap_or_default(), dir));
-                if doc.components.contains_key(&n.op) {
-                    h.update(&components);
+                if let Some(c) = components.get(n.op.as_str()) {
+                    h.update(c);
                 }
                 (id.as_str(), *h.finalize().as_bytes())
             })
@@ -136,6 +139,36 @@ impl<'a> Keys<'a> {
             .into_iter()
             .collect()
     }
+}
+
+/// What a component's picture depends on: its own nodes (sound is mixed in at
+/// the end) and the components they use.
+fn component<'a>(doc: &'a Document, name: &'a str, dir: &Path, known: &mut HashMap<&'a str, [u8; 32]>) -> [u8; 32] {
+    if let Some(k) = known.get(name) {
+        return *k;
+    }
+    // (One that holds itself is refused elsewhere; here it ends the walk.)
+    known.insert(name, [0; 32]);
+    let Some(c) = doc.components.get(name) else {
+        return [0; 32];
+    };
+    let mut h = blake3::Hasher::new();
+    let shown = ultrafast_graph::Component {
+        nodes: c
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.op != "audio")
+            .map(|(k, n)| (k.clone(), n.clone()))
+            .collect(),
+        ..c.clone()
+    };
+    h.update(&content(&serde_json::to_value(&shown).unwrap_or_default(), dir));
+    for n in c.nodes.values().filter(|n| doc.components.contains_key(&n.op)) {
+        h.update(&component(doc, &n.op, dir, known));
+    }
+    let key = *h.finalize().as_bytes();
+    known.insert(name, key);
+    key
 }
 
 /// A node's JSON and, for every text in it that names a file, the file as it
@@ -372,6 +405,37 @@ mod tests {
             k(r#"{"audio_bitrate": "64k"}"#),
             "sound is mixed in at the end"
         );
+    }
+
+    #[test]
+    fn a_change_to_one_shot_of_a_sequence_changes_its_parts_alone() {
+        let film = |radius: f64, gain: f64| {
+            let d = Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+                "nodes": {
+                    "red": {"op": "solid", "params": {"color": "#ff0000"}},
+                    "blue": {"op": "path", "params": {"kind": "circle", "radius": radius, "center": [10, 10]}},
+                    "soft": {"op": "blur", "inputs": {"source": "blue"}, "params": {"radius": 2}},
+                    "door": {"op": "audio", "params": {"src": "a.wav", "gain": gain}},
+                    "film": {"op": "sequence", "items": [{"source": "red"}, {"source": "soft", "start": 10, "sounds": ["door"]},
+                        {"source": "red", "start": 20}]}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            d.with_shots().doc
+        };
+        let (a, b, louder) = (film(5.0, 1.0), film(6.0, 1.0), film(5.0, 0.5));
+        assert_eq!(key(&a, 0.0, 9.9), key(&b, 0.0, 9.9));
+        assert_ne!(key(&a, 10.0, 19.9), key(&b, 10.0, 19.9));
+        assert_eq!(key(&a, 20.0, 29.0), key(&b, 20.0, 29.0));
+        for (from, to) in [(0.0, 9.9), (10.0, 19.9), (20.0, 29.0)] {
+            assert_eq!(
+                key(&a, from, to),
+                key(&louder, from, to),
+                "sound is mixed in at the end"
+            );
+        }
     }
 
     #[test]

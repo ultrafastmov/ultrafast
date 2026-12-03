@@ -68,6 +68,9 @@ fn copy_for(
     let mut copy = c.clone();
     for (id, n) in copy.nodes.iter_mut() {
         n.params = substitute(&n.params, &values);
+        for i in &mut n.items {
+            i.params = substitute(&i.params, &values);
+        }
         if holds.contains(&n.op) {
             let op = n.op.clone();
             n.op = copy_for(doc, holds, &op, &n.params, &format!("{path}/{id}"), depth + 1, made);

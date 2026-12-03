@@ -15,7 +15,7 @@ pub fn used_by(doc: &Document) -> bool {
     doc.nodes.values().any(|n| OPS.contains(&n.op.as_str()))
 }
 
-type Nodes = BTreeMap<NodeId, Node>;
+pub(crate) type Nodes = BTreeMap<NodeId, Node>;
 
 /// Every look of `doc` as the nodes it stands for.
 pub fn expand(doc: &Document) -> Expansion {
@@ -44,14 +44,18 @@ pub fn expand(doc: &Document) -> Expansion {
 /// A param's value, or what it is when not set.
 #[derive(Clone)]
 pub(crate) struct Value {
-    param: Option<Param>,
+    pub param: Option<Param>,
     default: Vec<f64>,
 }
 
 impl Value {
     pub fn of(n: &Node, name: &str, default: &[f64]) -> Value {
+        Value::of_param(n.params.get(name).cloned(), default)
+    }
+
+    pub fn of_param(param: Option<Param>, default: &[f64]) -> Value {
         Value {
-            param: n.params.get(name).cloned(),
+            param,
             default: default.to_vec(),
         }
     }
@@ -75,7 +79,7 @@ impl Value {
         self.at(t).first().copied().unwrap_or(0.0)
     }
 
-    fn animated(&self) -> bool {
+    pub fn animated(&self) -> bool {
         self.param.as_ref().is_some_and(Param::is_animated)
     }
 }
@@ -88,37 +92,67 @@ impl<F: Fn(f64) -> Vec<f64> + Send + Sync> Motion for Worked<F> {
     }
 }
 
-/// Params worked out of `from` by `f`, as many numbers each as `parts` says:
+/// Params worked out of `from` by `f`, as many numbers each as `lens` says:
 /// plain numbers unless one of `from` moves (or `moves` does).
+pub(crate) fn worked_all(
+    from: &[&Value],
+    moves: bool,
+    lens: &[usize],
+    f: impl Fn(f64) -> Vec<f64> + Send + Sync + 'static,
+) -> Vec<Param> {
+    let mut at = 0;
+    let places: Vec<(usize, usize)> = lens
+        .iter()
+        .map(|len| {
+            at += len;
+            (at - len, *len)
+        })
+        .collect();
+    if !moves && !from.iter().any(|v| v.animated()) {
+        let all = f(0.0);
+        return places
+            .into_iter()
+            .map(|(from, len)| match len {
+                1 => Param::Number(all[from]),
+                _ => Param::Vector(all[from..from + len].to_vec()),
+            })
+            .collect();
+    }
+    let of: Arc<Shared> = Shared::new(Worked(f));
+    places
+        .into_iter()
+        .map(|(from, len)| {
+            Param::Computed(Computed {
+                of: of.clone(),
+                from,
+                len,
+            })
+        })
+        .collect()
+}
+
+/// [`worked_all`], a known number of them.
 pub(crate) fn worked<const N: usize>(
     from: &[&Value],
     moves: bool,
-    parts: [usize; N],
+    lens: [usize; N],
     f: impl Fn(f64) -> Vec<f64> + Send + Sync + 'static,
 ) -> [Param; N] {
-    let mut at = 0;
-    let place = parts.map(|len| {
-        at += len;
-        (at - len, len)
-    });
-    if !moves && !from.iter().any(|v| v.animated()) {
-        let all = f(0.0);
-        return place.map(|(from, len)| match len {
-            1 => Param::Number(all[from]),
-            _ => Param::Vector(all[from..from + len].to_vec()),
-        });
-    }
-    let of: Arc<Shared> = Shared::new(Worked(f));
-    place.map(|(from, len)| {
-        Param::Computed(Computed {
-            of: of.clone(),
-            from,
-            len,
-        })
-    })
+    worked_all(from, moves, &lens, f)
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one param a length"))
 }
 
-fn node<const P: usize, const I: usize>(op: &str, params: [(&str, Param); P], inputs: [(&str, NodeId); I]) -> Node {
+/// An empty layer.
+pub(crate) fn clear() -> Node {
+    node("solid", [("color", Param::Text("#00000000".into()))], [])
+}
+
+pub(crate) fn node<const P: usize, const I: usize>(
+    op: &str,
+    params: [(&str, Param); P],
+    inputs: [(&str, NodeId); I],
+) -> Node {
     Node {
         op: op.to_string(),
         params: params.map(|(k, v)| (k.to_string(), v)).into(),

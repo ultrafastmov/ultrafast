@@ -116,6 +116,21 @@ class AnimatedAudio(TypedDict, total=False):
 Animated = Union["AnimatedKeys", "AnimatedExpr", "AnimatedWiggle", "AnimatedOscillate", "AnimatedAudio"]
 
 
+class Duck(TypedDict, total=False):
+    """it dips while another bus is heard"""
+    attack: float  # seconds to go down. Default: 0.06.
+    by: float  # dB down. Default: 9.
+    release: float  # seconds to come back. Default: 0.7.
+    under: str  # the bus it makes room for
+
+
+class Bus(TypedDict, total=False):
+    """sounds leveled together"""
+    duck: Duck  # it dips while another bus is heard
+    gain_db: float  # louder or softer than that. Default: 0.
+    loudness: float  # LUFS, before it dips. Default: as it is.
+
+
 Color = Union[str, Numbers]
 
 
@@ -176,12 +191,17 @@ class Format(TypedDict, total=False):
     width: int  # px
 
 
+#: how the sounds are mixed; its other keys are buses, the groups `audio` nodes name in `bus`
+Mix = Dict[str, Any]
+
+
 class Document(TypedDict, total=False):
     """ultrafast document, version 1"""
     components: Dict[str, Component]  # reusable sub-graphs: a node whose op names one is an instance
     cues: Cues
     format: Format
     meta: Dict[str, Any]  # free-form notes and tool data; not rendered
+    mix: Mix
     nodes: Dict[str, Node]  # every node by id
     output: str  # id of the node to render
     version: Literal[1]  # the document format's version; changes within a version are additive
@@ -497,6 +517,32 @@ class DisplaceParams(TypedDict, total=False):
 class BlurParams(TypedDict, total=False):
     """Params of a `blur` node."""
     radius: Union[float, Animated, ComponentParam]  # sigma px. Default: 8.
+
+
+class Scene2dParams(TypedDict, total=False):
+    """Params of a `scene2d` node."""
+
+
+class Camera2dParams(TypedDict, total=False):
+    """Params of a `camera2d` node."""
+    aperture: Union[float, Animated, ComponentParam]  # blur px per unit of depth away from `focus`. Default: 0.
+    drift: Union[float, Animated, ComponentParam]  # slow wander px, keeps a still shot alive. Default: 0.
+    focus: Union[float, Animated, ComponentParam]  # the depth that is sharp. Default: 1.
+    haze: Union[Color, Animated, ComponentParam]  # air: layers farther than the subject fade toward it
+    haze_amount: Union[float, Animated, ComponentParam]  # 0..1, how far the farthest fades. Default: 0.35.
+    look: Union[float, Vec2, Animated, ComponentParam]  # the world point at the frame's center px. Default: frame center.
+    roll: Union[float, Animated, ComponentParam]  # degrees. Default: 0.
+    seed: Union[float, Animated, ComponentParam]  # another drift and shake. Default: 1.
+    shake: Union[float, Animated, ComponentParam]  # handheld or impact shake px; animate it down to 0. Default: 0.
+    zoom: Union[float, Animated, ComponentParam]  # keys of it move by ratio, so a push feels even. Default: 1.
+
+
+class SequenceParams(TypedDict, total=False):
+    """Params of a `sequence` node."""
+
+
+class GroupParams(TypedDict, total=False):
+    """Params of a `group` node."""
 
 
 class MeshParams(TypedDict, total=False):
@@ -831,9 +877,14 @@ class SvgParams(TypedDict, total=False):
 AudioParams = TypedDict(
     "AudioParams",
     {
+        'at': Union[float, "Animated", "ComponentParam", "Cue"],  # the same as `from`; seconds, or a word cue. Default: 0.
+        'bus': Union[str, "Animated", "ComponentParam"],  # the group of the document's `mix` it belongs to
         'duration': Union[float, "Animated", "ComponentParam"],  # seconds it plays from `from` (0: until the source ends). Default: 0.
+        'fade_in': Union[float, "Animated", "ComponentParam"],  # seconds it rises over. Default: 0.
+        'fade_out': Union[float, "Animated", "ComponentParam"],  # seconds it falls over, to where it ends. Default: 0.
         'from': Union[float, "Animated", "ComponentParam", "Cue"],  # local seconds the sound starts at (silent before). Default: 0.
         'gain': Union[float, "Animated", "ComponentParam"],  # linear, animatable. Default: 1.
+        'gain_db': Union[float, "Animated", "ComponentParam"],  # dB louder or softer, animatable. Default: 0.
         'rate': Union[float, "Animated", "ComponentParam"],  # playback speed with the pitch kept (time stretched). Default: 1.
         'src': Union[str, "Animated", "ComponentParam"],  # any media file with audio
         'start': Union[float, "Animated", "ComponentParam", "Cue"],  # source seconds playing at local time `from`. Default: 0.
@@ -1089,6 +1140,10 @@ Op = Literal[
     'tile',
     'displace',
     'blur',
+    'scene2d',
+    'camera2d',
+    'sequence',
+    'group',
     'mesh',
     'light',
     'camera',
@@ -1165,6 +1220,10 @@ OPS: Tuple[str, ...] = (
     'tile',
     'displace',
     'blur',
+    'scene2d',
+    'camera2d',
+    'sequence',
+    'group',
     'mesh',
     'light',
     'camera',
@@ -1243,6 +1302,10 @@ PARAMS: Dict[str, Any] = {
     'tile': TileParams,
     'displace': DisplaceParams,
     'blur': BlurParams,
+    'scene2d': Scene2dParams,
+    'camera2d': Camera2dParams,
+    'sequence': SequenceParams,
+    'group': GroupParams,
     'mesh': MeshParams,
     'light': LightParams,
     'camera': CameraParams,
@@ -1321,6 +1384,10 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     'tile': ('source',),
     'displace': ('map', 'source'),
     'blur': ('source',),
+    'scene2d': (),
+    'camera2d': ('scene',),
+    'sequence': (),
+    'group': ('source',),
     'mesh': ('texture',),
     'light': (),
     'camera': (),
@@ -1388,6 +1455,8 @@ __all__ = [
     'Audio',
     'AnimatedAudio',
     'Animated',
+    'Duck',
+    'Bus',
     'Color',
     'Item',
     'Timing',
@@ -1397,6 +1466,7 @@ __all__ = [
     'Cues',
     'MotionBlur',
     'Format',
+    'Mix',
     'Document',
     'SolidParams',
     'GradientParams',
@@ -1429,6 +1499,10 @@ __all__ = [
     'TileParams',
     'DisplaceParams',
     'BlurParams',
+    'Scene2dParams',
+    'Camera2dParams',
+    'SequenceParams',
+    'GroupParams',
     'MeshParams',
     'LightParams',
     'CameraParams',

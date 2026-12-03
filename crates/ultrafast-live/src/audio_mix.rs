@@ -1,8 +1,11 @@
 //! Mixes a document's `audio` nodes for export: each node plays its source
 //! from `start` (seconds into the file) at local time `from`, for `duration`
 //! seconds (0: to the end), at `rate` (time stretched, pitch kept), inside
-//! its timing windows, scaled by `gain` (animatable, linear).
+//! its timing windows, scaled by `gain` (animatable, linear) and `gain_db`,
+//! rising over `fade_in` and falling over `fade_out`. With a `mix` in the
+//! document they are leveled together (see [`crate::master`]).
 
+use crate::master::{Loudness, Master};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,10 +21,19 @@ struct Track {
     /// Frame of the whole time-stretched source that `pcm` starts at (0
     /// unless only a span was decoded).
     offset: i64,
+    /// Seconds of the whole time-stretched source.
+    length: f64,
+    /// The bus it is in.
+    bus: Option<String>,
+    /// It has a `gain_db` or fades.
+    shaped: bool,
 }
 
 pub struct AudioMix {
     tracks: Vec<Track>,
+    master: Option<Arc<Master>>,
+    /// What the finished film measures (when the document has a `mix`).
+    pub loudness: Option<Loudness>,
 }
 
 /// Mix block size: timing and gain are evaluated per block.
@@ -72,6 +84,8 @@ impl AudioMix {
         range: Option<(usize, usize)>,
         mut decode: impl FnMut(&Path, f64, Option<(f64, f64)>) -> Result<Option<Arc<Pcm>>, String>,
     ) -> Result<Option<Self>, String> {
+        // A mix is measured over the whole film, whatever part is wanted.
+        let range = range.filter(|_| doc.mix.is_none());
         let flat;
         let (nodes, chains) = if doc.needs_flatten() {
             flat = doc.flatten_in(base_dir).map_err(|e| e.to_string())?;
@@ -109,14 +123,14 @@ impl AudioMix {
             }
             wanted.push((id, node, src, rate, chain, key));
         }
-        let mut decoded: HashMap<String, (Arc<Pcm>, i64)> = HashMap::new();
+        let mut decoded: HashMap<String, (Arc<Pcm>, i64, f64)> = HashMap::new();
         let mut silent: std::collections::HashSet<String> = Default::default();
         let mut tracks = Vec::new();
         for (id, node, src, rate, chain, key) in wanted {
             if silent.contains(&key) {
                 continue;
             }
-            let (pcm, offset) = match decoded.get(&key) {
+            let (pcm, offset, length) = match decoded.get(&key) {
                 Some(p) => p.clone(),
                 None => {
                     let path = ultrafast_render::media_path(base_dir, src);
@@ -136,19 +150,54 @@ impl AudioMix {
                         continue;
                     };
                     let offset = span.map_or(0, |(w0, _)| (w0 / rate * RATE as f64).round() as i64);
-                    decoded.insert(key, (pcm.clone(), offset));
-                    (pcm, offset)
+                    let whole = pcm.frames() as f64 / RATE as f64;
+                    // (Of a span, the file says how long the whole is.)
+                    let length = match span {
+                        Some(_) => ultrafast_media::audio::duration(&path).map_or(whole, |d| d / rate),
+                        None => whole,
+                    };
+                    decoded.insert(key, (pcm.clone(), offset, length));
+                    (pcm, offset, length)
                 }
             };
             tracks.push(Track {
                 pcm,
                 rate,
+                shaped: ["gain_db", "fade_in", "fade_out"]
+                    .iter()
+                    .any(|k| node.params.contains_key(*k)),
+                bus: ultrafast_render::ops::text(node, "bus").map(String::from),
                 node: node.clone(),
                 chain,
                 offset,
+                length,
             });
         }
-        Ok((!tracks.is_empty()).then_some(Self { tracks }))
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+        let mut all = Self {
+            tracks,
+            master: None,
+            loudness: None,
+        };
+        if let Some(mix) = &doc.mix {
+            if let Some((_, why)) = mix.problems().into_iter().find(|(error, _)| *error) {
+                return Err(why);
+            }
+            for t in &all.tracks {
+                if let Some(b) = t.bus.as_ref().filter(|b| !mix.buses.contains_key(*b)) {
+                    return Err(format!(
+                        "an audio node is in bus `{b}`, which the document's `mix` doesn't have"
+                    ));
+                }
+            }
+            let frames = (doc.format.duration * RATE as f64).round() as usize;
+            let (master, loudness) = Master::of(mix, &all, frames);
+            all.master = Some(Arc::new(master));
+            all.loudness = Some(loudness);
+        }
+        Ok(Some(all))
     }
 
     /// Output frames `[from, from + frames)` (48 kHz) as interleaved stereo.
@@ -162,57 +211,118 @@ impl AudioMix {
     /// overwritten). Does not allocate, so it can run on an audio thread.
     pub fn render_into(&self, from: usize, out: &mut [f32]) {
         out.fill(0.0);
-        let frames = out.len() / CHANNELS;
-        for track in &self.tracks {
-            let mut k = 0;
-            while k < frames {
-                let n = BLOCK.min(frames - k);
-                let t = (from + k) as f64 / RATE as f64;
-                if let Some(local) = resolve_chain(&track.chain, t) {
-                    let num = |name: &str, d: f64| {
-                        track
-                            .node
-                            .params
-                            .get(name)
-                            .and_then(|p| p.eval(local))
-                            .and_then(|v| v.first().copied())
-                            .unwrap_or(d)
-                    };
-                    let rate = RATE as f64;
-                    let begin = num("from", 0.0);
-                    let duration = num("duration", 0.0);
-                    // This block's frames inside the sound's window (the
-                    // first frame at or after an edge, float noise aside).
-                    let frame_at = |s: f64| ((s * rate - 1e-6).ceil().max(0.0) as usize).min(n);
-                    let mut lo = frame_at(begin - local);
-                    let hi = if duration > 0.0 {
-                        frame_at(begin + duration - local)
-                    } else {
-                        n
-                    };
-                    // Frame of the (time-stretched) source at the block's
-                    // first frame; nothing plays before the source starts.
-                    let pos = ((num("start", 0.0) / track.rate + local - begin) * rate).round() as i64 - track.offset;
-                    lo = lo.max((-pos).max(0) as usize);
-                    let src = &track.pcm;
-                    if lo < hi && ((pos + lo as i64) as usize) < src.frames() {
-                        let gain = num("gain", 1.0) as f32;
-                        let s0 = (pos + lo as i64) as usize;
-                        let len = (hi - lo).min(src.frames() - s0);
-                        let dst = &mut out[(k + lo) * CHANNELS..(k + lo + len) * CHANNELS];
-                        let from = &src.samples[s0 * CHANNELS..(s0 + len) * CHANNELS];
-                        for (d, s) in dst.iter_mut().zip(from) {
-                            *d += s * gain;
-                        }
-                    }
+        match &self.master {
+            None => self.tracks.iter().for_each(|t| t.add(from, out, |_| 1.0)),
+            Some(m) => {
+                self.add_all(m, from, out);
+                for (i, f) in out.chunks_exact_mut(CHANNELS).enumerate() {
+                    let g = m.film(from + i);
+                    f.iter_mut().for_each(|v| *v *= g);
                 }
-                k += n;
             }
         }
         for s in out.iter_mut() {
             *s = s.clamp(-1.0, 1.0);
         }
     }
+
+    /// Adds the tracks of one bus (None: those in no bus) to `out`, scaled
+    /// by `gain` of each frame.
+    pub(crate) fn add_bus(&self, bus: Option<&str>, from: usize, out: &mut [f32], gain: impl Fn(usize) -> f32 + Copy) {
+        for t in self.tracks.iter().filter(|t| t.bus.as_deref() == bus) {
+            t.add(from, out, gain);
+        }
+    }
+
+    /// Adds every track to `out` at its bus's level.
+    pub(crate) fn add_all(&self, m: &Master, from: usize, out: &mut [f32]) {
+        for t in &self.tracks {
+            match t.bus.as_deref() {
+                None => t.add(from, out, |_| 1.0),
+                Some(b) => t.add(from, out, |frame| m.bus(b, frame)),
+            }
+        }
+    }
+}
+
+impl Track {
+    /// Adds it to `out`, the output from frame `from` on, scaled by `by` of
+    /// each frame.
+    fn add(&self, from: usize, out: &mut [f32], by: impl Fn(usize) -> f32) {
+        let frames = out.len() / CHANNELS;
+        let mut k = 0;
+        while k < frames {
+            let n = BLOCK.min(frames - k);
+            let t = (from + k) as f64 / RATE as f64;
+            if let Some(local) = resolve_chain(&self.chain, t) {
+                let num = |name: &str, d: f64| number(&self.node, name, local, d);
+                let rate = RATE as f64;
+                let begin = begins(&self.node, local);
+                let duration = num("duration", 0.0);
+                // This block's frames inside the sound's window (the
+                // first frame at or after an edge, float noise aside).
+                let frame_at = |s: f64| ((s * rate - 1e-6).ceil().max(0.0) as usize).min(n);
+                let mut lo = frame_at(begin - local);
+                let hi = if duration > 0.0 {
+                    frame_at(begin + duration - local)
+                } else {
+                    n
+                };
+                // Frame of the (time-stretched) source at the block's
+                // first frame; nothing plays before the source starts.
+                let start = num("start", 0.0) / self.rate;
+                let pos = ((start + local - begin) * rate).round() as i64 - self.offset;
+                lo = lo.max((-pos).max(0) as usize);
+                let src = &self.pcm;
+                if lo < hi && ((pos + lo as i64) as usize) < src.frames() {
+                    let mut gain = num("gain", 1.0) as f32;
+                    let s0 = (pos + lo as i64) as usize;
+                    let len = (hi - lo).min(src.frames() - s0);
+                    let dst = &mut out[(k + lo) * CHANNELS..(k + lo + len) * CHANNELS];
+                    let heard = &src.samples[s0 * CHANNELS..(s0 + len) * CHANNELS];
+                    let pairs = dst.chunks_exact_mut(CHANNELS).zip(heard.chunks_exact(CHANNELS));
+                    if !self.shaped {
+                        for (i, (d, s)) in pairs.enumerate() {
+                            let g = gain * by(from + k + lo + i);
+                            d.iter_mut().zip(s).for_each(|(d, s)| *d += s * g);
+                        }
+                    } else {
+                        gain *= 10f64.powf(num("gain_db", 0.0) / 20.0) as f32;
+                        let (rise, fall) = (num("fade_in", 0.0), num("fade_out", 0.0));
+                        // Where it ends by itself, or is told to.
+                        let left = (self.length - start).max(0.0);
+                        let long = if duration > 0.0 { duration.min(left) } else { left };
+                        for (i, (d, s)) in pairs.enumerate() {
+                            let at = local - begin + (lo + i) as f64 / rate;
+                            let g = gain * by(from + k + lo + i) * (faded(at, rise) * faded(long - at, fall)) as f32;
+                            d.iter_mut().zip(s).for_each(|(d, s)| *d += s * g);
+                        }
+                    }
+                }
+            }
+            k += n;
+        }
+    }
+}
+
+/// How far a fade of `long` seconds has come after `at`: a sine squared, as
+/// loud halfway as two that cross need it.
+fn faded(at: f64, long: f64) -> f64 {
+    if long <= 0.0 || at >= long {
+        return 1.0;
+    }
+    (at.max(0.0) / long * std::f64::consts::FRAC_PI_2).sin().powi(2)
+}
+
+fn number(node: &Node, name: &str, local: f64, default: f64) -> f64 {
+    let v = node.params.get(name).and_then(|p| p.eval_vals(local));
+    v.and_then(|v| v.first().copied()).unwrap_or(default)
+}
+
+/// Local seconds a sound starts at: `at`, or `from`.
+fn begins(node: &Node, local: f64) -> f64 {
+    let name = if node.params.contains_key("at") { "at" } else { "from" };
+    number(node, name, local, 0.0)
 }
 
 /// Source seconds `(start, end)` (before the time stretch) of an `audio`
@@ -232,7 +342,7 @@ pub fn played_span(node: &Node, chain: &[Timing], rate: f64, a: usize, b: usize)
                     .and_then(|v| v.first().copied())
                     .unwrap_or(d)
             };
-            let begin = num("from", 0.0);
+            let begin = begins(node, local);
             let duration = num("duration", 0.0);
             let frame_at = |s: f64| ((s * r - 1e-6).ceil().max(0.0) as usize).min(n);
             let mut lo = frame_at(begin - local);

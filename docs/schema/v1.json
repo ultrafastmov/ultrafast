@@ -213,6 +213,45 @@
       ],
       "type": "object"
     },
+    "bus": {
+      "description": "sounds leveled together",
+      "properties": {
+        "duck": {
+          "description": "it dips while another bus is heard",
+          "properties": {
+            "attack": {
+              "description": "seconds to go down. Default: 0.06.",
+              "type": "number"
+            },
+            "by": {
+              "description": "dB down. Default: 9.",
+              "type": "number"
+            },
+            "release": {
+              "description": "seconds to come back. Default: 0.7.",
+              "type": "number"
+            },
+            "under": {
+              "description": "the bus it makes room for",
+              "type": "string"
+            }
+          },
+          "required": [
+            "under"
+          ],
+          "type": "object"
+        },
+        "gain_db": {
+          "description": "louder or softer than that. Default: 0.",
+          "type": "number"
+        },
+        "loudness": {
+          "description": "LUFS, before it dips. Default: as it is.",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "color": {
       "anyOf": [
         {
@@ -508,6 +547,24 @@
         }
       ],
       "type": "array"
+    },
+    "mix": {
+      "additionalProperties": {
+        "$ref": "#/$defs/bus"
+      },
+      "description": "how the sounds are mixed; its other keys are buses, the groups `audio` nodes name in `bus`",
+      "properties": {
+        "loudness": {
+          "description": "of the whole film, LUFS (-14 for YouTube)",
+          "type": "number"
+        },
+        "true_peak": {
+          "description": "the most its peaks reach, dBTP. Default: -1.",
+          "maximum": 0,
+          "type": "number"
+        }
+      },
+      "type": "object"
     },
     "node": {
       "allOf": [
@@ -4577,6 +4634,456 @@
                     "description": "sigma px. Default: 8."
                   }
                 },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "scene2d"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "mode": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "normal",
+                            "multiply",
+                            "screen",
+                            "overlay",
+                            "darken",
+                            "lighten",
+                            "color_dodge",
+                            "color_burn",
+                            "hard_light",
+                            "soft_light",
+                            "difference",
+                            "exclusion",
+                            "hue",
+                            "saturation",
+                            "color",
+                            "luminosity",
+                            "add",
+                            "subtract",
+                            "divide"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "how it blends with the layers behind it"
+                    },
+                    "parallax": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "its depth: 1 the subject, below 1 farther, above 1 nearer, 0 fixed to the screen"
+                    }
+                  }
+                },
+                "type": "array"
+              },
+              "params": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "camera2d"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "inputs": {
+                "properties": {
+                  "scene": {
+                    "description": "id of the node on this port",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "params": {
+                "properties": {
+                  "aperture": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "blur px per unit of depth away from `focus`. Default: 0."
+                  },
+                  "drift": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "slow wander px, keeps a still shot alive. Default: 0."
+                  },
+                  "focus": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the depth that is sharp. Default: 1."
+                  },
+                  "haze": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "air: layers farther than the subject fade toward it"
+                  },
+                  "haze_amount": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how far the farthest fades. Default: 0.35."
+                  },
+                  "look": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the world point at the frame's center px. Default: frame center."
+                  },
+                  "roll": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees. Default: 0."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "another drift and shake. Default: 1."
+                  },
+                  "shake": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "handheld or impact shake px; animate it down to 0. Default: 0."
+                  },
+                  "zoom": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "keys of it move by ratio, so a push feels even. Default: 1."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "sequence"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "color": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/color"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "as `transition` takes it"
+                    },
+                    "direction": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "wipe, push, slide: degrees"
+                    },
+                    "duration": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "seconds; without it the shot lasts until the next one"
+                    },
+                    "end": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "in place of `duration`: when it ends, seconds or a word cue"
+                    },
+                    "from": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "what its own clock reads when it starts"
+                    },
+                    "over": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a cut-in: lies over the shot under it, which goes on"
+                    },
+                    "softness": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "as `transition` takes it"
+                    },
+                    "speed": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "how fast its clock runs"
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "seconds, or a word cue; the shot before it ends here"
+                    },
+                    "transition": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "cut",
+                            "cover",
+                            "crossfade",
+                            "dip",
+                            "wipe",
+                            "push",
+                            "slide",
+                            "iris",
+                            "zoom",
+                            "dissolve",
+                            "glitch",
+                            "blur"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "how it takes over; `cover`: `with` passes over the cut"
+                    },
+                    "transition_time": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "seconds the transition takes"
+                    }
+                  }
+                },
+                "type": "array"
+              },
+              "params": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "group"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "inputs": {
+                "properties": {
+                  "source": {
+                    "description": "id of the node on this port",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "params": {
+                "properties": {},
                 "type": "object"
               }
             }
@@ -9411,6 +9918,37 @@
             "properties": {
               "params": {
                 "properties": {
+                  "at": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/cue"
+                      }
+                    ],
+                    "description": "the same as `from`; seconds, or a word cue. Default: 0."
+                  },
+                  "bus": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the group of the document's `mix` it belongs to"
+                  },
                   "duration": {
                     "anyOf": [
                       {
@@ -9424,6 +9962,34 @@
                       }
                     ],
                     "description": "seconds it plays from `from` (0: until the source ends). Default: 0."
+                  },
+                  "fade_in": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "seconds it rises over. Default: 0."
+                  },
+                  "fade_out": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "seconds it falls over, to where it ends. Default: 0."
                   },
                   "from": {
                     "anyOf": [
@@ -9455,6 +10021,20 @@
                       }
                     ],
                     "description": "linear, animatable. Default: 1."
+                  },
+                  "gain_db": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "dB louder or softer, animatable. Default: 0."
                   },
                   "rate": {
                     "anyOf": [
@@ -11968,6 +12548,10 @@
                 "tile",
                 "displace",
                 "blur",
+                "scene2d",
+                "camera2d",
+                "sequence",
+                "group",
                 "mesh",
                 "light",
                 "camera",
@@ -12112,6 +12696,9 @@
     "meta": {
       "description": "free-form notes and tool data; not rendered",
       "type": "object"
+    },
+    "mix": {
+      "$ref": "#/$defs/mix"
     },
     "nodes": {
       "additionalProperties": {

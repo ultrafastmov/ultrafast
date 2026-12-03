@@ -111,7 +111,7 @@ All mutation goes through `Edit`, which is serializable and batchable:
 current output), `remove_node`, `connect`, `disconnect`, `set_inputs` (all of
 a node's inputs, an `over`'s layers as a list), `set_output`, `set_format`,
 `set_timing`, `set_items`, `add_item`, `set_item`, `remove_item`,
-`move_item`, `set_cues`, `set_component`.
+`move_item`, `set_cues`, `set_mix`, `set_component`.
 
 Each applied batch bumps a document **revision** and produces a `Change` set
 classified as:
@@ -330,6 +330,46 @@ Around it:
   through.
 - A gradient's `steps` are flat bands with edges one pixel wide, whatever
   zooms it.
+
+### Scenes and cameras
+
+A `scene2d` lists flat layers at different depths; a `camera2d` looks at one
+(`camera2d.rs`). Each camera becomes one transform per layer, and the layers
+laid over one another:
+
+- A layer at depth `p` is seen from `home + p (look - home)` and zoomed by
+  `zoom` to the power `p`. The camera is worked out once a moment, for all its
+  layers (a computed param). `zoom` keys move by ratio.
+- A transform is pushed down to what a layer draws, so paths stay sharp and
+  shaders follow. Two cameras on one scene each draw it at their own size.
+- `toon` and `relight` nodes between camera and scene are put on each layer:
+  a light is then in the scene's space.
+- A layer at depth 0 has no transform: it is fixed to the screen.
+
+### Shots
+
+A `sequence` plays a list of shots, and a `group` puts part of a picture on a
+clock of its own (`ultrafast-graph/src/sequence.rs`). What a shot shows, with
+everything under it, becomes a component, and the shot an instance of it that
+starts at 0: moving a shot moves all of it, its `sounds` too. The instances
+are laid over one another in windows on whole frames.
+
+- This comes before every other expansion and uses no GPU. The renderer, the
+  sound mixer, `check` and resumed exports see the same shots.
+- A shot's word cues are read here, on its own clock.
+- Windows open and close a millionth of a second early, so a frame's time
+  worked out through several clocks is never just short of its cut.
+- A resumed export keys each shot's component by itself, without its sounds:
+  changing one shot renders that shot again.
+
+### Sound levels
+
+A document's `mix` names buses (`voice`, `music`, ...) that `audio` nodes join
+(`ultrafast-live/src/master.rs`). The whole film is measured once, in order:
+each bus to its loudness, the gain of buses that dip under others, the film to
+its loudness, then a limiter. Loudness is BS.1770-4, peaks are true peaks
+(`ultrafast-media/src/loudness.rs`). A part exported alone uses the same gains
+as the whole. A document without a `mix` sounds as it always did.
 
 ### Bounds
 

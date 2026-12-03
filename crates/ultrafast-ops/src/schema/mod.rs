@@ -5,6 +5,7 @@
 mod build;
 mod combine;
 mod draw;
+mod film;
 mod light;
 mod simulate;
 mod three;
@@ -72,7 +73,14 @@ const GRADIENT: &[P] = &[
 ];
 
 /// Every op, by family, in the order agents read them.
-const FAMILIES: &[&[OpSchema]] = &[draw::OPS, combine::OPS, three::OPS, simulate::OPS, build::OPS];
+const FAMILIES: &[&[OpSchema]] = &[
+    draw::OPS,
+    combine::OPS,
+    film::OPS,
+    three::OPS,
+    simulate::OPS,
+    build::OPS,
+];
 
 /// Ops only some films use, by pack: known like any other, and left out of
 /// the list agents read first.
@@ -354,6 +362,15 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     } else {
         doc
     };
+    if doc.uses_shots() {
+        for p in doc.with_shots().problems {
+            out.push(Issue {
+                node: p.node,
+                severity: if p.error { "error" } else { "warning" },
+                message: p.message,
+            });
+        }
+    }
     for u in &doc.unread {
         out.push(Issue {
             node: u.node.clone(),
