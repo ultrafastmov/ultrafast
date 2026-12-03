@@ -6,35 +6,112 @@
 //! reads elsewhere is drawn there (see [`Reach::regions`]). A blur
 //! sees as far past what it is asked for as its kernel reaches, a
 //! transition as far as its kind moves the shots (and only while it runs),
-//! a camera (`transform`) over the area it maps into the frame. Anything
-//! else that samples freely (agent shaders, 3D materials, particle sprites,
-//! simulations, non-affine warps) may look anywhere.
+//! a camera (`transform`) over the area it maps into the frame. A shader
+//! that reads layers may look anywhere around where it is itself drawn,
+//! which a camera over it can put far from the frame. Anything else that
+//! samples freely (3D materials, particle sprites, simulations, other
+//! warps) may look anywhere around the frame.
+//!
+//! How much its readers enlarge a layer is found the same way: a vector
+//! layer that several of them share is drawn for the one that shows it
+//! biggest (see [`Reach::zoom`]).
 
 use crate::plan::{GroupKind, Plan};
 use crate::{At, Spread, local_time, transitions};
 use ultrafast_graph::{Document, Format, Node};
 use ultrafast_ops::ops::{self, Form, Rect};
 
+/// What is read of a picture (frame px).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Need {
-    /// Nothing reads it now.
-    Unread,
-    /// Read only inside this rect (frame px).
-    Rect(Rect),
-    /// May be read anywhere.
-    Any,
+struct Need {
+    /// Read inside this rect.
+    exact: Option<Rect>,
+    /// What is drawn over this rect reads it, and may look anywhere around.
+    around: Option<Rect>,
+}
+
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
+        (a, b) => a.or(b),
+    }
 }
 
 impl Need {
+    /// Nothing reads it now.
+    const UNREAD: Need = Need {
+        exact: None,
+        around: None,
+    };
+
+    fn exact(r: Rect) -> Need {
+        Need {
+            exact: Some(r),
+            around: None,
+        }
+    }
+
+    fn around(r: Rect) -> Need {
+        Need {
+            exact: None,
+            around: Some(r),
+        }
+    }
+
     fn join(&mut self, o: Need) {
-        *self = match (*self, o) {
-            (Need::Unread, x) | (x, Need::Unread) => x,
-            (Need::Any, _) | (_, Need::Any) => Need::Any,
-            (Need::Rect(a), Need::Rect(b)) => {
-                Need::Rect([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
-            }
+        *self = Need {
+            exact: union(self.exact, o.exact),
+            around: union(self.around, o.around),
         };
     }
+
+    /// Everywhere it is read, as far as is known.
+    fn all(self) -> Option<Rect> {
+        union(self.exact, self.around)
+    }
+
+    /// What `f` reads of something for each rect of it that is read.
+    fn each(self, f: impl Fn(Rect) -> Need) -> Need {
+        let mut out = self.exact.map_or(Need::UNREAD, &f);
+        out.join(Need {
+            exact: None,
+            around: self.around.and_then(|r| f(r).all()),
+        });
+        out
+    }
+
+    /// The rect a layer is drawn over, where it holds anything: `None` when
+    /// it may be read anywhere around the frame. What may be looked at
+    /// around other places is drawn `past` px beyond them.
+    fn drawn(self, past: [f64; 2], fmt: &Format) -> Option<Rect> {
+        let Some(r) = self.around else { return self.exact };
+        let (w, h) = (fmt.width as f64, fmt.height as f64);
+        let beyond = |r: Rect| r[0] < -w || r[1] < -h || r[2] > 2.0 * w || r[3] > 2.0 * h;
+        if in_frame(r, fmt) && !self.exact.is_some_and(beyond) {
+            return None;
+        }
+        union(self.exact, Some(grow(steps(r, fmt), past[0], past[1])))
+    }
+}
+
+/// Reads on the frame's very edge, and what resampling takes there, are of
+/// the frame.
+fn in_frame(r: Rect, fmt: &Format) -> bool {
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let slack = 2.0 + 0.002 * w.max(h);
+    r[0] >= -slack && r[1] >= -slack && r[2] <= w + slack && r[3] <= h + slack
+}
+
+/// `r` out to quarters of a frame: a slow camera over what reads a still
+/// layer doesn't have it drawn again each frame.
+fn steps(r: Rect, fmt: &Format) -> Rect {
+    let (x, y) = (fmt.width as f64 / 4.0, fmt.height as f64 / 4.0);
+    [
+        (r[0] / x).floor() * x,
+        (r[1] / y).floor() * y,
+        (r[2] / x).ceil() * x,
+        (r[3] / y).ceil() * y,
+    ]
 }
 
 fn grow(r: Rect, x: f64, y: f64) -> Rect {
@@ -55,22 +132,29 @@ fn blur_reach(sigma: f64, px: f64) -> f64 {
     3.0 * sigma + 4.0 + 32.0 * px.max(1.0)
 }
 
+/// The frame, and as far past it as a blur that reaches `pad` px spreads.
+fn near(pad: f64, fmt: &Format) -> Rect {
+    grow([0.0, 0.0, fmt.width as f64, fmt.height as f64], pad, pad)
+}
+
 /// The area of the frame's plane a blur that reaches `pad` px is drawn over
-/// (whatever it has to blur there) when `ask` is read of it: the frame and
-/// as far past it as it spreads, and wherever else it is read. No more than
-/// three frames each way: when that is too far apart, only where it is read,
-/// and when that is too wide, around the frame.
-pub(crate) fn window(ask: Option<Rect>, pad: f64, fmt: &Format) -> Rect {
+/// when `ask` is read of it: the frame and as far past it as it spreads, and
+/// wherever else it is read. What it makes there (all of it lies in `holds`,
+/// as far as that is known) is no more than three frames each way: when that
+/// is too far apart, only where it is read, and when that is too wide, around
+/// the frame.
+pub(crate) fn window(ask: Option<Rect>, pad: f64, holds: Option<Rect>, fmt: &Format) -> Rect {
     let (w, h) = (fmt.width as f64, fmt.height as f64);
-    let near = grow([0.0, 0.0, w, h], pad, pad);
+    let near = near(pad, fmt);
     let Some(r) = ask else { return near };
-    let both = [
-        near[0].min(r[0]),
-        near[1].min(r[1]),
-        near[2].max(r[2]),
-        near[3].max(r[3]),
-    ];
-    let fits = |r: Rect| r[2] - r[0] <= 3.0 * w + 2.0 * pad && r[3] - r[1] <= 3.0 * h + 2.0 * pad;
+    let both = union(Some(near), Some(r)).expect("two rects");
+    let fits = |r: Rect| {
+        let wide = |k: usize| match holds {
+            Some(of) => r[k + 2].min(of[k + 2]) - r[k].max(of[k]),
+            None => r[k + 2] - r[k],
+        };
+        wide(0) <= 3.0 * w + 2.0 * pad && wide(1) <= 3.0 * h + 2.0 * pad
+    };
     if fits(both) {
         both
     } else if fits(r) {
@@ -84,19 +168,19 @@ pub(crate) fn window(ask: Option<Rect>, pad: f64, fmt: &Format) -> Rect {
 /// on `port`.
 fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt: &Format) -> Need {
     match form {
-        Form::Map => Need::Rect(at),
+        Form::Map => Need::exact(at),
         // The map is read in place; the source displaced by up to `amount`.
-        Form::Displace if port == 1 => Need::Rect(at),
+        Form::Displace if port == 1 => Need::exact(at),
         Form::Displace => {
             let a = param(node, "amount", lt).unwrap_or_else(|| ultrafast_graph::Vals::from_slice(&[20.0, 20.0]));
             let ax = a.first().copied().unwrap_or(20.0).abs();
             let ay = a.get(1).copied().unwrap_or(ax).abs();
-            Need::Rect(grow(at, ax + 2.0, ay + 2.0))
+            Need::exact(grow(at, ax + 2.0, ay + 2.0))
         }
         Form::Warp if name == "transform" => {
             let Some(inv) = ops::transform_affine(node, fmt, lt).inverse() else {
                 // At zero scale nothing is read.
-                return Need::Unread;
+                return Need::UNREAD;
             };
             let pts = [(at[0], at[1]), (at[2], at[1]), (at[0], at[3]), (at[2], at[3])].map(|(x, y)| inv.apply(x, y));
             let mut r = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
@@ -107,18 +191,19 @@ fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt
             let [a, b, c, d, ..] = inv.0;
             let foot = (a.abs() + c.abs()).max(b.abs() + d.abs());
             let m = 2.0 + 2.0 * foot;
-            Need::Rect(grow(r, m, m))
+            Need::exact(grow(r, m, m))
         }
         Form::Custom => match transitions::reads(node, at, fmt) {
-            Some(r) => Need::Rect(r),
-            None => Need::Any,
+            Some(r) => Need::exact(r),
+            None => Need::around(at),
         },
+        Form::Warp if name == "twirl" => Need::around(at),
         // Moves each point at most its amplitude across its direction.
         Form::Warp if name == "wave" => {
             let a = num(node, "amplitude", lt, 10.0).abs() + 2.0;
-            Need::Rect(grow(at, a, a))
+            Need::exact(grow(at, a, a))
         }
-        _ => Need::Any,
+        _ => Need::around([0.0, 0.0, fmt.width as f64, fmt.height as f64]),
     }
 }
 
@@ -127,14 +212,10 @@ fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt
 /// four frames' area.
 fn elsewhere(ask: Need, core: Need, fmt: &Format) -> Option<Rect> {
     let (w, h) = (fmt.width as f64, fmt.height as f64);
-    let (Need::Rect(r), Need::Rect(c)) = (ask, core) else {
-        return None;
-    };
-    // (Reads on the frame's very edge, and what resampling takes there.)
-    let slack = 2.0 + 0.002 * w.max(h);
-    if c[0] >= -slack && c[1] >= -slack && c[2] <= w + slack && c[3] <= h + slack {
+    if in_frame(core.all()?, fmt) {
         return None;
     }
+    let r = union(ask.exact, ask.around.map(|r| steps(r, fmt)))?;
     let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
     if rw <= 3.0 * w && rh <= 3.0 * h && rw * rh <= 4.0 * w * h {
         return Some(r);
@@ -159,6 +240,9 @@ pub(crate) struct Reach {
     /// frame is left out, as ever, unless the blur was pushed under a
     /// camera: then the frame cuts through what it blurs.)
     pub regions: Vec<Option<Rect>>,
+    /// The most a vector layer with several readers is enlarged by one of
+    /// them (1 for everything else).
+    zooms: Vec<f64>,
 }
 
 impl Reach {
@@ -175,6 +259,12 @@ impl Reach {
     pub fn region(&self, g: usize) -> Option<Rect> {
         self.regions.get(g).copied().flatten()
     }
+
+    /// How much bigger than it is drawn vector group `g` is shown, when
+    /// several readers share it: by the one that shows it biggest.
+    pub fn zoom(&self, g: usize) -> f64 {
+        self.zooms.get(g).copied().unwrap_or(1.0)
+    }
 }
 
 /// Where each group's output may be read at any of `times` (instants of the
@@ -182,25 +272,33 @@ impl Reach {
 pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64) -> Reach {
     let n = plan.nodes.len();
     let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
-    let mut all = vec![Need::Unread; n];
-    let mut all_core = vec![Need::Unread; n];
+    let vector = |i: Option<&usize>| {
+        let g = i.and_then(|&i| plan.groups.get(plan.group_of[i]));
+        g.is_some_and(|g| g.kind == GroupKind::Raster)
+    };
+    let mut all = vec![Need::UNREAD; n];
+    let mut all_core = vec![Need::UNREAD; n];
+    let mut all_zoom = vec![0.0f64; n];
     for &t in times {
         let t = At { t, frame: frame_t };
         // Everything read of a node, and what is read for itself rather
         // than to be spread by a blur.
-        let mut need = vec![Need::Unread; n];
-        let mut cores = vec![Need::Unread; n];
+        let mut need = vec![Need::UNREAD; n];
+        let mut cores = vec![Need::UNREAD; n];
+        let mut zoom = vec![0.0f64; n];
         if let Some(last) = n.checked_sub(1) {
-            need[last] = Need::Rect(frame);
-            cores[last] = Need::Rect(frame);
+            need[last] = Need::exact(frame);
+            cores[last] = Need::exact(frame);
+            zoom[last] = 1.0;
         }
         for i in (0..n).rev() {
             let (ask, core) = (need[i], cores[i]);
-            if ask == Need::Unread {
+            if ask == Need::UNREAD {
                 continue;
             }
             all[i].join(ask);
             all_core[i].join(core);
+            all_zoom[i] = all_zoom[i].max(zoom[i]);
             let pn = &plan.nodes[i];
             let Some(node) = doc.nodes.get(&pn.id) else {
                 continue;
@@ -213,18 +311,23 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
             let root = plan.group_of.get(i).copied().filter(|&g| g < plan.groups.len());
             let fused = root.is_some_and(|g| plan.groups[g].kind == GroupKind::Fused);
             let (at, at_core) = match root.map(|g| plan.groups[g].kind) {
-                Some(GroupKind::Fused) => match elsewhere(ask, core, &doc.format) {
-                    Some(r) => (Need::Rect(r), Need::Rect(r)),
-                    None => (Need::Rect(frame), Need::Rect(frame)),
-                },
+                Some(GroupKind::Fused) => {
+                    let r = Need::exact(elsewhere(ask, core, &doc.format).unwrap_or(frame));
+                    (r, r)
+                }
                 // (Out of its window it shows its source as it is.)
                 Some(GroupKind::Blur) if on => {
-                    let ask = match ask {
-                        Need::Rect(r) => Some(r),
-                        _ => None,
-                    };
                     let reach = spread.expect("blur").reach();
-                    (Need::Rect(window(ask, reach, &doc.format)), core)
+                    let asked = ask.drawn([0.0, 0.0], &doc.format);
+                    let r = match window(asked, reach, None, &doc.format) {
+                        // Too wide for any other picture; a vector layer is
+                        // drawn only as far as it goes.
+                        r if r == near(reach, &doc.format) && vector(pn.inputs.first()) => {
+                            union(Some(r), asked).expect("a rect")
+                        }
+                        r => r,
+                    };
+                    (Need::exact(r), core)
                 }
                 _ => (ask, core),
             };
@@ -249,6 +352,8 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     }
                 }
             }
+            // What a kernel evaluates is drawn at the size the frame has.
+            let here = if fused { 1.0 } else { zoom[i] };
             // Outside its window only the input it passes through shows.
             let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
             for (port, &src) in pn.inputs.iter().enumerate() {
@@ -261,44 +366,65 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     (Some(_), _) => (at, at_core),
                     (None, Some(s)) => {
                         let far = blur_reach(s.reach() / 3.0, px);
-                        let spread = |n: Need| match n {
-                            Need::Rect(r) => Need::Rect(grow(r, far, far)),
-                            n => n,
-                        };
+                        let spread = |n: Need| n.each(|r| Need::exact(grow(r, far, far)));
                         let core = if pn.under.is_empty() { at_core } else { spread(at_core) };
                         (spread(at), core)
                     }
                     (None, None) => {
-                        let of = |n: Need| match n {
-                            Need::Rect(r) => asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format),
-                            n => n,
-                        };
-                        // A shader's own spread (a transition's streaks, say)
-                        // is cut off at the frame.
-                        let core = match (pn.def.form, of(at_core)) {
-                            (Form::Custom, Need::Rect(_)) => at_core,
-                            (_, n) => n,
+                        let of = |n: Need| n.each(|r| asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format));
+                        // A transition's own spread (its streaks, say) is cut
+                        // off at the frame.
+                        let core = if pn.def.form == Form::Custom && transitions::is_shader(node) {
+                            at_core
+                        } else {
+                            of(at_core)
                         };
                         (of(at), core)
                     }
                 };
                 need[src].join(want);
                 cores[src].join(want_core);
+                let shows = match pn.def.form {
+                    Form::Map | Form::Displace => here,
+                    Form::Warp if pn.def.name == "wave" => here,
+                    Form::Warp if pn.def.name == "transform" && through.is_none() => {
+                        let (most, least) = ops::transform_affine(node, &doc.format, lt).stretch();
+                        here * if ops::undoes(node) { least } else { most }
+                    }
+                    Form::Warp if pn.def.name == "transform" => here,
+                    _ => 1.0,
+                };
+                zoom[src] = zoom[src].max(shows);
             }
         }
     }
-    let rect = |n: Need| match n {
-        Need::Rect(r) => Some(r),
-        _ => None,
-    };
     let out = Reach {
-        needs: plan.groups.iter().map(|g| rect(all[g.root])).collect(),
+        needs: plan
+            .groups
+            .iter()
+            .map(|g| {
+                // (What looks around may look a frame away.)
+                let past = match g.kind {
+                    GroupKind::Blur => [0.0, 0.0],
+                    _ => [frame[2], frame[3]],
+                };
+                all[g.root].drawn(past, &doc.format)
+            })
+            .collect(),
         regions: plan
             .groups
             .iter()
             .map(|g| match g.kind {
                 GroupKind::Fused => elsewhere(all[g.root], all_core[g.root], &doc.format),
                 _ => None,
+            })
+            .collect(),
+        zooms: plan
+            .groups
+            .iter()
+            .map(|g| match all_zoom[g.root] {
+                z if z > 0.0 && g.kind == GroupKind::Raster && plan.readers[g.root] > 1 => z,
+                _ => 1.0,
             })
             .collect(),
     };

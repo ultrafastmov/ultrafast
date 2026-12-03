@@ -346,23 +346,99 @@ fn a_layer_many_shots_show_stays_sharp_in_each() {
     }
 }
 
-/// A mark stamped all over one picture keeps one drawing.
+/// A mark stamped all over one picture keeps one drawing, as fine as they
+/// need and half as fine again (in steps of a fifth).
 #[test]
 fn a_layer_stamped_many_times_at_once_is_drawn_once() {
     let mut one = Renderer::new(Device::new().unwrap()).unwrap();
-    one.render_rgba8(&shots(1, true), 0.05).unwrap();
+    let (want, _) = one.render_rgba8(&shots(1, true), 0.05).unwrap();
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
-    r.render_rgba8(&shots(30, true), 0.05).unwrap();
+    let (got, _) = r.render_rgba8(&shots(30, true), 0.05).unwrap();
     assert!(
-        r.raster_bytes() <= one.raster_bytes(),
+        r.raster_bytes() <= 4 * one.raster_bytes(),
         "{} bytes, {} for one",
         r.raster_bytes(),
         one.raster_bytes()
     );
+    let (got, want) = (sharpness(&got), sharpness(&want));
+    assert!(got > 0.9 * want, "sharpness {got}, {want} drawn by itself");
     // (Up to eight each have their own.)
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     r.render_rgba8(&shots(8, true), 0.05).unwrap();
     assert_eq!(r.raster_bytes(), 8 * one.raster_bytes());
+}
+/// `n` marks at once, of one layer or a layer each; drawn around `o`, in
+/// sizes around `scale`.
+fn marks(n: usize, o: [f64; 2], size: f64, scale: f64, shared: bool) -> Value {
+    let s = size / 20.0;
+    let d = format!(
+        "M {} {} l {} {} l {} {} l {} {} Z M {} {} l {} 0 l 0 {} l {} 0 Z",
+        o[0] - 10.0 * s,
+        o[1] + 8.0 * s,
+        10.0 * s,
+        -18.0 * s,
+        10.0 * s,
+        18.0 * s,
+        -10.0 * s,
+        -5.0 * s,
+        o[0] - 9.0 * s,
+        o[1] + 8.5 * s,
+        18.0 * s,
+        1.5 * s,
+        -18.0 * s,
+    );
+    let mut nodes = json!({"bg": {"op": "solid", "params": {"color": "#102030"}}});
+    let mut under = "bg".to_string();
+    for i in 0..n {
+        let layer = if shared { "mark".to_string() } else { format!("mark{i}") };
+        nodes[&layer] = json!({"op": "path", "params": {"d": d, "color": "#ffffff"}});
+        let at = [40.0 + 60.0 * (i % 5) as f64, 34.0 + 52.0 * (i / 5) as f64];
+        nodes[format!("t{i}")] = put(
+            &layer,
+            o,
+            json!(at),
+            json!(scale * (1.0 - 0.03 * i as f64)),
+            7.0 * i as f64,
+        );
+        nodes[format!("o{i}")] = over(&format!("t{i}"), &under);
+        under = format!("o{i}");
+    }
+    nodes["out"] = over(&under, "bg");
+    nodes
+}
+
+/// A layer more than eight transforms show at once is drawn once for all of
+/// them: whole wherever it lies, and as sharp as a layer for each.
+#[test]
+fn a_layer_shown_many_times_at_once_is_whole_and_sharp() {
+    for (name, o, size, scale) in [
+        ("as drawn", [160.0, 90.0], 40.0, 1.0),
+        ("drawn around its own (0, 0)", [0.0, 0.0], 40.0, 1.0),
+        ("far off and shown small", [4200.0, 2600.0], 1200.0, 1.0 / 30.0),
+        ("small and shown big", [60.0, 40.0], 5.0, 8.0),
+    ] {
+        for mb in [None, Some(4)] {
+            let draw = |shared: bool| {
+                let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+                let d = doc_with(marks(13, o, size, scale, shared), "out", mb);
+                r.render_rgba8(&d, 0.5).unwrap().0
+            };
+            let (got, want) = (draw(true), draw(false));
+            let lit = |px: &[u8]| px.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>();
+            assert!(lit(&want) > 1.2 * 16.0 * (W * H) as f64, "{name}: in the picture");
+            assert!(
+                (lit(&got) / lit(&want) - 1.0).abs() < 0.02,
+                "{name}, motion blur {mb:?}: {} and {}",
+                lit(&got),
+                lit(&want)
+            );
+            let (s, w) = (sharpness(&got), sharpness(&want));
+            assert!(
+                s > 0.85 * w,
+                "{name}, motion blur {mb:?}: sharpness {s}, {w} drawn each"
+            );
+        }
+    }
 }
 /// A figure drawn around `o` in its own space, put into the frame by the
 /// transforms over it: the picture is the same wherever `o` is.
@@ -499,7 +575,11 @@ fn a_part_several_transforms_read_is_whole_for_each() {
 #[test]
 fn looks_on_a_figure_lose_nothing() {
     let walk = || json!({"keys": [{"t": 0, "v": [140, 90], "ease": "linear"}, {"t": 2, "v": [180, 90]}]});
-    let looks: [(&str, &dyn Fn([f64; 2]) -> Value); 8] = [
+    let shade = |of: &str, code: &str| {
+        let code = format!("float4 shade(float2 pos, float px) {{ {code} }}");
+        json!({"op": "shader", "inputs": {"in0": of}, "params": {"code": code}})
+    };
+    let looks: [(&str, &dyn Fn([f64; 2]) -> Value); 13] = [
         (
             "blur",
             &|_| json!({"op": "blur", "inputs": {"source": "pair"}, "params": {"radius": 4}}),
@@ -532,6 +612,25 @@ fn looks_on_a_figure_lose_nothing() {
             "lut",
             &|_| json!({"op": "adjust", "inputs": {"source": "pair"}, "params": {"saturation": 0.9}}),
         ),
+        // (Shaders may read a layer anywhere: an outline is one over a blur.)
+        (
+            "outline",
+            &|_| json!({"op": "stroke_outline", "inputs": {"source": "pair"}, "params": {"width": 4, "color": "#ffffff"}}),
+        ),
+        (
+            "outline of a path",
+            &|_| json!({"op": "stroke_outline", "inputs": {"source": "b"}, "params": {"width": 4, "color": "#ffffff"}}),
+        ),
+        ("shader", &|_| shade("pair", "return input(0, pos);")),
+        ("shader that looks beside it", &|_| {
+            shade("pair", "return max(input(0, pos), input(0, pos + float2(5, 4)));")
+        }),
+        ("shader of a blur", &|_| {
+            shade(
+                "soft",
+                "return smoothstep(0.3, 0.5, input(0, pos).a) * float4(1, 1, 1, 1);",
+            )
+        }),
     ];
     for (name, look) in looks {
         let figure = |o: [f64; 2]| {
@@ -539,6 +638,7 @@ fn looks_on_a_figure_lose_nothing() {
                 "a": bar(o, -35.0, -30.0, 50.0, 40.0, "#f0a020"),
                 "b": bar(o, -10.0, -20.0, 45.0, 45.0, "#f06060"),
                 "pair": over("b", "a"),
+                "soft": {"op": "blur", "inputs": {"source": "pair"}, "params": {"radius": 5}},
                 "look": look(o),
                 "top": put("look", o, walk(), json!(1), 0.0),
             })

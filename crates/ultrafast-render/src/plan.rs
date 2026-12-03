@@ -159,6 +159,8 @@ pub struct Plan {
     pub groups: Vec<Group>,
     /// For each node, the group it is the root of (usize::MAX if inlined).
     pub group_of: Vec<usize>,
+    /// For each node, how many inputs it feeds.
+    pub readers: Vec<usize>,
     /// For each node, the one group it is part of ([`SHARED`] when several
     /// groups evaluate it, usize::MAX when none): an O(1) membership test.
     pub owner: Vec<usize>,
@@ -653,6 +655,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         nodes,
         groups,
         group_of,
+        readers: consumers.iter().map(Vec::len).collect(),
         owner,
         slot_count,
         output_slot,

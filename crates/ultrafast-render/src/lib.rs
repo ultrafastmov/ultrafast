@@ -496,10 +496,14 @@ struct Active {
     /// Where each group's output can be non-transparent (frame px), as the
     /// last pass that ran it found.
     bounds: Vec<ops::Rect>,
-    /// Per blur group: the fused groups reading it, when every reader can
-    /// sample it at the reduced resolution it is computed at (fused groups
-    /// outside their loops, and blurs); None when it must be full size.
+    /// Per blur group, and per vector group that several nodes read: the
+    /// fused groups reading it, when every reader can sample it at whatever
+    /// resolution it is drawn at (fused groups outside their loops, and
+    /// blurs); None when it must have the view's.
     low_readers: Vec<Option<Vec<usize>>>,
+    /// How finely each vector group was drawn last, and in which frame (its
+    /// motion-blur samples share that).
+    fine: Vec<(u64, f64)>,
 }
 
 /// A motion-blurred frame's schedule, for the passes that run it.
@@ -700,6 +704,9 @@ const RASTER_BUCKET: u32 = 64;
 const MB_SAMPLE_COMPOSITE: usize = 8;
 /// Largest raster region side, in pixels.
 const MAX_RASTER: i64 = 8192;
+/// A vector layer that several readers share is drawn finer than the view, for
+/// the one that shows it biggest, in no more than this many frames' texels.
+const SHARED_TEXELS: f64 = 4.0;
 /// Frames of an image sequence decoded ahead of the playhead.
 const SEQUENCE_AHEAD: usize = 12;
 
@@ -1497,6 +1504,7 @@ impl Renderer {
             borrowed: vec![false; n],
             bounds: vec![ops::UNBOUNDED; n],
             low_readers: low,
+            fine: vec![(0, 1.0); n],
         });
         Ok(true)
     }
@@ -2460,7 +2468,8 @@ impl Renderer {
         // frame-sized running sum; small ones (a word) are copied and summed
         // over their union at the end.
         let d = out.tex.desc();
-        let large = d.width as u64 * d.height as u64 * 4 >= frame.width as u64 * frame.height as u64;
+        let large = out.scale == self.view.px
+            && d.width as u64 * d.height as u64 * 4 >= frame.width as u64 * frame.height as u64;
         // Drawn elsewhere than the frame (each sample in the same place): a
         // sum on its own grid.
         let apart = self.needs.region(gi).is_some() && (d.width, d.height) != (frame.width, frame.height);
@@ -2537,8 +2546,9 @@ impl Renderer {
                 let e = extent(s);
                 u = [u[0].min(e[0]), u[1].min(e[1]), u[2].max(e[2]), u[3].max(e[3])];
             }
-            // The union on the device grid (texels of the view's size).
-            let px = self.view.px as f64;
+            // The union on the samples' grid (texels of the view's size, but
+            // for a layer its readers share, drawn finer).
+            let px = acc.stash[0].scale as f64;
             let (x0, y0) = ((u[0] / px).floor(), (u[1] / px).floor());
             let bucket = |v: f64| ((v.max(1.0) as u32).div_ceil(RASTER_BUCKET) * RASTER_BUCKET).max(RASTER_BUCKET);
             let desc = TextureDesc {
@@ -2929,6 +2939,7 @@ impl Renderer {
             borrowed,
             bounds,
             low_readers,
+            fine,
         } = active;
         self.ran.clear();
         self.ran.resize(plan.groups.len(), false);
@@ -3240,11 +3251,26 @@ impl Renderer {
             // A raster chain shows while its raster node is active; a timed
             // transform outside its window passes it through unmoved.
             let drawn_path = g.raster.as_ref().filter(|_| g.kind == GroupKind::Raster);
+            // Where a raster group's output is read now (see `reach`).
+            let need = match self.no_framed {
+                true => None,
+                false => self.needs.get(gi).copied().flatten(),
+            };
+            // Its texels' size, frame px.
+            let texel = match drawn_path {
+                Some(_) if fine[gi].0 == self.frame_no => px / fine[gi].1 as f32,
+                Some(rc) => {
+                    let f = self.fineness(plan, gi, rc, doc, when, need, low_readers[gi].as_deref())?;
+                    fine[gi] = (self.frame_no, f);
+                    px / f as f32
+                }
+                None => px,
+            };
             let raster_geo = drawn_path.map(|rc| {
                 // Built on the device grid: the view's density times the
                 // transforms the raster absorbed (curves flattened and glyphs
                 // drawn for that size).
-                let d = 1.0 / px as f64;
+                let d = 1.0 / texel as f64;
                 let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
                 let rn = &plan.nodes[rc.node];
                 let (lt, on) = local_time(rn, when);
@@ -3259,16 +3285,11 @@ impl Renderer {
                 (Some(rc), Some((rn, _, _, _, true)))
                     if plan.nodes[rn].lit.is_some() || doc.nodes.get(&plan.nodes[rn].id).is_some_and(texture::on) =>
                 {
-                    let d = 1.0 / px as f64;
+                    let d = 1.0 / texel as f64;
                     let color = [4, 5, 6, 7].map(|i| self.scratch[i]);
                     light::Paint::of(plan, doc, rn, &rc.transforms, ops::Affine::scale(d, d), when, color)
                 }
                 _ => None,
-            };
-            // Where a raster group's output is read now (see `reach`).
-            let need = match self.no_framed {
-                true => None,
-                false => self.needs.get(gi).copied().flatten(),
             };
 
             // Static groups rerun only when params, inputs or upstream changed.
@@ -3288,8 +3309,9 @@ impl Renderer {
                 } else {
                     need
                 };
-                let window = reach::window(ask, spread.reach(), &doc.format);
-                (src, intersect(spread.grow(src), window), spread)
+                let holds = spread.grow(src);
+                let window = reach::window(ask, spread.reach(), Some(holds), &doc.format);
+                (src, intersect(holds, window), spread)
             });
             if g.is_static {
                 let mut ids: Vec<usize> = inputs.iter().map(|p| p.tex.id()).collect();
@@ -3365,20 +3387,20 @@ impl Renderer {
                 GroupKind::Raster => {
                     let (rn, outer, key, lt, on) = raster_geo.expect("raster group");
                     let geo = if on {
-                        self.geometry(&plan.nodes[rn].id, doc, lt, outer, key)?
+                        self.geometry(&plan.nodes[rn].id, doc, lt, outer, key, texel)?
                     } else {
                         Arc::new(geom::Geometry::default())
                     };
                     // A lit edge is cut by coverage a little past it.
                     let need = need.map(|r| match &lit {
                         Some(l) => {
-                            let m = l.margin(px as f64);
+                            let m = l.margin(texel as f64);
                             [r[0] - m, r[1] - m, r[2] + m, r[3] + m]
                         }
                         None => r,
                     });
                     let past = lit.as_ref().map_or(0.0, light::Paint::past);
-                    let region = self.raster_region(&geo, need, past);
+                    let region = self.raster_region(&geo, need, past, texel);
                     // The same geometry in the same paint over the same
                     // region as last time: its texture still holds it (text
                     // that has settled, shapes between keys, motion-blur
@@ -3414,9 +3436,9 @@ impl Renderer {
                     let placed = match &lit {
                         Some(l) => {
                             let id = &plan.nodes[rn].id;
-                            self.encode_lit(id, &geo, l, prev, region, doc, t, list)?
+                            self.encode_lit(id, &geo, l, prev, region, texel, doc, t, list)?
                         }
-                        None => self.encode_raster(&geo, prev, opacity, region, doc, t, list)?,
+                        None => self.encode_raster(&geo, prev, opacity, region, texel, doc, t, list)?,
                     };
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
@@ -4257,15 +4279,21 @@ fn live_unless(plan: &Plan, t: At, roots: &[usize], faded: impl Fn(usize) -> boo
     plan.groups.iter().map(|g| g.nodes.iter().any(|&m| live[m])).collect()
 }
 
-/// Per blur group, the fused groups reading it when every reader samples
-/// its inputs where it needs them (fused groups outside their loops, which
-/// read layer textures texel for texel, and other blurs): such a blur can
-/// stay at the reduced resolution it is computed at. Never the output.
+/// Per blur group, and per vector group that several nodes read, the fused
+/// groups reading it when every reader samples its inputs where it needs them
+/// (fused groups outside their loops, which read layer textures texel for
+/// texel, and blurs): such a blur can stay at the reduced resolution it is
+/// computed at, such a layer be drawn finer. Never the output.
 fn low_readers(plan: &Plan) -> Vec<Option<Vec<usize>>> {
     let ng = plan.groups.len();
     (0..ng)
         .map(|g| {
-            if plan.groups[g].kind != GroupKind::Blur || g + 1 == ng {
+            let shared = match plan.groups[g].kind {
+                GroupKind::Blur => true,
+                GroupKind::Raster => plan.readers[plan.groups[g].root] > 1,
+                _ => false,
+            };
+            if !shared || g + 1 == ng {
                 return None;
             }
             let mut fused = Vec::new();

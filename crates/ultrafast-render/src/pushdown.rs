@@ -34,7 +34,10 @@
 //! - Another reader. A layer several transforms read (a world two cameras
 //!   look at, one fill in every part of a figure) would be drawn once,
 //!   unmoved, and stretched by each: so each transform gets its own copy of
-//!   it, named `layer/transform` (it reports as `layer`).
+//!   it, named `layer/transform` (it reports as `layer`). A vector layer that
+//!   more than [`MAX_COPIES`] show at once is drawn once for all of them
+//!   instead, where they look and as finely as the one that shows it biggest
+//!   needs (see `Renderer::fineness`).
 
 use std::collections::{BTreeMap, HashMap};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
@@ -206,10 +209,13 @@ fn worth_moving(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> 
 }
 
 /// With more readers than this on screen at once, a vector layer keeps one
-/// shared drawing: a mark stamped all over the frame is cheaper stretched
-/// than drawn each time. (Cameras that show it in turn, one a shot, can be
-/// any number.)
+/// shared drawing: a mark stamped all over the frame is cheaper drawn once,
+/// as finely as its biggest reader needs, than for each. (Cameras that show
+/// it in turn, one a shot, can be any number.)
 pub const MAX_COPIES: usize = 8;
+/// A shared drawing takes at most four frames of memory, so a layer bigger
+/// than the frame is stretched past this zoom.
+const SHARED_ZOOM: f64 = 2.0;
 /// The same for a generator worth caching (a shader, noise): copies are
 /// evaluated again for every pixel.
 const MAX_HEAVY_COPIES: usize = 4;
@@ -632,15 +638,27 @@ pub fn notes(flat: &Flat) -> Vec<(NodeId, String)> {
         if let Some(&readers) = movers.get(id.as_str()).filter(|n| **n > 1)
             && let Some(Copies::AtOnce(most)) = copies(&doc.nodes, id, &mut known)
         {
-            let cost = match drawn(&doc.nodes, id) {
-                true => "a zoom softens it",
-                false => "what lies outside the frame before it moves is cut off",
+            let why = match drawn(&doc.nodes, id) {
+                true => {
+                    let readers = |n: &&NodeId| doc.nodes[*n].inputs.get("source") == Some(id);
+                    let zoom = order
+                        .iter()
+                        .filter(|n| doc.nodes[*n].op == "transform")
+                        .filter(readers)
+                        .map(|n| zoom(&doc.nodes[n], doc, flat.chains.get(n)))
+                        .fold(0.0, f64::max);
+                    if zoom <= SHARED_ZOOM {
+                        continue;
+                    }
+                    format!(
+                        "so it is drawn once for all of them, at most four frames big, and the zoom of up to {zoom:.1} times comes out soft where it is bigger than the frame. Give the ones that zoom in a copy of their own"
+                    )
+                }
+                false => "so it is drawn once and stretched by each: what lies outside the frame before it moves is cut off. Give the ones that zoom or move it far a copy of their own".into(),
             };
             out.push((
                 named(id),
-                format!(
-                    "{readers} transforms show it, more than {most} of them at the same moment, so it is drawn once and stretched by each: {cost}. Give the ones that zoom or move it far a copy of their own"
-                ),
+                format!("{readers} transforms show it, more than {most} of them at the same moment, {why}"),
             ));
         }
     }

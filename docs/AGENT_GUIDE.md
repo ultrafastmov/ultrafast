@@ -168,7 +168,8 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
 - One set can serve any number of shots, each with its own camera: every
   camera draws the set's text and paths for itself, sharp, and only while
   its shot is on screen. A layer more than 8 transforms show at the same
-  moment is drawn once and stretched for each.
+  moment is drawn once for all of them, at the size the biggest one shows it
+  (up to four frames' worth of pixels).
 - In components, `"$name"` refers to a component param; elsewhere text
   starting with `$` is literal.
 
