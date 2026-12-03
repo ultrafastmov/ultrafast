@@ -285,6 +285,13 @@
           },
           "type": "object"
         },
+        "optional": {
+          "description": "those of its inputs an instance can do without",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "output": {
           "type": "string"
         },
@@ -294,6 +301,27 @@
           },
           "description": "exposed params and their defaults; \"$name\" inside the component refers to one",
           "type": "object"
+        },
+        "points": {
+          "additionalProperties": {
+            "$ref": "#/$defs/point"
+          },
+          "description": "named points of what it draws, for what is attached to it",
+          "type": "object"
+        },
+        "presets": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/value"
+            },
+            "type": "object"
+          },
+          "description": "named sets of its params; an instance's `preset` names one or several",
+          "type": "object"
+        },
+        "rest": {
+          "description": "the node inside that takes params the component has none of",
+          "type": "string"
         }
       },
       "required": [
@@ -18335,6 +18363,46 @@
       ],
       "type": "object"
     },
+    "point": {
+      "anyOf": [
+        {
+          "description": "px, on the component's output",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "along": {
+              "description": "SVG path data, for a point that is a line",
+              "type": "string"
+            },
+            "angle": {
+              "description": "the way it faces, degrees",
+              "type": "number"
+            },
+            "at": {
+              "description": "px of what that moves",
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "on": {
+              "description": "an inner node, `node#bone`, or an inner component's `node.point`",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
     "point_name": {
       "description": "a point to stay at: a thing, a point of it (cup.handle) or a bone (man#hand_near)",
       "type": "string"
@@ -18434,6 +18502,14 @@
     "output": {
       "description": "id of the node to render",
       "type": "string"
+    },
+    "packs": {
+      "additionalProperties": {
+        "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-z0-9.]+)?(#[0-9a-f]{8,64})?$",
+        "type": "string"
+      },
+      "description": "the packs whose parts it uses (`\"op\": \"story:house\"`): name to version and fingerprint, as `uf ops --pack NAME` says them",
+      "type": "object"
     },
     "version": {
       "const": 1,

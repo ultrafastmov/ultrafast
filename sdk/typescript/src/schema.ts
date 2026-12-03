@@ -100,9 +100,17 @@ export interface Component {
   /** image input port names */
   inputs?: string[];
   nodes: Record<string, AnyNode>;
+  /** those of its inputs an instance can do without */
+  optional?: string[];
   output: string;
   /** exposed params and their defaults; "$name" inside the component refers to one */
   params?: Record<string, Value>;
+  /** named points of what it draws, for what is attached to it */
+  points?: Record<string, Point>;
+  /** named sets of its params; an instance's `preset` names one or several */
+  presets?: Record<string, Record<string, Value>>;
+  /** the node inside that takes params the component has none of */
+  rest?: string;
 }
 
 /** inside a component: the value of the component's param of this name */
@@ -208,6 +216,17 @@ export interface Mix {
   true_peak?: number;
   [key: string]: unknown;
 }
+
+export type Point = [number, number] | {
+  /** SVG path data, for a point that is a line */
+  along?: string;
+  /** the way it faces, degrees */
+  angle?: number;
+  /** px of what that moves */
+  at?: [number, number];
+  /** an inner node, `node#bone`, or an inner component's `node.point` */
+  on?: string;
+};
 
 /** a point to stay at: a thing, a point of it (cup.handle) or a bone (man#hand_near) */
 export type PointName = string;
@@ -3701,6 +3720,8 @@ export interface Document {
   nodes: Record<string, AnyNode>;
   /** id of the node to render */
   output: string;
+  /** the packs whose parts it uses (`"op": "story:house"`): name to version and fingerprint, as `uf ops --pack NAME` says them */
+  packs?: Record<string, string>;
   /** the document format's version; changes within a version are additive */
   version: 1;
 }
