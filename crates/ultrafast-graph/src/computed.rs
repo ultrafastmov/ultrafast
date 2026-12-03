@@ -20,6 +20,12 @@ pub trait Motion: Send + Sync {
         Vec::new()
     }
 
+    /// Whether it is what gives way in a ring: the rest of the ring is worked
+    /// out with it, and it with the rest as it is without it.
+    fn gives_way(&self) -> bool {
+        false
+    }
+
     /// What messages call it.
     fn name(&self) -> &str {
         ""
@@ -31,10 +37,25 @@ pub trait Motion: Send + Sync {
     }
 }
 
+/// A motion being worked out, at a moment.
+struct Working {
+    of: *const Shared,
+    key: u64,
+    name: Arc<str>,
+    gives_way: bool,
+}
+
+/// Where `(of, key)` is being worked out, if it is. What gives way is worked
+/// out as if nothing else were, whoever asks for it.
+fn working(busy: &[Working], of: *const Shared, key: u64) -> Option<usize> {
+    let from = busy.iter().rposition(|w| w.gives_way).unwrap_or(0);
+    let seen = |(i, w): (usize, &Working)| (w.of, w.key) == (of, key) && (w.gives_way || i >= from);
+    (0..busy.len()).find(|i| seen((*i, &busy[*i])))
+}
+
 thread_local! {
-    /// The motions being worked out, outermost first: which, its moment, and
-    /// its name.
-    static BUSY: RefCell<Vec<(*const Shared, u64, Arc<str>)>> = const { RefCell::new(Vec::new()) };
+    /// The motions being worked out, outermost first.
+    static BUSY: RefCell<Vec<Working>> = const { RefCell::new(Vec::new()) };
     /// How many were when each [`probe`] began.
     static PROBES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// The outermost of them that was asked again: what was worked out since
@@ -114,8 +135,7 @@ impl Shared {
             return v.clone();
         }
         let me = std::ptr::from_ref(self);
-        let started = BUSY.with_borrow(|b| b.iter().position(|(m, k, _)| (*m, *k) == (me, key)));
-        if let Some(from) = started {
+        if let Some(from) = BUSY.with_borrow(|b| working(b, me, key)) {
             ROUND.set(ROUND.get().min(from));
             // (A probe finds that out, and does without.)
             if !PROBES.with_borrow(|p| p.iter().any(|d| *d > from)) {
@@ -124,7 +144,12 @@ impl Shared {
             return Arc::new(self.motion.rest(t));
         }
         let mine = BUSY.with_borrow_mut(|b| {
-            b.push((me, key, self.name.clone()));
+            b.push(Working {
+                of: me,
+                key,
+                name: self.name.clone(),
+                gives_way: self.motion.gives_way(),
+            });
             b.len() - 1
         });
         let before = ROUND.replace(NOT_ROUND);
@@ -152,9 +177,12 @@ impl Shared {
 
     /// Notes the ring it is in: what is being worked out since `from`.
     fn goes_round(&self, from: usize) {
+        if self.motion.gives_way() {
+            return;
+        }
         let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         if ring.is_none() {
-            let names = BUSY.with_borrow(|b| b[from..].iter().map(|x| x.2.to_string()).collect::<Vec<_>>());
+            let names = BUSY.with_borrow(|b| b[from..].iter().map(|w| w.name.to_string()).collect::<Vec<_>>());
             *ring = Some(names.into_iter().filter(|n| !n.is_empty()).collect());
         }
     }
@@ -241,6 +269,68 @@ mod tests {
         assert_eq!(hand.ring(), None);
         // What was worked out before stays.
         assert_eq!(cup.at(0.0)[0], 2.0);
+    }
+
+    /// Eyes on a mug, the mug in a hand, the hand at the mouth, the mouth turned
+    /// by the eyes: by whoever is asked first, all but the eyes is exact.
+    #[test]
+    fn what_gives_way_is_where_a_ring_is_cut() {
+        use std::sync::OnceLock;
+        struct Link {
+            name: &'static str,
+            of: Arc<OnceLock<Arc<Shared>>>,
+            times: f64,
+            gives_way: bool,
+        }
+        impl Motion for Link {
+            fn at(&self, t: f64) -> Vec<f64> {
+                vec![1.0 + self.times * self.of.get().map_or(0.0, |o| o.at(t)[0])]
+            }
+            fn rest(&self, _: f64) -> Vec<f64> {
+                vec![0.0]
+            }
+            fn gives_way(&self) -> bool {
+                self.gives_way
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+        }
+        let cells: Vec<Arc<OnceLock<Arc<Shared>>>> = (0..3).map(|_| Arc::new(OnceLock::new())).collect();
+        let link = |name, of: usize, times, gives_way| {
+            Shared::new(Link {
+                name,
+                of: cells[of].clone(),
+                times,
+                gives_way,
+            })
+        };
+        // eyes -> mug -> hand -> eyes
+        let (eyes, mug, hand) = (
+            link("eyes", 1, 0.1, true),
+            link("mug", 2, 1.0, false),
+            link("hand", 0, 1.0, false),
+        );
+        for (c, m) in cells.iter().zip([&eyes, &mug, &hand]) {
+            c.set(m.clone()).ok();
+        }
+        // Without the eyes the hand is 1 and the mug 2: the eyes are 1.2. With
+        // them, the hand is 2.2 and the mug 3.2.
+        let of = |m: &Arc<Shared>, t: f64| m.at(t)[0];
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+        for (t, order) in [
+            (1.0, [&eyes, &mug, &hand]),
+            (2.0, [&hand, &mug, &eyes]),
+            (3.0, [&mug, &hand, &eyes]),
+        ] {
+            order.iter().for_each(|m| {
+                of(m, t);
+            });
+            close(of(&eyes, t), 1.2);
+            close(of(&hand, t), 2.2);
+            close(of(&mug, t), 3.2);
+        }
+        assert!([&eyes, &mug, &hand].iter().all(|m| m.ring().is_none()));
     }
 
     #[test]

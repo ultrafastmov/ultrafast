@@ -1126,6 +1126,8 @@ fn a_figure_in_a_part_is_told_names() {
     let parts = json!({
         "person": {"output": "figure", "rest": "figure", "params": {"coat": "#123456"}, "nodes": person},
         "king": {"output": "m", "rest": "m", "params": {"crown": 1}, "nodes": {"m": {"op": "person", "params": {"coat": "#800000"}}}}});
+    // (Told a place, it is the end of the arm that gets there.)
+    let wrist = [40.0, -200.0];
     for (op, inside) in [("person", "who/hand"), ("king", "who/m/hand")] {
         let nodes = json!({
             "cup": art(),
@@ -1139,8 +1141,8 @@ fn a_figure_in_a_part_is_told_names() {
         let flat = laid(&film(nodes, parts.clone()));
         for t in [0.0, 2.5, 5.9] {
             let cup = lands(&flat, "cup", [0.0, 0.0], t);
-            assert!(far(lands(&flat, inside, [40.0, -200.0], t), cup) < 1e-3, "{op} at {t}");
-            let other = lands(&flat, &inside.replace("who", "also"), [40.0, -200.0], t);
+            assert!(far(lands(&flat, inside, wrist, t), cup) < 1e-3, "{op} at {t}");
+            let other = lands(&flat, &inside.replace("who", "also"), wrist, t);
             assert!(far(other, [390.0, 660.0]) < 1e-3, "{op} at {t}: {other:?}");
         }
     }
