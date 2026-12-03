@@ -1,0 +1,102 @@
+# Packs: drawings that films share
+
+A **pack** is a folder of finished drawings. One drawing is a **part**. A film names a pack and uses its parts like any other op.
+
+```json
+{
+  "packs": { "story": "1.0.0#3f9c0a7d51e2" },
+  "nodes": {
+    "home":  { "op": "story:cottage", "params": { "position": [960, 860], "preset": "winter", "lit": 0.8 } },
+    "wife":  { "op": "story:farmer_wife", "params": { "position": [700, 900], "gait": "walk", "travel": { "keys": [[0, 0], [4, 520]] } } }
+  }
+}
+```
+
+ultrafast only knows how to read packs. It knows nothing about any style.
+
+## Using one
+
+| Step | Command | MCP |
+|---|---|---|
+| Get a pack | `uf pack add story-1.0.0.ufpack` (a file, a folder or an https address) | the same, in a shell |
+| See what is in it | `uf ops --pack story` | `ultrafast_ops {"pack": "story"}`, with pictures |
+| Read a part's settings | `uf ops story:cottage story:farmer_wife` | `ultrafast_ops {"ops": ["story:cottage"]}` |
+| Name it in a film | `uf pack use film.json story` | write `packs` as the list says |
+| Check the film | `uf check film.json` | `ultrafast_check` |
+
+Every part takes `position`, `scale`, `flip` and `rotation`, and the settings its list shows. Settings are numbers, colors or
+texts, constant or animated. `preset` names ready sets of them; several can be combined: `"preset": "happy dark grey_hair"`.
+
+A figure also takes everything its skeleton takes (`gait`, `travel`, `pose_wave`, `turn_head`, `reach_hand_near`, `look`), and
+`items` with what it does. A place takes other nodes: `"inputs": { "people": "crowd" }`.
+
+## A film stays the same
+
+- **The fingerprint.** `1.0.0#3f9c0a7d51e2` is the version and the start of the pack's fingerprint. If the pack on this computer is
+  another one, ultrafast says so and stops.
+- **Versions live side by side.** A newer version changes no film until the film names it (`uf pack use film.json story@1.1.0`).
+- **`uf pack freeze film.json`** copies the parts a film uses into it. Then it needs no pack, and its parts can be changed like any
+  component. Do this when a film is finished, or when one drawing must differ.
+
+## Where packs are
+
+`packs/` beside the film, then the folders in `ULTRAFAST_PACKS`, then the computer's own (`~/.local/share/ultrafast/packs`,
+`~/Library/Application Support/ultrafast/packs`, `%LOCALAPPDATA%\ultrafast\packs`): `NAME/VERSION/pack.json`.
+
+## Making one
+
+```
+my-pack/
+  pack.json          what it is
+  parts/house.json   one file for each part
+  sheets/            pictures of the parts (uf pack sheet draws them)
+  LICENSE
+```
+
+```json
+{ "pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "Wooden toys.", "license": "CC0-1.0",
+  "notes": ["Every part stands on (0, 0)."], "groups": ["Balls", "Cars"] }
+```
+
+A part is a component (`nodes`, `output`, `params`, `inputs`) and a few words about it:
+
+```json
+{ "about": "a ball", "group": "Balls", "bounds": [-50, -100, 50, 0],
+  "docs": { "color": "its color" },
+  "params": { "color": "#c0392b", "position": [0, 0], "scale": 1 },
+  "presets": { "blue": { "color": "#2e6da4" } },
+  "points": { "top": [0, -100] },
+  "nodes": {
+    "ball": { "op": "path", "params": { "kind": "circle", "center": [0, -50], "radius": 50, "color": "$color" } },
+    "placed": { "op": "transform", "inputs": { "source": "ball" },
+                "params": { "anchor": [0, 0], "position": "$position", "scale": "$scale" } } },
+  "output": "placed" }
+```
+
+| Field | What it does |
+|---|---|
+| `params` | settings and their defaults, read as `"$color"`, or in expressions: `{"expr": "1 - 0.8 * $open"}` |
+| `presets` | named sets of settings |
+| `inputs`, `optional` | places for other nodes; optional ones may be left empty |
+| `rest` | the node that takes settings the part doesn't list, and `items` (a figure's `rig`) |
+| `points` | named points for what is attached: `[x, y]`, or `{"on": "figure#hand_near", "at": [x, y]}` |
+| `docs`, `about`, `group` | what agents read: one short line each |
+| `bounds` | left, top, right, bottom of what it draws, for pictures |
+| `hidden` | only for other parts of the pack, which use it as `":name"` |
+| `origin`, `picture` | where it comes from; how pictures show it |
+
+`uf pack check my-pack` finds problems, `uf pack sheet my-pack` draws the pictures, `uf pack build my-pack` writes one
+`.ufpack` file with the fingerprints of everything in it.
+
+## Packs from strangers
+
+Adding a pack checks it and copies it. **Nothing in a pack is ever run.** A pack is refused when a part:
+
+- runs shader code (`shader`, `feedback`, `raymarch`);
+- names a file, an address or a sound, or a font by its file;
+- uses a part of another pack, or stands for more than 50,000 nodes;
+- holds numbers, lists or texts far larger than a drawing needs;
+- has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
+
+Files with odd names, links, programs and huge archives are refused before anything is unpacked into place. A pack that was
+changed after it was added no longer matches its fingerprint and isn't used.
