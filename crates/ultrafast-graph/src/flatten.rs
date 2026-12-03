@@ -120,6 +120,7 @@ impl Document {
             short_keys: self.short_keys,
             cues: self.cues.clone(),
             mix: self.mix.clone(),
+            in_use: self.in_use.clone(),
             ..Document::of_graph(self.version, self.format, output, nodes)
         };
         // Flattened nodes carry no timing of their own: it lives in chains.

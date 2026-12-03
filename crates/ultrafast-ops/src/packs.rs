@@ -743,7 +743,7 @@ mod tests {
         }
         let e = f.errors();
         assert!(
-            e.iter().any(|(n, m)| n == "p19" && m.contains("at most 10000")),
+            e.iter().any(|(n, m)| n == "p19" && m.contains("at most 5000")),
             "{e:?}"
         );
     }

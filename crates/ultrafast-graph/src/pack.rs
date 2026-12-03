@@ -797,6 +797,12 @@ impl Document {
         !self.packs.is_empty() || uses(&self.nodes) || self.components.values().any(|c| uses(&c.nodes))
     }
 
+    /// Whether it is a film that uses packs, read and perhaps laid out (then
+    /// its nodes don't say so any more).
+    pub fn holds_packs(&self) -> bool {
+        self.in_use.is_some()
+    }
+
     /// The packs it looks in.
     pub fn store(&self) -> Option<&Arc<Store>> {
         self.store.as_ref()
@@ -833,6 +839,7 @@ impl Document {
         self.borrowed.clear();
         self.packs.clear();
         self.troubles.clear();
+        self.in_use = None;
         self.revision += 1;
         self.structure_revision += 1;
         Ok(n)
@@ -885,7 +892,10 @@ impl Document {
         }
         self.troubles.clear();
         let Some(store) = self.store.clone() else { return };
-        if !self.uses_packs() {
+        // (A frozen film has its parts itself, by the names they had.)
+        let own = &self.components;
+        let wants = |nodes: &BTreeMap<NodeId, Node>| nodes.values().any(|n| split(&n.op).is_some() && !own.contains_key(&n.op));
+        if self.packs.is_empty() && !wants(&self.nodes) && !own.values().any(|c| wants(&c.nodes)) {
             self.in_use = None;
             return;
         }
@@ -1112,7 +1122,7 @@ mod tests {
         assert!(d.uses_packs() && !d.packs_read());
         d.load_packs(store);
         assert_eq!(d.pack_troubles(), []);
-        assert!(d.in_use.is_some() && any_in_use());
+        assert!(d.holds_packs() && d.flatten().unwrap().doc.holds_packs() && any_in_use());
         let names: Vec<&str> = d.borrowed().iter().map(String::as_str).collect();
         assert_eq!(names, ["toys:ball", "toys:pair"]);
         // What it writes is what was read, and equal to it.
@@ -1126,7 +1136,7 @@ mod tests {
         // An edit that uses another part finds it, with a preset of it.
         let mut d = doc("{}", "solid");
         d.load_packs(f.store());
-        assert!(d.in_use.is_none(), "a film without packs is none that minds them");
+        assert!(!d.holds_packs() && !d.flatten().unwrap().doc.holds_packs());
         let mut d = doc(&format!(r#"{{"toys": "{reference}"}}"#), "solid");
         d.load_packs(f.store());
         assert!(d.borrowed().is_empty());
@@ -1429,7 +1439,7 @@ mod tests {
     fn a_film_takes_only_so_much_from_packs() {
         let f = Folder::new("film");
         f.write("big/1.0.0/pack.json", r#"{"pack": 1, "name": "big", "version": "1.0.0"}"#);
-        let row: Vec<String> = (0..9_000).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#)).collect();
+        let row: Vec<String> = (0..4_500).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#)).collect();
         f.write("big/1.0.0/parts/row.json", &format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, row.join(", ")));
         f.write("big/1.0.0/parts/small.json", r#"{"nodes": {"x": {"op": "solid"}}, "output": "x"}"#);
         // A film of shots (components of its own), each with one part or more.
@@ -1449,21 +1459,21 @@ mod tests {
             d.load_packs(f.store());
             d
         };
-        let d = film(20, 1);
+        let d = film(13, 1);
         assert_eq!(d.pack_troubles().iter().filter(|t| t.error).count(), 0, "{:?}", d.pack_troubles());
-        assert_eq!(d.taken_from_packs().nodes, 20 * 9_001);
-        for (shots, each) in [(23, 1), (2, 12), (1, 24)] {
+        assert_eq!(d.taken_from_packs().nodes, 13 * 4_501);
+        for (shots, each) in [(14, 1), (2, 7), (1, 14)] {
             let d = film(shots, each);
             let t = d.pack_troubles().iter().find(|t| t.error && t.message.contains("big:row")).unwrap();
-            assert!(t.message.contains("together, the film takes") && t.message.contains("(at most 200000)"), "{t:?}");
+            assert!(t.message.contains("together, the film takes") && t.message.contains("(at most 60000)"), "{t:?}");
             assert!(d.borrowed().is_empty());
         }
         // What the film draws itself is its own business.
-        let mut d = film(20, 1);
+        let mut d = film(13, 1);
         for k in 0..30_000 {
             d.nodes.insert(format!("own{k}"), serde_json::from_str(r#"{"op": "solid"}"#).unwrap());
         }
-        assert_eq!(d.taken_from_packs().nodes, 20 * 9_001);
+        assert_eq!(d.taken_from_packs().nodes, 13 * 4_501);
         // Nor does a film read without end: parts that each use others.
         for k in 0..12 {
             let text = " ".repeat(9_000);
@@ -1600,7 +1610,7 @@ mod tests {
             others.push((format!("p{k}"), format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, uses.join(","))));
         }
         let some: Vec<(&str, &str)> = others.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        assert_eq!(troubles(&one(r#""n": {"op": ":p4"}"#, ""), &some), "");
+        assert_eq!(troubles(&one(r#""n": {"op": ":p3"}"#, ""), &some), "");
         refused("stands for 100000000000 nodes", one(r#""n": {"op": ":p11"}"#, ""), &some);
         let chain: Vec<(String, String)> = (0..3_000)
             .map(|k| (format!("c{k}"), one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": 1}}}}"#, k + 1), "")))
@@ -1725,6 +1735,7 @@ mod tests {
         most("nodes", &|s| s.nodes, MOST_IN_PART.nodes);
         most("layers", &|s| s.layers, MOST_IN_PART.layers);
         most("copies", &|s| s.copies, MOST_IN_PART.copies);
+        most("stamps", &|s| s.stamps, MOST_IN_PART.stamps);
         most("pieces", &|s| s.pieces, MOST_IN_PART.pieces);
         most("effects", &|s| s.effects, MOST_IN_PART.effects);
         most("points", &|s| s.points, MOST_IN_PART.points);

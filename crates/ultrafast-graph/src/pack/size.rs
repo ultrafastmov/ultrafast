@@ -9,12 +9,14 @@ use std::collections::{BTreeMap, HashMap};
 /// What a part comes to, with every part it uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Size {
-    /// Nodes (the bones of a figure count as nodes).
+    /// Nodes (a bone of a figure counts as two).
     pub nodes: u64,
     /// The most of them on top of one another (each the source of the next).
     pub layers: u64,
     /// How often copies are copied again (`instances` of `instances`).
     pub copies: u64,
+    /// All copies that are made.
+    pub stamps: u64,
     /// Lines and curves of its paths as they are drawn, with dashes, rough
     /// edges and all copies.
     pub pieces: u64,
@@ -35,9 +37,10 @@ pub struct Size {
 
 /// The most one part may come to.
 pub const MOST_IN_PART: Size = Size {
-    nodes: 10_000,
+    nodes: 5_000,
     layers: 100,
     copies: 2,
+    stamps: 20_000,
     pieces: 2_000_000,
     effects: 64,
     points: 400,
@@ -49,12 +52,13 @@ pub const MOST_IN_PART: Size = Size {
 
 /// The most a film may take from packs, all its parts together.
 pub const MOST_IN_FILM: Size = Size {
-    nodes: 200_000,
+    nodes: 60_000,
     layers: u64::MAX,
     copies: u64::MAX,
+    stamps: 100_000,
     pieces: 20_000_000,
-    effects: 1_000,
-    points: 6_000,
+    effects: 500,
+    points: 3_000,
     letters: 500_000,
     values: 4_000_000,
     largest: u64::MAX,
@@ -88,6 +92,7 @@ impl Size {
         nodes: u64::MAX,
         layers: u64::MAX,
         copies: u64::MAX,
+        stamps: u64::MAX,
         pieces: u64::MAX,
         effects: u64::MAX,
         points: u64::MAX,
@@ -103,6 +108,7 @@ impl Size {
             nodes: self.nodes.saturating_add(o.nodes),
             layers: self.layers.max(o.layers),
             copies: self.copies.max(o.copies),
+            stamps: self.stamps.saturating_add(o.stamps),
             pieces: self.pieces.saturating_add(o.pieces),
             effects: self.effects.saturating_add(o.effects),
             points: self.points.saturating_add(o.points),
@@ -122,7 +128,7 @@ impl Size {
             _ => 0,
         };
         let mut s = Size {
-            nodes: 1 + n.items.len() as u64,
+            nodes: 1 + 2 * n.items.len() as u64,
             layers: 1,
             effects: !LIGHT.contains(&n.op.as_str()) as u64,
             values: held(n),
@@ -136,6 +142,7 @@ impl Size {
             "instances" => {
                 s.copies = 1;
                 let times = copies(n);
+                s.stamps = times;
                 s.pieces = times.saturating_mul(copied.max(1)).min(MOST_MERGED);
                 s.largest = s.pieces;
                 // (Copies of a text are stamped from one picture of it; a
@@ -211,6 +218,7 @@ impl Size {
             (self.nodes, m.nodes, "it stands for # nodes"),
             (self.layers, m.layers, "# of its nodes are on top of one another"),
             (self.copies, m.copies, "it copies copies # times over"),
+            (self.stamps, m.stamps, "it makes # copies"),
             (self.pieces, m.pieces, "its paths are # lines and curves, with all their copies"),
             (self.effects, m.effects, "it has # effects"),
             (self.points, m.points, "its fills, shapes and effects count # (gradients 3 each, effects 6)"),
@@ -226,6 +234,7 @@ impl Size {
         let m = MOST_IN_FILM;
         [
             (self.nodes, m.nodes, "# nodes"),
+            (self.stamps, m.stamps, "# copies"),
             (self.pieces, m.pieces, "# lines and curves"),
             (self.effects, m.effects, "# effects"),
             (self.points, m.points, "fills, shapes and effects that count # (gradients 3 each, effects 6)"),
@@ -543,7 +552,7 @@ mod tests {
         assert_eq!(drawn(r#"{"op": "shape"}"#), (0, 1));
         assert_eq!(drawn(r#"{"op": "path", "params": {"d": "M0 0h9"}}"#), (0, 0));
         let rig = size(r#"{"op": "rig", "items": [{"id": "a"}, {"id": "b"}]}"#);
-        assert_eq!((rig.nodes, rig.effects), (3, 0));
+        assert_eq!((rig.nodes, rig.effects), (5, 0));
         assert_eq!(size(r#"{"op": "text", "params": {"text": "hello"}}"#).letters, 5);
         for (copies_, params) in [
             (40, r#"{"scatter": [0, 0, 9, 9]}"#),

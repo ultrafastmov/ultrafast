@@ -32,7 +32,7 @@ const DEEPEST: usize = 1000;
 /// packs (see [`code_of`]). Drivers take far longer, and far more memory, over
 /// one long kernel than over several, and a pack may ask for a very long one.
 /// What films draw themselves is as long as they like.
-pub const LONGEST: usize = 256;
+const LONGEST: usize = 256;
 
 /// What a node that is drawn point by point adds to its kernel: a plain fill
 /// or shape counts 1.
@@ -208,11 +208,11 @@ fn gated(chains: Option<&Chains>, id: &str) -> bool {
         .is_some_and(|c| c.iter().any(Timing::has_window))
 }
 
-pub fn signature(doc: &Document, chains: Option<&Chains>, longest: usize) -> u64 {
+pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    longest.hash(&mut h);
     doc.output.hash(&mut h);
+    doc.holds_packs().hash(&mut h);
     (doc.format.width, doc.format.height).hash(&mut h);
     doc.format.motion_blur.is_some_and(|m| m.samples > 1).hash(&mut h);
     for (id, n) in &doc.nodes {
@@ -241,11 +241,6 @@ pub fn signature(doc: &Document, chains: Option<&Chains>, longest: usize) -> u64
 }
 
 pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderError> {
-    compile_to(doc, chains, usize::MAX)
-}
-
-/// A plan whose kernels draw at most `longest` point by point.
-pub fn compile_to(doc: &Document, chains: Option<&Chains>, longest: usize) -> Result<Plan, RenderError> {
     let order = schedule(doc, &doc.reachable_topo_order()?);
     let index: HashMap<&str, usize> = order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
 
@@ -419,6 +414,7 @@ pub fn compile_to(doc: &Document, chains: Option<&Chains>, longest: usize) -> Re
 
     // Kernels grow only so long: the heaviest of what one would take in is
     // drawn apart. (Never what a warp moves: it would turn soft.)
+    let longest = if doc.holds_packs() { LONGEST } else { usize::MAX };
     let mut code = vec![0usize; n];
     for i in 0..n {
         let inlined = |c: usize, m: &[bool]| !m[c] && !in_chain[c] && nodes[c].def.form != Form::Object;
@@ -702,7 +698,7 @@ pub fn compile_to(doc: &Document, chains: Option<&Chains>, longest: usize) -> Re
         }
     }
     Ok(Plan {
-        signature: signature(doc, chains, longest),
+        signature: signature(doc, chains),
         nodes,
         groups,
         group_of,
@@ -1118,14 +1114,20 @@ mod tests {
     }
 
     #[test]
-    fn a_kernel_grows_only_so_long() {
+    fn a_kernel_grows_only_so_long_in_films_with_packs() {
         // What a film draws itself is as long as it likes.
         assert_eq!(compile(&layered(300, true), None).unwrap().groups.len(), 1);
-        let compile = |doc: &Document| compile_to(doc, None, LONGEST).unwrap();
+        let packed = |shapes: usize| {
+            let mut d = layered(shapes, true);
+            d.packs.insert("toys".into(), "1.0.0".into());
+            d.load_packs(Arc::new(ultrafast_graph::pack::Store::new(Vec::new())));
+            d
+        };
+        assert_ne!(signature(&packed(3), None), signature(&layered(3, true), None));
         // As many as fit in one, and one more.
-        assert_eq!(compile(&layered(LONGEST, true)).groups.len(), 1);
+        assert_eq!(compile(&packed(LONGEST), None).unwrap().groups.len(), 1);
         for (shapes, kernels) in [(LONGEST + 1, 2), (3 * LONGEST, 3), (3000, 12)] {
-            let plan = compile(&layered(shapes, true));
+            let plan = compile(&packed(shapes), None).unwrap();
             assert_eq!(plan.groups.len(), kernels, "{shapes}");
             for g in &plan.groups {
                 let drawn: usize = g.nodes.iter().map(|&i| code_of(plan.nodes[i].def)).sum();
@@ -1134,6 +1136,13 @@ mod tests {
             // Each shape is drawn once.
             assert_eq!(plan.groups.iter().map(|g| g.nodes.len()).sum::<usize>(), plan.nodes.len());
         }
+        // What a warp moves stays whole: cut off and stretched, it would be
+        // soft.
+        let mut waved = packed(LONGEST + 40);
+        let wave = serde_json::json!({"op": "wave", "inputs": {"source": waved.output}});
+        waved.nodes.insert("w".into(), serde_json::from_value(wave).unwrap());
+        waved.output = "w".into();
+        assert_eq!(compile(&waved, None).unwrap().groups.len(), 1);
     }
 
     #[test]
@@ -1163,15 +1172,14 @@ mod tests {
     #[test]
     fn param_values_do_not_change_signature_but_animation_does() {
         let mut a = layered(3, false);
-        let s0 = signature(&a, None, usize::MAX);
+        let s0 = signature(&a, None);
         a.nodes
             .get_mut("s1")
             .unwrap()
             .params
             .insert("size".into(), ultrafast_graph::Param::Number(3.0));
-        assert_eq!(signature(&a, None, usize::MAX), s0);
+        assert_eq!(signature(&a, None), s0);
         let b = layered(3, true);
-        assert_ne!(signature(&b, None, usize::MAX), s0);
-        assert_ne!(signature(&a, None, LONGEST), s0);
+        assert_ne!(signature(&b, None), s0);
     }
 }
