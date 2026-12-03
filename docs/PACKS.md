@@ -120,7 +120,9 @@ at most 2 GB and 3 KB for each pixel of its picture (8 GB at 1080p), and 16 GB a
 smaller. It also counts as too much when the computer's memory is nearly
 full and packs took part of it. A command then stops, says so, and leaves nothing half-written. In `uf mcp` and `uf serve`, which have several
 films, only that call or request fails (on the server with 413 `over_limit`, limit `pack_memory`), what it took is given back, and the rest goes
-on; only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched
+on. Each film has the whole limit: what earlier films with packs left is given back when it is more than 1 GB (or a quarter of the limit, if that
+is less). In `uf mcp` the films that were longest not worked on are let go for it and read again when they are asked for, and a call that goes over
+although earlier films kept some is tried once more, with all of it given back. Only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched
 nowhere, and run as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (On Linux, and on macOS,
 where that part has been compiled but not run yet.)
 

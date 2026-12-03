@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Param};
+use ultrafast_live::memory;
 use ultrafast_live::output::Target as ExportTarget;
 use ultrafast_render::{Diagnostic, Renderer};
 
@@ -81,7 +82,7 @@ enum Target {
 /// The packs documents may use parts of: those on this server.
 fn packs() -> std::sync::Arc<ultrafast_graph::pack::Store> {
     // (A film that takes too much ends alone; what others are drawn goes on.)
-    ultrafast_live::memory::end_film(crate::server::end_all);
+    memory::end_film(crate::server::end_all);
     std::sync::Arc::new(ultrafast_graph::pack::Store::of_computer())
 }
 
@@ -971,6 +972,15 @@ impl Engine {
         // (Nothing of it is worked on from here on: what is made anew may have
         // memory.)
         ultrafast_graph::pack::rest();
+        memory::let_go_of_all(|| self.renew());
+        match over {
+            Some(e) => out.map_err(|_| e),
+            None => out,
+        }
+    }
+
+    /// A renderer that holds nothing.
+    fn renew(&mut self) {
         match Device::new()
             .map_err(|e| e.to_string())
             .and_then(|d| Renderer::new(d).map_err(|e| e.to_string()))
@@ -978,10 +988,15 @@ impl Engine {
             Ok(r) => self.renderer = r,
             Err(e) => eprintln!("ultrafast-service: renderer rebuild failed: {e}"),
         }
-        ultrafast_live::memory::give_back();
-        match over {
-            Some(e) => out.map_err(|_| e),
-            None => out,
+    }
+
+    /// Whatever film was worked on, it is no longer. What those with packs
+    /// left is let go, if it is much: it would count as the next one's.
+    pub fn rest(&mut self) {
+        ultrafast_graph::pack::rest();
+        memory::between_films(&mut self.renderer);
+        if memory::much_is_kept() {
+            memory::let_go_of_all(|| self.renew());
         }
     }
 }

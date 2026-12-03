@@ -1170,8 +1170,7 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
                 shared.busy.store(true, Ordering::SeqCst);
                 let t = Instant::now();
                 next(&mut engine);
-                // (Whatever film it was, it is worked on no longer.)
-                ultrafast_graph::pack::rest();
+                engine.rest();
                 shared.worked(t.elapsed());
                 engine.cache.trim(&[]);
                 shared.busy.store(false, Ordering::SeqCst);

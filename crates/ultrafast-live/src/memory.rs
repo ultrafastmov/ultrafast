@@ -10,6 +10,7 @@ use std::sync::{Once, OnceLock};
 use std::time::Duration;
 use ultrafast_gpu::HostMemory;
 use ultrafast_graph::pack;
+use ultrafast_render::Renderer;
 
 /// Less than this share of the memory left is too little, for a program that
 /// holds `OWN` of it: it is the one to stop.
@@ -30,6 +31,10 @@ const ENOUGH: u64 = 768 << 20;
 const BASE: u64 = 2 << 30;
 const A_PIXEL: u64 = 3 << 10;
 const CEILING: u64 = 16 << 30;
+/// What films with packs that are done may keep of it, so that they are quickly
+/// drawn again, and at most this share of what packs may take.
+const LITTLE: u64 = 1 << 30;
+const SHARE: u64 = 4;
 /// What the program may hold then, in megabytes, said by whoever runs it
 /// (more than the ceiling or less).
 const MOST_VAR: &str = "ULTRAFAST_PACK_MEMORY_MB";
@@ -40,6 +45,8 @@ static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
 static SAID: AtomicBool = AtomicBool::new(false);
 /// What it holds that work with packs did not take.
 static OTHER: AtomicU64 = AtomicU64::new(0);
+/// What it took and the program still held when it last ended.
+static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// What ends when a film with packs takes too much.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +84,50 @@ pub fn give_back() {
     }
 }
 
+/// What work with packs took and this program still holds. It counts as the
+/// next film's if that uses packs, so whoever has the films lets it go first.
+pub fn theirs() -> u64 {
+    if WATCH.get().is_none() {
+        return 0;
+    }
+    let own = || ultrafast_gpu::held_memory().unwrap_or(0);
+    match (pack::turn(), KEPT.load(Ordering::SeqCst)) {
+        (Some(_), _) => own().saturating_sub(OTHER.load(Ordering::SeqCst)),
+        (None, 0) => 0,
+        (None, kept) => kept.min(own()),
+    }
+}
+
+/// Whether that is more than films that are done may keep.
+pub fn much_is_kept() -> bool {
+    let for_packs = MOST.load(Ordering::SeqCst).saturating_sub(OTHER.load(Ordering::SeqCst));
+    theirs() > LITTLE.min(for_packs / SHARE)
+}
+
+/// Lets go of some of it, as `what` does.
+pub fn let_go(what: impl FnOnce()) {
+    let before = ultrafast_gpu::held_memory().unwrap_or(0);
+    what();
+    give_back();
+    let freed = before.saturating_sub(ultrafast_gpu::held_memory().unwrap_or(0));
+    let kept = KEPT.load(Ordering::SeqCst);
+    KEPT.store(kept.saturating_sub(freed), Ordering::SeqCst);
+}
+
+/// Lets go of all of it: what the program holds then is its own.
+pub fn let_go_of_all(what: impl FnOnce()) {
+    let_go(what);
+    KEPT.store(0, Ordering::SeqCst);
+}
+
+/// Between two films that one renderer draws: what those with packs left in
+/// it is let go, if it is much.
+pub fn between_films(r: &mut Renderer) {
+    if much_is_kept() {
+        let_go(|| r.release_gpu());
+    }
+}
+
 /// The memory as it is.
 #[derive(Clone, Copy)]
 struct Now {
@@ -96,8 +147,6 @@ fn now() -> Option<Now> {
 
 /// Work with packs begins or ends.
 fn watch(begins: bool) {
-    /// What it took and the program still holds.
-    static KEPT: AtomicU64 = AtomicU64::new(0);
     let own = ultrafast_gpu::held_memory().unwrap_or(0);
     let film = WATCH.get().is_some_and(|(ends, _)| *ends == Ends::Film);
     ultrafast_gpu::mind(begins && film);

@@ -1037,6 +1037,7 @@ fn main() -> Result<()> {
                     Err(e) => println!("{}: error: {e}", doc_path.display()),
                 }
                 r.release_document();
+                ultrafast_live::memory::between_films(&mut r);
             }
             pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             eprintln!("served for {:.1} s", ready.elapsed().as_secs_f64());
@@ -1070,6 +1071,7 @@ fn main() -> Result<()> {
                     Err(e) => println!("{}: error: {e}", doc_path.display()),
                 }
                 r.release_document();
+                ultrafast_live::memory::between_films(&mut r);
             }
             pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             println!("warmed in {:.1} s", t0.elapsed().as_secs_f64());

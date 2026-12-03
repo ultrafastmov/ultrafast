@@ -31,6 +31,41 @@ impl Dir {
         std::fs::write(p, text).unwrap();
     }
 
+    /// `n` films that each take a lot (on a driver that runs on the CPU: more
+    /// than 100 MB), of a part that is many soft shapes.
+    fn large_films(&self, n: usize) -> Vec<String> {
+        let mut nodes = String::new();
+        let mut layers = Vec::new();
+        for i in 0..20 {
+            let (x, y) = (60 + i * 20, 40 + i * 7);
+            nodes += &format!(r##""s{i}": {{"op": "path", "params": {{"d": "M0 0H900V700H0Z", "position": [{x}, {y}], "color": "#{:06x}"}}}},"##, i * 791_907 % 0xffffff);
+            nodes += &format!(r#""b{i}": {{"op": "blur", "params": {{"radius": {}}}, "inputs": {{"source": "s{i}"}}}},"#, 12 + i);
+            layers.push(format!("\"b{i}\""));
+        }
+        let part = format!(
+            r#"{{"about": "soft shapes", "bounds": [0, 0, 1900, 1000], "params": {{"turn": 0}}, "output": "t",
+                "nodes": {{{nodes} "o": {{"op": "over", "inputs": [{}]}},
+                    "t": {{"op": "transform", "params": {{"rotation": "$turn"}}, "inputs": {{"source": "o"}}}}}}}}"#,
+            layers.join(",")
+        );
+        // (Beside the films, and where a server looks.)
+        let about = std::fs::read_to_string(self.0.join("packs/toys/1.0.0/pack.json")).unwrap();
+        for packs in ["packs", "data/packs"] {
+            self.write(&format!("{packs}/toys/1.0.0/pack.json"), &about);
+            self.write(&format!("{packs}/toys/1.0.0/parts/soft.json"), &part);
+        }
+        let film = |k: usize| {
+            let name = format!("large{k}.json");
+            let film = format!(
+                r#"{{"version": 1, "format": {{"width": 1920, "height": 1080, "fps": 30, "duration": 1}}, "packs": {{"toys": "1.0.0"}},
+                    "nodes": {{"a": {{"op": "toys:soft", "params": {{"turn": {k}}}}}}}, "output": "a"}}"#
+            );
+            self.write(&name, &film);
+            name
+        };
+        (0..n).map(film).collect()
+    }
+
     /// The program with a limit on what it may hold while a film uses packs.
     fn command(&self, args: &[&str], limit: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_ultrafast"));
@@ -183,6 +218,23 @@ impl Agent {
     fn runs(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }
+
+    /// A picture of it.
+    fn drawn(&mut self, d: &Dir, film: &str) -> String {
+        let answer = self.tool(d, "ultrafast_frame", film, serde_json::json!({"at": 0.5}));
+        assert!(!is_held(&answer), "{film}: {answer}");
+        let of = |c: &serde_json::Value| c["data"].as_str().map(String::from);
+        let content = answer["result"]["content"].as_array().unwrap_or_else(|| panic!("{film}: {answer}"));
+        content.iter().find_map(of).unwrap_or_else(|| panic!("{film}: {answer}"))
+    }
+}
+
+/// The most megabytes a program has held, or what it holds now (`VmHWM:`,
+/// `VmRSS:`).
+fn held(child: &std::process::Child, key: &str) -> u64 {
+    let all = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+    let line = all.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+    line.trim().trim_end_matches(" kB").trim().parse::<u64>().unwrap() / 1024
 }
 
 impl Drop for Agent {
@@ -235,12 +287,7 @@ fn a_film_without_packs_is_never_held() {
     // What the program holds with both open.
     let Some(mut a) = Agent::new(&d, "100000") else { return };
     assert!(!is_held(&a.check(&d, "packed.json")));
-    let held = std::fs::read_to_string(format!("/proc/{}/status", a.child.id())).unwrap();
-    let kb = |key: &str| -> u64 {
-        let line = held.lines().find_map(|l| l.strip_prefix(key)).unwrap();
-        line.trim().trim_end_matches(" kB").trim().parse().unwrap()
-    };
-    let limit = kb("VmHWM:") / 1024 + 60;
+    let limit = held(&a.child, "VmHWM:") + 60;
     drop(a);
     // A film whose words alone are more than is left to the limit.
     let words = "Lorem ipsum dolor sit amet. ".repeat(6_000_000);
@@ -257,10 +304,48 @@ fn a_film_without_packs_is_never_held() {
         let answer = a.check(&d, "large.json");
         assert!(!is_held(&answer) && answer["error"].is_null(), "{answer}");
         assert!(a.runs());
-        let held = std::fs::read_to_string(format!("/proc/{}/status", a.child.id())).unwrap();
-        let most: u64 = held.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap().trim().trim_end_matches(" kB").trim().parse().unwrap();
-        assert!(most / 1024 > limit, "{} of {limit} MB", most / 1024);
+        let most = held(&a.child, "VmHWM:");
+        assert!(most > limit, "{most} of {limit} MB");
         assert!(!is_held(&a.tool(&d, "ultrafast_frame", "plain.json", serde_json::json!({"at": 0.5}))));
+    }
+}
+
+/// Every film has all of the limit, whatever other films keep in the program:
+/// one after another, and back again.
+#[test]
+fn an_agents_films_are_each_held_alone() {
+    let d = Dir::new("many");
+    let films = d.large_films(4);
+    let Some(mut a) = Agent::new(&d, "100000") else { return };
+    let before = held(&a.child, "VmRSS:");
+    let first = a.drawn(&d, &films[0]);
+    let (most, kept) = (held(&a.child, "VmHWM:"), held(&a.child, "VmRSS:").saturating_sub(before));
+    drop(a);
+    // A film fits, and two beside one another don't (on a driver that runs on
+    // the CPU: a card has its pictures in memory of its own).
+    let limit = most + 100;
+    let mut a = Agent::new(&d, &limit.to_string()).unwrap();
+    let mut seen = Vec::new();
+    for round in 0..2 {
+        for (k, film) in films.iter().enumerate() {
+            let picture = a.drawn(&d, film);
+            assert!(round == 0 || seen[k] == picture, "{film}");
+            seen.push(picture);
+            assert!(held(&a.child, "VmRSS:") <= limit, "{film}: {} of {limit} MB, {kept} kept", held(&a.child, "VmRSS:"));
+        }
+    }
+    assert!(seen[0] == first && seen[0] != seen[1]);
+    // One that takes more than the limit by itself fails, and the others are
+    // drawn after it.
+    let small = Agent::new(&d, &(before + kept / 2).to_string());
+    if kept > 100 {
+        let mut a = small.unwrap();
+        for _ in 0..2 {
+            let answer = a.tool(&d, "ultrafast_frame", &films[0], serde_json::json!({"at": 0.5}));
+            assert!(is_held(&answer), "{answer}");
+            a.drawn(&d, "plain.json");
+        }
+        assert!(a.runs());
     }
 }
 
@@ -401,4 +486,29 @@ fn a_servers_request_fails_alone() {
     d.write("long.json", &std::fs::read_to_string(d.0.join("plain.json")).unwrap().replace("\"duration\": 1", "\"duration\": 1000000"));
     let (status, said) = s.film(&d, "/v1/render", "long.json", serde_json::json!({}));
     assert!(status == 413 && said.contains("duration_s"), "{status} {said}");
+}
+
+/// And on a server: what a film left is given back before the next one.
+#[test]
+fn a_servers_films_are_each_held_alone() {
+    let d = Dir::new("servemany");
+    let films = d.large_films(3);
+    let at = serde_json::json!({"t": 0.5});
+    let Some(s) = Server::new(&d, "100000") else { return };
+    let before = held(&s.child, "VmRSS:");
+    assert_eq!(s.film(&d, "/v1/frame", &films[0], at.clone()).0, 200);
+    let most = held(&s.child, "VmHWM:");
+    drop(s);
+    let limit = most + 100;
+    let s = Server::new(&d, &limit.to_string()).unwrap();
+    for _ in 0..2 {
+        for film in &films {
+            let (status, said) = s.film(&d, "/v1/frame", film, at.clone());
+            assert!(status == 200, "{film}: {status} {}", said.lines().last().unwrap_or_default());
+            assert!(s.film(&d, "/v1/frame", "plain.json", at.clone()).0 == 200);
+            // (A part of what it took: kernels, and what is kept for speed.)
+            let now = held(&s.child, "VmRSS:");
+            assert!(now < before + (most - before) / 2 + 100, "{film}: {now} MB, {before} before, {most} at most");
+        }
+    }
 }
