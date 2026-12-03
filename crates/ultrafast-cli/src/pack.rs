@@ -457,60 +457,93 @@ fn freeze(path: &Path, out: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-// Pictures of parts: a page of cells, each a part with its name under it.
-const PAGE: f64 = 1600.0;
-const COLUMNS: usize = 5;
-const ROWS: usize = 6;
-const CELL: [f64; 2] = [300.0, 220.0];
-const GAP: f64 = 16.67;
-const LABEL: f64 = 34.0;
-const HEAD: f64 = 58.0;
+// Pictures of parts: pages of cells, each a part with its name under it.
+const PAGE: usize = 1600;
+const HIGHEST: usize = 1600;
+const GAP: usize = 16;
+const LABEL: usize = 32;
+const HEAD: usize = 56;
+/// A cell's rounded corners.
+const CORNER: f64 = 10.0;
+/// The frame a whole scene draws.
+const FRAME: [f64; 2] = [1920.0, 1080.0];
 
-/// A page: rows of cells, each group's under its heading.
-enum Row {
-    Head(String),
-    Cells(Vec<(String, std::sync::Arc<pack::Part>)>),
+/// How the parts of a group are laid out: cells of one size, in rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cells {
+    columns: usize,
+    size: [usize; 2],
 }
 
-/// Draws pictures of a pack's parts (or of those named in `only`).
+impl Cells {
+    /// Those that suit drawings as wide for their height as these.
+    fn of(shapes: &mut [f64]) -> Cells {
+        shapes.sort_by(f64::total_cmp);
+        let (columns, high) = match shapes.get(shapes.len() / 2) {
+            Some(s) if *s > 1.6 => (4, 9.0 / 16.0),
+            Some(s) if *s < 0.7 => (8, 1.35),
+            _ => (5, 0.74),
+        };
+        let w = (PAGE - GAP * (columns + 1)) / columns;
+        Cells {
+            columns,
+            size: [w, (w as f64 * high) as usize],
+        }
+    }
+
+    /// How many rows a page has.
+    fn rows(&self) -> usize {
+        (HIGHEST - HEAD - GAP) / (self.size[1] + LABEL)
+    }
+}
+
+/// What a part draws: left, top, right, bottom.
+fn bounds(part: &pack::Part) -> [f64; 4] {
+    part.about.bounds.unwrap_or([0.0, 0.0, FRAME[0], FRAME[1]])
+}
+
+/// Whether a part draws a whole frame: a sky, a place.
+fn is_scene(part: &pack::Part) -> bool {
+    let [l, t, r, b] = bounds(part);
+    l <= 0.0 && t <= 0.0 && r >= FRAME[0] && b >= FRAME[1] && r - l < 1.5 * FRAME[0]
+}
+
+type Parts = Vec<(String, std::sync::Arc<pack::Part>)>;
+
+/// Draws pictures of a pack's parts (or of those named in `only`): pages for
+/// each group. Each picture is drawn by itself, so a large pack takes no
+/// more of the graphics card than a small one.
 fn sheet(p: &Pack, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
     let only: Option<Vec<&str>> = only.map(|o| o.split(',').map(str::trim).collect());
-    let mut groups: Vec<(String, Vec<(String, std::sync::Arc<pack::Part>)>)> = Vec::new();
+    // (Groups of one name, but for their punctuation, share their pages.)
+    let mut pages: Vec<(String, Vec<(String, Parts)>)> = Vec::new();
     for (name, entry) in packs::entries(p) {
         if only.as_ref().is_some_and(|o| !o.contains(&name.as_str())) {
             continue;
         }
         let part = p.part(&name).map_err(anyhow::Error::msg)?;
-        match groups.iter_mut().find(|(g, _)| *g == entry.group) {
+        let file = match only {
+            Some(_) => String::new(),
+            None => pack::sheet_name(&entry.group, 1),
+        };
+        let k = match pages.iter().position(|(f, _)| *f == file) {
+            Some(k) => k,
+            None => {
+                pages.push((file, Vec::new()));
+                pages.len() - 1
+            }
+        };
+        match pages[k].1.iter_mut().find(|(g, _)| *g == entry.group) {
             Some((_, parts)) => parts.push((name, part)),
-            None => groups.push((entry.group, vec![(name, part)])),
+            None => pages[k].1.push((entry.group, vec![(name, part)])),
         }
     }
-    if groups.is_empty() {
+    if pages.is_empty() {
         bail!("no parts to draw");
-    }
-    let mut pages: Vec<Vec<Row>> = vec![Vec::new()];
-    let rows = |page: &[Row]| page.iter().filter(|r| matches!(r, Row::Cells(_))).count();
-    for (group, parts) in groups {
-        let need = parts.len().div_ceil(COLUMNS);
-        if rows(pages.last().unwrap()) > 0 && rows(pages.last().unwrap()) + need > ROWS {
-            pages.push(Vec::new());
-        }
-        let mut head = Some(group);
-        for cells in parts.chunks(COLUMNS) {
-            if rows(pages.last().unwrap()) == ROWS {
-                pages.push(Vec::new());
-            }
-            let page = pages.last_mut().unwrap();
-            if let Some(h) = head.take().filter(|h| !h.is_empty()) {
-                page.push(Row::Head(h));
-            }
-            page.push(Row::Cells(cells.to_vec()));
-        }
     }
     std::fs::create_dir_all(to).with_context(|| to.display().to_string())?;
     if only.is_none() {
-        // (Pages of an earlier drawing that had more.)
+        // (Pages of an earlier drawing.)
         for old in std::fs::read_dir(to)?.flatten() {
             let name = old.file_name().to_string_lossy().into_owned();
             if name.starts_with("sheet-") && name.ends_with(".png") {
@@ -520,127 +553,208 @@ fn sheet(p: &Pack, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
     }
     let mut r = Renderer::new_on_demand(ultrafast_gpu::Device::new()?)?;
     let mut out = Vec::new();
-    for (k, page) in pages.iter().enumerate() {
-        let doc = page_document(p, page)?;
-        let (px, _) = r.render_opaque_rgba8(&doc, 0.0)?;
-        for d in r.diagnostics() {
-            eprintln!("warning: {}: {}", d.node, d.message);
+    for (_, groups) in &pages {
+        for (k, page) in paged(groups).iter().enumerate() {
+            let name = match only {
+                Some(_) => format!("only-{}.png", k + 1),
+                None => pack::sheet_name(&groups[0].0, k + 1),
+            };
+            let path = to.join(name);
+            let (h, px) = draw(&mut r, p, page)?;
+            crate::write_png(&path, PAGE as u32, h as u32, &px)?;
+            out.push(path);
         }
-        let path = match &only {
-            Some(_) => to.join(format!("only-{}.png", k + 1)),
-            None => to.join(format!("sheet-{}.png", k + 1)),
-        };
-        crate::write_png(&path, doc.format.width, doc.format.height, &px)?;
-        out.push(path);
     }
     Ok(out)
 }
 
-/// One page as a document.
-fn page_document(p: &Pack, page: &[Row]) -> Result<Document> {
-    let m = &p.manifest;
+/// A page: groups, each under its name.
+type Page<'a> = Vec<(Option<&'a str>, Cells, &'a [(String, std::sync::Arc<pack::Part>)])>;
+
+/// The pages that groups fill.
+fn paged(groups: &[(String, Parts)]) -> Vec<Page<'_>> {
+    let mut pages: Vec<Page> = vec![Vec::new()];
+    let mut left = HIGHEST - GAP;
+    for (group, parts) in groups {
+        let mut shapes: Vec<f64> = parts
+            .iter()
+            .map(|(_, part)| {
+                let [l, t, r, b] = bounds(part);
+                (r - l) / (b - t).max(1.0)
+            })
+            .collect();
+        let cells = Cells::of(&mut shapes);
+        let row = cells.size[1] + LABEL;
+        let mut head = Some(group.as_str()).filter(|g| !g.is_empty());
+        let mut rest = parts.as_slice();
+        while !rest.is_empty() {
+            let mut rows = left.saturating_sub(HEAD) / row;
+            if rows == 0 {
+                pages.push(Vec::new());
+                left = HIGHEST - GAP;
+                rows = cells.rows();
+            }
+            let (here, more) = rest.split_at(rest.len().min(rows * cells.columns));
+            pages.last_mut().unwrap().push((head.take(), cells, here));
+            left = left.saturating_sub(HEAD + row * here.len().div_ceil(cells.columns));
+            rest = more;
+        }
+    }
+    pages
+}
+
+/// Draws a page: its height, and its pixels.
+fn draw(r: &mut Renderer, p: &Pack, page: &Page) -> Result<(usize, Vec<u8>)> {
+    let mut words = Vec::new();
+    let mut cells = Vec::new();
+    let mut y = GAP;
+    for (head, c, parts) in page {
+        if let Some(h) = head {
+            words.push((h.to_string(), 30, 700, GAP, y + 6));
+            y += HEAD;
+        }
+        for row in parts.chunks(c.columns) {
+            for (i, (name, part)) in row.iter().enumerate() {
+                let x = GAP + i * (c.size[0] + GAP);
+                // (Long names fit their cell.)
+                let size = (c.size[0] as f64 / (0.6 * name.len() as f64)).min(20.0) as u32;
+                words.push((name.clone(), size, 600, x + 3, y + c.size[1] + 4));
+                cells.push((x, y, c.size, name, part));
+            }
+            y += c.size[1] + LABEL;
+        }
+    }
+    let height = y + GAP / 2;
+    r.set_output_size(None);
+    let (mut px, _) = r.render_opaque_rgba8(&words_document(&words, height)?, 0.0)?;
+    for (x, y, size, name, part) in cells {
+        let doc = cell_document(p, name, part, size).with_context(|| format!("part `{name}`"))?;
+        // Drawn twice as large, for clean edges.
+        r.set_output_size(Some((2 * size[0] as u32, 2 * size[1] as u32)));
+        let (cell, _) = r.render_opaque_rgba8(&doc, 0.0)?;
+        for d in r.diagnostics() {
+            eprintln!("warning: {name}: {}: {}", d.node, d.message);
+        }
+        paste(&mut px, [x, y], size, &cell);
+    }
+    Ok((height, px))
+}
+
+/// The names on a page, on its paper: text, size, weight and place.
+fn words_document(words: &[(String, u32, u32, usize, usize)], height: usize) -> Result<Document> {
     let mut nodes = serde_json::Map::new();
-    let mut components = serde_json::Map::new();
-    let mut layers = vec![json!("paper")];
+    nodes.insert("paper".into(), json!({ "op": "solid", "params": { "color": "#f7f4ee" } }));
+    let mut layers = vec!["paper".to_string()];
+    for (k, (text, size, weight, x, y)) in words.iter().enumerate() {
+        nodes.insert(
+            format!("w{k}"),
+            json!({ "op": "text", "params": { "text": text, "font": "ultrafast:sans", "size": size, "weight": weight,
+                "markup": false, "color": "#2a2622", "position": [x, y] } }),
+        );
+        layers.push(format!("w{k}"));
+    }
+    nodes.insert("page".into(), json!({ "op": "over", "inputs": layers }));
+    let format = json!({ "width": PAGE, "height": height, "fps": 30, "duration": 1 });
+    let doc = json!({ "version": 1, "format": format, "nodes": nodes, "output": "page" });
+    Ok(Document::from_json(&doc.to_string())?)
+}
+
+/// One part, as its picture shows it.
+fn cell_document(p: &Pack, name: &str, part: &pack::Part, size: [usize; 2]) -> Result<Document> {
+    let m = &p.manifest;
+    let pic = &part.about.picture;
+    let scene = is_scene(part);
+    let format = match scene {
+        true => FRAME,
+        false => size.map(|n| n as f64),
+    };
+    let color = pic.background.as_ref().or(m.background.as_ref());
+    let color = color.map(String::as_str).unwrap_or("#e8e2d6");
+    let mut nodes = serde_json::Map::new();
+    nodes.insert("paper".into(), json!({ "op": "solid", "params": { "color": color } }));
     nodes.insert(
-        "paper".into(),
-        json!({ "op": "solid", "params": { "color": "#f7f4ee" } }),
+        "part".into(),
+        json!({ "op": format!("{}:{name}", p.name()), "params": pic.params, "timing": { "offset": -pic.at } }),
     );
+    let mut components = serde_json::Map::new();
+    let mut shown = "part";
     if let Some(stage) = &m.stage {
         components.insert("stage".into(), serde_json::to_value(stage)?);
+        nodes.insert("stage".into(), json!({ "op": "stage", "inputs": { "part": shown } }));
+        shown = "stage";
     }
-    let mut y = GAP;
-    let mut k = 0;
-    for row in page {
-        match row {
-            Row::Head(h) => {
-                let id = format!("head{k}");
-                k += 1;
-                nodes.insert(
-                    id.clone(),
-                    json!({ "op": "text", "params": { "text": h, "font": "ultrafast:sans", "size": 30, "weight": 700,
-                        "color": "#2a2622", "position": [GAP, y + 38.0] } }),
-                );
-                layers.push(json!(id));
-                y += HEAD;
-            }
-            Row::Cells(cells) => {
-                for (i, (name, part)) in cells.iter().enumerate() {
-                    let x = GAP + i as f64 * (CELL[0] + GAP);
-                    let pic = &part.about.picture;
-                    let [l, t, r, b] = part.about.bounds.unwrap_or([0.0, 0.0, 1920.0, 1080.0]);
-                    let fit = ((CELL[0] - 20.0) / (r - l).max(1.0)).min((CELL[1] - 20.0) / (b - t).max(1.0));
-                    // (Wide scenes fill their cell.)
-                    let whole = (r - l) >= 1200.0;
-                    let fit = match whole {
-                        true => (CELL[0] / (r - l)).max(CELL[1] / (b - t)),
-                        false => fit.min(3.0),
-                    };
-                    let id = |what: &str| format!("{what}{k}");
-                    let middle = [x + CELL[0] / 2.0, y + CELL[1] / 2.0];
-                    let color = pic.background.as_ref().or(m.background.as_ref());
-                    let color = color.map(String::as_str).unwrap_or("#e8e2d6");
-                    nodes.insert(
-                        id("card"),
-                        json!({ "op": "shape", "params": { "kind": "rect", "center": middle, "size": CELL, "radius": 10,
-                            "color": color } }),
-                    );
-                    nodes.insert(
-                        id("part"),
-                        json!({ "op": format!("{}:{name}", p.name()), "params": pic.params, "timing": { "offset": -pic.at } }),
-                    );
-                    let mut shown = id("part");
-                    if m.stage.is_some() {
-                        nodes.insert(id("stage"), json!({ "op": "stage", "inputs": { "part": shown } }));
-                        shown = id("stage");
-                    }
-                    nodes.insert(
-                        id("placed"),
-                        json!({ "op": "transform", "inputs": { "source": shown }, "params": {
-                            "anchor": [(l + r) / 2.0, (t + b) / 2.0], "position": middle, "scale": fit } }),
-                    );
-                    nodes.insert(
-                        id("cut"),
-                        json!({ "op": "crop", "inputs": { "source": id("placed") }, "params": {
-                            "rect": [x, y, CELL[0], CELL[1]], "radius": 10 } }),
-                    );
-                    nodes.insert(
-                        id("name"),
-                        json!({ "op": "text", "params": { "text": name, "font": "ultrafast:sans", "size": 22, "weight": 600,
-                            "color": "#2a2622", "position": [x + 4.0, y + CELL[1] + 26.0] } }),
-                    );
-                    for what in ["card", "cut", "name"] {
-                        layers.push(json!(id(what)));
-                    }
-                    k += 1;
-                }
-                y += CELL[1] + LABEL + 6.0;
+    if !scene {
+        let [l, t, r, b] = bounds(part);
+        let wide = (format[0] - 20.0) / (r - l).max(0.01);
+        let high = (format[1] - 20.0) / (b - t).max(0.01);
+        // All of it; of a long strip, its middle.
+        let all = wide.min(high).min(8.0);
+        let fit = match wide < 0.4 * high {
+            true => (0.7 * high).min(3.0 * wide).max(all),
+            false => all,
+        };
+        nodes.insert(
+            "placed".into(),
+            json!({ "op": "transform", "inputs": { "source": shown }, "params": {
+                "anchor": [(l + r) / 2.0, (t + b) / 2.0], "position": [format[0] / 2.0, format[1] / 2.0], "scale": fit } }),
+        );
+        shown = "placed";
+    }
+    nodes.insert("cell".into(), json!({ "op": "over", "inputs": ["paper", shown] }));
+    let doc = json!({
+        "version": 1,
+        "format": { "width": format[0] as u32, "height": format[1] as u32, "fps": 30, "duration": 1 },
+        "components": components,
+        "nodes": nodes,
+        "output": "cell",
+    });
+    let mut doc = Document::from_json(&doc.to_string())?;
+    // The very pack that is drawn, wherever it is: the part, and those it
+    // uses.
+    let mut todo = vec![name.to_string()];
+    while let Some(name) = todo.pop() {
+        let key = format!("{}:{name}", p.name());
+        if doc.components.contains_key(&key) {
+            continue;
+        }
+        let part = p.part(&name).map_err(anyhow::Error::msg)?;
+        let uses = part.component.nodes.values().filter_map(|n| pack::split(&n.op));
+        todo.extend(uses.map(|(_, inner)| inner.to_string()));
+        doc.components.insert(key, part.component.clone());
+    }
+    Ok(doc)
+}
+
+/// Puts a cell, drawn twice as large, on a page, its corners rounded.
+fn paste(page: &mut [u8], at: [usize; 2], size: [usize; 2], cell: &[u8]) {
+    let [w, h] = size;
+    for y in 0..h {
+        for x in 0..w {
+            let out = 4 * ((at[1] + y) * PAGE + at[0] + x);
+            let Some(to) = page.get_mut(out..out + 3) else { continue };
+            let inside = rounded([x as f64 + 0.5, y as f64 + 0.5], [w as f64, h as f64]);
+            for (c, v) in to.iter_mut().enumerate() {
+                let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|(i, k)| cell.get(4 * ((2 * y + k) * 2 * w + 2 * x + i) + c).copied().unwrap_or(0) as u32)
+                    .sum();
+                let new = sum as f64 / 4.0;
+                *v = (*v as f64 + (new - *v as f64) * inside).round() as u8;
             }
         }
     }
-    nodes.insert("page".into(), json!({ "op": "over", "inputs": layers }));
-    let doc = json!({
-        "version": 1,
-        "format": { "width": PAGE as u32, "height": (y + GAP).ceil() as u32, "fps": 30, "duration": 1 },
-        "packs": { p.name(): p.reference() },
-        "components": components,
-        "nodes": nodes,
-        "output": "page",
-    });
-    let mut doc = Document::from_json(&doc.to_string())?;
-    // The very pack that is drawn, wherever it is.
-    for name in p.files() {
-        let part = p.part(&name).map_err(anyhow::Error::msg)?;
-        doc.components
-            .insert(format!("{}:{name}", p.name()), part.component.clone());
-    }
-    doc.packs.clear();
-    Ok(doc)
+}
+
+/// How much of a pixel is inside a box with rounded corners.
+fn rounded(p: [f64; 2], size: [f64; 2]) -> f64 {
+    let corner = |k: usize| (CORNER - p[k]).max(p[k] - (size[k] - CORNER)).max(0.0);
+    (CORNER + 0.5 - corner(0).hypot(corner(1))).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ultrafast_graph::pack::Part;
 
     struct Dir(PathBuf);
 
@@ -762,6 +876,64 @@ mod tests {
         let home2 = d.0.join("home2");
         add_to(&home2, &hosted.to_string_lossy(), false).unwrap();
         assert_eq!(d.files("home2"), ["toys/1.1.0/pack.json", "toys/1.1.0/parts/ball.json"]);
+    }
+
+    #[test]
+    fn pictures_fit_what_they_show() {
+        let part = |b: [f64; 4]| {
+            let text = format!(r#"{{"about": "x", "bounds": {b:?}, "nodes": {{"x": {{"op": "solid"}}}}, "output": "x"}}"#);
+            std::sync::Arc::new(Part::parse(&text).unwrap())
+        };
+        let group = |name: &str, n: usize, b: [f64; 4]| -> (String, Parts) {
+            (name.into(), (0..n).map(|k| (format!("{name}{k}"), part(b))).collect())
+        };
+        // People stand eight to a row, places four, and the rest five.
+        assert_eq!(Cells::of(&mut [0.4, 0.5, 3.0]).columns, 8);
+        assert_eq!(Cells::of(&mut [1.0, 1.2, 0.2]).columns, 5);
+        assert_eq!(Cells::of(&mut [1.78]).columns, 4);
+        for columns in [4, 5, 8] {
+            let mut shapes = [[0.4, 1.0, 1.8][[8, 5, 4].iter().position(|c| *c == columns).unwrap()]];
+            let c = Cells::of(&mut shapes);
+            assert!(c.columns == columns && GAP + columns * (c.size[0] + GAP) <= PAGE, "{c:?}");
+        }
+        assert!(is_scene(&part([0.0, 0.0, 1920.0, 1080.0])));
+        assert!(!is_scene(&part([-2600.0, -40.0, 2600.0, 700.0])));
+        // Pages are no higher than they may be, and hold every part once.
+        let groups = [group("a", 70, [0.0, 0.0, 10.0, 10.0]), group("b", 3, [0.0, 0.0, 10.0, 30.0])];
+        let pages = paged(&groups);
+        let mut seen = Vec::new();
+        for page in &pages {
+            let mut high = GAP;
+            for (head, c, parts) in page {
+                high += if head.is_some() { HEAD } else { 0 };
+                high += parts.len().div_ceil(c.columns) * (c.size[1] + LABEL);
+                seen.extend(parts.iter().map(|(n, _)| n.clone()));
+            }
+            assert!(high <= HIGHEST, "{high}");
+        }
+        assert_eq!(seen.len(), 73);
+        assert!(pages.len() > 1 && seen.windows(2).all(|w| w[0] != w[1]));
+        // The documents that draw them are whole.
+        let d = Dir::new("cells");
+        let p = Pack::open(&d.drawn("src", "1.0.0", "#ff0000")).unwrap();
+        for part in [p.part("ball").unwrap(), part([0.0, 0.0, 1920.0, 1080.0])] {
+            let doc = cell_document(&p, "ball", &part, [300, 222]).unwrap();
+            let size = if is_scene(&part) { (1920, 1080) } else { (300, 222) };
+            assert_eq!((doc.format.width, doc.format.height), size);
+            assert!(doc.components.contains_key("toys:ball"));
+            assert!(doc.flatten().unwrap().missing.is_empty());
+        }
+        let words = [("a name".to_string(), 20, 600, 16, 30)];
+        assert_eq!(words_document(&words, 400).unwrap().format.height, 400);
+        // A cell's middle is shown whole, its corners round.
+        assert_eq!(rounded([50.0, 50.0], [100.0, 100.0]), 1.0);
+        assert_eq!(rounded([0.5, 50.0], [100.0, 100.0]), 1.0);
+        assert_eq!(rounded([0.5, 0.5], [100.0, 100.0]), 0.0);
+        let mut page = vec![200u8; 4 * PAGE * 40];
+        let cell = vec![100u8; 4 * 80 * 60];
+        paste(&mut page, [100, 5], [40, 30], &cell);
+        let at = |x: usize, y: usize| page[4 * (y * PAGE + x)];
+        assert_eq!((at(120, 20), at(99, 20), at(140, 20), at(100, 5)), (100, 200, 200, 200));
     }
 
     /// Packs that try to do harm: each is refused, and nothing is left behind.

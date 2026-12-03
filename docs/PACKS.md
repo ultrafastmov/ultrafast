@@ -20,9 +20,13 @@ ultrafast only knows how to read packs. It knows nothing about any style.
 |---|---|---|
 | Get a pack | `uf pack add story-1.0.0.ufpack` (a file, a folder or an https address) | the same, in a shell |
 | See what is in it | `uf ops --pack story` | `ultrafast_ops {"pack": "story"}`, with pictures |
+| See one group of a large pack | `uf ops --pack "story/Rooms"` (several: `"story/Rooms, People"`) | `ultrafast_ops {"pack": "story/Rooms"}` |
 | Read a part's settings | `uf ops story:cottage story:farmer_wife` | `ultrafast_ops {"ops": ["story:cottage"]}` |
 | Name it in a film | `uf pack use film.json story` | write `packs` as the list says |
 | Check the film | `uf check film.json` | `ultrafast_check` |
+
+A pack of more than 60 parts is listed by group: first its first group in full, then the names of the rest. So put the group to start
+from first in `groups`.
 
 Every part takes `position`, `scale`, `flip` and `rotation`, and the settings its list shows. Settings are numbers, colors or
 texts, constant or animated. `preset` names ready sets of them; several can be combined: `"preset": "happy dark grey_hair"`.
@@ -49,7 +53,7 @@ A figure also takes everything its skeleton takes (`gait`, `travel`, `pose_wave`
 my-pack/
   pack.json          what it is
   parts/house.json   one file for each part
-  sheets/            pictures of the parts (uf pack sheet draws them)
+  sheets/            pictures of the parts, a page for each group (uf pack sheet draws them)
   LICENSE
 ```
 
@@ -94,7 +98,7 @@ Adding a pack checks it and copies it. **Nothing in a pack is ever run.** A pack
 
 - runs shader code (`shader`, `feedback`, `raymarch`);
 - names a file, an address or a sound, or a font by its file;
-- uses a part of another pack, or stands for more than 50,000 nodes;
+- uses a part of another pack, stands for more than 20,000 nodes, stacks more than 300 effects, or copies copies more than twice;
 - holds numbers, lists or texts far larger than a drawing needs;
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 

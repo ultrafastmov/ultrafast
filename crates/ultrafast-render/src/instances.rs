@@ -26,6 +26,9 @@ const SHEET: &str = "_sheet";
 
 /// The most copies of one node.
 const MOST: usize = 20_000;
+/// The most pieces (lines and curves) that copies merged into one path may
+/// have: more are stamped.
+const MOST_MERGED: usize = 4_000_000;
 /// Texels kept clear around each picture of a sheet (frame px).
 const PAD: f64 = 3.0;
 /// Sheets are drawn this much finer than copies appear: stamped at their own
@@ -414,7 +417,12 @@ fn merged(flat: &Flat, n: &Node, source: &str) -> Option<Node> {
     let placed = geom::placement_affine(path, 0.0);
     let anchor = r.two("anchor", [0.0; 2]);
     let mut all = kurbo::BezPath::new();
-    for p in places(n, 0.0).ok()? {
+    let places = places(n, 0.0).ok()?;
+    // (Copies of copies of copies would fill the memory.)
+    if places.len().saturating_mul(own.elements().len()) > MOST_MERGED {
+        return None;
+    }
+    for p in places {
         let side = if p.flip { -p.scale } else { p.scale };
         let m = ops::Affine::translate(p.at[0], p.at[1])
             .mul(ops::Affine::rotate(p.turn))

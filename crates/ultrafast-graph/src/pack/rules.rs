@@ -38,7 +38,11 @@ pub const FILE_PARAMS: &[(&str, &str)] = &[
 const CODE: &[&str] = &["shader", "feedback", "raymarch"];
 
 /// The most nodes one part may stand for, with every part it uses.
-pub const MAX_PART_NODES: u64 = 50_000;
+pub const MAX_PART_NODES: u64 = 20_000;
+/// The most of them on top of one another (each the source of the next).
+pub const MAX_PART_LAYERS: u64 = 300;
+/// How often copies may be copied again (`instances` of `instances`).
+pub const MAX_PART_COPIES: u64 = 2;
 /// How deep parts may use parts.
 pub const DEEPEST: usize = 24;
 

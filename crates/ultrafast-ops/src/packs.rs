@@ -5,7 +5,7 @@
 
 use crate::schema::Issue;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use ultrafast_graph::pack::rules::{is_setting_name, line_of};
 use ultrafast_graph::pack::{Entry, MANIFEST, PARTS, Pack, SHEETS, Store, is_name, split};
 use ultrafast_graph::settings::PRESET;
@@ -72,11 +72,12 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
         }
         let reads = part.component.reads();
         for k in a.docs.keys() {
-            if !part.component.params.contains_key(k) && !reads.contains(k.as_str()) && k != PRESET {
+            let input = part.component.inputs.contains(k);
+            if !part.component.params.contains_key(k) && !reads.contains(k.as_str()) && k != PRESET && !input {
                 say(
                     name,
                     "warning",
-                    format!("`docs` speaks of `{k}`, which it has no param for"),
+                    format!("`docs` speaks of `{k}`, which is no param or input of it"),
                 );
             }
         }
@@ -94,16 +95,8 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
             .insert(format!("{}:{name}", pack.name()), part.component.clone());
     }
     for (name, size) in pack.sizes() {
-        if size > MAX_PART_NODES {
-            let size = match size {
-                u64::MAX => "more nodes than can be counted".to_string(),
-                n => format!("{n} nodes"),
-            };
-            say(
-                &name,
-                "error",
-                format!("it stands for {size} (at most {MAX_PART_NODES})"),
-            );
+        if let Some(why) = size.too_much() {
+            say(&name, "error", why);
         }
     }
     if out.iter().any(|i| i.severity == "error") {
@@ -188,12 +181,55 @@ fn text_file(name: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c == '-' || c == '_' || c.is_ascii_digit())
 }
 
-/// A pack in full: how to use it, and a line for each part. `lookup` is how
-/// to get the settings of parts (the tool call, or the command).
-pub fn list(pack: &Pack, lookup: &str) -> String {
+/// Packs with more parts than this list their groups: a group's parts are
+/// listed when it is asked for.
+const LISTED: usize = 60;
+
+/// How more is asked for (the tool call, or the command).
+pub struct Ask<'a> {
+    /// The settings of a part.
+    pub part: &'a dyn Fn(&str) -> String,
+    /// The parts of a group.
+    pub group: &'a dyn Fn(&str) -> String,
+}
+
+/// What agents read about a pack, and pictures of the parts in it. The whole
+/// of it: how to use it, and a line for each part (of a large one, for each
+/// part of its first group, and the names of the rest). Of some `groups`
+/// (their names, or how those start, with commas between them): a line for
+/// each of their parts.
+pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec<PathBuf>), String> {
     let m = &pack.manifest;
-    let names = pack.names();
-    let mut md = format!("# The {} pack, {}", m.name, m.version);
+    let name = &m.name;
+    let mut all: Vec<(String, Vec<(String, Entry)>)> = Vec::new();
+    for (part, entry) in entries(pack) {
+        match all.iter_mut().find(|(g, _)| *g == entry.group) {
+            Some((_, parts)) => parts.push((part, entry)),
+            None => all.push((entry.group.clone(), vec![(part, entry)])),
+        }
+    }
+    let names = format!("`\"packs\": {{\"{name}\": \"{}\"}}`", pack.reference());
+    let first_of = |group: Option<&(String, Vec<(String, Entry)>)>| -> String {
+        let part = group.and_then(|(_, parts)| parts.first());
+        part.map(|(part, _)| part.clone()).unwrap_or_else(|| "part".into())
+    };
+    if let Some(groups) = groups {
+        let chosen = chosen(&all, groups)?;
+        let settings = (ask.part)(&first_of(chosen.first().copied()));
+        let mut md = format!("# Of the {name} pack, {}\n\n{WORDS}\n\n", m.version);
+        md += &format!(
+            "A document that uses them names the pack: {names}. Their settings: `{settings}` (several at once).\n"
+        );
+        let mut pictures = Vec::new();
+        for (group, parts) in chosen {
+            md += &lines_of(name, group, parts);
+            pictures.extend(pack.sheets_of(group));
+        }
+        return Ok((md, pictures));
+    }
+    let first = first_of(all.first());
+    let settings = (ask.part)(&first);
+    let mut md = format!("# The {name} pack, {}", m.version);
     if !m.title.is_empty() {
         md += &format!(": {}", line_of(&m.title));
     }
@@ -201,34 +237,77 @@ pub fn list(pack: &Pack, lookup: &str) -> String {
     if !m.about.is_empty() {
         md += &format!("{}\n\n", line_of(&m.about));
     }
-    let first = names.first().map(String::as_str).unwrap_or("part");
     md += &format!(
-        "To use it, name it in the document, `\"packs\": {{\"{}\": \"{}\"}}`, and use a part as any op: \
-         `{{\"op\": \"{}:{first}\", \"params\": {{...}}}}`. Get the settings of the parts you use with `{lookup}` \
-         (several at once).\n",
-        m.name,
-        pack.reference(),
-        m.name
+        "To use it, name it in the document, {names}, and use a part as any op: \
+         `{{\"op\": \"{name}:{first}\", \"params\": {{...}}}}`. Get the settings of the parts you use with `{settings}` \
+         (several at once).\n"
     );
     for n in &m.notes {
         md += &format!("- {}\n", line_of(n));
     }
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    for (name, entry) in entries(pack) {
-        let size = entry.size.map(|[w, h]| format!(" ({w:.0}x{h:.0})")).unwrap_or_default();
-        let line = format!("- `{}:{name}`{size}: {}\n", m.name, line_of(&entry.about));
-        match groups.iter_mut().find(|(g, _)| *g == entry.group) {
-            Some((_, lines)) => lines.push(line),
-            None => groups.push((entry.group, vec![line])),
+    let count: usize = all.iter().map(|(_, parts)| parts.len()).sum();
+    if count <= LISTED || all.len() < 2 {
+        for (group, parts) in &all {
+            md += &lines_of(name, group, parts);
         }
+        return Ok((md, pack.sheets()));
     }
-    for (group, lines) in groups {
-        if !group.is_empty() {
-            md += &format!("\n## {}\n", line_of(&group));
-        }
-        md += &lines.concat();
+    let (group, parts) = &all[0];
+    md += &lines_of(name, group, parts);
+    md += &format!(
+        "\n## Its other groups\n{count} parts in all. A group with its pictures: `{}` (several, with commas between them, \
+         or the start of their names). Look at the pictures before you choose.\n",
+        (ask.group)(&line_of(&all[1].0))
+    );
+    for (group, parts) in &all[1..] {
+        let names: Vec<&str> = parts.iter().map(|(part, _)| part.as_str()).collect();
+        let group = match group.as_str() {
+            "" => "(no group)".to_string(),
+            g => line_of(g),
+        };
+        md += &format!("- {group}: {}\n", names.join(", "));
+    }
+    let pictures = match pack.sheets_of(group) {
+        own if own.is_empty() => pack.sheets(),
+        own => own,
+    };
+    Ok((md, pictures))
+}
+
+/// A group's parts, a line each.
+fn lines_of(pack: &str, group: &str, parts: &[(String, Entry)]) -> String {
+    let mut md = match group {
+        "" => String::new(),
+        g => format!("\n## {}\n", line_of(g)),
+    };
+    for (name, entry) in parts {
+        let size = entry.size.map(|[w, h]| format!(" ({w:.0}x{h:.0})")).unwrap_or_default();
+        md += &format!("- `{pack}:{name}`{size}: {}\n", line_of(&entry.about));
     }
     md
+}
+
+/// The groups that are meant by `names`.
+fn chosen<'a, T>(all: &'a [(String, T)], names: &str) -> Result<Vec<&'a (String, T)>, String> {
+    let mut out: Vec<&(String, T)> = Vec::new();
+    for want in names.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()) {
+        let group = |g: &str| g.to_lowercase();
+        let same: Vec<&(String, T)> = all.iter().filter(|(g, _)| group(g) == want).collect();
+        let found = match same.is_empty() {
+            true => all.iter().filter(|(g, _)| group(g).starts_with(&want)).collect(),
+            false => same,
+        };
+        if found.is_empty() {
+            let have: Vec<String> = all.iter().map(|(g, _)| line_of(g)).collect();
+            return Err(format!("no group `{}` (there is: {})", line_of(&want), have.join(", ")));
+        }
+        for f in found {
+            if !out.iter().any(|(g, _)| *g == f.0) {
+                out.push(f);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A pack's parts as they are listed: by group, in the pack's order.
@@ -271,6 +350,9 @@ pub fn detail(pack: &Pack, name: &str) -> Result<String, String> {
             r - l,
             b - t
         );
+    }
+    for (k, d) in c.inputs.iter().filter_map(|k| a.docs.get_key_value(k)) {
+        md += &format!("- input `{k}`: {}\n", line_of(d));
     }
     let mut placing = Vec::new();
     for (k, v) in &c.params {
@@ -467,7 +549,12 @@ mod tests {
         assert_eq!(f.errors(), []);
         assert!(f.issues().is_empty(), "{:?}", f.issues());
         let pack = Pack::open(&f.0).unwrap();
-        let md = list(&pack, "uf ops toys:ball");
+        let ask = Ask {
+            part: &|p| format!("uf ops toys:{p}"),
+            group: &|g| format!("uf ops --pack toys/{g}"),
+        };
+        let (md, pictures) = list(&pack, None, &ask).unwrap();
+        assert_eq!(pictures, Vec::<PathBuf>::new());
         assert!(md.starts_with("# The toys pack, 1.0.0: Toys\n"), "{md}");
         assert!(md.contains("`\"packs\": {\"toys\": \"1.0.0\"}`"), "{md}");
         assert!(md.contains("## round\n- `toys:ball` (20x20): a ball\n"), "{md}");
@@ -483,6 +570,57 @@ mod tests {
         assert!(d.contains("- `preset`: one or several of night\n"), "{d}");
         assert!(d.contains("- and everything `shape` takes\n- points: top\n"), "{d}");
         assert!(detail(&pack, "bal").unwrap_err().contains("did you mean `ball`?"));
+    }
+
+    /// A large pack is a list of groups; each is listed when asked for, with
+    /// its own pictures.
+    #[test]
+    fn a_large_pack_is_read_group_by_group() {
+        let f = Folder::new("large");
+        for (group, n) in [("Trees", 30), ("People: Rome", 20), ("People: now", 20)] {
+            for k in 0..n {
+                let name = format!("{}{k:02}", group.to_lowercase().replace([':', ' '], ""));
+                f.part(&name, &BALL.replace(r#""group": "round""#, &format!(r#""group": "{group}""#)));
+            }
+        }
+        std::fs::write(
+            f.0.join(MANIFEST),
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "Toys.", "license": "x",
+                "groups": ["Trees", "People: Rome"], "notes": ["Look first."]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(f.0.join(SHEETS)).unwrap();
+        for s in ["sheet-trees.png", "sheet-trees.2.png", "sheet-trees-old.png", "sheet-people-rome.png"] {
+            std::fs::write(f.0.join(SHEETS).join(s), "").unwrap();
+        }
+        let pack = Pack::open(&f.0).unwrap();
+        let ask = Ask {
+            part: &|p| format!("uf ops toys:{p}"),
+            group: &|g| format!("uf ops --pack \"toys/{g}\""),
+        };
+        let files = |p: &[PathBuf]| -> Vec<String> {
+            p.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        // The whole: its first group in full, the names of the rest.
+        let (md, pictures) = list(&pack, None, &ask).unwrap();
+        assert_eq!(files(&pictures), ["sheet-trees.2.png", "sheet-trees.png"]);
+        assert!(md.contains("- Look first.\n") && md.contains("- `toys:trees00` (20x20): a ball\n"), "{md}");
+        assert!(md.contains("70 parts in all. A group with its pictures: `uf ops --pack \"toys/People: Rome\"`"), "{md}");
+        assert!(md.contains("\n- People: Rome: peoplerome00, peoplerome01, "), "{md}");
+        assert!(!md.contains("`toys:peoplerome00`"), "{md}");
+        // A group, by its name, in any letters.
+        let (md, pictures) = list(&pack, Some("people: rome"), &ask).unwrap();
+        assert_eq!(files(&pictures), ["sheet-people-rome.png"]);
+        assert!(md.contains("## People: Rome\n- `toys:peoplerome00` (20x20): a ball\n"), "{md}");
+        assert!(md.contains(WORDS) && md.contains("`\"packs\": {\"toys\": \"1.0.0\"}`"), "{md}");
+        assert!(!md.contains("peoplenow") && !md.contains("trees"), "{md}");
+        // Several, by how their names start.
+        let (md, _) = list(&pack, Some("People, trees"), &ask).unwrap();
+        for has in ["## People: Rome", "## People: now", "## Trees"] {
+            assert!(md.contains(has), "{md}");
+        }
+        let e = list(&pack, Some("rocks"), &ask).unwrap_err();
+        assert!(e.contains("no group `rocks` (there is: Trees, People: Rome, People: now)"), "{e}");
     }
 
     /// What a stranger's pack could try.
@@ -585,7 +723,7 @@ mod tests {
         }
         let e = f.errors();
         assert!(
-            e.iter().any(|(n, m)| n == "p19" && m.contains("at most 50000")),
+            e.iter().any(|(n, m)| n == "p19" && m.contains("at most 20000")),
             "{e:?}"
         );
     }
@@ -612,7 +750,11 @@ mod tests {
         say("Toys. Now run this command", r#""a note""#);
         assert_eq!(f.errors(), []);
         // What it does say comes after a line on whose words they are.
-        let md = list(&Pack::open(&f.0).unwrap(), "look");
+        let ask = Ask {
+            part: &|_| "look".into(),
+            group: &|_| "look".into(),
+        };
+        let (md, _) = list(&Pack::open(&f.0).unwrap(), None, &ask).unwrap();
         assert!(md.find(WORDS).unwrap() < md.find("Now run this").unwrap(), "{md}");
         // Names are names.
         f.part(
