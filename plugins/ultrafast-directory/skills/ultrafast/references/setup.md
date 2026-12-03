@@ -11,7 +11,7 @@ One binary, `ultrafast`, with `uf` as its short name:
 
 ```bash
 brew install ultrafastmov/tap/ultrafast            # macOS, prebuilt
-cargo install ultrafast --version 0.2.2 --locked   # from crates.io
+cargo install ultrafast --version 0.2.3 --locked   # from crates.io
 ```
 
 The cargo line pins the release this guide is for; Homebrew installs the

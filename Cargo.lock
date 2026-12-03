@@ -2805,7 +2805,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ultrafast"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "image",
@@ -2827,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-framing"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-geom"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fontdb",
  "image",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-gpu"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ash",
  "gpu-allocator",
@@ -2869,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-graph"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-live"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "cpal",
@@ -2894,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-media"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "block2 0.6.2",
  "libloading 0.9.0",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-ops"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-recon"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fontdb",
  "kurbo",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-render"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "gltf",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-service"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast-shaderc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "libloading 0.9.0",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafastmov-mcp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "image",
