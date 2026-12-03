@@ -173,7 +173,7 @@ impl Solved {
     /// then what it was stuck to may be stuck to it, a cup that was reached
     /// for and is now in the hand.)
     fn end(&self, i: usize) -> When {
-        When::at(film_time(&self.list, self.spans[i].until - 2.0 * snap::EARLY))
+        When::just_before(film_time(&self.list, self.spans[i].until))
     }
 
     fn eval(&self, p: &Option<Param>, when: When) -> Option<Vec<f64>> {

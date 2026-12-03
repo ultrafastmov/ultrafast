@@ -209,6 +209,9 @@ export interface Mix {
   [key: string]: unknown;
 }
 
+/** a point to stay at: a thing, a point of it (cup.handle) or a bone (man#hand_near) */
+export type PointName = string;
+
 /** seconds, or a word cue */
 export type Time = number | Cue;
 
@@ -273,6 +276,8 @@ export type OpName =
   | "camera2d"
   | "sequence"
   | "group"
+  | "snap"
+  | "touch"
   | "mesh"
   | "light"
   | "camera"
@@ -379,6 +384,8 @@ export const OPS: readonly OpName[] = [
   "camera2d",
   "sequence",
   "group",
+  "snap",
+  "touch",
   "mesh",
   "light",
   "camera",
@@ -471,9 +478,9 @@ export interface GradientParams {
   /** end color */
   b?: Param<Color>;
   /** radial/conic center px. Default: frame center. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** linear: end point px. Default: [0,h]. */
-  end?: Param<number | [number, number]>;
+  end?: Param<number | [number, number] | PointName>;
   /** gradient shape. Default: linear. */
   kind?: Param<"linear" | "radial" | "conic">;
   /** radial radius px. Default: max(w,h)/2. */
@@ -481,7 +488,7 @@ export interface GradientParams {
   /** interpolation space; srgb matches CSS/Figma. Default: linear. */
   space?: Param<"linear" | "srgb">;
   /** linear: start point px. Default: [0,0]. */
-  start?: Param<number | [number, number]>;
+  start?: Param<number | [number, number] | PointName>;
   /** 2+: that many flat bands instead of a smooth blend. Default: 0. */
   steps?: Param<number>;
   /** "0:#ff0000, 1:#0000ff" or [pos,r,g,b,a,...], up to 8 */
@@ -498,7 +505,7 @@ export interface GradientNode {
 /** Params of `shape`. */
 export interface ShapeParams {
   /** center px. Default: frame center. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** fill (or stroke) color. Default: #ffffff. */
   color?: Param<Color>;
   /** shape. Default: rect. */
@@ -639,7 +646,7 @@ export interface PathParams {
   /** stroke caps. Default: butt. */
   cap?: Param<"butt" | "round" | "square">;
   /** preset center. Default: frame center. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** paint. Default: #ffffff. */
   color?: Param<Color>;
   /** SVG path data */
@@ -669,7 +676,7 @@ export interface PathParams {
   /** flat [x0,y0,x1,y1,...] for line/polyline/polygon_points */
   points?: Param<number[]>;
   /** where the anchor lands, px. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** preset radius. Default: h/4. */
   radius?: Param<number>;
   /** degrees, clockwise. Default: 0. */
@@ -782,7 +789,7 @@ export interface TextParams {
   /** px along the path; animate it to run text along. Default: 0. */
   path_offset?: Param<number>;
   /** where the anchor lands, px. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** before number, e.g. $ */
   prefix?: Param<string>;
   /** glyphs visible (fractional fades). Default: all. */
@@ -1110,7 +1117,7 @@ export interface TransformParams {
   /** pivot. Default: frame center. */
   anchor?: Param<number | [number, number]>;
   /** where the anchor lands. Default: frame center. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** degrees. Default: 0. */
   rotation?: Param<number>;
   /** scale. Default: [1,1]. */
@@ -1171,7 +1178,7 @@ export interface TwirlParams {
   /** degrees. Default: 90. */
   angle?: Param<number>;
   /** Default: frame center. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** Default: min(w,h)/2. */
   radius?: Param<number>;
 }
@@ -1188,7 +1195,7 @@ export interface TwirlNode {
 /** Params of `tile`. */
 export interface TileParams {
   /** Default: [0,0]. */
-  origin?: Param<number | [number, number]>;
+  origin?: Param<number | [number, number] | PointName>;
   /** Default: frame. */
   size?: Param<number | [number, number]>;
 }
@@ -1256,7 +1263,7 @@ export interface Camera2dParams {
   /** 0..1, how far the farthest fades. Default: 0.35. */
   haze_amount?: Param<number>;
   /** the world point at the frame's center px. Default: frame center. */
-  look?: Param<number | [number, number]>;
+  look?: Param<number | [number, number] | PointName>;
   /** degrees. Default: 0. */
   roll?: Param<number>;
   /** another drift and shake. Default: 1. */
@@ -1297,6 +1304,28 @@ export interface GroupNode {
   params?: GroupParams;
   /** Port name to the id of the node feeding it. */
   inputs?: { source?: string };
+  timing?: Timing;
+}
+
+/** Params of `snap`. */
+export interface SnapParams {
+}
+
+/** A `snap` node. */
+export interface SnapNode {
+  op: "snap";
+  params?: SnapParams;
+  timing?: Timing;
+}
+
+/** Params of `touch`. */
+export interface TouchParams {
+}
+
+/** A `touch` node. */
+export interface TouchNode {
+  op: "touch";
+  params?: TouchParams;
   timing?: Timing;
 }
 
@@ -1478,6 +1507,8 @@ export interface Pin3dParams {
   anchor?: Param<number | [number, number]>;
   /** the point it is pinned to. Default: [0,0,0]. */
   at?: Param<number | [number, number, number]>;
+  /** what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden. Default: true when it has `units`. */
+  behind?: Param<boolean>;
   /** px it is moved by in the frame. Default: [0,0]. */
   offset?: Param<number | [number, number]>;
   /** px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size. Default: 0. */
@@ -1510,11 +1541,11 @@ export interface SwarmParams {
   /** font family or file. Default: Helvetica Neue. */
   font?: Param<string>;
   /** start every particle from this point instead */
-  origin?: Param<number | [number, number]>;
+  origin?: Param<number | [number, number] | PointName>;
   /** size scattered and formed, px. Default: [2,3]. */
   particle_size?: Param<number | [number, number]>;
   /** text position (as `text`). Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** 0 scattered, 1 formed; animate it. Default: 1. */
   progress?: Param<number>;
   /** how far particles start from home, px. Default: 700. */
@@ -1593,7 +1624,7 @@ export interface ParticlesParams {
   /** cap on particles alive. Default: 5000. */
   max?: Param<number>;
   /** emitter center px; as it moves, what it threw stays behind. Default: [960,540]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** particles emitted per second. Default: 60. */
   rate?: Param<number>;
   /** random seed. Default: 1. */
@@ -1656,7 +1687,7 @@ export interface InstancesParams {
   /** [x0,y0,x1,y1,...] places of your own */
   points?: Param<number[]>;
   /** grid: the first copy px. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** degrees, or [least, most]. Default: 0. */
   rotation?: Param<number | [number, number]>;
   /** size, or [least, most]. Default: 1. */
@@ -1769,7 +1800,7 @@ export interface SkyParams {
   /** the palette `mix` blends toward. Default: palette. */
   palette_b?: Param<"day" | "morning" | "dawn" | "predawn" | "sunset" | "dusk" | "night" | "deep_night" | "winter_night" | "winter_day" | "city_night" | "overcast" | "storm">;
   /** the sun's center px. Default: [0.7w, 0.45h]. */
-  sun?: Param<number | [number, number]>;
+  sun?: Param<number | [number, number] | PointName>;
   /** the sun. Default: #fff8e2. */
   sun_color?: Param<Color>;
   /** the light around it. Default: #ffd292. */
@@ -1825,7 +1856,7 @@ export interface StarsParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** what they turn about px. Default: [0.5w, -0.8h]. */
-  pole?: Param<number | [number, number]>;
+  pole?: Param<number | [number, number] | PointName>;
   /** another pattern. Default: 0. */
   seed?: Param<number>;
   /** of each star. Default: 1. */
@@ -1862,7 +1893,7 @@ export interface FireParams {
   /** -1..1, wind. Default: 0. */
   lean?: Param<number>;
   /** the foot of the flames px. Default: [0.5w, 0.75h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** another pattern. Default: 0. */
   seed?: Param<number>;
   /** 1: about 130 px wide and 250 px high. Default: 1. */
@@ -1885,7 +1916,7 @@ export interface SmokeParams {
   /** 0..1. Default: 0.16. */
   opacity?: Param<number>;
   /** where it rises from px. Default: [0.5w, 0.7h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** 1..24. Default: 9. */
   puffs?: Param<number>;
   /** px up by the time they fade. Default: 430. */
@@ -2058,7 +2089,7 @@ export interface TransitionParams {
   /** start, seconds. Default: 0. */
   at?: Param<number | Cue>;
   /** iris and zoom center px. Default: frame center. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** dip color; wipe and dissolve edge glow color (dissolve: ember #ff9a4a). Default: #000000. */
   color?: Param<Color>;
   /** degrees: 0 moves rightward, 90 downward. Default: 0. */
@@ -2143,7 +2174,7 @@ export interface BlockParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** title/quote/stat: top of the block; lower_third: bottom-left; end_card: center. Default: per kind. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** stat, bar and line values */
   prefix?: Param<string>;
   /** quote */
@@ -2192,7 +2223,7 @@ export interface LottieParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** where its top-left (or anchor) lands px. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** degrees. Default: 0. */
   rotation?: Param<number>;
   /** scale. Default: [1,1]. */
@@ -2237,7 +2268,7 @@ export interface CodeParams {
   /** px inside the panel. Default: 1.4 x size. */
   padding?: Param<number>;
   /** top-left of the panel. Default: centered. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** panel corner radius px. Default: 0.55 x size. */
   radius?: Param<number>;
   /** px. Default: 30 at 1080p. */
@@ -2274,7 +2305,7 @@ export interface StackParams {
   /** px between children. Default: 24. */
   gap?: Param<number>;
   /** where the block's anchor goes. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
 }
 
 /** A `stack` node. */
@@ -2332,7 +2363,7 @@ export interface CaptionsParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** center of the caption block (moved into `safe` if it would cross it). Default: [w/2, 0.72 h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** area pages stay inside: auto is clear of the social apps' buttons and captions on a vertical frame (what `review --safe social` checks) and a 4% margin otherwise; none places them exactly at position. Default: auto. */
   safe?: Param<"auto" | "social" | "margin" | "none">;
   /** px. Default: 6.5% of the short side. */
@@ -2369,7 +2400,7 @@ export interface SvgParams {
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** where the anchor lands, px. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** degrees, clockwise. Default: 0. */
   rotation?: Param<number>;
   /** scale around the anchor (stays vector-sharp). Default: [1,1]. */
@@ -2429,7 +2460,7 @@ export interface ToonParams {
   /** light from far away, or from a point. Default: direction. */
   kind?: Param<"direction" | "point">;
   /** point: where the light is, px. Default: frame center. */
-  light?: Param<number | [number, number]>;
+  light?: Param<number | [number, number] | PointName>;
   /** 0..1, strength of the lit edges. Default: 1. */
   lit?: Param<number>;
   /** width of lit edges px, in each shape's own space. Default: 6.5. */
@@ -2477,7 +2508,7 @@ export interface RelightNode {
 /** Params of `light_pool`. */
 export interface LightPoolParams {
   /** its middle px. Default: frame center. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** the light's color; its alpha is the middle's strength. Default: #ff9a4a. */
   color?: Param<Color>;
   /** 0..1, how much its size wavers. Default: 0. */
@@ -2502,11 +2533,11 @@ export interface CastShadowParams {
   /** shadow color, its alpha the strength. Default: #1b0d2080. */
   color?: Param<Color>;
   /** where the source stands px: the shadow starts there. Default: [w/2, 0.8h]. */
-  foot?: Param<number | [number, number]>;
+  foot?: Param<number | [number, number] | PointName>;
   /** shadow length over the source's height. Default: 0.5. */
   length?: Param<number>;
   /** the light on screen px: the shadow falls away from it. Default: [w/4, 0.6h]. */
-  light?: Param<number | [number, number]>;
+  light?: Param<number | [number, number] | PointName>;
 }
 
 /** A `cast_shadow` node. */
@@ -2521,7 +2552,7 @@ export interface CastShadowNode {
 /** Params of `moon`. */
 export interface MoonParams {
   /** px. Default: [0.25w, 0.2h]. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** moon color. Default: #faecd0. */
   color?: Param<Color>;
   /** 0..1, rings of light around it. Default: 1. */
@@ -2548,7 +2579,7 @@ export interface MilkyWayParams {
   /** degrees. Default: 31. */
   angle?: Param<number>;
   /** px. Default: [0.62w, 0.12h]. */
-  center?: Param<number | [number, number]>;
+  center?: Param<number | [number, number] | PointName>;
   /** faint parts. Default: #463c78. */
   color?: Param<Color>;
   /** bright parts. Default: #aa96c8. */
@@ -2556,7 +2587,7 @@ export interface MilkyWayParams {
   /** y it fades toward px; 0 = none. Default: 0. */
   horizon?: Param<number>;
   /** what it turns about px. Default: [0.5w, -0.8h]. */
-  pole?: Param<number | [number, number]>;
+  pole?: Param<number | [number, number] | PointName>;
   /** how bright. Default: 1. */
   strength?: Param<number>;
   /** degrees turned about `pole`, as `stars`. Default: 0. */
@@ -2618,7 +2649,7 @@ export interface TorchParams {
   /** -1..1, wind, or the way it is carried. Default: 0. */
   lean?: Param<number>;
   /** the foot of the flame px. Default: [0.5w, 0.6h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** another pattern. Default: 0. */
   seed?: Param<number>;
   /** how much it flickers. Default: 1. */
@@ -2641,7 +2672,7 @@ export interface EmbersParams {
   /** degrees from straight up. Default: 0. */
   lean?: Param<number>;
   /** where they rise from px; as it moves they stay behind. Default: [0.5w, 0.7h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** sparks per second. Default: 22. */
   rate?: Param<number>;
   /** another pattern. Default: 4. */
@@ -2691,7 +2722,7 @@ export interface SplashesParams {
   /** px the line is thick. Default: 6. */
   depth?: Param<number>;
   /** the other end px. Default: [w, 0.8h]. */
-  end?: Param<number | [number, number]>;
+  end?: Param<number | [number, number] | PointName>;
   /** how high they jump. Default: 1. */
   height?: Param<number>;
   /** droplets per second. Default: 260. */
@@ -2701,7 +2732,7 @@ export interface SplashesParams {
   /** px. Default: 3.2. */
   size?: Param<number>;
   /** one end of the line px. Default: [0, 0.8h]. */
-  start?: Param<number | [number, number]>;
+  start?: Param<number | [number, number] | PointName>;
 }
 
 /** A `splashes` node. */
@@ -2741,7 +2772,7 @@ export interface LightningParams {
   /** bolt color. Default: #f4f7ff. */
   color?: Param<Color>;
   /** where it strikes px. Default: [0.5w, 0.7h]. */
-  end?: Param<number | [number, number]>;
+  end?: Param<number | [number, number] | PointName>;
   /** 0..1, how much the whole frame lights up. Default: 0.35. */
   flash?: Param<number>;
   /** branches. Default: 4. */
@@ -2751,7 +2782,7 @@ export interface LightningParams {
   /** another bolt. Default: 1. */
   seed?: Param<number>;
   /** where it starts px. Default: [0.55w, 0]. */
-  start?: Param<number | [number, number]>;
+  start?: Param<number | [number, number] | PointName>;
   /** px at its start. Default: 8. */
   thickness?: Param<number>;
 }
@@ -2797,7 +2828,7 @@ export interface BreathParams {
   /** 0..1. Default: 0.44. */
   opacity?: Param<number>;
   /** the mouth px; as it moves the puffs stay behind. Default: [0.5w, 0.4h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** puffs per second; animate it to breathe. Default: 7. */
   rate?: Param<number>;
   /** another pattern. Default: 3. */
@@ -2868,7 +2899,7 @@ export interface SteamParams {
   /** 0..1. Default: 0.3. */
   opacity?: Param<number>;
   /** where it rises from px. Default: [0.5w, 0.6h]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** 1..24. Default: 7. */
   puffs?: Param<number>;
   /** px up by the time they fade. Default: 300. */
@@ -2907,7 +2938,7 @@ export interface RigParams {
   /** px feet lift. Default: by its gait and legs. */
   lift?: Param<number>;
   /** the point of the scene its head and eyes turn to, px */
-  look?: Param<number | [number, number]>;
+  look?: Param<number | [number, number] | PointName>;
   /** 0..1. Default: 1. */
   look_amount?: Param<number>;
   /** 0..1, how open its mouth is; drive it with {"audio": ...} to follow a voice. Default: 0. */
@@ -2915,7 +2946,7 @@ export interface RigParams {
   /** 0..1, how much feet keep to the ground (0: legs as posed). Default: 1. */
   planted?: Param<number>;
   /** where it stands px. Default: [0,0]. */
-  position?: Param<number | [number, number]>;
+  position?: Param<number | [number, number] | PointName>;
   /** size. Default: 1. */
   scale?: Param<number>;
   /** other blinks and chatter. Default: 1. */
@@ -2931,7 +2962,9 @@ export interface RigParams {
   /** Keys matching `^pose_.+$`: pose_<name>: 0..1, how much of a pose; several add up. Default: 0. */
   [key: `pose_${string}`]: Param<number>;
   /** Keys matching `^reach_.+$`: reach_<bone>: the point of the scene the arm or leg that starts with it reaches, px */
-  [key: `reach_${string}`]: Param<number | [number, number]>;
+  [key: `reach_${string}`]: Param<number | [number, number] | PointName>;
+  /** Keys matching `^reach_at_.+$`: reach_at_<bone>: the point of the limb that gets there, px as drawn at rest; on its last bone, or the one named. Default: where the limb ends. */
+  [key: `reach_at_${string}`]: Param<number | [number, number]>;
   /** Keys matching `^reach_mix_.+$`: reach_mix_<bone>: 0..1, how much it reaches. Default: 1. */
   [key: `reach_mix_${string}`]: Param<number>;
   /** Keys matching `^turn_.+$`: turn_<bone>: degrees on top of its poses. Default: 0. */
@@ -3431,6 +3464,8 @@ export type Node =
   | Camera2dNode
   | SequenceNode
   | GroupNode
+  | SnapNode
+  | TouchNode
   | MeshNode
   | LightNode
   | CameraNode
@@ -3537,6 +3572,8 @@ export interface OpParams {
   camera2d: Camera2dParams;
   sequence: SequenceParams;
   group: GroupParams;
+  snap: SnapParams;
+  touch: TouchParams;
   mesh: MeshParams;
   light: LightParams;
   camera: CameraParams;

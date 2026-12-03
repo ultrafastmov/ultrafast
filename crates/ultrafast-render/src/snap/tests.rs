@@ -252,7 +252,8 @@ fn each_camera_sees_it_held() {
         let t = k as f64 / 60.0;
         let (x, y) = layer(t).apply(world.0, world.1);
         let cup = lands_by(&flat, "cup", "close/", [0.0, 0.0], t);
-        assert!(far(cup, [x, y]) < 1e-6, "{cup:?} {x} {y} at {t}");
+        // (Where it was just before that.)
+        assert!(far(cup, [x, y]) < 1e-3, "{cup:?} {x} {y} at {t}");
         assert!(t < 5.2 || far(cup, lands_by(&flat, "hand", "close/", [40.0, -190.0], t)) > 5.0);
     }
 }
@@ -775,6 +776,52 @@ fn a_hand_reaches_a_cup_and_takes_it() {
     for k in 60..300 {
         let (a, b) = (k as f64 / 60.0, (k + 1) as f64 / 60.0);
         assert!(far(cup(a), cup(b)) < 25.0, "{:?} {:?} at {a}", cup(a), cup(b));
+    }
+}
+
+/// The same at a time between two frames, on a list whose clock is not the
+/// film's, with every sample of a blurred frame.
+#[test]
+fn a_cup_is_taken_between_two_frames() {
+    for (at, offset, speed) in [
+        (2.0113, 0.0, 1.0),
+        (1.3027, 0.71, 1.0),
+        (1.201, 0.5, 0.6),
+        (3.1177, 0.2, 2.0),
+    ] {
+        let shot = json!({
+            "body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": {"position": [700, 900], "turn_arm_near": {"keys": [[0, 0], [at + 1.0, 0], [at + 2.0, -70]]}}})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [815, 640]}},
+            "out": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": snap(json!([
+                {"what": "man.hand_near", "to": "cup_at", "until": at, "from": at - 0.4},
+                {"what": "cup_at", "to": "man.hand_near", "from": at, "until": at + 2.5, "then": "stay"}]))});
+        let nodes = json!({
+            "shot": {"op": "shot", "timing": {"offset": offset, "speed": speed}},
+            "out": {"op": "over", "inputs": ["shot"]}});
+        let doc = film(nodes, json!({"shot": {"nodes": shot, "output": "out"}}));
+        assert_eq!(misses(&doc, Path::new(".")), Vec::new(), "{at} {offset} {speed}");
+        let flat = laid(&doc);
+        let cup = |t: f64| lands(&flat, "shot/cup", [0.0, 0.0], t);
+        let palm = |t: f64| lands(&flat, "shot/hand", [40.0, -190.0], t);
+        // (Both are in the list's time; frames are the film's.)
+        let film_at = |l: f64| l / speed + offset;
+        let first = (film_at(at) * 60.0 - 1e-3).ceil() as u64;
+        for k in first..(film_at(at + 2.4) * 60.0) as u64 {
+            let t = k as f64 / 60.0;
+            for s in [-0.004, 0.0, 0.004] {
+                assert!(
+                    far(cup(t + s), palm(t + s)) < 1e-3,
+                    "{at} at {t}: {:?} {:?}",
+                    cup(t + s),
+                    palm(t + s)
+                );
+            }
+        }
+        // Taken, it is where it stood.
+        let (a, b) = (cup((first - 1) as f64 / 60.0), cup(first as f64 / 60.0));
+        assert!(far(a, [815.0, 640.0]) < 1e-9 && far(a, b) < 1e-3, "{a:?} {b:?}");
     }
 }
 

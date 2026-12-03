@@ -682,6 +682,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "radial/conic center px. Default: frame center."
@@ -708,6 +711,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "linear: end point px. Default: [0,h]."
@@ -783,6 +789,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "linear: start point px. Default: [0,0]."
@@ -868,6 +877,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "center px. Default: frame center."
@@ -1721,6 +1733,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "preset center. Default: frame center."
@@ -1963,6 +1978,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the anchor lands, px. Default: [0,0]."
@@ -2818,6 +2836,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the anchor lands, px. Default: [0,0]."
@@ -4304,6 +4325,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the anchor lands. Default: frame center."
@@ -4594,6 +4618,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "Default: frame center."
@@ -4664,6 +4691,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "Default: [0,0]."
@@ -4989,6 +5019,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the world point at the frame's center px. Default: frame center."
@@ -5246,6 +5279,427 @@
                   }
                 },
                 "type": "object"
+              },
+              "params": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "snap"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "after": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "seconds it takes to let go, from `until`"
+                    },
+                    "along": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "0..1, how far along, when it is stuck to a line (a rope, an edge)"
+                    },
+                    "arc": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "px it rises on its way there"
+                    },
+                    "at": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "where on it px, as it is drawn, when its name doesn't say"
+                    },
+                    "before": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "seconds it takes to get there, until `from`"
+                    },
+                    "from": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "from when, seconds or a word cue"
+                    },
+                    "offset": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "px from there"
+                    },
+                    "size": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "it takes the size of what it is stuck to (else it keeps the size it had when taken)"
+                    },
+                    "then": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "stay",
+                            "back"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "let go, it stays where it was left or goes back to where it is drawn"
+                    },
+                    "to": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "what it is stuck to, named the same way, or a place [x, y] where it is drawn"
+                    },
+                    "to_at": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "where on that, when its name doesn't say"
+                    },
+                    "turn": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "number"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "it turns with what it is stuck to, and by these degrees more"
+                    },
+                    "until": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "until when"
+                    },
+                    "what": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "what is stuck: a thing (`cup`), a point of it (`cup.handle`), a bone (`man#hand_near`) or a param that is a point (`light.center`)"
+                    }
+                  }
+                },
+                "type": "array"
+              },
+              "params": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "touch"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "along": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "0..1, how far along, when it is stuck to a line (a rope, an edge)"
+                    },
+                    "at": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "where on it px, as it is drawn, when its name doesn't say"
+                    },
+                    "from": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "from when, seconds or a word cue"
+                    },
+                    "offset": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "px from there"
+                    },
+                    "to": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "what it is stuck to, named the same way, or a place [x, y] where it is drawn"
+                    },
+                    "to_at": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "where on that, when its name doesn't say"
+                    },
+                    "until": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "until when"
+                    },
+                    "what": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "what is stuck: a thing (`cup`), a point of it (`cup.handle`), a bone (`man#hand_near`) or a param that is a point (`light.center`)"
+                    },
+                    "within": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "px of the frame they may be apart"
+                    }
+                  }
+                },
+                "type": "array"
               },
               "params": {
                 "properties": {},
@@ -6614,6 +7068,20 @@
                     ],
                     "description": "the point it is pinned to. Default: [0,0,0]."
                   },
+                  "behind": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden. Default: true when it has `units`."
+                  },
                   "offset": {
                     "anyOf": [
                       {
@@ -6818,6 +7286,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "start every particle from this point instead"
@@ -6870,6 +7341,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "text position (as `text`). Default: [0,0]."
@@ -7426,6 +7900,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "emitter center px; as it moves, what it threw stays behind. Default: [960,540]."
@@ -7943,6 +8420,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "grid: the first copy px. Default: [0,0]."
@@ -8688,6 +9168,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the sun's center px. Default: [0.7w, 0.45h]."
@@ -8980,6 +9463,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "what they turn about px. Default: [0.5w, -0.8h]."
@@ -9195,6 +9681,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the foot of the flames px. Default: [0.5w, 0.75h]."
@@ -9312,6 +9801,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it rises from px. Default: [0.5w, 0.7h]."
@@ -10321,6 +10813,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "iris and zoom center px. Default: frame center."
@@ -10892,6 +11387,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "title/quote/stat: top of the block; lower_third: bottom-left; end_card: center. Default: per kind."
@@ -11206,6 +11704,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where its top-left (or anchor) lands px. Default: [0,0]."
@@ -11534,6 +12035,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "top-left of the panel. Default: centered."
@@ -11842,6 +12346,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the block's anchor goes. Default: [0,0]."
@@ -12141,6 +12648,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "center of the caption block (moved into `safe` if it would cross it). Default: [w/2, 0.72 h]."
@@ -12378,6 +12888,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the anchor lands, px. Default: [0,0]."
@@ -12757,6 +13270,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "point: where the light is, px. Default: frame center."
@@ -12992,6 +13508,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "its middle px. Default: frame center."
@@ -13132,6 +13651,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where the source stands px: the shadow starts there. Default: [w/2, 0.8h]."
@@ -13172,6 +13694,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the light on screen px: the shadow falls away from it. Default: [w/4, 0.6h]."
@@ -13219,6 +13744,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "px. Default: [0.25w, 0.2h]."
@@ -13364,6 +13892,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "px. Default: [0.62w, 0.12h]."
@@ -13432,6 +13963,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "what it turns about px. Default: [0.5w, -0.8h]."
@@ -13766,6 +14300,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the foot of the flame px. Default: [0.5w, 0.6h]."
@@ -13883,6 +14420,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where they rise from px; as it moves they stay behind. Default: [0.5w, 0.7h]."
@@ -14133,6 +14673,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the other end px. Default: [w, 0.8h]."
@@ -14215,6 +14758,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "one end of the line px. Default: [0, 0.8h]."
@@ -14405,6 +14951,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it strikes px. Default: [0.5w, 0.7h]."
@@ -14487,6 +15036,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it starts px. Default: [0.55w, 0]."
@@ -14709,6 +15261,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the mouth px; as it moves the puffs stay behind. Default: [0.5w, 0.4h]."
@@ -15050,6 +15605,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it rises from px. Default: [0.5w, 0.6h]."
@@ -15435,9 +15993,38 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "reach_<bone>: the point of the scene the arm or leg that starts with it reaches, px"
+                  },
+                  "^reach_at_.+$": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "reach_at_<bone>: the point of the limb that gets there, px as drawn at rest; on its last bone, or the one named. Default: where the limb ends."
                   },
                   "^reach_mix_.+$": {
                     "anyOf": [
@@ -15582,6 +16169,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "the point of the scene its head and eyes turn to, px"
@@ -15650,6 +16240,9 @@
                       },
                       {
                         "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
                       }
                     ],
                     "description": "where it stands px. Default: [0,0]."
@@ -17679,6 +18272,8 @@
                 "camera2d",
                 "sequence",
                 "group",
+                "snap",
+                "touch",
                 "mesh",
                 "light",
                 "camera",
@@ -17766,6 +18361,10 @@
         "op"
       ],
       "type": "object"
+    },
+    "point_name": {
+      "description": "a point to stay at: a thing, a point of it (cup.handle) or a bone (man#hand_near)",
+      "type": "string"
     },
     "time": {
       "anyOf": [

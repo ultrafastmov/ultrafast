@@ -11,6 +11,9 @@ use ultrafast_graph::{Document, Flat, Format, Item, Node, NodeId, Param, Timing}
 
 pub(crate) type P = [f64; 2];
 
+/// Seconds [`When::just_before`] goes back. (More than clocks are ever off.)
+const JUST: f64 = 2.0 * ultrafast_graph::snap::EARLY;
+
 /// A moment of the film: params are read at `t`, windows at `frame`, the time
 /// of the frame it belongs to.
 #[derive(Debug, Clone, Copy)]
@@ -25,11 +28,20 @@ impl When {
         When { t, frame: t }
     }
 
+    /// The moment just before a time of the film: of a frame's, the last one
+    /// of the frame before it.
+    pub fn just_before(t: f64) -> When {
+        When::at(t - JUST)
+    }
+
+    /// Any moment: a sample of a frame, or just before one.
     pub fn of(t: f64, fps: f64) -> When {
-        When {
-            t,
-            frame: (t * fps).round() / fps,
+        let mut frame = (t * fps).round();
+        let early = frame / fps - t;
+        if (early - JUST).abs() < 0.25 * JUST {
+            frame -= 1.0;
         }
+        When { t, frame: frame / fps }
     }
 }
 
@@ -447,6 +459,8 @@ pub(crate) struct Laid<'a> {
     pub flat: &'a Flat,
     /// Things with a transform of their own over them, by graph and id.
     pub held: HashSet<(usize, NodeId)>,
+    /// Those transforms.
+    holders: HashSet<NodeId>,
     ids: Vec<&'a NodeId>,
     index: HashMap<&'a str, usize>,
     /// The ways each node is seen: the moves on its way to the output, and
@@ -500,9 +514,11 @@ impl Beside {
 
 impl<'a> Laid<'a> {
     pub fn of(scene: &'a Scene, flat: &'a Flat, held: HashSet<(usize, NodeId)>) -> Laid<'a> {
+        let holder = |(g, id): &(usize, NodeId)| super::held_id(&scene.graphs[*g].prefix, id);
         let mut laid = Laid {
             scene,
             flat,
+            holders: held.iter().map(holder).collect(),
             held,
             ids: Vec::new(),
             index: HashMap::new(),
@@ -572,7 +588,12 @@ impl<'a> Laid<'a> {
         };
         let path = self.path(i, way);
         let windowed = |r: &NodeId| {
-            let chain = self.flat.chains.get(r)?;
+            // (What holds a thing is on the film's clock, and shown by the
+            // thing's.)
+            let chain = match self.holders.contains(r) {
+                true => self.flat.chains.get(self.flat.doc.nodes[r].inputs.get("source")?)?,
+                false => self.flat.chains.get(r)?,
+            };
             chain.iter().any(Timing::has_window).then(|| chain.clone())
         };
         let over = path.windows(2).filter_map(|w| {
@@ -636,7 +657,10 @@ impl<'a> Laid<'a> {
             "transform" => Some(Step::Moved {
                 id: id.clone(),
                 node: Arc::new(n.clone()),
-                chain: self.flat.chains.get(id).cloned().unwrap_or_default(),
+                chain: match self.holders.contains(id) {
+                    true => Vec::new(),
+                    false => self.flat.chains.get(id).cloned().unwrap_or_default(),
+                },
             }),
             op if loses(op) => Some(Step::Lost {
                 id: id.clone(),

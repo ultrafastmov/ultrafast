@@ -33,7 +33,7 @@ use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To};
-use ultrafast_graph::{Document, Flat, Node, NodeId, Param};
+use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
 /// What is wrong with a line.
 #[derive(Debug, Clone, PartialEq)]
@@ -742,8 +742,11 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     if holds.is_empty() {
         return None;
     }
-    let spans: Vec<Span> = holds.iter().map(|h| h.hold.when).collect();
     let f = &scene.doc.format;
+    let spans: Vec<Span> = holds
+        .iter()
+        .map(|h| on_frames(h.hold.when, &scene.graphs[list].chain, f.fps))
+        .collect();
     Some(Solved {
         moves: match &m.kind {
             Kind::Drawing => Moves::Drawing,
@@ -776,6 +779,30 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         spans,
         own: m.own.clone(),
     })
+}
+
+/// A hold that begins in the first frame that is in it, and ends in the first
+/// that no longer is (`list`: the clock of its list).
+fn on_frames(s: Span, list: &[Timing], fps: f64) -> Span {
+    let on = |l: f64| {
+        let frame = (places::film_time(list, l) * fps - 1e-3).ceil();
+        let there = places::local(list, frame / fps);
+        // (A clock that starts over or stands still has no such time.)
+        match (there - l).abs() * fps < 2.0 * speed(list).max(1.0) {
+            true => there,
+            false => l,
+        }
+    };
+    let (from, until) = (on(s.from), on(s.until));
+    match from < until {
+        true => Span { from, until, ..s },
+        false => s,
+    }
+}
+
+/// How fast a clock goes.
+fn speed(list: &[Timing]) -> f64 {
+    list.iter().map(|c| c.speed).product::<f64>().abs()
 }
 
 /// The point of a limb that a line sticks.
