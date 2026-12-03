@@ -187,6 +187,17 @@ pub struct Fonts {
     own: Option<Arc<Vec<String>>>,
 }
 
+/// Whether `path` is in `base` (the folder a program is in, if that is empty:
+/// every path starts with an empty one).
+fn is_under(path: &Path, base: &Path) -> bool {
+    let up = path.components().any(|c| c == std::path::Component::ParentDir);
+    let inside = match base.as_os_str().is_empty() {
+        true => path.is_relative() && !path.has_root(),
+        false => path.starts_with(base),
+    };
+    inside && !up
+}
+
 /// How a document sets one writing system: the face that stands in for each
 /// requested font, and what that system's text may do. `meta.script_fonts`
 /// in a document, for this render only.
@@ -843,9 +854,7 @@ impl Fonts {
             // A service rendering many callers' documents reads font files
             // only from the document's own inputs (its base directory), so
             // markup cannot name another path on the machine.
-            if std::env::var("ULTRAFAST_NO_EXTERNAL_FILES").as_deref() == Ok("1")
-                && (!path.starts_with(base) || path.components().any(|c| c == std::path::Component::ParentDir))
-            {
+            if std::env::var("ULTRAFAST_NO_EXTERNAL_FILES").as_deref() == Ok("1") && !is_under(&path, base) {
                 return Err(format!("font file {} is outside the document's inputs", path.display()));
             }
             if !self.may_read(font) {
@@ -3211,6 +3220,14 @@ mod tests {
 #[cfg(test)]
 mod emoji_tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_in_a_folder_or_not() {
+        let under = |p: &str, base: &str| is_under(Path::new(p), Path::new(base));
+        assert!(under("/job/fonts/a.ttf", "/job") && under("fonts/a.ttf", "") && under("in/a.ttf", "in"));
+        assert!(!under("/etc/a.ttf", "/job") && !under("/etc/a.ttf", "") && !under("/job/../etc/a.ttf", "/job"));
+        assert!(!under("../a.ttf", "") && !under("in/../../a.ttf", "in") && !under("/jobs/a.ttf", "/job"));
+    }
 
     /// In a film that uses packs, a font file is opened and a font fetched
     /// only if the film itself names it.
