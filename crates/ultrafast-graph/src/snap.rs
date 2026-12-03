@@ -101,9 +101,9 @@ fn names_given(doc: &Document, component: &str, depth: usize) -> bool {
     })
 }
 
-/// The lines of a document's own lists, the points its nodes name, and the
-/// instances whose lists name what they are given. (What else a component has
-/// is part of the component.)
+/// The lines of a document's own lists, the points its nodes name, the
+/// instances whose lists name what they are given, and the things its figures
+/// handle. (What else a component has is part of the component.)
 pub fn ties(doc: &Document) -> Vec<Tie> {
     let nodes = &doc.nodes;
     let named = |s: &str| Name::of(s, nodes).filter(|_| may_name(s)).map(|n| n.node);
@@ -173,6 +173,29 @@ pub fn ties(doc: &Document) -> Vec<Tie> {
                 on: around(id).into_iter().chain(around(&to)).collect(),
                 said: String::new(),
             });
+        }
+        // What a figure handles goes by what it does, and it by where that
+        // is: they all go together. (An instance says what its figure does.)
+        let things: Vec<&str> = crate::rig::things_named(&n.items).collect();
+        if things.is_empty() {
+            continue;
+        }
+        match things.iter().map(|s| named(s)).collect::<Option<BTreeSet<NodeId>>>() {
+            // (Shots have one, or nothing does.)
+            None => out.push(Tie {
+                moves: None,
+                on: nodes.keys().cloned().collect(),
+                said: String::new(),
+            }),
+            Some(mut all) => {
+                all.insert(id.clone());
+                let on: BTreeSet<NodeId> = all.iter().flat_map(around).collect();
+                out.extend(all.into_iter().map(|moves| Tie {
+                    moves: Some(moves),
+                    on: on.clone(),
+                    said: String::new(),
+                }));
+            }
         }
     }
     out
@@ -508,6 +531,42 @@ mod tests {
         let on: Vec<&str> = found[0].on.iter().map(String::as_str).collect();
         assert_eq!(on, ["all", "cup", "film", "moved", "who"]);
         assert!(ties(&doc("arm")).is_empty());
+    }
+
+    #[test]
+    fn a_figure_and_what_it_handles_are_tied() {
+        let doc = |what: &str, to: &str| {
+            Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 3}, "output": "film",
+                "components": {"person": {"output": "figure", "rest": "figure", "nodes": {"a": {"op": "shape"},
+                    "figure": {"op": "rig", "items": [{"id": "body", "pivot": [0, 0], "source": "a"}]}}}},
+                "nodes": {
+                    "cup": {"op": "shape"}, "table": {"op": "shape"}, "hat": {"op": "shape"}, "film": {"op": "over", "inputs": ["cup", "hat"]},
+                    "man": {"op": "person", "items": [{"do": "pick_up", "what": what, "at": 1}, {"do": "put_down", "at": 2, "to": to}]}}})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let moved = |d: &Document| -> Vec<(String, Vec<String>)> {
+            ties(d)
+                .into_iter()
+                .map(|t| (t.moves.unwrap_or_else(|| "any".into()), t.on.into_iter().collect()))
+                .collect()
+        };
+        // All three go together; who shows them counts too.
+        let on = ["cup", "film", "man", "table"].map(String::from).to_vec();
+        let of = |id: &str| (id.to_string(), on.clone());
+        assert_eq!(moved(&doc("cup.rim", "table.top")), ["cup", "man", "table"].map(of));
+        // A place is no thing, and a thing that isn't here may be in a shot.
+        let d = Document::from_json(
+            &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 3}, "output": "cup",
+            "nodes": {"cup": {"op": "shape"},
+                "man": {"op": "rig", "items": [{"id": "body", "pivot": [0, 0], "source": "cup"}, {"do": "sit", "to": [4, 5]}]}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(ties(&d).is_empty());
+        assert_eq!(moved(&doc("ball", "table.top"))[0].0, "any");
     }
 
     #[test]

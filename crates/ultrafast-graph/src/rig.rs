@@ -321,12 +321,21 @@ fn is_act(i: &Item) -> bool {
 /// Params of what a figure does that may name a thing.
 const NAMES_THINGS: &[&str] = &["what", "to"];
 
+/// The things that what figures do names, as they are written.
+pub fn things_named(items: &[Item]) -> impl Iterator<Item = &str> {
+    fn named(p: Option<&Param>) -> Option<&str> {
+        match p {
+            Some(Param::Text(s)) if !s.is_empty() && !s.starts_with('$') => Some(s),
+            _ => None,
+        }
+    }
+    let acts = items.iter().filter(|i| is_act(i));
+    acts.flat_map(|i| NAMES_THINGS.iter().filter_map(move |k| named(i.params.get(*k))))
+}
+
 /// Whether what figures do names a thing.
 pub fn names_things(items: &[Item]) -> bool {
-    let named = |p: Option<&Param>| matches!(p, Some(Param::Text(s)) if !s.is_empty() && !s.starts_with('$'));
-    items
-        .iter()
-        .any(|i| is_act(i) && NAMES_THINGS.iter().any(|k| named(i.params.get(*k))))
+    things_named(items).next().is_some()
 }
 
 /// Marks the things that what a figure does names with the graph they were

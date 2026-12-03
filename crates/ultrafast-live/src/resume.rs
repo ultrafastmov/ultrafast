@@ -519,6 +519,60 @@ mod tests {
         assert!(a[0] != b[0] && a[1] != b[1] && a[2] == b[2]);
     }
 
+    /// A thing is drawn again when what a figure does with it changes, though
+    /// the figure is not there any more; whether the figure is drawn in the
+    /// film or a component has it.
+    #[test]
+    fn what_a_figure_did_with_a_thing_changes_the_parts_that_show_it() {
+        let film = |part: bool, to: f64, gone: f64| {
+            let bones = serde_json::json!([
+                {"id": "body", "pivot": [0, -60], "source": "art"},
+                {"id": "arm_near", "parent": "body", "pivot": [0, -50], "source": "art"},
+                {"id": "fore_near", "parent": "arm_near", "pivot": [0, -40], "tip": [0, -30], "source": "art"},
+                {"id": "hand_near", "parent": "fore_near", "pivot": [0, -30], "tip": [0, -26], "source": "art"}]);
+            let acts = serde_json::json!([
+                {"do": "pick_up", "what": "cup", "at": 2}, {"do": "put_down", "at": 5, "to": [to, 20]}]);
+            let all: Vec<_> = [&bones, &acts].iter().flat_map(|a| a.as_array().unwrap().clone()).collect();
+            let (man, components) = match part {
+                true => (
+                    serde_json::json!({"op": "person", "items": acts}),
+                    serde_json::json!({"person": {"output": "figure", "rest": "figure", "nodes": {
+                        "art": {"op": "shape"}, "figure": {"op": "rig", "items": bones}}}}),
+                ),
+                false => (serde_json::json!({"op": "rig", "items": all}), serde_json::json!({})),
+            };
+            let d = Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+                "components": components,
+                "nodes": {
+                    "art": {"op": "shape"},
+                    "man": man,
+                    "cup": {"op": "path", "params": {"kind": "circle", "radius": 2, "center": [10, 10]}},
+                    "hat": {"op": "path", "params": {"kind": "circle", "radius": 3, "center": [1, 1]}},
+                    "paper": {"op": "solid", "params": {"color": "#202020"}},
+                    "one": {"op": "over", "inputs": {"fg": "man", "bg": "paper"}, "timing": {"in": 0, "out": gone}},
+                    "two": {"op": "over", "inputs": {"fg": "cup", "bg": "one"}, "timing": {"in": 10, "out": 20}},
+                    "film": {"op": "over", "inputs": {"fg": "hat", "bg": "two"}, "timing": {"in": 20, "out": 30}}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            [key(&d, 0.0, 9.0), key(&d, 12.0, 18.0), key(&d, 22.0, 28.0)]
+        };
+        // (Whether a component has him, and which parts keep their key.)
+        let mut kept = Vec::new();
+        for part in [false, true] {
+            let a = film(part, 30.0, 10.0);
+            // He puts it somewhere else: the cup alone, later, is drawn again.
+            let b = film(part, 40.0, 10.0);
+            kept.push((part, [a[0] == b[0], a[1] == b[1], a[2] == b[2]]));
+        }
+        // He is seen doing it, the cup is where he left it, and the hat has
+        // nothing to do with it.
+        let only_the_hat = [false, false, true];
+        assert_eq!(kept, [(false, only_the_hat), (true, only_the_hat)]);
+    }
+
     #[test]
     fn a_list_of_layers_shows_its_bottom_one_outside_its_window() {
         let film = |top: &str, bottom: &str| {
