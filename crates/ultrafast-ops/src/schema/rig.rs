@@ -4,7 +4,7 @@ use super::OpSchema;
 
 pub(super) const OPS: &[OpSchema] = &[OpSchema {
     name: "rig",
-    summary: "a person or animal with bones, drawn once at rest around its feet at (0, 0), facing right: poses, joints, steps that don't slide, hands that reach, breath, blinks, speech. Items are its bones, back to front, and its poses",
+    summary: "a person or animal with bones, drawn once at rest around its feet at (0, 0), facing right: poses, joints, steps that don't slide, hands that reach, things it does (sits, picks up, throws, climbs), cloth, breath, blinks, speech. Items are its bones, back to front, its poses, and what it does",
     ports: &[],
     params: &[
         ("position", "vec2", "[0,0]", "where it stands px"),
@@ -63,6 +63,12 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "reach_at_<bone>: the point of the limb that gets there, px as drawn at rest; on its last bone, or the one named",
         ),
         (
+            "lean",
+            "number",
+            "1",
+            "0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm",
+        ),
+        (
             "look",
             "vec2",
             "",
@@ -89,7 +95,7 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "tip",
             "vec2",
             "the next bone's pivot",
-            "the lower bone of an arm or leg: where it ends (wrist, sole) px",
+            "the lower bone of an arm or leg: where it ends (wrist, sole) px; a hand: its palm; the hips: the point they sit on",
         ),
         (
             "bend",
@@ -102,6 +108,24 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "enum(near|far|near_fore|far_fore|near_hind|far_hind)",
             "",
             "the upper bone of a leg: which one (two legs: near, far)",
+        ),
+        (
+            "arm",
+            "enum(near|far|both)",
+            "by its name, or what is drawn last",
+            "the upper bone of an arm: which one. A `do`: the arms that do it (near unless it says)",
+        ),
+        (
+            "toe",
+            "number",
+            "a quarter of a leg",
+            "a foot: px from where it turns to the front of its sole",
+        ),
+        (
+            "drape",
+            "number",
+            "0",
+            "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips",
         ),
         (
             "swing",
@@ -131,5 +155,61 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "a pose: its name; its other keys are bones and the degrees each turns",
         ),
         ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
+        (
+            "do",
+            "enum(sit|crouch|pick_up|put_down|throw|startle|climb)",
+            "",
+            "something it does, by the moment `at`",
+        ),
+        (
+            "at",
+            "number",
+            "sit, crouch: from the start",
+            "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, lets go of it, leaves the ground",
+        ),
+        (
+            "until",
+            "number",
+            "",
+            "a `do`: s it lasts until: it gets up, lets go, is at the top",
+        ),
+        ("before", "number", "by what it does", "a `do`: s it takes to get there"),
+        ("after", "number", "by what it does", "a `do`: s it takes to be back"),
+        (
+            "to",
+            "vec2",
+            "sit: a seat right behind it",
+            "a `do`: the point of the scene, px: the top of the seat, the thing it takes, where it leaves it, what startles it, the highest hold of what it climbs (x: its near side)",
+        ),
+        (
+            "carry",
+            "vec2",
+            "in front of its chest",
+            "pick_up: where it holds it, px as drawn at rest",
+        ),
+        (
+            "apart",
+            "number",
+            "a fifth of an arm",
+            "pick_up, put_down with both arms: px between its hands",
+        ),
+        (
+            "size",
+            "number",
+            "1",
+            "crouch, throw, startle: how much (a startle under 0.3 stays where it is, over that it jumps back for good)",
+        ),
+        (
+            "rungs",
+            "number",
+            "0",
+            "climb: px between the rungs of a ladder, one of them at `to`",
+        ),
+        (
+            "how",
+            "enum(over|under)",
+            "over",
+            "throw: over the shoulder, or tossed from below",
+        ),
     ],
 }];
