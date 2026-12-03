@@ -165,8 +165,17 @@ pub(crate) fn window(ask: Option<Rect>, pad: f64, holds: Option<Rect>, fmt: &For
 }
 
 /// What `node` (evaluated over `at`, at local time `lt`) reads of the input
-/// on `port`.
-fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt: &Format) -> Need {
+/// on `port`. `back`: what undoes it, if it is a transform that can be undone.
+fn asks(
+    node: &Node,
+    form: Form,
+    name: &str,
+    port: usize,
+    at: Rect,
+    lt: f64,
+    back: Option<ops::Affine>,
+    fmt: &Format,
+) -> Need {
     match form {
         Form::Map => Need::exact(at),
         // The map is read in place; the source displaced by up to `amount`.
@@ -178,7 +187,7 @@ fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt
             Need::exact(grow(at, ax + 2.0, ay + 2.0))
         }
         Form::Warp if name == "transform" => {
-            let Some(inv) = ops::transform_affine(node, fmt, lt).inverse() else {
+            let Some(inv) = back else {
                 // At zero scale nothing is read.
                 return Need::UNREAD;
             };
@@ -356,6 +365,10 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
             let here = if fused { 1.0 } else { zoom[i] };
             // Outside its window only the input it passes through shows.
             let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
+            // A move is worked out once for all that depends on it here.
+            let moved = (pn.def.form == Form::Warp && pn.def.name == "transform" && through.is_none())
+                .then(|| ops::transform_affine(node, &doc.format, lt));
+            let back = moved.and_then(|m| m.inverse());
             for (port, &src) in pn.inputs.iter().enumerate() {
                 if let Some(k) = through
                     && k != Some(port)
@@ -371,7 +384,8 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                         (spread(at), core)
                     }
                     (None, None) => {
-                        let of = |n: Need| n.each(|r| asks(node, pn.def.form, pn.def.name, port, r, lt, &doc.format));
+                        let of =
+                            |n: Need| n.each(|r| asks(node, pn.def.form, pn.def.name, port, r, lt, back, &doc.format));
                         // A transition's own spread (its streaks, say) is cut
                         // off at the frame.
                         let core = if pn.def.form == Form::Custom && transitions::is_shader(node) {
@@ -384,14 +398,14 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 };
                 need[src].join(want);
                 cores[src].join(want_core);
-                let shows = match pn.def.form {
-                    Form::Map | Form::Displace => here,
-                    Form::Warp if pn.def.name == "wave" => here,
-                    Form::Warp if pn.def.name == "transform" && through.is_none() => {
-                        let (most, least) = ops::transform_affine(node, &doc.format, lt).stretch();
+                let shows = match (pn.def.form, moved) {
+                    (Form::Map | Form::Displace, _) => here,
+                    (Form::Warp, _) if pn.def.name == "wave" => here,
+                    (Form::Warp, Some(m)) => {
+                        let (most, least) = m.stretch();
                         here * if ops::undoes(node) { least } else { most }
                     }
-                    Form::Warp if pn.def.name == "transform" => here,
+                    (Form::Warp, None) if pn.def.name == "transform" => here,
                     _ => 1.0,
                 };
                 zoom[src] = zoom[src].max(shows);
