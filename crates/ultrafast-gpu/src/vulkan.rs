@@ -154,6 +154,28 @@ fn hash128(parts: &[&[u8]]) -> u128 {
     ((half(0x9e37_79b9) as u128) << 64) | half(0x7f4a_7c15) as u128
 }
 
+/// Which bindings pipelines are made for (one list per set), for the keys of
+/// their stored binaries. A driver can use one made for other bindings no
+/// better than none at all, and would compile the pipeline in every run: the
+/// key said that it is stored.
+fn bindings_key(sets: &[&[vk::DescriptorSetLayoutBinding]]) -> u128 {
+    let bytes = |set: &[vk::DescriptorSetLayoutBinding]| -> Vec<u8> {
+        set.iter()
+            .flat_map(|b| {
+                [
+                    b.binding,
+                    b.descriptor_type.as_raw() as u32,
+                    b.descriptor_count,
+                    b.stage_flags.as_raw(),
+                ]
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    };
+    let sets: Vec<Vec<u8>> = sets.iter().map(|s| bytes(s)).collect();
+    hash128(&sets.iter().map(|s| &s[..]).collect::<Vec<_>>())
+}
+
 /// Creates a pipeline through its own stored driver binary: a pipeline
 /// built before (by any process, for this driver) loads in place of a
 /// driver compile; a new one is compiled and its binary written next to
@@ -277,6 +299,8 @@ struct Inner {
     pipeline_layout: vk::PipelineLayout,
     draw_set_layout: vk::DescriptorSetLayout,
     draw_layout: vk::PipelineLayout,
+    /// [`bindings_key`] of both.
+    bindings: u128,
     sampler: vk::Sampler,
     oneshot: Mutex<(vk::CommandPool, vk::CommandBuffer, vk::Fence)>,
     counters: Counters,
@@ -1226,6 +1250,7 @@ impl Device {
             pipeline_layout,
             draw_set_layout,
             draw_layout,
+            bindings: bindings_key(&[&bindings, &draw_bindings]),
             sampler,
             oneshot: Mutex::new(new_pool(&device, queue_family)?),
             counters: Counters::default(),
@@ -1978,6 +2003,7 @@ impl Device {
             .layout(inner.draw_layout)
             .push_next(&mut rendering)];
         let key = hash128(&[
+            &inner.bindings.to_le_bytes(),
             &library.inner.hash.to_le_bytes(),
             vertex.as_bytes(),
             fragment.as_bytes(),
@@ -2192,7 +2218,11 @@ impl Library {
             .stage(stage)
             .layout(self.inner.device.pipeline_layout)];
         let dev = &self.inner.device;
-        let key = hash128(&[&self.inner.hash.to_le_bytes(), cname.as_bytes()]);
+        let key = hash128(&[
+            &dev.bindings.to_le_bytes(),
+            &self.inner.hash.to_le_bytes(),
+            cname.as_bytes(),
+        ]);
         let pipeline = cached_pipeline(dev, key, |cache| {
             unsafe { dev.device.create_compute_pipelines(cache, &info, None) }
                 .map(|p| p[0])
@@ -2908,7 +2938,32 @@ impl Submitted {
 
 #[cfg(test)]
 mod tests {
-    use super::busy;
+    use super::{bindings_key, busy, vk};
+
+    #[test]
+    fn stored_pipelines_are_of_their_bindings() {
+        let list = |buffers: u32, kind: vk::DescriptorType| -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
+            let of = |b| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(kind)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            };
+            (0..buffers).map(of).collect()
+        };
+        let (two, five) = (
+            list(2, vk::DescriptorType::STORAGE_BUFFER),
+            list(5, vk::DescriptorType::STORAGE_BUFFER),
+        );
+        let images = list(2, vk::DescriptorType::SAMPLED_IMAGE);
+        let key = bindings_key(&[&two, &five]);
+        assert_eq!(key, bindings_key(&[&two.clone(), &five.clone()]));
+        assert_ne!(key, bindings_key(&[&five, &two]));
+        assert_ne!(key, bindings_key(&[&five, &five]));
+        assert_ne!(key, bindings_key(&[&images, &five]));
+        assert_ne!(key, bindings_key(&[&two]));
+    }
 
     #[test]
     fn gpu_time_is_the_time_it_worked() {
