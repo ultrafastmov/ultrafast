@@ -246,7 +246,7 @@ mod tests {
         // A quarter of the rate, 45 degrees off: samples at 0.707, peaks at 1.
         let s = tone(12_000.0, 1.0, 0.5, std::f64::consts::FRAC_PI_4);
         let sample = s.iter().fold(0.0f32, |a, b| a.max(b.abs()));
-        assert!((sample - 0.7071).abs() < 1e-3);
+        assert!((sample - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
         // (The middle, past where it starts at once.)
         let peak = true_peak(&s[4800..s.len() - 4800]);
         assert!((20.0 * peak.log10()).abs() < 0.4, "{peak}");
