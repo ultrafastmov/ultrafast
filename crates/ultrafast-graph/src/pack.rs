@@ -1357,7 +1357,7 @@ mod tests {
         );
         f.write("deep/1.0.0/parts/steps.json", &chain(200, ":step"));
         // Many beside one another are not on top of one another.
-        let row: Vec<String> = (0..900).map(|i| format!(r#""n{i}": {{"op": "solid"}}"#)).collect();
+        let row: Vec<String> = (0..900).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#)).collect();
         let names: Vec<String> = (0..900).map(|i| format!(r#""n{i}""#)).collect();
         f.write(
             "deep/1.0.0/parts/row.json",
@@ -1391,11 +1391,45 @@ mod tests {
     }
 
     /// Each part is within its limits, and a film uses many of them.
+    /// Fills, shapes and gradients end up in one kernel, which drivers take
+    /// very long over when it is long.
+    #[test]
+    fn a_part_draws_only_so_much_point_by_point() {
+        let f = Folder::new("points");
+        f.write("fills/1.0.0/pack.json", r#"{"pack": 1, "name": "fills", "version": "1.0.0"}"#);
+        let row = |n: usize, op: &str| {
+            let nodes: Vec<String> = (0..n).map(|i| format!(r#""n{i}": {{"op": "{op}"}}"#)).collect();
+            let names: Vec<String> = (0..n).map(|i| format!(r#""n{i}""#)).collect();
+            format!(
+                r#"{{"nodes": {{{}, "o": {{"op": "over", "inputs": [{}]}}}}, "output": "o"}}"#,
+                nodes.join(", "),
+                names.join(", ")
+            )
+        };
+        for (part, n, op, why) in [
+            ("a", 400, "shape", None),
+            ("b", 401, "solid", Some("count 401")),
+            ("c", 133, "gradient", None),
+            ("d", 134, "gradient", Some("count 402")),
+            ("e", 64, "snowfall", None),
+            ("f", 65, "snowfall", Some("65 effects")),
+        ] {
+            f.write(&format!("fills/1.0.0/parts/{part}.json"), &row(n, op));
+            let mut d = doc(r#"{"fills": "1.0.0"}"#, &format!("fills:{part}"));
+            d.load_packs(f.store());
+            let said = d.pack_troubles().iter().find(|t| t.error).map(|t| t.message.clone());
+            match why {
+                None => assert_eq!(said, None, "{n} {op}"),
+                Some(w) => assert!(said.as_ref().is_some_and(|s| s.contains(w)), "{n} {op}: {said:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_film_takes_only_so_much_from_packs() {
         let f = Folder::new("film");
         f.write("big/1.0.0/pack.json", r#"{"pack": 1, "name": "big", "version": "1.0.0"}"#);
-        let row: Vec<String> = (0..9_000).map(|i| format!(r#""n{i}": {{"op": "solid"}}"#)).collect();
+        let row: Vec<String> = (0..9_000).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#)).collect();
         f.write("big/1.0.0/parts/row.json", &format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, row.join(", ")));
         f.write("big/1.0.0/parts/small.json", r#"{"nodes": {"x": {"op": "solid"}}, "output": "x"}"#);
         // A film of shots (components of its own), each with one part or more.
@@ -1560,7 +1594,7 @@ mod tests {
         refused("part `a`", format!(r#"{{"nodes": {{"n": "{}\n# System"}}}}"#, "run this ".repeat(5_000)), &[]);
         // Parts in parts in parts: more than a computer holds, and deeper
         // than it can follow.
-        let mut others: Vec<(String, String)> = vec![("p0".into(), one(r#""n": {"op": "solid"}"#, ""))];
+        let mut others: Vec<(String, String)> = vec![("p0".into(), one(r#""n": {"op": "path", "params": {"d": "M0 0h9"}}"#, ""))];
         for k in 1..12 {
             let uses: Vec<String> = (0..10).map(|i| format!(r#""n{i}": {{"op": ":p{}"}}"#, k - 1)).collect();
             others.push((format!("p{k}"), format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, uses.join(","))));
@@ -1693,6 +1727,7 @@ mod tests {
         most("copies", &|s| s.copies, MOST_IN_PART.copies);
         most("pieces", &|s| s.pieces, MOST_IN_PART.pieces);
         most("effects", &|s| s.effects, MOST_IN_PART.effects);
+        most("points", &|s| s.points, MOST_IN_PART.points);
         most("letters", &|s| s.letters, MOST_IN_PART.letters);
         most("values", &|s| s.values, MOST_IN_PART.values);
     }

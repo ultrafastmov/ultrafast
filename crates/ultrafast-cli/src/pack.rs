@@ -1025,7 +1025,7 @@ mod tests {
             (r#"{"op": "shader", "params": {"code": "x"}}"#, "packs may not use `shader`"),
             (
                 r#"{"op": "image", "params": {"src": "/home/me/secret.png"}}"#,
-                "packs may not use `image`",
+                "names a file",
             ),
         ] {
             let p = format!(r#"{{"about": "x", "nodes": {{"x": {node}}}, "output": "x"}}"#);

@@ -20,6 +20,9 @@ pub struct Size {
     pub pieces: u64,
     /// Effects that draw much by themselves: weather, smoke, blurs.
     pub effects: u64,
+    /// What it draws point by point: fills and shapes, gradients for 3,
+    /// effects for 6.
+    pub points: u64,
     /// Letters of its texts.
     pub letters: u64,
     /// Numbers it holds (keys, lists), and letters of its formulas.
@@ -37,6 +40,7 @@ pub const MOST_IN_PART: Size = Size {
     copies: 2,
     pieces: 2_000_000,
     effects: 64,
+    points: 400,
     letters: 50_000,
     values: 200_000,
     largest: u64::MAX,
@@ -50,6 +54,7 @@ pub const MOST_IN_FILM: Size = Size {
     copies: u64::MAX,
     pieces: 20_000_000,
     effects: 1_000,
+    points: 6_000,
     letters: 500_000,
     values: 4_000_000,
     largest: u64::MAX,
@@ -85,6 +90,7 @@ impl Size {
         copies: u64::MAX,
         pieces: u64::MAX,
         effects: u64::MAX,
+        points: u64::MAX,
         letters: u64::MAX,
         values: u64::MAX,
         largest: u64::MAX,
@@ -99,6 +105,7 @@ impl Size {
             copies: self.copies.max(o.copies),
             pieces: self.pieces.saturating_add(o.pieces),
             effects: self.effects.saturating_add(o.effects),
+            points: self.points.saturating_add(o.points),
             letters: self.letters.saturating_add(o.letters),
             values: self.values.saturating_add(o.values),
             largest: self.largest.max(o.largest),
@@ -143,6 +150,11 @@ impl Size {
             }
             _ => {}
         }
+        s.points = match n.op.as_str() {
+            "solid" | "shape" => 1,
+            "gradient" => 3,
+            _ => s.effects.saturating_mul(6),
+        };
         s
     }
 
@@ -201,6 +213,7 @@ impl Size {
             (self.copies, m.copies, "it copies copies # times over"),
             (self.pieces, m.pieces, "its paths are # lines and curves, with all their copies"),
             (self.effects, m.effects, "it has # effects"),
+            (self.points, m.points, "its fills, shapes and effects count # (gradients 3 each, effects 6)"),
             (self.letters, m.letters, "its texts are # letters"),
             (self.values, m.values, "its keys and formulas are # numbers and letters"),
         ]
@@ -215,6 +228,7 @@ impl Size {
             (self.nodes, m.nodes, "# nodes"),
             (self.pieces, m.pieces, "# lines and curves"),
             (self.effects, m.effects, "# effects"),
+            (self.points, m.points, "fills, shapes and effects that count # (gradients 3 each, effects 6)"),
             (self.letters, m.letters, "# letters"),
             (self.values, m.values, "# numbers and letters of keys and formulas"),
         ]
@@ -520,7 +534,14 @@ mod tests {
         assert!(size(&format!(r#"{{"op": "path", "params": {{"points": [{}]}}}}"#, points.join(","))).pieces >= 4_000);
         let fine = size(r#"{"op": "path", "params": {"d": "M0 0H1000000", "rough": [2, 0.0001], "dash": [0, 0]}}"#);
         assert!(fine.pieces > 400_000 && fine.pieces < 500_000, "{}", fine.pieces);
-        assert_eq!(size(r#"{"op": "snowfall"}"#).effects, 1);
+        let drawn = |json: &str| {
+            let s = size(json);
+            (s.effects, s.points)
+        };
+        assert_eq!(drawn(r#"{"op": "snowfall"}"#), (1, 6));
+        assert_eq!(drawn(r#"{"op": "gradient"}"#), (0, 3));
+        assert_eq!(drawn(r#"{"op": "shape"}"#), (0, 1));
+        assert_eq!(drawn(r#"{"op": "path", "params": {"d": "M0 0h9"}}"#), (0, 0));
         let rig = size(r#"{"op": "rig", "items": [{"id": "a"}, {"id": "b"}]}"#);
         assert_eq!((rig.nodes, rig.effects), (3, 0));
         assert_eq!(size(r#"{"op": "text", "params": {"text": "hello"}}"#).letters, 5);
