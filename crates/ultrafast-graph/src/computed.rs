@@ -43,13 +43,6 @@ struct Working {
     key: u64,
     name: Arc<str>,
     gives_way: bool,
-    /// How often it was asked for meanwhile.
-    cuts: u64,
-}
-
-thread_local! {
-    /// The motions being worked out, outermost first.
-    static BUSY: RefCell<Vec<Working>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Where `(of, key)` is being worked out, if it is. What gives way is worked
@@ -58,6 +51,37 @@ fn working(busy: &[Working], of: *const Shared, key: u64) -> Option<usize> {
     let from = busy.iter().rposition(|w| w.gives_way).unwrap_or(0);
     let seen = |(i, w): (usize, &Working)| (w.of, w.key) == (of, key) && (w.gives_way || i >= from);
     (0..busy.len()).find(|i| seen((*i, &busy[*i])))
+}
+
+thread_local! {
+    /// The motions being worked out, outermost first.
+    static BUSY: RefCell<Vec<Working>> = const { RefCell::new(Vec::new()) };
+    /// How many were when each [`probe`] began.
+    static PROBES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// The outermost of them that was asked again: what was worked out since
+    /// holds only for now.
+    static ROUND: Cell<usize> = const { Cell::new(NOT_ROUND) };
+}
+
+const NOT_ROUND: usize = usize::MAX;
+
+/// Works out `f`, and whether that came back to what is being worked out
+/// already (then it can't be had, and what it gave means nothing).
+pub fn probe<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Began;
+    impl Drop for Began {
+        fn drop(&mut self) {
+            PROBES.with_borrow_mut(|p| p.pop());
+        }
+    }
+    let depth = BUSY.with_borrow(Vec::len);
+    PROBES.with_borrow_mut(|p| p.push(depth));
+    let began = Began;
+    let before = ROUND.replace(NOT_ROUND);
+    let v = f();
+    let round = ROUND.replace(before);
+    drop(began);
+    (v, round < depth)
 }
 
 thread_local! {
@@ -112,29 +136,37 @@ impl Shared {
         }
         let me = std::ptr::from_ref(self);
         if let Some(from) = BUSY.with_borrow(|b| working(b, me, key)) {
-            self.goes_round(from);
+            ROUND.set(ROUND.get().min(from));
+            // (A probe finds that out, and does without.)
+            if !PROBES.with_borrow(|p| p.iter().any(|d| *d > from)) {
+                self.goes_round(from);
+            }
             return Arc::new(self.motion.rest(t));
         }
-        BUSY.with_borrow_mut(|b| {
+        let mine = BUSY.with_borrow_mut(|b| {
             b.push(Working {
                 of: me,
                 key,
                 name: self.name.clone(),
                 gives_way: self.motion.gives_way(),
-                cuts: 0,
-            })
+            });
+            b.len() - 1
         });
+        let before = ROUND.replace(NOT_ROUND);
         let busy = Busy;
         let guesses = GUESSES.get();
         let v = Arc::new(self.motion.at(t));
-        let cuts = BUSY.with_borrow(|b| b.last().map_or(0, |w| w.cuts));
         drop(busy);
-        // (What rests on its own cut stays: it is where the ring was cut. What
-        // was worked out on the way is worked out again, with it.)
-        if GUESSES.get() - guesses != cuts {
+        let round = ROUND.get();
+        if round < mine {
+            // It waited for what waits for it: next time it may not.
+            ROUND.set(round.min(before));
             return v;
         }
-        GUESSES.set(guesses);
+        ROUND.set(before);
+        if GUESSES.get() != guesses {
+            return v;
+        }
         let mut kept = kept();
         if kept.len() >= KEPT {
             kept.pop_front();
@@ -145,8 +177,6 @@ impl Shared {
 
     /// Notes the ring it is in: what is being worked out since `from`.
     fn goes_round(&self, from: usize) {
-        guessed();
-        BUSY.with_borrow_mut(|b| b[from].cuts += 1);
         if self.motion.gives_way() {
             return;
         }
