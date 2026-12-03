@@ -142,8 +142,8 @@ of each hand. A `motion_blur` `shutter` of 0.3 to 0.35 keeps a fast handle whole
 
 ## Check before you look
 
-- `uf check film.json` says which hand misses what, when, and by how many px,
-  with no GPU. Fix those first.
+- `uf check film.json --no-gpu` says which hand misses what, when, and by how
+  many px. Fix those first. (Without `--no-gpu` it also tries shaders and files.)
 - Then one `uf sheet` of the shot, then single frames where something moves
   fast. Look at faces, hands and feet close up.
 - `uf review film.json` before the final render.
