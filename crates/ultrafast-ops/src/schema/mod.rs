@@ -1305,7 +1305,9 @@ mod tests {
     /// the film does.
     #[test]
     fn a_figure_in_a_component_is_checked_as_any_other() {
-        let bones = r#"{"id": "body", "pivot": [0, 0], "source": "leg"}, {"id": "head", "parent": "body", "pivot": [0, -9], "source": "leg"}"#;
+        let bones = r#"{"id": "body", "pivot": [0, 0], "source": "leg"}, {"id": "head", "parent": "body", "pivot": [0, -9], "source": "leg"},
+            {"id": "thigh", "parent": "body", "pivot": [0, 9], "leg": "near", "source": "leg"},
+            {"id": "shin", "parent": "thigh", "pivot": [0, 18], "tip": [0, 27], "source": "leg"}"#;
         let leg = r#""leg": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}"#;
         let film = |nodes: String, components: String| {
             let doc = format!(
@@ -1325,6 +1327,13 @@ mod tests {
             (r#"{"id": "nod", "pose": "nod", "haed": 20}"#, false),
             (r#"{"id": "nod", "pose": 3, "head": 20}"#, false),
             (r#"{"id": "nod", "pose": "nod", "head": 20, "weight": "much"}"#, false),
+            (r#"{"id": "low", "do": "crouch", "at": 0.5, "until": 1.5}"#, true),
+            (r#"{"id": "low", "do": "crowch", "at": 0.5, "until": 1.5}"#, false),
+            (r#"{"id": "low", "do": "crouch", "at": 0.5, "utnil": 1.5}"#, false),
+            (r#"{"id": "low", "do": "crouch", "at": "soon", "until": 1.5}"#, false),
+            (r#"{"id": "low", "do": "crouch", "at": 0.5, "until": 1.5, "arm": "left"}"#, false),
+            (r#"{"id": "jump", "do": "startle"}"#, false),
+            (r#"{"id": "low", "do": "crouch", "at": 1.5, "until": 0.5}"#, false),
         ] {
             let here = film(format!(r#"{leg}, "who": {{"op": "rig", "items": [{bones}, {item}]}}"#), String::new());
             let inside = film(
