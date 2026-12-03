@@ -13,11 +13,11 @@
 
 use crate::cues::{CueProblem, Cues, on_clock};
 use crate::timing::Timing;
-use crate::{Document, DocumentError, Node, NodeId, Param};
+use crate::{Document, DocumentError, Node, NodeId, Param, Point};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Component {
     pub nodes: BTreeMap<NodeId, Node>,
     pub output: NodeId,
@@ -27,6 +27,13 @@ pub struct Component {
     /// Image input port names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
+    /// Named points of what it draws, for what is attached to it.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "crate::points::write"
+    )]
+    pub points: BTreeMap<String, Point>,
 }
 
 /// A document with every component instance expanded.

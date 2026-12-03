@@ -128,6 +128,18 @@ pub fn moves_nothing(op: &str, param: &str) -> bool {
     }
 }
 
+/// Params that are a point of what their node is drawn in.
+const POINTS: &[&str] = &[
+    "position", "center", "origin", "sun", "pole", "start", "end", "look", "light", "foot", "seat",
+];
+
+/// Whether param `k` of `op` is a point: it may name one (`"cup.handle"`) in
+/// place of its numbers.
+pub fn is_point(op: &str, k: &str) -> bool {
+    let reaches = k.starts_with("reach_") && !k.starts_with("reach_mix_") && !k.starts_with("reach_at_");
+    (POINTS.contains(&k) || reaches) && find(op).and_then(|s| op_param(s, k)).is_some_and(|p| p.1 == "vec2")
+}
+
 fn all_params(s: &OpSchema) -> impl Iterator<Item = &'static P> {
     s.params.iter().chain(s.extra.iter().flat_map(|g| g.iter()))
 }
@@ -1074,7 +1086,7 @@ fn negative_size(v: &Param) -> Option<String> {
 
 /// Edits from `a` to `b`, two letters swapped counting as one: `valeus`
 /// is one from `values` and two from `value`.
-pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+pub fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
     for (i, row) in d.iter_mut().enumerate() {

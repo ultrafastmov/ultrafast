@@ -148,6 +148,7 @@ fn named<T: Copy>(names: &[(&str, T)], what: &str, s: &str) -> Result<T, String>
     })
 }
 
+#[derive(Clone)]
 struct Bone {
     id: String,
     /// The node it shows.
@@ -168,6 +169,9 @@ struct Bone {
     turn: Option<Param>,
     shift: Option<Param>,
     reach: Option<(Param, Option<Param>)>,
+    /// The point of it that its limb brings to what it reaches (rest px),
+    /// when that is not where the limb ends.
+    reach_at: Option<Param>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,13 +182,28 @@ enum Looks {
     Eyes(f64),
 }
 
+#[derive(Clone)]
 struct Pose {
     weight: Option<Param>,
     angles: Vec<(usize, Param)>,
     shift: Option<Param>,
 }
 
+/// What is worked out when bones are placed.
+#[derive(Clone, Copy, Default)]
+struct How<'a> {
+    /// How much feet keep to the ground.
+    planted: f64,
+    /// Feet go where they stand or step.
+    steps: bool,
+    /// Arms and legs go where they reach.
+    reach: bool,
+    /// Only these bones (with a bone, all that hold it).
+    only: Option<&'a [bool]>,
+}
+
 /// A figure: its bones, poses and how it moves.
+#[derive(Clone)]
 pub struct Rig {
     bones: Vec<Bone>,
     /// Bones, each after its parent.
@@ -246,7 +265,7 @@ const BONE_KEYS: &[&str] = &[
 ];
 const POSE_KEYS: &[&str] = &["pose", "shift"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
-const OF_BONES: &[&str] = &["reach_mix_", "reach_", "turn_", "move_"];
+const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_"];
 const OF_POSES: &str = "pose_";
 
 fn is_pose(i: &Item) -> bool {
@@ -330,6 +349,7 @@ impl Rig {
                 turn: of("turn_"),
                 shift: of("move_"),
                 reach: of("reach_").map(|r| (r, of("reach_mix_"))),
+                reach_at: of("reach_at_"),
             });
         }
         // Parents before children.
@@ -445,6 +465,101 @@ impl Rig {
         self.bones.iter().map(|b| (b.id.as_str(), b.source.as_ref(), b.pivot))
     }
 
+    /// The bone named `id`.
+    pub fn bone(&self, id: &str) -> Option<usize> {
+        self.bones.iter().position(|b| b.id == id)
+    }
+
+    /// Where a bone ends, at rest: its `tip`, else where the next bone turns,
+    /// else where it turns itself.
+    pub fn end(&self, b: usize) -> P {
+        let next = || self.child[b].map(|c| self.bones[c].pivot);
+        self.bones[b].tip.or_else(next).unwrap_or(self.bones[b].pivot)
+    }
+
+    /// Where a bone turns, at rest.
+    pub fn pivot(&self, b: usize) -> P {
+        self.bones[b].pivot
+    }
+
+    /// The name of a bone.
+    pub fn name(&self, b: usize) -> &str {
+        &self.bones[b].id
+    }
+
+    /// The top of the arm or leg that bone `b` is under: its lower bone, the
+    /// hand or foot, or what that holds.
+    pub fn limb(&self, b: usize) -> Option<usize> {
+        // (low, top) from the bone up.
+        let mut pairs = Vec::new();
+        let mut low = b;
+        while let Some(top) = self.bones[low].parent {
+            pairs.push((low, top));
+            low = top;
+        }
+        let told = |top: usize| {
+            let t = &self.bones[top];
+            let named = ["arm", "leg", "thigh"].iter().any(|n| t.id.starts_with(n));
+            named || t.leg.is_some() || t.bend.is_some() || t.reach.is_some()
+        };
+        let first = |(low, top): &(usize, usize)| self.child[*top] == Some(*low);
+        // (`arm_near_fore` is an arm's name too: the topmost counts.)
+        let by_name = pairs.iter().rev().find(|p| told(p.1) && first(p));
+        let by_tip = || pairs.iter().find(|p| self.bones[p.0].tip.is_some() && first(p));
+        by_name.or_else(by_tip).map(|p| p.1)
+    }
+
+    /// Where what is drawn on bone `b` (rest px) is at `t` in the scene the
+    /// figure stands in, as a transform `[a, b, c, d, e, f]`: (x, y) goes to
+    /// (a x + c y + e, b x + d y + f). Asks only for what that bone depends
+    /// on: what another arm reaches for may follow this one.
+    pub fn bone_at(&self, b: usize, t: f64) -> [f64; 6] {
+        self.one(b, t, true)
+    }
+
+    /// [`Rig::bone_at`] as it is posed, reaching for nothing.
+    pub fn bone_posed(&self, b: usize, t: f64) -> [f64; 6] {
+        self.one(b, t, false)
+    }
+
+    fn one(&self, b: usize, t: f64, reach: bool) -> [f64; 6] {
+        let mut only = vec![false; self.bones.len()];
+        let mut on = Some(b);
+        while let Some(k) = on {
+            only[k] = true;
+            on = self.bones[k].parent;
+        }
+        let how = How {
+            reach,
+            only: Some(&only),
+            ..Default::default()
+        };
+        let p = self.solve(t, true, how)[b];
+        let pivot = self.bones[b].pivot;
+        let (at, s) = self.root(t);
+        let x = turned([p.scale[0], 0.0], p.turn);
+        let y = turned([0.0, p.scale[1]], p.turn);
+        let o = sub(
+            p.at,
+            [x[0] * pivot[0] + y[0] * pivot[1], x[1] * pivot[0] + y[1] * pivot[1]],
+        );
+        [
+            s[0] * x[0],
+            s[1] * x[1],
+            s[0] * y[0],
+            s[1] * y[1],
+            at[0] + s[0] * o[0],
+            at[1] + s[1] * o[1],
+        ]
+    }
+
+    /// Where the figure itself (rest px, no bone's turn) is at `t`, as
+    /// [`Rig::bone_at`] says it.
+    pub fn root_at(&self, t: f64) -> [f64; 6] {
+        let (at, s) = self.root(t);
+        [s[0], 0.0, 0.0, s[1], at[0], at[1]]
+    }
+
     /// Whether anything about it changes with time.
     pub fn moves(&self) -> bool {
         let animated = |p: &Option<Param>| p.as_ref().is_some_and(Param::is_animated);
@@ -510,6 +625,40 @@ impl Rig {
             low,
             end.unwrap_or_else(|| add(bone.pivot, sub(bone.pivot, self.bones[b].pivot))),
         ))
+    }
+
+    /// What the limb whose top is `b` brings to what it reaches: its lower
+    /// bone and the point, as the lower bone carries it at rest.
+    fn brings(&self, b: usize, turn: &[f64], t: f64) -> Option<(usize, P)> {
+        let (low, end) = self.lower(b)?;
+        let of = |b: usize| match self.bones[b].reach_at.as_ref()?.eval(t)?.as_slice() {
+            [x, y, ..] => Some([*x, *y]),
+            _ => None,
+        };
+        // Told by the limb, it is on its last bone; else on the one named.
+        let under = |k: usize| {
+            let mut at = Some(k);
+            while let Some(k) = at.filter(|k| *k != low) {
+                at = self.bones[k].parent;
+            }
+            at.is_some()
+        };
+        let told = match of(b) {
+            Some(p) => Some((self.child[low].unwrap_or(low), p)),
+            None => (0..self.bones.len())
+                .filter(|k| self.bones[*k].reach_at.is_some() && under(*k))
+                .find_map(|k| Some((k, of(k)?))),
+        };
+        let Some((mut on, mut at)) = told else {
+            return Some((low, end));
+        };
+        // (A hand turns on the wrist, whatever the arm does.)
+        while on != low {
+            let pivot = self.bones[on].pivot;
+            at = add(pivot, turned(sub(at, pivot), turn[on]));
+            on = self.bones[on].parent?;
+        }
+        Some((low, at))
     }
 
     /// The length of a leg.
@@ -641,8 +790,8 @@ impl Rig {
         (turn.into_iter().map(f64::to_radians).collect(), shift, whole)
     }
 
-    /// Every bone's place at `t`. `late`: with what follows late.
-    fn solve(&self, t: f64, late: bool) -> Vec<Placed> {
+    /// The bones' places at `t`. `late`: with what follows late.
+    fn solve(&self, t: f64, late: bool, how: How) -> Vec<Placed> {
         let (turn, shift, whole) = self.posed(t);
         let planted = match self.gait {
             Gait::None => 0.0,
@@ -651,7 +800,7 @@ impl Rig {
         // How far the body sinks so that the feet on the ground stay there.
         let mut sink = 0.0;
         if planted > 0.0 {
-            let up = self.place(t, &turn, &shift, whole, 0.0, false);
+            let up = self.place(t, &turn, &shift, whole, How::default());
             for (b, bone) in self.bones.iter().enumerate() {
                 let (Some(leg), Some((low, end))) = (bone.leg, self.lower(b)) else {
                     continue;
@@ -666,17 +815,28 @@ impl Rig {
             sink -= self.air(t);
             sink *= planted;
         }
-        let mut out = self.place(t, &turn, &shift, add(whole, [0.0, sink]), planted, true);
-        if late && self.bones.iter().any(|b| b.lag > 0.0) {
-            out = self.follow(t, turn, &shift, add(whole, [0.0, sink]), planted);
+        let how = How {
+            planted,
+            steps: true,
+            ..how
+        };
+        let asked = |b: usize| how.only.is_none_or(|o| o[b]);
+        if late
+            && self
+                .bones
+                .iter()
+                .enumerate()
+                .any(|(b, bone)| bone.lag > 0.0 && asked(b))
+        {
+            return self.follow(t, turn, &shift, add(whole, [0.0, sink]), how);
         }
-        out
+        self.place(t, &turn, &shift, add(whole, [0.0, sink]), how)
     }
 
     /// The same with bones that follow late: each keeps some of where what
     /// holds it pointed, and drags behind as it is carried along.
-    fn follow(&self, t: f64, mut turn: Vec<f64>, shift: &[P], whole: P, planted: f64) -> Vec<Placed> {
-        let now = self.solve(t, false);
+    fn follow(&self, t: f64, mut turn: Vec<f64>, shift: &[P], whole: P, how: How) -> Vec<Placed> {
+        let now = self.solve(t, false, how);
         let root = |t: f64| {
             let (at, s) = self.root(t);
             (at, s[0])
@@ -687,9 +847,12 @@ impl Rig {
             let (true, Some(p)) = (bone.lag > 0.0, bone.parent) else {
                 continue;
             };
+            if how.only.is_some_and(|o| !o[b]) {
+                continue;
+            }
             let was = before
                 .entry(bone.lag.to_bits())
-                .or_insert_with(|| self.solve(t - bone.lag, false));
+                .or_insert_with(|| self.solve(t - bone.lag, false, how));
             let held = toward(now[p].turn, was[p].turn);
             // Carried forward, it hangs back.
             let ((a, sx), (z, _)) = (root(t), root(t - bone.lag));
@@ -702,12 +865,12 @@ impl Rig {
             let drag = (carried / (reach * 4.0)).clamp(-0.6, 0.6) * if hangs { 1.0 } else { -1.0 };
             turn[b] += held + drag;
         }
-        self.place(t, &turn, shift, whole, planted, true)
+        self.place(t, &turn, shift, whole, how)
     }
 
-    /// Puts every bone where its joints say; with `ends`, hands and feet
-    /// where they reach.
-    fn place(&self, t: f64, turn: &[f64], shift: &[P], whole: P, planted: f64, ends: bool) -> Vec<Placed> {
+    /// Puts every bone where its joints say, hands and feet where they reach
+    /// or step (see [`How`]).
+    fn place(&self, t: f64, turn: &[f64], shift: &[P], whole: P, how: How) -> Vec<Placed> {
         let mut out = vec![Placed::default(); self.bones.len()];
         // Turns (as drawn, not from the parent) that reaching gives bones.
         let mut held: Vec<Option<(f64, f64)>> = vec![None; self.bones.len()];
@@ -718,6 +881,9 @@ impl Rig {
         let blink = self.num("blink", t, 0.0) * self.lids(t);
         let mouth = self.open(t);
         for &b in &self.order {
+            if how.only.is_some_and(|o| !o[b]) {
+                continue;
+            }
             let bone = &self.bones[b];
             let (at, base) = match bone.parent {
                 None => (add(bone.pivot, whole), 0.0),
@@ -763,24 +929,42 @@ impl Rig {
                 turn: facing,
                 scale,
             };
-            if !ends {
-                continue;
-            }
             // An arm that reaches, or a leg with a place for its foot.
-            let reach = bone.reach.as_ref().and_then(|(p, mix)| {
-                let v = p.eval(t)?;
+            let reach = bone.reach.as_ref().filter(|_| how.reach).and_then(|(p, mix)| {
                 let w = mix.as_ref().and_then(|m| m.eval(t)).map_or(1.0, |v| v[0]);
-                Some((self.inward([*v.first()?, *v.get(1)?], t), w.clamp(0.0, 1.0), None))
+                let w = w.clamp(0.0, 1.0);
+                if w <= 0.0 {
+                    return None;
+                }
+                let v = p.eval(t)?;
+                Some((self.inward([*v.first()?, *v.get(1)?], t), w))
             });
-            let stepped = bone.leg.filter(|_| planted > 0.0).and_then(|leg| {
+            let stepped = bone.leg.filter(|_| how.steps && how.planted > 0.0).and_then(|leg| {
                 let (off, stands, pitch) = self.foot(leg, t);
                 let air = if stands { 0.0 } else { self.air(t) };
-                Some((add(self.lower(b)?.1, sub(off, [0.0, air])), planted, Some(pitch)))
+                let (low, end) = self.lower(b)?;
+                Some((low, end, add(end, sub(off, [0.0, air])), pitch))
             });
-            let Some((to, w, pitch)) = reach.filter(|r| r.1 > 0.0).or(stepped) else {
-                continue;
+            let (low, end, to, w, pitch) = match (reach, stepped) {
+                (Some((to, w)), None) => {
+                    let Some((low, end)) = self.brings(b, turn, t) else {
+                        continue;
+                    };
+                    (low, end, to, w, None)
+                }
+                // From where it steps to what it reaches.
+                (Some((to, m)), Some((_, foot, step, pitch))) => {
+                    let Some((low, end)) = self.brings(b, turn, t) else {
+                        continue;
+                    };
+                    let step = add(step, sub(end, foot));
+                    let to = [step[0] + (to[0] - step[0]) * m, step[1] + (to[1] - step[1]) * m];
+                    let w = how.planted + (1.0 - how.planted) * m;
+                    (low, end, to, w, Some((pitch, how.planted * (1.0 - m))))
+                }
+                (None, Some((low, end, to, pitch))) => (low, end, to, how.planted, Some((pitch, how.planted))),
+                (None, None) => continue,
             };
-            let Some((low, end)) = self.lower(b) else { continue };
             let knee = self.bones[low].pivot;
             let (u, l) = (sub(knee, bone.pivot), sub(end, knee));
             // Elbows bend back, knees forward, unless they say.
@@ -790,7 +974,7 @@ impl Rig {
             out[b].turn = mixed(facing, top, w);
             held[low] = Some((bottom, w));
             if let (Some(pitch), Some(foot)) = (pitch, self.child[low]) {
-                held[foot] = Some((pitch, w));
+                held[foot] = Some(pitch);
             }
         }
         out
@@ -864,14 +1048,36 @@ struct Placed {
     scale: P,
 }
 
-impl Motion for Rig {
-    fn at(&self, t: f64) -> Vec<f64> {
+impl Rig {
+    fn numbers(&self, t: f64, how: How) -> Vec<f64> {
         let (at, s) = self.root(t);
         let mut out = vec![at[0], at[1], s[0], s[1]];
-        for p in self.solve(t, true) {
+        for p in self.solve(t, true, how) {
             out.extend([p.at[0], p.at[1], p.turn.to_degrees(), p.scale[0], p.scale[1]]);
         }
         out
+    }
+}
+
+impl Motion for Rig {
+    fn at(&self, t: f64) -> Vec<f64> {
+        let reach = true;
+        self.numbers(
+            t,
+            How {
+                reach,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// As it is posed, reaching for nothing.
+    fn rest(&self, t: f64) -> Vec<f64> {
+        self.numbers(t, How::default())
+    }
+
+    fn rig(&self) -> Option<&Rig> {
+        Some(self)
     }
 }
 
@@ -965,6 +1171,108 @@ mod tests {
         close(spot(&r, "fore", [0.0, -90.0], 0.0), [60.0, -150.0], 0.1);
         let half = rig(r#""reach_arm":[1000,-150],"reach_mix_arm":0"#);
         close(spot(&half, "fore", [0.0, -90.0], 0.0), [0.0, -90.0], 1e-6);
+    }
+
+    /// Where a point drawn on bone `id` is, by that bone alone.
+    fn alone(r: &Rig, id: &str, p: P, t: f64) -> P {
+        let m = r.bone_at(r.bone(id).unwrap(), t);
+        [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]
+    }
+
+    #[test]
+    fn one_bone_is_where_it_is_with_the_others() {
+        let r = rig(
+            r#""position":[500,800],"scale":1.5,"flip":true,"pose_strike":{"keys":[[0,0],[2,1]]},"turn_fore":-40,
+            "gait":"walk","travel":{"keys":[[0,0],[4,400]]},"breathe":1,"reach_arm":{"keys":[[0,[430,600]],[4,[200,560]]]},
+            "reach_mix_arm":{"keys":[[0,0],[1,1]]},"turn_hips":{"keys":[[0,0],[2,10]]}"#,
+        );
+        for id in [
+            "hips", "torso", "head", "arm", "fore", "thigh_n", "shin_n", "foot_n", "shin_f", "tail",
+        ] {
+            for t in [0.0, 0.4, 1.3, 2.7] {
+                for p in [[0.0, 0.0], [12.0, -140.0]] {
+                    close(alone(&r, id, p, t), spot(&r, id, p, t), 1e-9);
+                }
+            }
+        }
+        let root = r.root_at(1.0);
+        close([root[4], root[5]], [400.0, 800.0], 1e-9);
+        assert_eq!((root[0], root[3]), (-1.5, 1.5));
+    }
+
+    #[test]
+    fn one_bone_asks_for_nothing_another_reaches() {
+        use crate::computed::{Computed, Shared};
+        struct Asked;
+        impl Motion for Asked {
+            fn at(&self, _: f64) -> Vec<f64> {
+                panic!("asked")
+            }
+        }
+        let mut n = person("");
+        let of = Shared::new(Asked);
+        n.params
+            .insert("reach_arm".into(), Param::Computed(Computed { of, from: 0, len: 2 }));
+        let r = Rig::of(&n).0.unwrap();
+        for id in ["torso", "head", "shin_n", "tail"] {
+            alone(&r, id, [0.0, 0.0], 0.5);
+        }
+        // Worked out whole without reaching, it isn't asked either.
+        assert_eq!(r.rest(0.0).len(), ROOT + PER_BONE * 11);
+    }
+
+    #[test]
+    fn a_limb_is_found_by_its_end_and_brings_the_point_it_is_told() {
+        let r = rig(r#""reach_arm":[30,-140],"reach_at_arm":[0,-100]"#);
+        let of = |id: &str| r.bone(id).and_then(|b| r.limb(b)).map(|b| r.name(b));
+        assert_eq!(of("fore"), Some("arm"));
+        assert_eq!(of("shin_n"), Some("thigh_n"));
+        assert_eq!(of("foot_n"), Some("thigh_n"));
+        for id in ["hips", "torso", "head", "arm", "thigh_n", "tail"] {
+            assert_eq!(of(id), None, "{id}");
+        }
+        // However many bones it has, its top is the same.
+        let long: Node = serde_json::from_str(
+            r#"{"op":"rig","items":[{"id":"torso","pivot":[0,-100]},{"id":"arm_near","parent":"torso","pivot":[0,-90]},
+            {"id":"arm_near_fore","parent":"arm_near","pivot":[0,-60]},{"id":"hand","parent":"arm_near_fore","pivot":[0,-30],"tip":[0,-24]},
+            {"id":"thumb","parent":"hand","pivot":[2,-28]},{"id":"upper","parent":"torso","pivot":[0,-90]},
+            {"id":"lower","parent":"upper","pivot":[0,-60],"tip":[0,-30]}]}"#,
+        )
+        .unwrap();
+        let l = Rig::of(&long).0.unwrap();
+        let of = |id: &str| l.limb(l.bone(id).unwrap()).map(|b| l.name(b));
+        for id in ["arm_near_fore", "hand", "thumb"] {
+            assert_eq!(of(id), Some("arm_near"), "{id}");
+        }
+        assert_eq!((of("lower"), of("arm_near"), of("torso")), (Some("upper"), None, None));
+        assert_eq!(r.end(r.bone("fore").unwrap()), [0.0, -90.0]);
+        assert_eq!(r.end(r.bone("arm").unwrap()), [0.0, -120.0]);
+        assert_eq!(r.end(r.bone("head").unwrap()), [0.0, -160.0]);
+        // The middle of the forearm is brought there.
+        close(alone(&r, "fore", [0.0, -100.0], 0.0), [30.0, -140.0], 0.1);
+        // A point of the hand too, however the hand is turned.
+        let mut n = person(r#""reach_arm":[25,-135],"reach_at_hand":[4,-78],"turn_hand":35"#);
+        let hand = r#"{"id":"hand","parent":"fore","pivot":[0,-90],"source":"a"}"#;
+        n.items.insert(5, serde_json::from_str(hand).unwrap());
+        let (r, bad) = Rig::of(&n);
+        assert!(bad.is_empty(), "{bad:?}");
+        let r = r.unwrap();
+        close(alone(&r, "hand", [4.0, -78.0], 0.0), [25.0, -135.0], 0.1);
+        assert_eq!(r.bone("hand").and_then(|b| r.limb(b)).map(|b| r.name(b)), Some("arm"));
+    }
+
+    #[test]
+    fn a_foot_goes_smoothly_from_its_step_to_what_it_reaches() {
+        let r = rig(r#""gait":"idle","reach_thigh_n":[25,-40],"reach_mix_thigh_n":{"keys":[[0,0],[1,1]]}"#);
+        let foot = |t: f64| alone(&r, "shin_n", [0.0, 0.0], t);
+        close(foot(0.0), [0.0, 0.0], 0.1);
+        close(foot(1.0), [25.0, -40.0], 0.1);
+        let mut last = foot(0.0);
+        for k in 1..=100 {
+            let now = foot(k as f64 / 100.0);
+            assert!(length(sub(now, last)) < 1.0, "at {k}: {last:?} to {now:?}");
+            last = now;
+        }
     }
 
     #[test]

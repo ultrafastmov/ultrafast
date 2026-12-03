@@ -518,7 +518,7 @@ pub fn build(node: &Node, fmt: &Format, fonts: &mut Fonts, base: &Path) -> Resul
         nodes,
         output: "block_out".into(),
         params: [("opacity".to_string(), Param::Number(1.0))].into(),
-        inputs: Vec::new(),
+        ..Default::default()
     })
 }
 

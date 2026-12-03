@@ -57,6 +57,12 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "reach_mix_<bone>: 0..1, how much it reaches",
         ),
         (
+            "reach_at_*",
+            "vec2",
+            "where the limb ends",
+            "reach_at_<bone>: the point of the limb that gets there, px as drawn at rest; on its last bone, or the one named",
+        ),
+        (
             "look",
             "vec2",
             "",
