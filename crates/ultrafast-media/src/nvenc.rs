@@ -490,6 +490,105 @@ pub(crate) unsafe fn release_buffer(cuda: &Cuda, memory: sys::CUexternalMemory, 
     }
 }
 
+/// The NVENC sessions of this process.
+///
+/// The driver runs one thread for all of them, started with the first
+/// session and stopped when none is left. Every 10 seconds the thread reads
+/// the first session's memory, even once that session is closed (620.70.06
+/// does, and crashes in libnvcuvid). So the first session closes last: when
+/// its encoder is done before the others, it is kept until they are.
+struct Sessions {
+    /// Encoders with a session, or opening one.
+    open: usize,
+    /// The first session, once its encoder is done with it.
+    kept: Option<Session>,
+}
+
+static SESSIONS: std::sync::Mutex<Sessions> = std::sync::Mutex::new(Sessions { open: 0, kept: None });
+
+fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
+    SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An encoder's place among the process's sessions.
+struct Place {
+    first: bool,
+}
+
+impl Place {
+    /// Opens a session with `open`, which closes what it opened if it fails.
+    fn take(open: impl FnOnce() -> Result<(), String>) -> Result<Place, String> {
+        let mut s = sessions();
+        if s.open == 0 {
+            // Others wait, so that this is the first to the driver too.
+            open()?;
+            s.open = 1;
+            return Ok(Place { first: true });
+        }
+        s.open += 1;
+        drop(s);
+        let place = Place { first: false };
+        match open() {
+            Ok(()) => Ok(place),
+            Err(e) => {
+                place.leave(None);
+                Err(e)
+            }
+        }
+    }
+
+    /// The encoder is done with its session (None: it has none).
+    fn leave(self, session: Option<Session>) {
+        if self.first {
+            // (Locked while it closes: the next session is a first one.)
+            let mut s = sessions();
+            s.open -= 1;
+            if s.open > 0 {
+                s.kept = session;
+            } else if let Some(session) = session {
+                session.close();
+            }
+            return;
+        }
+        if let Some(session) = session {
+            session.close();
+        }
+        let mut s = sessions();
+        s.open -= 1;
+        if s.open == 0
+            && let Some(first) = s.kept.take()
+        {
+            first.close();
+        }
+    }
+}
+
+/// A session no encoder uses any more.
+struct Session {
+    cuda: &'static Cuda,
+    ctx: sys::CUcontext,
+    session: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void) -> sys::NVENCSTATUS,
+}
+
+// SAFETY: driver handles whoever has them may use, with the context made
+// current around the call.
+unsafe impl Send for Session {}
+
+impl Session {
+    fn close(self) {
+        // SAFETY: an encoder made the session and has let go of everything
+        // it made in it; the context lives as long as the process.
+        unsafe {
+            if (self.cuda.ctx_push)(self.ctx) == 0 {
+                (self.destroy)(self.session);
+                let mut pop = null_mut();
+                (self.cuda.ctx_pop)(&mut pop);
+            }
+        }
+    }
+}
+
 /// One frame's input: the Vulkan buffer kernels write, as CUDA and NVENC
 /// see it.
 struct Slot {
@@ -508,6 +607,7 @@ pub struct Encoder {
     cuda: &'static Cuda,
     api: Box<sys::NV_ENCODE_API_FUNCTION_LIST>,
     session: *mut c_void,
+    place: Option<Place>,
     ctx: sys::CUcontext,
     /// The GPU whose context this encoder owns (given back on drop), if it
     /// owns one.
@@ -589,6 +689,7 @@ impl Encoder {
                 cuda: &driver.cuda,
                 api,
                 session: null_mut(),
+                place: None,
                 ctx,
                 owned: own.then(|| device.uuid()),
                 slots: Vec::new(),
@@ -606,15 +707,22 @@ impl Encoder {
                 key_every: 0,
             };
             let split = std::env::var("ULTRAFAST_NVENC_SPLIT").ok().and_then(|v| v.parse().ok());
-            if let Err(e) = enc.open(codec, fps, rate, split) {
-                // A driver that won't split this frame (size, codec,
-                // settings): the session again, whole frames.
-                if split.is_some() || enc.session.is_null() {
+            let place = Place::take(|| {
+                let Err(e) = enc.open(codec, fps, rate, split) else {
+                    return Ok(());
+                };
+                if enc.session.is_null() {
                     return Err(e);
                 }
                 enc.close_session();
-                enc.open(codec, fps, rate, Some(1))?;
-            }
+                if split.is_some() {
+                    return Err(e);
+                }
+                // A driver that won't split this frame (size, codec,
+                // settings): the session again, whole frames.
+                enc.open(codec, fps, rate, Some(1)).inspect_err(|_| enc.close_session())
+            })?;
+            enc.place = Some(place);
             for _ in 0..slots {
                 enc.add_slot(device)?;
             }
@@ -1019,22 +1127,35 @@ impl Encoder {
         Ok(())
     }
 
-    /// Ends a session that failed to initialize, so it can be opened again.
-    fn close_session(&mut self) {
+    /// The session without its output buffers, to be closed (None: there is
+    /// none).
+    fn empty_session(&mut self) -> Option<Session> {
         let bitstreams = std::mem::take(&mut self.bitstreams);
-        if self.session.is_null() {
-            return;
+        let session = std::mem::replace(&mut self.session, null_mut());
+        if session.is_null() {
+            return None;
         }
-        // SAFETY: the session and its buffers were made by this encoder and
-        // nothing else refers to them yet.
-        let _ = self.with_ctx(|| unsafe {
+        let _ = self.with_ctx(|| {
             for b in bitstreams {
-                self.api.nvEncDestroyBitstreamBuffer.unwrap()(self.session, b);
+                // SAFETY: made by this encoder in this session, destroyed
+                // once.
+                unsafe { self.api.nvEncDestroyBitstreamBuffer.unwrap()(session, b) };
             }
-            self.api.nvEncDestroyEncoder.unwrap()(self.session);
             Ok(())
         });
-        self.session = null_mut();
+        Some(Session {
+            cuda: self.cuda,
+            ctx: self.ctx,
+            session,
+            destroy: self.api.nvEncDestroyEncoder.unwrap(),
+        })
+    }
+
+    /// Ends a session that failed to open, so it can be opened again.
+    fn close_session(&mut self) {
+        if let Some(session) = self.empty_session() {
+            session.close();
+        }
     }
 
     fn call(&self, r: sys::NVENCSTATUS, what: &str) -> Result<(), String> {
@@ -1077,32 +1198,30 @@ fn nv(r: sys::NVENCSTATUS, what: &str) -> Result<(), String> {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        // The frames it was stopped with, then what they were in.
+        let mapped = std::mem::take(&mut self.mapped);
+        if !self.session.is_null() && !mapped.is_empty() {
+            let _ = self.with_ctx(|| {
+                for (_, mapped) in mapped {
+                    // SAFETY: mapped by this encoder, unmapped once.
+                    unsafe { self.api.nvEncUnmapInputResource.unwrap()(self.session, mapped) };
+                }
+                Ok(())
+            });
+        }
         let slots = std::mem::take(&mut self.slots);
         for s in &slots {
             self.release_slot(s);
         }
-        // SAFETY: handles created by this encoder, destroyed once, after
-        // the resources registered with them.
-        unsafe {
-            if !self.session.is_null() {
-                let mapped = std::mem::take(&mut self.mapped);
-                let bitstreams = std::mem::take(&mut self.bitstreams);
-                let _ = self.with_ctx(|| {
-                    for (_, mapped) in mapped {
-                        self.api.nvEncUnmapInputResource.unwrap()(self.session, mapped);
-                    }
-                    for b in bitstreams {
-                        self.api.nvEncDestroyBitstreamBuffer.unwrap()(self.session, b);
-                    }
-                    self.api.nvEncDestroyEncoder.unwrap()(self.session);
-                    Ok(())
-                });
-            }
-            // The context outlives the encoder: the process's, or this
-            // encoder's own, kept for the next one.
-            if let (Some(uuid), Ok(driver)) = (self.owned, driver()) {
-                driver.give_back(uuid, self.ctx);
-            }
+        match (self.place.take(), self.empty_session()) {
+            (Some(place), session) => place.leave(session),
+            (None, Some(session)) => session.close(),
+            (None, None) => {}
+        }
+        // The context outlives the encoder: the process's, or this
+        // encoder's own, kept for the next one.
+        if let (Some(uuid), Ok(driver)) = (self.owned, driver()) {
+            driver.give_back(uuid, self.ctx);
         }
         // The Vulkan buffers go last: CUDA no longer maps them.
         drop(slots);
