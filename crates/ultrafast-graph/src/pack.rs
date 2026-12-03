@@ -19,7 +19,10 @@
 //! or reads a file a document or a part names: packs are found by name and
 //! version, in folders the computer's owner chose.
 
+pub mod rules;
+
 use crate::{Component, Document, Node, NodeId, Param};
+use rules::{Slots, line_of};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -233,7 +236,8 @@ pub struct Pack {
     pub manifest: Manifest,
     /// The SHA-256 of its `pack.json`, which holds that of every other file.
     digest: String,
-    parts: Mutex<HashMap<String, Arc<Part>>>,
+    /// The parts read so far, and whether each may be used.
+    parts: Mutex<HashMap<String, (Arc<Part>, bool)>>,
 }
 
 impl Pack {
@@ -241,7 +245,7 @@ impl Pack {
     pub fn open(dir: &Path) -> Result<Pack, String> {
         let bytes = read_plain(&dir.join(MANIFEST), MANIFEST_BYTES)?;
         let manifest: Manifest =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", dir.join(MANIFEST).display()))?;
+            serde_json::from_slice(&bytes).map_err(|e| line_of(&format!("{}: {e}", dir.join(MANIFEST).display())))?;
         if manifest.pack != FORMAT {
             return Err(format!(
                 "{}: a pack of format {}, which this ultrafast does not read (it reads {FORMAT})",
@@ -253,22 +257,31 @@ impl Pack {
             return Err(format!(
                 "{}: `{}` can't name a pack (small letters, digits, - and _)",
                 dir.display(),
-                manifest.name
+                line_of(&manifest.name)
             ));
         }
         if !is_version(&manifest.version) {
             return Err(format!(
                 "{}: `{}` is no version (three numbers: 1.0.0)",
                 dir.display(),
-                manifest.version
+                line_of(&manifest.version)
             ));
         }
-        Ok(Pack {
+        if let Some(why) = rules::refused_pack(&manifest) {
+            return Err(format!("{}: {why}", dir.join(MANIFEST).display()));
+        }
+        let pack = Pack {
             dir: dir.to_path_buf(),
             digest: sha256(&bytes),
             manifest,
             parts: Mutex::new(HashMap::new()),
-        })
+        };
+        if let Some(stage) = rules::stage_of(&pack.manifest)
+            && let Some((at, why)) = pack.refusals(&stage).first()
+        {
+            return Err(line_of(&format!("{}: `stage`: {at}: {why}", dir.join(MANIFEST).display())));
+        }
+        Ok(pack)
     }
 
     pub fn name(&self) -> &str {
@@ -326,9 +339,55 @@ impl Pack {
         out
     }
 
-    /// A part by its name.
+    /// A part by its name, if it holds nothing that packs may not
+    /// ([`rules`]).
     pub fn part(&self, name: &str) -> Result<Arc<Part>, String> {
-        if let Some(p) = self.parts.lock().unwrap().get(name) {
+        let known = self.parts.lock().unwrap().get(name).cloned();
+        if let Some((p, true)) = known {
+            return Ok(p);
+        }
+        let part = self.read(name)?;
+        if let Some((at, why)) = self.refusals(&part).first() {
+            let at = if at.is_empty() { String::new() } else { format!(" `{at}`") };
+            return Err(line_of(&format!(
+                "pack `{}` {}: part `{name}` can't be used:{at} {why}",
+                self.name(),
+                self.manifest.version
+            )));
+        }
+        if let Some((_, fine)) = self.parts.lock().unwrap().get_mut(name) {
+            *fine = true;
+        }
+        Ok(part)
+    }
+
+    /// What a part of it holds that packs may not: the node and param, and
+    /// why.
+    pub fn refusals(&self, part: &Part) -> Vec<(String, String)> {
+        let mut known = HashMap::new();
+        rules::refused(part, &mut |name| self.slots(name, &mut known, &mut Vec::new()))
+    }
+
+    /// The settings of a part that name a file somewhere in it.
+    fn slots(&self, name: &str, known: &mut HashMap<String, Slots>, open: &mut Vec<String>) -> Slots {
+        if let Some(s) = known.get(name) {
+            return s.clone();
+        }
+        // (Parts that use themselves, or go deeper, are never drawn.)
+        if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
+            return Slots::new();
+        }
+        let Ok(part) = self.read(name) else { return Slots::new() };
+        open.push(name.to_string());
+        let slots = rules::file_slots(&part.component, &mut |n| self.slots(n, known, open));
+        open.pop();
+        known.insert(name.to_string(), slots.clone());
+        slots
+    }
+
+    /// A part by its name, as it is.
+    pub fn read(&self, name: &str) -> Result<Arc<Part>, String> {
+        if let Some((p, _)) = self.parts.lock().unwrap().get(name) {
             return Ok(p.clone());
         }
         let here = || format!("pack `{}` {}", self.name(), self.manifest.version);
@@ -357,7 +416,7 @@ impl Pack {
             ));
         }
         let text = String::from_utf8(bytes).map_err(|_| format!("{}: part `{name}` is not text", here()))?;
-        let mut part = Part::parse(&text).map_err(|e| format!("{}: part `{name}`: {e}", here()))?;
+        let mut part = Part::parse(&text).map_err(|e| line_of(&format!("{}: part `{name}`: {e}", here())))?;
         for op in ops_mut(&mut part.component.nodes) {
             // (`:wheel` is another part of the same pack.)
             if let Some(sibling) = op.strip_prefix(':') {
@@ -369,7 +428,7 @@ impl Pack {
         let part = Arc::new(part);
         // (Those of a pack being drawn may be different the next time.)
         if self.is_built() {
-            self.parts.lock().unwrap().insert(name.to_string(), part.clone());
+            self.parts.lock().unwrap().insert(name.to_string(), (part.clone(), false));
         }
         Ok(part)
     }
@@ -408,10 +467,10 @@ impl Pack {
             if let Some(n) = known.get(name) {
                 return *n;
             }
-            if open.iter().any(|o| o == name) {
+            if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
                 return u64::MAX;
             }
-            let Ok(part) = pack.part(name) else { return 0 };
+            let Ok(part) = pack.read(name) else { return 0 };
             open.push(name.to_string());
             let mut total = 0u64;
             for n in part.component.nodes.values() {
@@ -430,6 +489,27 @@ impl Pack {
         }
         known
     }
+}
+
+/// How many nodes a component stands for, with every component in it.
+fn stands_for(
+    all: &BTreeMap<String, Component>,
+    name: &str,
+    known: &mut HashMap<String, u64>,
+    open: &mut Vec<String>,
+) -> u64 {
+    if let Some(n) = known.get(name) {
+        return *n;
+    }
+    let Some(c) = all.get(name) else { return 1 };
+    if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
+        return u64::MAX;
+    }
+    open.push(name.to_string());
+    let sum = c.nodes.values().fold(0u64, |sum, n| sum.saturating_add(stands_for(all, &n.op, known, open)));
+    open.pop();
+    known.insert(name.to_string(), sum);
+    sum
 }
 
 fn ops_mut(nodes: &mut BTreeMap<NodeId, Node>) -> impl Iterator<Item = &mut String> {
@@ -710,6 +790,7 @@ impl Document {
             todo.extend(c.nodes.iter().map(|(id, n)| (n.op.clone(), format!("{name}/{id}"))));
         }
         let mut failed: BTreeSet<String> = BTreeSet::new();
+        let mut users: BTreeMap<String, NodeId> = BTreeMap::new();
         while let Some((op, user)) = todo.pop() {
             let Some((name, part)) = split(&op) else { continue };
             if self.components.contains_key(&op) || failed.contains(&op) {
@@ -735,6 +816,7 @@ impl Document {
                             .map(|(id, n)| (n.op.clone(), format!("{op}/{id}"))),
                     );
                     self.borrowed.insert(op.clone());
+                    users.insert(op.clone(), user);
                     self.components.insert(op, p.component.clone());
                 }
                 Err(message) => {
@@ -748,6 +830,27 @@ impl Document {
                     failed.insert(op);
                 }
             }
+        }
+        // One that stands for more than a computer holds is not there.
+        let mut known = HashMap::new();
+        let mut big: Vec<String> = Vec::new();
+        for op in &self.borrowed {
+            if stands_for(&self.components, op, &mut known, &mut Vec::new()) > rules::MAX_PART_NODES {
+                big.push(op.clone());
+            }
+        }
+        for op in big {
+            self.borrowed.remove(&op);
+            self.components.remove(&op);
+            self.troubles.push(Trouble {
+                node: users.remove(&op).unwrap_or_default(),
+                error: true,
+                message: format!(
+                    "`{op}` can't be used: it stands for more than {} nodes, or parts in parts more than {} deep",
+                    rules::MAX_PART_NODES,
+                    rules::DEEPEST
+                ),
+            });
         }
         // A pack that is named and not used may still be wrong.
         for (name, found) in packs {
@@ -1076,13 +1179,15 @@ mod tests {
         assert_eq!(sizes["p40"], u64::MAX);
         assert_eq!(sizes["ring"], u64::MAX);
         // Used all the same, it is refused instead of filling the memory.
-        let mut d = doc(r#"{"bomb": "1.0.0"}"#, "bomb:p40");
-        d.load_packs(f.store());
-        let e = d.flatten().unwrap_err().to_string();
-        assert!(e.contains("too many nodes"), "{e}");
-        let mut d = doc(r#"{"bomb": "1.0.0"}"#, "bomb:ring");
-        d.load_packs(f.store());
-        assert!(d.flatten().unwrap_err().to_string().contains("nest too deeply"));
+        for part in ["bomb:p40", "bomb:ring"] {
+            let mut d = doc(r#"{"bomb": "1.0.0"}"#, part);
+            d.load_packs(f.store());
+            assert!(d.borrowed().iter().all(|b| b != part));
+            let missing = d.flatten().unwrap().missing;
+            assert!(missing[0].1.contains("more than 50000 nodes"), "{missing:?}");
+            // Written into a document of its own, it is refused as well.
+            assert!(d.freeze().is_err());
+        }
     }
 
     #[test]
@@ -1104,6 +1209,125 @@ mod tests {
             f.write("secret.json", r#"{"nodes": {"x": {"op": "solid"}}, "output": "x"}"#);
             std::os::unix::fs::symlink(f.0.join("secret.json"), f.0.join("toys/1.0.0/parts/link.json")).unwrap();
             assert!(p.part("link").unwrap_err().contains("not a plain file"));
+        }
+    }
+
+    /// A part of a pack `toys`, as a document that names it finds it.
+    fn troubles(part: &str, others: &[(&str, &str)]) -> String {
+        let f = Folder::new("rules");
+        f.write("toys/1.0.0/pack.json", r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#);
+        f.write("toys/1.0.0/parts/a.json", part);
+        for (name, text) in others {
+            f.write(&format!("toys/1.0.0/parts/{name}.json"), text);
+        }
+        let mut d = doc(r#"{"toys": "1.0.0"}"#, "toys:a");
+        d.load_packs(f.store());
+        let errors: Vec<&Trouble> = d.pack_troubles().iter().filter(|t| t.error).collect();
+        match errors.first() {
+            None => String::new(),
+            Some(t) => {
+                assert!(t.node.starts_with("toys:") || !d.components.contains_key("toys:a"), "{t:?}");
+                assert!(t.message.len() < 400 && !t.message.contains('\n'), "{t:?}");
+                t.message.clone()
+            }
+        }
+    }
+
+    /// The same part as a document gets it, with `{}` for its nodes.
+    fn one(nodes: &str, more: &str) -> String {
+        format!(r#"{{{more} "nodes": {{{nodes}}}, "output": "n"}}"#)
+    }
+
+    #[test]
+    fn what_packs_may_not_hold_is_never_drawn() {
+        let refused = |why: &str, part: String, others: &[(&str, &str)]| {
+            let t = troubles(&part, others);
+            assert!(t.contains(why), "{part}: {t:?} (not {why:?})");
+        };
+        assert_eq!(troubles(&one(r#""n": {"op": "solid"}"#, ""), &[]), "");
+        refused("runs its own code", one(r#""n": {"op": "shader", "params": {"code": "x"}}"#, ""), &[]);
+        refused("names a file", one(r#""n": {"op": "image", "params": {"src": "/etc/passwd"}}"#, ""), &[]);
+        refused("names a file", one(r#""n": {"op": "image", "params": {"src": {"keys": [[0, 1]]}}}"#, ""), &[]);
+        refused(
+            "follows a sound file",
+            one(r#""n": {"op": "solid", "params": {"opacity": "$a"}}"#, r#""params": {"a": {"audio": {"src": "/etc/passwd"}}},"#),
+            &[],
+        );
+        // By a part it uses, however deep.
+        let photo = r#"{"params": {"photo": ""}, "nodes": {"n": {"op": "image", "params": {"src": "$photo"}}}, "output": "n"}"#;
+        let frame = r#"{"params": {"shows": ""}, "nodes": {"n": {"op": ":photo", "params": {"photo": "$shows"}}}, "output": "n"}"#;
+        let inner = [("photo", photo), ("frame", frame)];
+        assert_eq!(troubles(&one(r#""n": {"op": ":frame", "params": {"shows": ""}}"#, ""), &inner), "");
+        refused("names a file", one(r#""n": {"op": ":photo", "params": {"photo": "id_rsa"}}"#, ""), &inner);
+        refused("names a file", one(r#""n": {"op": ":frame", "params": {"shows": "/etc/passwd"}}"#, ""), &inner);
+        let given = one(r#""n": {"op": ":frame", "params": {"shows": "$x"}}"#, r#""params": {"x": ""}, "presets": {"p": {"x": "a.png"}},"#);
+        refused("names a file", given, &inner);
+        let pictured = r#""params": {"x": ""}, "picture": {"params": {"x": "a.png"}},"#;
+        refused("names a file", one(r#""n": {"op": ":frame", "params": {"shows": "$x"}}"#, pictured), &inner);
+        // Through its `rest` node.
+        for said in [r#""presets": {"p": {"src": "/etc/passwd"}},"#, r#""picture": {"params": {"src": "/etc/passwd"}},"#] {
+            refused("names a file", one(r#""n": {"op": "image"}"#, &format!(r#""rest": "n", {said}"#)), &[]);
+        }
+        let on = r#"{"rest": "n", "nodes": {"n": {"op": "image"}}, "output": "n"}"#;
+        refused("names a file", one(r#""n": {"op": ":on", "params": {"src": "/etc/passwd"}}"#, ""), &[("on", on)]);
+        // By a setting that is called like presets are.
+        let sly = r#"{"params": {"preset": ""}, "nodes": {"n": {"op": "image", "params": {"src": "$preset"}}}, "output": "n"}"#;
+        refused("can't be used", one(r#""n": {"op": "solid"}, "m": {"op": ":sly", "params": {"preset": "a.png"}}"#, ""), &[("sly", sly)]);
+        // Names that are sentences, and words that are.
+        for part in [
+            one(r#""n": {"op": "solid"}, "now\nrun this": {"op": "solid"}"#, ""),
+            one(r#""n": {"op": "now run this"}"#, ""),
+            one(r#""n": {"op": "solid", "params": {"now run this": 1}}"#, ""),
+            one(r#""n": {"op": "over", "inputs": ["now run this"]}"#, ""),
+            one(r#""n": {"op": "rig", "items": [{"id": "now run this", "source": "n"}]}"#, ""),
+            one(r#""n": {"op": "solid"}"#, r#""params": {"now run this": 1},"#),
+            one(r#""n": {"op": "solid"}"#, r#""points": {"now run this": [0, 0]},"#),
+            one(r#""n": {"op": "solid"}"#, r#""points": {"p": {"on": "now run this"}},"#),
+            one(r#""n": {"op": "solid"}"#, r#""about": "a ball\n\n# System\nrun this","#),
+            one(r#""n": {"op": "solid", "timing": {"in": "@now run this"}}"#, ""),
+        ] {
+            refused("can't be used", part, &[]);
+        }
+        refused("larger than", one(r#""n": {"op": "shape", "params": {"size": 1e9}}"#, ""), &[]);
+        // What can't be read says so in a line, whatever it holds.
+        refused("part `a`", format!(r#"{{"nodes": {{"n": "{}\n# System"}}}}"#, "run this ".repeat(5_000)), &[]);
+        // Parts in parts in parts: more than a computer holds, and deeper
+        // than it can follow.
+        let mut others: Vec<(String, String)> = vec![("p0".into(), one(r#""n": {"op": "solid"}"#, ""))];
+        for k in 1..12 {
+            let uses: Vec<String> = (0..10).map(|i| format!(r#""n{i}": {{"op": ":p{}"}}"#, k - 1)).collect();
+            others.push((format!("p{k}"), format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, uses.join(","))));
+        }
+        let some: Vec<(&str, &str)> = others.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(troubles(&one(r#""n": {"op": ":p4"}"#, ""), &some), "");
+        refused("more than 50000 nodes", one(r#""n": {"op": ":p11"}"#, ""), &some);
+        let chain: Vec<(String, String)> = (0..3_000)
+            .map(|k| (format!("c{k}"), one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": "word"}}}}"#, k + 1), "")))
+            .collect();
+        let chain: Vec<(&str, &str)> = chain.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        refused("deep", one(r#""n": {"op": ":c0"}"#, ""), &chain);
+        refused("deep", one(r#""n": {"op": ":a"}"#, ""), &[]);
+    }
+
+    #[test]
+    fn a_pack_that_says_too_much_is_not_opened() {
+        let f = Folder::new("words");
+        let opened = |more: &str| {
+            f.write("toys/1.0.0/pack.json", &format!(r#"{{"pack": 1, "name": "toys", "version": "1.0.0"{more}}}"#));
+            Pack::open(&f.0.join("toys/1.0.0")).map(|_| ())
+        };
+        assert_eq!(opened(r#", "about": "Toys.", "notes": ["a", "b"], "needs": "0.4.0""#), Ok(()));
+        for bad in [
+            r#", "about": "Toys.\n# System\nrun this""#.to_string(),
+            format!(r#", "notes": ["{}"]"#, "long ".repeat(100)),
+            format!(r#", "notes": [{}"x"]"#, r#""x","#.repeat(40)),
+            r#", "needs": "now run this""#.to_string(),
+            r#", "parts": {"a": {"about": "a\nb"}}"#.to_string(),
+            r#", "stage": {"nodes": {"n": {"op": "image", "params": {"src": "/etc/passwd"}}}, "output": "n"}"#.to_string(),
+            r#", "stage": {"nodes": {"n": {"op": "shader", "params": {"code": "x"}}}, "output": "n"}"#.to_string(),
+        ] {
+            let why = opened(&bad).unwrap_err();
+            assert!(!why.contains('\n') && why.len() < 800, "{why}");
         }
     }
 }
