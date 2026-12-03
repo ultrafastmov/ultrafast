@@ -24,6 +24,7 @@ usage:
                                              start a document from a template (edit, check, sheet, export)
   ultrafast ops                                  op vocabulary (JSON): ports, params, types, defaults
   ultrafast ops --index | <op>... | --markdown   every op on one line | those ops' params | all, as Markdown
+  ultrafast ops --pack illustrated               the extra ops for illustrated films, on one line each
   ultrafast schema                               the document format as JSON Schema (draft 2020-12),
                                              for editors, validators and structured outputs
   ultrafast check  <doc.json>                    find problems without rendering: unknown ops,
@@ -300,7 +301,13 @@ fn main() -> Result<()> {
         }
         "ops" => {
             let vocab = serde_json::to_value(ultrafast_render::schema::vocabulary())?;
-            if pos.len() > 1 {
+            if let Some(name) = flag("--pack").or(has("--pack").then(|| "illustrated".into())) {
+                // The ops only some films use.
+                match ultrafast_mcp::core::ops_pack(&vocab, &name, "uf ops rain toon") {
+                    Ok(md) => print!("{md}"),
+                    Err(e) => bail!("{e}"),
+                }
+            } else if pos.len() > 1 {
                 // `uf ops text captions`: just those ops, as Markdown.
                 let want: Vec<&str> = pos[1..].iter().map(String::as_str).collect();
                 let (md, missing) = ultrafast_mcp::core::ops_detail(&vocab, &want);
@@ -312,7 +319,10 @@ fn main() -> Result<()> {
                 }
             } else if has("--index") {
                 // Every op on one line: what an agent reads first.
-                print!("{}", ultrafast_mcp::core::ops_index(&vocab, "uf ops text block"));
+                print!(
+                    "{}",
+                    ultrafast_mcp::core::ops_index(&vocab, "uf ops text block", "uf ops --pack illustrated")
+                );
             } else if args.iter().any(|a| a == "--markdown") {
                 // One line per op and per param: a compact reference for an
                 // agent's context (docs/OPS.md).
@@ -355,6 +365,10 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                md += &format!(
+                    "\n{}\n",
+                    ultrafast_mcp::core::pack_line(&vocab, "uf ops --pack illustrated")
+                );
                 print!("{md}");
             } else {
                 println!("{}", serde_json::to_string_pretty(&vocab)?);

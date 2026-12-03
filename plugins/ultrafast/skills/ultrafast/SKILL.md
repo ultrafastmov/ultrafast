@@ -43,7 +43,7 @@ looked at.
 | step | MCP | CLI |
 |---|---|---|
 | start | `ultrafast_new` (`vertical`, `title`, `square`, `promo`, `explainer`, `product`) or write the JSON | `uf new promo film.json` |
-| vocabulary | `ultrafast_ops` (every op on one line), `ultrafast_ops {"ops": ["text", "captions"]}` for their params | `uf ops --index`, `uf ops text captions` |
+| vocabulary | `ultrafast_ops` (every op on one line), `ultrafast_ops {"ops": ["text", "captions"]}` for their params, `ultrafast_ops {"pack": "illustrated"}` for illustrated films | `uf ops --index`, `uf ops text captions`, `uf ops --pack illustrated` |
 | check | `ultrafast_check` | `uf check film.json` |
 | look | `ultrafast_sheet` (whole film), `ultrafast_frame` (one moment) | `uf sheet film.json --count 9 --out sheet.png`, `uf render film.json --at 2.5 --out f.png` |
 | find | `ultrafast_inspect` (what is on screen at `t`, and which node) | `uf inspect film.json --at 2.5` |

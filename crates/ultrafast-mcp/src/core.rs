@@ -148,7 +148,8 @@ pub fn document_value(v: Option<&Value>) -> Result<Value, String> {
 }
 
 /// `ultrafast_ops`: with no `ops`, a one-line index of every op (name, input
-/// ports, what it does); with `ops`, those ops' params in full, as Markdown.
+/// ports, what it does) or of a `pack`'s; with `ops`, those ops' params in
+/// full, as Markdown.
 /// The index is about a seventh of the whole reference, so an agent reads
 /// in full only the ops it uses.
 pub fn ops(args: &Value) -> Value {
@@ -165,7 +166,18 @@ pub fn ops(args: &Value) -> Value {
             }
             text(md)
         }
-        _ => text(ops_index(&vocab, r#"ultrafast_ops {"ops": ["text", "block"]}"#)),
+        _ => {
+            let pack = args.get("pack").and_then(Value::as_str).filter(|p| !p.is_empty());
+            let index = match pack {
+                Some(p) => ops_pack(&vocab, p, r#"ultrafast_ops {"ops": ["rain", "toon"]}"#),
+                None => Ok(ops_index(
+                    &vocab,
+                    r#"ultrafast_ops {"ops": ["text", "block"]}"#,
+                    r#"ultrafast_ops {"pack": "illustrated"}"#,
+                )),
+            };
+            text(index.unwrap_or_else(|e| e))
+        }
     }
 }
 
@@ -187,17 +199,56 @@ pub fn ops_detail<'a>(vocab: &Value, want: &[&'a str]) -> (String, Vec<&'a str>)
 }
 
 /// Every op on one line: its name, input ports and what it does. `lookup`
-/// is how to get an op's params (the tool call, or the command).
-pub fn ops_index(vocab: &Value, lookup: &str) -> String {
+/// is how to get an op's params (the tool call, or the command), `pack` how
+/// to list the ops only some films use.
+pub fn ops_index(vocab: &Value, lookup: &str, pack: &str) -> String {
     let mut md = format!(
         "# ultrafast ops\n\nEvery op, with its input ports and what it does. Before you write an op, \
          get its params with `{lookup}` (several at once).\n\n"
     );
-    // (A pack's are looked up by name.)
-    for op in vocab.as_array().into_iter().flatten().filter(|o| o["pack"].is_null()) {
-        md += &format!("- `{}`: {}\n", op_heading(op), op["summary"].as_str().unwrap_or(""));
-    }
+    md += &index_lines(vocab, None);
+    md += &format!("\n{}\n", pack_line(vocab, pack));
     md
+}
+
+/// The ops of the pack `name`, one a line. An unknown name is an error that
+/// says which there are.
+pub fn ops_pack(vocab: &Value, name: &str, lookup: &str) -> Result<String, String> {
+    let lines = index_lines(vocab, Some(name));
+    if lines.is_empty() {
+        let known: std::collections::BTreeSet<&str> = ops_of(vocab).filter_map(|o| o["pack"].as_str()).collect();
+        let known: Vec<&str> = known.into_iter().collect();
+        return Err(format!("no pack `{name}` (there is: {})", known.join(", ")));
+    }
+    Ok(format!(
+        "# ultrafast ops: the {name} pack\n\nOps for {name} films, on top of the main list. Get their params with \
+         `{lookup}` (several at once).\n\n{lines}"
+    ))
+}
+
+fn ops_of(vocab: &Value) -> impl Iterator<Item = &Value> {
+    vocab.as_array().into_iter().flatten()
+}
+
+/// One line per op of a pack (None: of the main list).
+fn index_lines(vocab: &Value, pack: Option<&str>) -> String {
+    ops_of(vocab)
+        .filter(|o| o["pack"].as_str() == pack)
+        .map(|op| format!("- `{}`: {}\n", op_heading(op), op["summary"].as_str().unwrap_or("")))
+        .collect()
+}
+
+/// The line that says what a pack adds and how to list it.
+pub fn pack_line(vocab: &Value, how: &str) -> String {
+    let names: Vec<&str> = ops_of(vocab)
+        .filter(|o| o["pack"] == "illustrated")
+        .filter_map(|o| o["op"].as_str())
+        .collect();
+    format!(
+        "Illustrated films (flat drawn figures, lit scenes) have {} more ops: {}. `{how}` lists them.",
+        names.len(),
+        names.join(", ")
+    )
 }
 
 /// `name(port, ...)`.
@@ -624,6 +675,23 @@ mod tests {
         assert!(!md.contains("- `font`"));
         // Far smaller than the whole reference.
         assert!(md.len() * 4 < ops_markdown(&vocab).len());
+        // It ends with the pack, whose ops are listed on their own.
+        assert!(
+            md.trim_end()
+                .ends_with(r#"`ultrafast_ops {"pack": "illustrated"}` lists them."#)
+        );
+        let pack = ops(&json!({ "pack": "illustrated" }));
+        let pack = pack["content"][0]["text"].as_str().unwrap();
+        assert!(pack.contains("- `toon(source)`: ") && !pack.contains("- `over(fg, bg)`"));
+        let lines = pack.lines().filter(|l| l.starts_with("- `")).count();
+        assert_eq!(n + lines, vocab.as_array().unwrap().len());
+        let none = ops(&json!({ "pack": "nope" }));
+        assert!(
+            none["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("there is: illustrated")
+        );
         // Asking for every op gives the whole reference's sections.
         let names: Vec<Value> = vocab.as_array().unwrap().iter().map(|o| o["op"].clone()).collect();
         let n = names.len();

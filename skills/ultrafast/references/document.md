@@ -45,6 +45,8 @@ ports) and optional `timing`.
 `ultrafast_ops` (or `uf ops --index`) lists every op with its ports and what
 it does. Get the params (type, default, what each does) of the ops you use
 with `ultrafast_ops {"ops": ["text", "captions"]}` (or `uf ops text captions`).
+Illustrated films have extra ops (flat light, weather, characters): list them
+with `ultrafast_ops {"pack": "illustrated"}` (or `uf ops --pack illustrated`).
 
 Generators (`solid`, `gradient`, `noise`, shaders) are infinite: crop or
 transform them to make panels. Text and paths stay vector until rasterized,
@@ -98,12 +100,12 @@ A param is a constant or animated:
   `loop`: how long until it starts over.
 - A clock stops at its node. On a plain node (`over`, `transform`,
   `opacity`) it moves that node's own keys; its inputs keep their own clocks.
-  On a node that uses a component it moves everything inside. So to move,
-  slow down or reuse a whole shot, make the shot a component and put the
-  timing on the node that uses it.
+  On a `group`, or a node that uses a component, it moves everything inside.
+  So to move or slow down part of a picture, put it under a `group` and time
+  that. To show it several times, make it a component.
 - Windows inside a component are in the component's time, and move with it.
-  For cuts between shots, use `transition` nodes or `over` with a window:
-  each shot renders only while it is on screen.
+  For a film of several shots, list them in a `sequence`: each gets its own
+  clock, and only the ones on screen cost anything.
 
 ## cues
 

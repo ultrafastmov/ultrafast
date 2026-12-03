@@ -804,7 +804,7 @@ fn idle_clocks(
             // What it shows has that clock too.
             Shows::One(c) if c == t => continue,
             Shows::One(_) | Shows::Several => format!(
-                "`{what}` changes nothing here: it moves only this node's own keys, and it has none (what it shows keeps its own clock). To move a whole shot in time, make the shot a component and put the timing on the node that uses it"
+                "`{what}` changes nothing here: it moves only this node's own keys, and it has none (what it shows keeps its own clock). To move all of it in time, put this timing on a `group` (its `source` is what to move)"
             ),
             Shows::Still if !window && n.inputs.is_empty() && !stamped.contains(id.as_str()) => format!(
                 "`{what}` changes nothing here: none of its params change with time. `in` and `out` say when it shows"
@@ -1213,7 +1213,7 @@ mod tests {
         );
         let f = found(&shot, "");
         assert_eq!(f.len(), 1, "{f:?}");
-        assert!(f[0].0 == "shot" && f[0].1.contains("component"), "{f:?}");
+        assert!(f[0].0 == "shot" && f[0].1.contains("`group`"), "{f:?}");
         // The same clock on what moves; keys of the node's own; a component.
         assert!(found(&shot.replace("9,9]}]}}", r##"9,9]}]}},"timing":{"offset":5}"##), "").is_empty());
         assert!(
@@ -1226,6 +1226,13 @@ mod tests {
             )
             .is_empty()
         );
+        // What the advice says to do.
+        let group = shot.replace(
+            r##""o":{"op":"opacity","inputs":{"source":"shot"}}"##,
+            r##""o":{"op":"group","inputs":{"source":"dot"},"timing":{"in":5,"offset":5}}"##,
+        );
+        let group = group.replace(r##""timing":{"in":5,"offset":5}},"o""##, r##""timing":{"in":5}},"o""##);
+        assert!(found(&group, "").is_empty(), "{:?}", found(&group, ""));
         let component = format!(r##","components":{{"shot":{{"output":"dot","nodes":{{{moving}}}}}}}"##);
         assert!(found(r##""o":{"op":"shot","timing":{"offset":5}}"##, &component).is_empty());
         // Meant to appear at 2 s.
