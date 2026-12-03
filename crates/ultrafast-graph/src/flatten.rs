@@ -69,8 +69,9 @@ const MAX_NODES: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
 impl Document {
     /// Whether rendering needs [`Document::flatten`] (components or timing).
     pub fn needs_flatten(&self) -> bool {
-        // Audio drivers are baked into keyframes on the flattened copy, and
-        // an `over`'s layers become a chain of two-input `over`s there.
+        // Audio drivers are baked into keyframes on the flattened copy, an
+        // `over`'s layers become a chain of two-input `over`s there, and a
+        // part of a pack that isn't there is said.
         !self.components.is_empty()
             || self.uses_shots()
             || self.nodes.values().any(|n| {
@@ -78,6 +79,7 @@ impl Document {
                     || n.params.values().any(|p| !p.sounds().is_empty())
                     || n.layers().is_some()
                     || n.uses_cues()
+                    || crate::pack::split(&n.op).is_some()
             })
     }
 
