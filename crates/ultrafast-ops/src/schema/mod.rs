@@ -138,6 +138,10 @@ const POINTS: &[&str] = &[
 /// Whether param `k` of `op` is a point: it may name one (`"cup.handle"`) in
 /// place of its numbers.
 pub fn is_point(op: &str, k: &str) -> bool {
+    // (Where what a figure does goes, by name.)
+    if op == "rig" && k.starts_with(ultrafast_graph::rig::GOES) {
+        return true;
+    }
     let reaches = k.starts_with("reach_") && !k.starts_with("reach_mix_") && !k.starts_with("reach_at_");
     (POINTS.contains(&k) || reaches) && find(op).and_then(|s| op_param(s, k)).is_some_and(|p| p.1 == "vec2")
 }

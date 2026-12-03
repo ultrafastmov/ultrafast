@@ -54,6 +54,15 @@ pub(super) struct Act {
     pub before: f64,
     pub after: f64,
     pub to: Option<Param>,
+    /// The same by name, until the film is laid out.
+    pub named: Option<String>,
+    /// The thing it does it with.
+    pub what: Option<String>,
+    /// When what it throws lands, and px it rises on its way.
+    pub lands: Option<f64>,
+    pub arc: Option<f64>,
+    /// Seconds before its moment at which a thing it takes is looked at.
+    pub early: f64,
     /// Which arms: near, far.
     pub arms: [bool; 2],
     pub carry: Option<P>,
@@ -70,17 +79,18 @@ pub(super) struct Act {
 
 /// What a line may say.
 pub(super) const KEYS: &[&str] = &[
-    "do", "at", "until", "before", "after", "to", "arm", "carry", "apart", "size", "rungs", "how",
+    "do", "at", "until", "before", "after", "to", "what", "lands", "arc", "arm", "carry", "apart", "size", "rungs",
+    "how",
 ];
 
 /// Seconds a hand stays with what it takes or leaves.
 const GRAB: f64 = 0.08;
-/// Just before and after the moment that counts: where a thing is until a
-/// hand has it, and once a hand let go of it.
+/// Just before the moment that counts: where a thing is until a hand has it.
 const JUST: f64 = 1e-3;
 
 impl Act {
-    pub fn of(name: &str, p: &BTreeMap<String, Param>) -> Result<Act, String> {
+    /// What the item `name` says, on a rig with `params`.
+    pub fn of(name: &str, p: &BTreeMap<String, Param>, params: &BTreeMap<String, Param>) -> Result<Act, String> {
         let does = named(Does::NAMES, "`do`", text(p, "do").unwrap_or_default())?;
         let (before, after) = does.takes();
         let at = match (number(p, "at"), does) {
@@ -93,9 +103,17 @@ impl Act {
         if until < at {
             return Err(format!("it ends ({until} s) before it begins ({at} s)"));
         }
-        let to = p.get("to").filter(|p| !matches!(p, Param::Text(_))).cloned();
-        if to.is_none() && matches!(does, Does::PickUp | Does::PutDown | Does::Climb) {
-            return Err("`to`: say where, [x, y]".into());
+        let written = text(p, "to").map(str::to_string);
+        let what = text(p, "what").map(str::to_string);
+        // (Where a name leads is a param, once that is known.)
+        let given = params.get(&format!("{}{name}", super::things::GOES));
+        let to = given.or(p.get("to")).filter(|p| !matches!(p, Param::Text(_))).cloned();
+        let taken = does == Does::PickUp && what.is_some();
+        if to.is_none() && written.is_none() && !taken && matches!(does, Does::PickUp | Does::PutDown | Does::Climb) {
+            return Err(match does {
+                Does::PickUp => "`what` it picks up (a thing, or a point of it), or `to`: where, [x, y]".into(),
+                _ => "`to`: say where, [x, y] or the name of a point".into(),
+            });
         }
         let arms = match text(p, "arm") {
             None | Some("near") => [true, false],
@@ -111,6 +129,11 @@ impl Act {
             before: number(p, "before").unwrap_or(before).max(0.0),
             after: number(p, "after").unwrap_or(after).max(0.0),
             to,
+            named: written,
+            what,
+            lands: number(p, "lands"),
+            arc: number(p, "arc"),
+            early: number(params, super::things::BEFORE).unwrap_or(JUST).max(JUST),
             arms,
             carry: pair(p, "carry"),
             apart: number(p, "apart"),
@@ -136,11 +159,10 @@ impl Act {
     }
 
     /// The moment at which where it goes is read: what a hand picks up lies
-    /// there until then, what it puts down from then on.
+    /// there until then.
     fn when(&self, t: f64) -> f64 {
         match self.does {
-            Does::PickUp => t.min(self.at - JUST),
-            Does::PutDown => t.max(self.at + JUST),
+            Does::PickUp => t.min(self.at - self.early),
             _ => t,
         }
     }
@@ -512,13 +534,13 @@ impl Rig {
         Some(add(self.middle(a, t)?, self.side(a, side)))
     }
 
-    /// Where a hand is beside the middle of a thing two hands hold.
+    /// Where a hand is beside the near one, on a thing two hands hold (it is
+    /// kept level).
     fn side(&self, a: &Act, side: usize) -> P {
-        if a.arms != [true, true] {
-            return [0.0; 2];
+        match a.arms == [true, true] && side == 1 {
+            true => [a.apart.unwrap_or(0.2 * self.parts.arm), 0.0],
+            false => [0.0; 2],
         }
-        let half = a.apart.unwrap_or(0.2 * self.parts.arm) / 2.0;
-        [if side == 0 { -half } else { half }, 0.0]
     }
 
     fn stoops(&self, a: &Act, t: f64, body: &mut Body) {
@@ -552,7 +574,8 @@ impl Rig {
     fn carry(&self, a: &Act, arm: usize) -> P {
         let long = self.parts.arm;
         let to = match a.arms == [true, true] {
-            true => [0.55 * long, 0.54 * long],
+            // (Its middle in front of it.)
+            true => [0.55 * long - 0.5 * self.side(a, 1)[0], 0.54 * long],
             false => [0.5 * long, 0.58 * long],
         };
         let p = a.carry.unwrap_or(add(self.bones[arm].pivot, to));
@@ -609,14 +632,13 @@ impl Rig {
             true => smooth((t - from.0) / (to.0 - from.0)),
             false => 1.0,
         };
-        // Where the middle of what it holds is, this hand beside that, and how
-        // it is turned.
         let now = self.holder(arm, body);
         let on = |p: P| add(now.0, turned(p, now.1));
+        // Where the near hand is (or the only one), and this one beside it.
         let at = |s: Spot| match s {
             Spot::Free => None,
-            Spot::At(a) => Some((self.middle(a, t)?, self.side(a, side), 0.0)),
-            Spot::Carry(a) => Some((on(self.carry(a, arm)), self.side(a, side), now.1)),
+            Spot::At(a) => Some((self.middle(a, t)?, self.side(a, side))),
+            Spot::Carry(a) => Some((on(self.carry(a, arm)), self.side(a, side))),
         };
         // Between a place and where it carries things its hand keeps to its
         // chest, whatever that does: always within reach.
@@ -625,21 +647,21 @@ impl Rig {
             let of = |p: P, (at, turn): (P, f64)| turned(sub(p, at), -turn);
             on(mid(of(place, *there), of(q, now), u))
         };
-        let ((p, beside, turn), much) = match (at(from.1), at(to.1)) {
+        let ((p, beside), much) = match (at(from.1), at(to.1)) {
             (Some(a), Some(b)) => {
                 let p = match (from.1, to.1) {
                     (Spot::At(act), Spot::Carry(_)) => along(act, a.0, b.0, u),
                     (Spot::Carry(_), Spot::At(act)) => along(act, b.0, a.0, 1.0 - u),
                     _ => mid(a.0, b.0, u),
                 };
-                ((p, mid(a.1, b.1, u), mixed(a.2, b.2, u)), 1.0)
+                ((p, mid(a.1, b.1, u)), 1.0)
             }
             (Some(a), None) => (a, 1.0 - u),
             (None, Some(b)) => (b, u),
             (None, None) => return,
         };
         let pitch = None;
-        let to = add(p, turned(beside, turn));
+        let to = add(p, beside);
         body.put(arm, End { to, much, pitch });
     }
 
@@ -882,6 +904,21 @@ impl Rig {
             }
         }
         on
+    }
+
+    /// Whether a hand has something in it at `t`, or holds on.
+    pub(super) fn has(&self, side: usize, t: f64) -> bool {
+        let mut has = false;
+        for a in &self.acts {
+            match a.does {
+                Does::Climb if t >= a.at - 0.1 => return true,
+                _ if !a.arms[side] || t < a.at => {}
+                Does::PickUp => has = t < a.until,
+                Does::PutDown | Does::Throw => has = false,
+                _ => {}
+            }
+        }
+        has
     }
 
     // -- starting back ------------------------------------------------------
@@ -1268,7 +1305,7 @@ mod tests {
     fn two_hands_hold_one_thing() {
         let r = does(
             "",
-            r#"{"do":"pick_up","at":2,"until":4,"to":[45,-20],"arm":"both","apart":24},
+            r#"{"do":"pick_up","at":2,"until":4,"to":[33,-20],"arm":"both","apart":24},
                {"do":"pick_up","at":7,"to":[40,-100],"arm":"far"}"#,
         );
         close(near(&r, 2.0), [33.0, -20.0], 0.3);
@@ -1276,8 +1313,8 @@ mod tests {
         for k in 0..100 {
             let t = 2.0 + 0.02 * k as f64;
             let d = sub(far(&r, t), near(&r, t));
-            // (Turned with the body, it stays as wide.)
-            assert!((length(d) - 24.0).abs() < 0.5, "at {t}: {d:?}");
+            // (It is kept level.)
+            close(d, [24.0, 0.0], 0.5);
         }
         close(near(&r, 5.0), [0.0, -90.0], 0.3);
         close(far(&r, 7.0), [40.0, -100.0], 0.3);
@@ -1374,7 +1411,8 @@ mod tests {
         for (act, why) in [
             (r#"{"id":"x","do":"dance","at":1}"#, "x: unknown `do` `dance`"),
             (r#"{"do":"throw"}"#, "`at`: say when"),
-            (r#"{"do":"pick_up","at":1}"#, "`to`: say where"),
+            (r#"{"do":"pick_up","at":1}"#, "`what` it picks up"),
+            (r#"{"do":"put_down","at":1}"#, "`to`: say where"),
             (r#"{"do":"sit","at":3,"until":2}"#, "before it begins"),
             (r#"{"do":"sit","at":3}"#, "needs legs"),
             (r#"{"do":"throw","at":3}"#, "needs that arm"),

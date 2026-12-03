@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 
 mod acts;
 mod body;
+mod things;
+
+pub use things::{GOES, with_holds};
 
 use acts::{Act, Stand};
 use body::{Bend, Body, End, Parts};
@@ -21,9 +24,12 @@ use body::{Bend, Body, End, Parts};
 /// (degrees) and scale.
 pub const ROOT: usize = 4;
 pub const PER_BONE: usize = 5;
-/// And how each bone that is cloth hangs over the legs (as `ultrafast-geom`'s
-/// `drape` reads it), after all bones.
+/// After all bones: how each that is cloth hangs over the legs (as
+/// `ultrafast-geom`'s `drape` reads it).
 pub const PER_DRAPE: usize = 15;
+/// And after those, for each with other art while it holds something, the
+/// scale of its own art and of that.
+pub const PER_GRIP: usize = 4;
 
 type P = [f64; 2];
 
@@ -160,8 +166,11 @@ fn named<T: Copy>(names: &[(&str, T)], what: &str, s: &str) -> Result<T, String>
 #[derive(Clone)]
 struct Bone {
     id: String,
-    /// The node it shows.
+    /// The node it shows, and the one it shows while it holds something.
     source: Option<String>,
+    with: Option<String>,
+    /// How much it holds something, when that is told.
+    grip: Option<Param>,
     parent: Option<usize>,
     pivot: P,
     /// Where it ends, for the bones of an arm or leg.
@@ -294,7 +303,7 @@ const BONE_KEYS: &[&str] = &[
 ];
 const POSE_KEYS: &[&str] = &["pose", "shift"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
-const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_"];
+const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_"];
 const OF_POSES: &str = "pose_";
 
 fn is_pose(i: &Item) -> bool {
@@ -382,6 +391,8 @@ impl Rig {
             out.push(Bone {
                 id: id.clone(),
                 source: item.source.clone(),
+                with: item.with.clone(),
+                grip: of("grip_"),
                 parent,
                 pivot,
                 tip: pair(p, "tip"),
@@ -489,7 +500,7 @@ impl Rig {
         let mut acts = Vec::new();
         for (place, item) in n.items.iter().enumerate().filter(|(_, i)| is_act(i)) {
             let name = item.name(place);
-            match Act::of(&name, &item.params) {
+            match Act::of(&name, &item.params, &n.params) {
                 Ok(a) => acts.push(a),
                 Err(why) => bad.push(wrong(name, why, true)),
             }
@@ -641,7 +652,7 @@ impl Rig {
             reach: true,
             ..Default::default()
         };
-        let (mut placed, turn) = (None, self.posed(t).0);
+        let (mut placed, turn) = (None, self.told(t, true).turn);
         let (at, s) = self.root(t);
         let mut out = Vec::new();
         for (b, bone) in self.bones.iter().enumerate() {
@@ -720,6 +731,12 @@ impl Rig {
             d[0] / if s[0] == 0.0 { 1.0 } else { s[0] },
             d[1] / if s[1] == 0.0 { 1.0 } else { s[1] },
         ]
+    }
+
+    /// The bone at the end of its near (0) or far arm.
+    pub fn hand(&self, side: usize) -> Option<&str> {
+        let arm = *self.parts.arms.get(side)?;
+        Some(self.name(self.last(arm?)?))
     }
 
     /// The last bone of the arm or leg whose top is `b`: its hand or foot, or
@@ -994,7 +1011,7 @@ impl Rig {
     fn trunk(&self, t: f64, reach: bool) -> (Body, Vec<Option<Stand>>, Bend) {
         let mut body = self.posed(t);
         let planted = self.planted(t);
-        if self.acts.is_empty() && planted <= 0.0 && !(reach && self.reaching()) {
+        if self.acts.is_empty() && planted <= 0.0 && !(reach && self.reaches_out()) {
             return (body, Vec::new(), Bend::default());
         }
         let stands = self.stands(t, &body);
@@ -1043,8 +1060,8 @@ impl Rig {
         (body, stands, bent)
     }
 
-    /// Whether anything makes it lean.
-    fn reaching(&self) -> bool {
+    /// Whether a hand reaches for anything.
+    fn reaches_out(&self) -> bool {
         self.parts.arms.iter().flatten().any(|a| self.bones[*a].reach.is_some())
     }
 
@@ -1313,7 +1330,35 @@ impl Rig {
         for b in self.draped() {
             out.extend(self.drape(b, t, &placed));
         }
+        for b in self.grips() {
+            let [x, y] = placed[b].scale;
+            out.extend(match self.holds(b, t) {
+                true => [0.0, 0.0, x, y],
+                false => [x, y, 0.0, 0.0],
+            });
+        }
         out
+    }
+
+    /// The bones with other art while they hold something, as their numbers
+    /// come.
+    pub fn grips(&self) -> impl Iterator<Item = usize> {
+        (0..self.bones.len()).filter(|b| self.bones[*b].with.is_some() && self.bones[*b].source.is_some())
+    }
+
+    /// What a bone shows while it holds something.
+    pub fn with(&self, b: usize) -> Option<&String> {
+        self.bones[b].with.as_ref()
+    }
+
+    /// Whether a bone holds something.
+    fn holds(&self, b: usize, t: f64) -> bool {
+        if let Some(told) = &self.bones[b].grip {
+            return told.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0) >= 0.5;
+        }
+        let Some(arm) = self.limb(b) else { return false };
+        let side = self.parts.arms.iter().position(|a| *a == Some(arm));
+        side.is_some_and(|s| self.has(s, t))
     }
 
     /// The bones that are cloth over the legs, as their numbers come.

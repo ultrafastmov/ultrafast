@@ -148,3 +148,89 @@ fn what_is_wrong_is_said_before_rendering() {
     r.render_rgba8(&d, 0.0).unwrap();
     assert!(r.diagnostics().iter().any(|x| x.node == "o#arm"));
 }
+
+/// A person drawn as plain bars, hips 100 px over the ground, in a skirt.
+fn dressed() -> Value {
+    let bar = |d: &str, color: &str| json!({"op": "path", "params": {"d": d, "color": color}});
+    json!({"trunk": bar("M-12 -165h24v65h-24Z", "#804020"), "thigh": bar("M-8 -100h16v50h-16Z", "#ffffff"),
+        "shin": bar("M-8 -50h16v50h-16Z", "#ffffff"), "arm": bar("M-5 -150h10v30h-10Z", "#202020"),
+        "fore": bar("M-5 -120h10v24h-10Z", "#202020"), "palm": bar("M-4 -96h8v8h-8Z", "#ffff00"),
+        "fist": bar("M-6 -96h12v10h-12Z", "#ff00ff"),
+        "skirt": bar("M-14 -110h28l12 62h-52Z", "#00ff00")})
+}
+
+fn person(drape: f64, acts: Value) -> Value {
+    let mut items = json!([
+        {"id": "hips", "pivot": [0, -100]},
+        {"id": "thigh_far", "parent": "hips", "pivot": [0, -100], "leg": "far", "source": "thigh"},
+        {"id": "shin_far", "parent": "thigh_far", "pivot": [0, -50], "tip": [0, 0], "source": "shin"},
+        {"id": "thigh_near", "parent": "hips", "pivot": [0, -100], "leg": "near", "source": "thigh"},
+        {"id": "shin_near", "parent": "thigh_near", "pivot": [0, -50], "tip": [0, 0], "source": "shin"},
+        {"id": "torso", "parent": "hips", "pivot": [0, -100], "source": "trunk"},
+        {"id": "skirt", "parent": "hips", "pivot": [0, -105], "source": "skirt", "drape": drape},
+        {"id": "arm_near", "parent": "torso", "pivot": [0, -150], "source": "arm"},
+        {"id": "fore_near", "parent": "arm_near", "pivot": [0, -120], "tip": [0, -96], "source": "fore"},
+        {"id": "hand_near", "parent": "fore_near", "pivot": [0, -96], "tip": [0, -90], "source": "palm", "with": "fist"}]);
+    let all = items.as_array_mut().unwrap();
+    all.extend(acts.as_array().unwrap().clone());
+    items
+}
+
+#[test]
+fn cloth_goes_with_the_legs() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let rig = |drape: f64, p: Value, acts: Value| {
+        with(
+            dressed(),
+            json!({"o": {"op": "rig", "params": with(json!({"position": [160, 190]}), p), "items": person(drape, acts)}}),
+        )
+    };
+    let green = |px: &[u8], x: usize, y: usize| at(px, x, y)[1] > 200 && at(px, x, y)[0] < 60;
+    // Standing it hangs as it is drawn.
+    let (a, b) = (
+        draw(&mut r, rig(0.0, json!({}), json!([])), 0.0),
+        draw(&mut r, rig(1.0, json!({}), json!([])), 0.0),
+    );
+    let off = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+    assert!(off < 40, "{off}");
+    // A thigh held out is covered; a stiff skirt leaves it bare.
+    let up = json!({"turn_thigh_near": -70, "turn_shin_near": 70});
+    for (drape, covered) in [(1.0, true), (0.0, false)] {
+        let px = draw(&mut r, rig(drape, up.clone(), json!([])), 0.0);
+        assert_eq!(green(&px, 160 + 33, 190 - 92), covered, "drape {drape}");
+    }
+    // Sitting, it lies on the legs and not through the seat.
+    let sits = json!([{"do": "sit", "to": [130, 140]}]);
+    let px = draw(&mut r, rig(1.0, json!({}), sits), 0.0);
+    assert!(green(&px, 155, 118), "over the thighs");
+    assert!((165..190).all(|y| !green(&px, 130, y)), "under the seat");
+}
+
+#[test]
+fn a_hand_is_a_fist_while_it_holds() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let nodes = with(
+        dressed(),
+        json!({"man": {"op": "rig", "params": {"position": [120, 190]}, "items": person(1.0, json!([
+                {"do": "pick_up", "what": "box", "at": 1.5}, {"do": "put_down", "at": 3, "to": [175, 110]}]))},
+            "box": {"op": "path", "params": {"d": "M150 120h30v20h-30Z", "color": "#0000ff"}},
+            "o": {"op": "over", "inputs": ["man", "box"]}}),
+    );
+    let any = |px: &[u8], c: [u8; 3]| {
+        px.chunks_exact(4)
+            .filter(|p| p.iter().zip(&c).all(|(a, b)| a.abs_diff(*b) < 30) && p[3] > 200)
+            .count()
+    };
+    for (t, fist) in [
+        (0.0, false),
+        (1.4, false),
+        (1.6, true),
+        (2.9, true),
+        (3.1, false),
+        (3.9, false),
+    ] {
+        let px = draw(&mut r, nodes.clone(), t);
+        let (palm, hand) = (any(&px, [255, 255, 0]), any(&px, [255, 0, 255]));
+        assert_eq!((palm > 0, hand > 0), (!fist, fist), "at {t}: {palm} {hand}");
+    }
+}

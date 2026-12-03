@@ -744,3 +744,75 @@ fn what_holds_is_silent() {
     );
     assert_eq!(said(nodes, json!({})), Vec::<String>::new());
 }
+
+/// A person drawn around the ground it stands on: what it does with things.
+fn person(position: Json, acts: Json) -> Json {
+    let mut items = json!([
+        {"id": "hips", "pivot": [0, -200]},
+        {"id": "thigh_far", "parent": "hips", "pivot": [0, -200], "leg": "far", "source": "dot"},
+        {"id": "shin_far", "parent": "thigh_far", "pivot": [0, -100], "tip": [0, 0], "source": "dot"},
+        {"id": "thigh_near", "parent": "hips", "pivot": [0, -200], "leg": "near", "source": "dot"},
+        {"id": "shin_near", "parent": "thigh_near", "pivot": [0, -100], "tip": [0, 0], "source": "dot"},
+        {"id": "torso", "parent": "hips", "pivot": [0, -200], "source": "dot"},
+        {"id": "arm_near", "parent": "torso", "pivot": [0, -300], "source": "dot"},
+        {"id": "fore_near", "parent": "arm_near", "pivot": [0, -240], "tip": [0, -190], "source": "dot"},
+        {"id": "hand_near", "parent": "fore_near", "pivot": [0, -190], "tip": [0, -176], "source": "dot"},
+        {"id": "arm_far", "parent": "torso", "pivot": [0, -300], "source": "dot"},
+        {"id": "fore_far", "parent": "arm_far", "pivot": [0, -240], "tip": [0, -190], "source": "dot"},
+        {"id": "hand_far", "parent": "fore_far", "pivot": [0, -190], "tip": [0, -176], "source": "dot"}]);
+    items.as_array_mut().unwrap().extend(acts.as_array().unwrap().clone());
+    json!({"op": "rig", "params": {"position": position, "gait": "idle"}, "items": items})
+}
+
+#[test]
+fn a_figure_picks_a_thing_up_carries_it_and_puts_it_down() {
+    let acts = json!([{"do": "pick_up", "what": "log", "at": 2}, {"do": "put_down", "at": 4, "to": "table"}]);
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let put = |of: &str, at: [f64; 2]| json!({"op": "transform", "inputs": {"source": of}, "params": {"anchor": [0, 0], "position": at}});
+    let nodes = json!({"dot": dot, "log_at": dot, "log": put("log_at", [590.0, 790.0]), "top": dot, "table": put("top", [640.0, 690.0]),
+        "man": person(json!([500, 800]), acts), "out": {"op": "over", "inputs": ["table", "man", "log"]}});
+    let f = laid(&film(nodes, json!({})));
+    let log = |t: f64| lands(&f, "log_at", [0.0, 0.0], t);
+    let hand = |t: f64| lands_by(&f, "dot", "man/hand_near", [0.0, -176.0], t);
+    assert!(far(log(1.0), [590.0, 790.0]) < 0.01);
+    for t in [2.0, 2.3, 2.7, 3.2, 3.9] {
+        assert!(far(log(t), hand(t)) < 0.1, "at {t}: {:?} {:?}", log(t), hand(t));
+    }
+    // It stands with it, in front of its chest.
+    assert!(log(3.1)[1] < 640.0 && log(3.1)[0] > 530.0, "{:?}", log(3.1));
+    // Nothing jumps as it is taken and left.
+    for t in [2.0, 4.0] {
+        assert!(far(log(t - 1.0 / 60.0), log(t)) < 1.0, "{t}");
+    }
+    assert!(far(log(4.5), [640.0, 690.0]) < 0.5, "{:?}", log(4.5));
+    assert!(far(log(5.5), [640.0, 690.0]) < 0.5);
+    assert!(hand(5.8)[1] > 615.0, "{:?}", hand(5.8));
+}
+
+#[test]
+fn a_figure_throws_what_it_holds_and_another_takes_it() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let nodes = json!({"dot": dot, "ball_at": dot,
+        "ball": {"op": "transform", "inputs": {"source": "ball_at"}, "params": {"anchor": [0, 0], "position": [560, 620]}},
+        "man": person(json!([500, 800]), json!([{"do": "pick_up", "what": "ball", "at": 1}, {"do": "throw", "at": 3, "to": [1100, 560], "lands": 3.6, "how": "under"}])),
+        "wife": person(json!([1040, 800]), json!([{"do": "pick_up", "what": "ball", "at": 3.6}])),
+        "out": {"op": "over", "inputs": ["man", "wife", "ball"]}});
+    let f = laid(&film(nodes, json!({})));
+    let ball = |t: f64| lands(&f, "ball_at", [0.0, 0.0], t);
+    let hand = |who: &str, t: f64| lands_by(&f, "dot", &format!("{who}/hand_near"), [0.0, -176.0], t);
+    for t in [1.0, 1.7, 2.5, 2.9] {
+        assert!(far(ball(t), hand("man", t)) < 0.1, "at {t}");
+    }
+    // It flies over the top of a straight line.
+    let mid = ball(3.3);
+    assert!(mid[0] > 700.0 && mid[0] < 1000.0 && mid[1] < 560.0, "{mid:?}");
+    assert!(far(ball(3.6), [1100.0, 560.0]) < 1.0, "{:?}", ball(3.6));
+    for t in [3.6, 4.0, 5.5] {
+        assert!(
+            far(ball(t), hand("wife", t)) < 0.1,
+            "at {t}: {:?} {:?}",
+            ball(t),
+            hand("wife", t)
+        );
+    }
+}

@@ -7,7 +7,7 @@ use crate::looks::{Nodes, clear, node};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, ROOT, Rig};
+use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, ROOT, Rig};
 use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing};
 
 pub fn used_by(doc: &Document) -> bool {
@@ -88,6 +88,7 @@ fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
         .map(|(name, source, pivot)| (name.to_string(), source.cloned(), pivot))
         .collect();
     let draped: Vec<usize> = rig.draped().collect();
+    let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
     // (from, len) of the numbers a param is.
     let of: Box<dyn Fn(usize, usize) -> Param> = if rig.moves() {
         let shared: Arc<Shared> = Shared::new(rig);
@@ -114,6 +115,7 @@ fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
     let mut shown: Vec<NodeId> = Vec::new();
     let mut known = HashMap::new();
     let drapes = ROOT + PER_BONE * bones.len();
+    let gripping = drapes + PER_DRAPE * draped.len();
     for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
         let Some(mut source) = source else { continue };
         let at = ROOT + PER_BONE * b;
@@ -129,20 +131,28 @@ fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
             }
             out.extend(art);
         }
-        let mut t = node(
-            "transform",
-            [
-                ("anchor", Param::Vector(pivot.to_vec())),
-                ("position", of(at, 2)),
-                ("rotation", of(at + 2, 1)),
-                ("scale", of(at + 3, 2)),
-            ],
-            [("source", source)],
-        );
-        t.timing = clock;
-        let name = format!("{id}/{name}");
-        out.insert(name.clone(), t);
-        shown.push(name);
+        // (Its other art, at no size while it isn't shown.)
+        let mut arts = vec![(format!("{id}/{name}"), source, at + 3)];
+        if let Some(k) = grips.iter().position(|g| g.0 == b) {
+            let of = gripping + PER_GRIP * k;
+            arts[0].2 = of;
+            arts.push((format!("{id}/{name}/with"), grips[k].1.clone(), of + 2));
+        }
+        for (name, source, scale) in arts {
+            let mut t = node(
+                "transform",
+                [
+                    ("anchor", Param::Vector(pivot.to_vec())),
+                    ("position", of(at, 2)),
+                    ("rotation", of(at + 2, 1)),
+                    ("scale", of(scale, 2)),
+                ],
+                [("source", source)],
+            );
+            t.timing = clock;
+            out.insert(name.clone(), t);
+            shown.push(name);
+        }
     }
     let all = format!("{id}/figure");
     let mut over = node("over", [], []);

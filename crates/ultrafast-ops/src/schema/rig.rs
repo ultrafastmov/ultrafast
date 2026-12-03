@@ -69,6 +69,12 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm",
         ),
         (
+            "grip_*",
+            "number",
+            "by itself",
+            "grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it",
+        ),
+        (
             "look",
             "vec2",
             "",
@@ -89,6 +95,7 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
     extra: &[],
     items: &[
         ("source", "node", "", "a bone: its art, drawn where it is at rest"),
+        ("with", "node", "", "a hand: its art while it holds something"),
         ("parent", "text", "", "a bone: the bone that holds it"),
         ("pivot", "vec2", "", "a bone: the point it turns about, at rest px"),
         (
@@ -176,11 +183,19 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
         ("before", "number", "by what it does", "a `do`: s it takes to get there"),
         ("after", "number", "by what it does", "a `do`: s it takes to be back"),
         (
-            "to",
-            "vec2",
-            "sit: a seat right behind it",
-            "a `do`: the point of the scene, px: the top of the seat, the thing it takes, where it leaves it, what startles it, the highest hold of what it climbs (x: its near side)",
+            "what",
+            "text",
+            "put_down, throw: what that hand picked up",
+            "a `do`: the thing, or a point of it (`log.grip`): it is stuck to the hand until that lets go",
         ),
+        (
+            "to",
+            "text|number[]",
+            "pick_up: where `what` is; sit: a seat right behind it",
+            "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side)",
+        ),
+        ("lands", "number", "0.6 s later", "throw: s, when it lands"),
+        ("arc", "number", "as it would fall", "throw: px it rises on its way"),
         (
             "carry",
             "vec2",

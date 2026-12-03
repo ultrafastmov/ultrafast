@@ -345,6 +345,10 @@ impl Expander<'_> {
             self.report_cues(problems);
             own = Some(d);
         }
+        // What figures do with things asks for holds.
+        if let Some(next) = ultrafast_graph::rig::with_holds(own.as_ref().unwrap_or(doc)) {
+            own = Some(next);
+        }
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
         if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), self.inspect) {
