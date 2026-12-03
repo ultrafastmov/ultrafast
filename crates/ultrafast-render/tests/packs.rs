@@ -115,6 +115,17 @@ fn parts_draw_as_any_node_and_freezing_changes_nothing() {
     // What it lists no setting for goes to its rig.
     assert_eq!(at(&px, 260, 130), [0, 0xa0, 0, 255]);
     assert_eq!(at(&px, 290, 90), [0, 0x40, 0xff, 255], "the arm is out");
+    // It faces left, and goes where it walks to: what it is given is given
+    // once.
+    let turned = p.doc(json!({
+        "a": {"op": "toys:waver", "params": {"position": [160, 150], "flip": true, "turn_arm": -90}},
+        "b": {"op": "toys:waver", "params": {"position": [40, 150], "travel": {"keys": [[0, 0], [1, 200]]}}},
+        "o": {"op": "over", "inputs": ["a", "b"]}}));
+    let px = r.render_rgba8(&turned, 1.0).unwrap().0;
+    assert_eq!(at(&px, 130, 90), [0, 0x40, 0xff, 255], "its arm is out to the left");
+    assert_eq!(at(&px, 190, 90)[3], 0);
+    assert_eq!(at(&px, 240, 130), [0x80, 0x40, 0x20, 255], "it has walked there");
+    assert_eq!(at(&px, 40, 130)[3], 0);
     // Frozen, saved and read with no pack in reach, it is the same picture.
     let mut frozen = doc.clone();
     assert_eq!(frozen.freeze().unwrap(), 3);

@@ -78,6 +78,9 @@ fn copy_for(
     let values = given.values;
     let mut copy = c.clone();
     copy.give_rest(&given.rest, items);
+    // (Given once: the node may have become something else by the time the
+    // document is flattened.)
+    copy.rest = None;
     for (id, n) in copy.nodes.iter_mut() {
         n.params = substitute(&n.params, &values);
         for i in &mut n.items {
@@ -160,6 +163,10 @@ mod tests {
         assert_eq!(w.components["subs@a"].nodes["c"].items.len(), 1);
         w.output = "a".into();
         assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].items.len(), 1);
+        // What was given is given once, whatever its node has become since.
+        let c = w.components.get_mut("subs@a").unwrap();
+        c.nodes.get_mut("c").unwrap().params.insert("size".into(), Param::Number(7.0));
+        assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].params["size"], Param::Number(7.0));
         let p = &d.components["subs@a"].nodes["c"].params;
         assert_eq!(p["color"], Param::Text("#f00".into()));
         assert_eq!(p["size"], Param::Number(40.0));
