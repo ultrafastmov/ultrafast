@@ -166,6 +166,29 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// The program itself, which keeps what it took each time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn beginning_again_and_again_allows_no_more() {
+        let room = || ultrafast_gpu::host_memory().unwrap().free + ultrafast_gpu::held_memory().unwrap();
+        // What it may hold, and what there is but for other programs: they take
+        // and give back meanwhile, so just before and just after.
+        let begin = || {
+            let before = room();
+            watch();
+            let after = room();
+            (MOST.load(Ordering::Relaxed), before.min(after), before.max(after))
+        };
+        let (most, least, _) = begin();
+        let mut kept = Vec::new();
+        for n in 1..=8 {
+            kept.push(vec![1u8; 24 << 20]);
+            let (now, _, room) = begin();
+            let others = room.saturating_sub(least) / 2;
+            assert!(now <= most + others + (40 << 20), "{n}: {now} after {most}, {others} of it from other programs");
+        }
+    }
+
     #[test]
     fn it_takes_half_of_what_is_free_and_leaves_the_computer_some() {
         let gb = |n: u64| n << 30;
