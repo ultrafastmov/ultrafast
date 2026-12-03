@@ -44,9 +44,10 @@ pub mod record;
 pub mod resume;
 pub mod server;
 pub mod ts;
-pub mod unfinished;
 #[cfg(all(feature = "window", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
 pub mod window;
+
+pub mod unfinished;
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -542,7 +543,7 @@ impl Session {
                     .map(PathBuf::from)
                     .or_else(|| self.path.clone())
                     .ok_or("no path to save to")?;
-                unfinished::replace(&path, self.doc.to_json()).map_err(|e| e.to_string())?;
+                std::fs::write(&path, self.doc.to_json()).map_err(|e| e.to_string())?;
                 if Some(&path) == self.path.as_ref() {
                     self.mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
                 }

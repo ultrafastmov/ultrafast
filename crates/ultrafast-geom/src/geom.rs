@@ -1073,6 +1073,11 @@ impl Fonts {
         self.own = own;
     }
 
+    /// What [`Fonts::set_own`] was told last: None for a film without packs.
+    pub fn own(&self) -> Option<Arc<Vec<String>>> {
+        self.own.clone()
+    }
+
     /// Whether a font file may be opened, or a font fetched, by this name.
     fn may_read(&self, name: &str) -> bool {
         let Some(own) = &self.own else { return true };

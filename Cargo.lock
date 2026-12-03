@@ -2885,7 +2885,6 @@ version = "0.2.3"
 dependencies = [
  "blake3",
  "cpal",
- "libc",
  "png",
  "serde",
  "serde_json",

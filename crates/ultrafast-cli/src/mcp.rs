@@ -259,7 +259,7 @@ impl Local {
                 let mut doc = Document::from_json(&src).map_err(|e| e.to_string())?;
                 doc.load_packs(self.packs(p.parent()));
                 let (doc, report) = core::edit(doc, a)?;
-                ultrafast_live::unfinished::replace(&p, doc.to_json()).map_err(|e| e.to_string())?;
+                std::fs::write(&p, doc.to_json()).map_err(|e| e.to_string())?;
                 Ok(json_text(&report))
             }
             "ultrafast_export" => {

@@ -1413,7 +1413,9 @@ impl Renderer {
             return Ok(false);
         }
         self.seen_revision = Some((doc.instance, doc.revision));
-        let sig = plan::signature(doc, chains);
+        // (A pack may ask for a kernel without end.)
+        let longest = self.fonts.own().map_or(usize::MAX, |_| plan::LONGEST);
+        let sig = plan::signature(doc, chains, longest);
         if same_view
             && let Some(active) = self.active.as_mut()
             && active.plan.signature == sig
@@ -1425,7 +1427,7 @@ impl Renderer {
             }
             return Ok(false);
         }
-        let plan = plan::compile(doc, chains)?;
+        let plan = plan::compile_to(doc, chains, longest)?;
         // Per-node caches of nodes that no longer exist are dropped.
         self.geometry.retain(|id, _| doc.nodes.contains_key(id));
         self.built.retain(|id, _| doc.nodes.contains_key(id));

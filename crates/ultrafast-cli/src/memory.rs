@@ -61,7 +61,11 @@ fn stop(m: HostMemory, own: u64) -> ! {
         gb(m.free),
         gb(m.total)
     );
+    // Programs this one started (ffmpeg) end with it: on their own they would
+    // make a file of what they were given.
+    end(&children());
     ultrafast_live::unfinished::take_away_then(|| {
+        end(&children());
         eprintln!("\nError: {said}");
         ultrafast_mcp::rpc::fail_running(&said);
         // (At once: other threads are still asking for memory.)
@@ -74,9 +78,53 @@ fn stop(m: HostMemory, own: u64) -> ! {
     })
 }
 
+/// The programs this one started (Linux, the only place that is watched).
+fn children() -> Vec<i32> {
+    let own = std::process::id().to_string();
+    let parent = |dir: &std::path::Path| {
+        let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+        // (Its name, in brackets, may hold anything.)
+        Some(stat.rsplit(')').next()?.split_whitespace().nth(1)?.to_string())
+    };
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let id = |f: &std::fs::DirEntry| f.file_name().to_string_lossy().parse::<i32>().ok();
+    all.filter_map(|f| id(&f).filter(|_| parent(&f.path()).as_deref() == Some(&own))).collect()
+}
+
+/// Ends them, and waits (not long) until they are gone.
+#[cfg(unix)]
+fn end(programs: &[i32]) {
+    for id in programs {
+        // SAFETY: a signal to a child of this process.
+        unsafe { libc::kill(*id, libc::SIGKILL) };
+    }
+    // SAFETY: a wait for a child of this process, which may be gone already.
+    let gone = |id: &i32| unsafe { libc::waitpid(*id, std::ptr::null_mut(), libc::WNOHANG) } != 0;
+    for _ in 0..100 {
+        if programs.iter().all(gone) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn end(_: &[i32]) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_it_started_ends_with_it() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let id = child.id() as i32;
+        assert!(children().contains(&id));
+        end(&[id]);
+        assert!(!children().contains(&id));
+        let _ = child.wait();
+    }
 
     #[test]
     fn only_a_large_program_stops_and_only_when_little_is_left() {
