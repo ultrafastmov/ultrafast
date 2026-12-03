@@ -23,8 +23,9 @@ const PART: u64 = 64;
 const GONE: u64 = 64;
 /// What work with packs may always take.
 const ENOUGH: u64 = 768 << 20;
-/// And the most it may, however much is free.
-const CEILING: u64 = 12 << 30;
+/// And the most it may, however much is free. (Twice what the largest place of
+/// a real pack takes at 4K on a driver that runs on the CPU.)
+const CEILING: u64 = 16 << 30;
 /// What the program may hold then, in megabytes, said by whoever runs it
 /// (more than the ceiling or less).
 const MOST_VAR: &str = "ULTRAFAST_PACK_MEMORY_MB";
