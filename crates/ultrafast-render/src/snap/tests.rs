@@ -846,6 +846,17 @@ fn a_figure_picks_a_thing_up_carries_it_and_puts_it_down() {
     assert!(hand(5.8)[1] > 615.0, "{:?}", hand(5.8));
 }
 
+/// A thing that isn't there is named, with a near one, before rendering.
+#[test]
+fn what_a_figure_does_with_a_thing_that_is_not_there_is_said() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let nodes = json!({"dot": dot, "log": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+        "man": person(json!([500, 800]), json!([{"do": "pick_up", "what": "lgo", "at": 1}])),
+        "out": {"op": "over", "inputs": ["man", "log"]}});
+    let found = said(nodes, json!({}));
+    assert!(found.iter().any(|m| m.contains("there is no `lgo`") && m.contains("did you mean `log`?")), "{found:?}");
+}
+
 #[test]
 fn a_figure_throws_what_it_holds_and_another_takes_it() {
     let dot = json!({"op": "shape", "params": {"size": [4, 4]}});

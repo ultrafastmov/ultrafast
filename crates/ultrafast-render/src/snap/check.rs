@@ -597,8 +597,10 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
 /// Whether anything in a document can be looked at here.
 pub(super) fn wanted(doc: &ultrafast_graph::Document) -> bool {
     let reaches = |n: &ultrafast_graph::Node| n.op == "rig" && n.params.keys().any(|k| k.starts_with("reach_"));
+    // (What figures do asks for holds.)
+    let does = |n: &ultrafast_graph::Node| ultrafast_graph::rig::names_things(&n.items);
     let any = |nodes: &std::collections::BTreeMap<String, ultrafast_graph::Node>| {
-        nodes.values().any(|n| super::used_by_node(n) || reaches(n))
+        nodes.values().any(|n| super::used_by_node(n) || reaches(n) || does(n))
     };
     any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
 }
