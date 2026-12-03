@@ -27,9 +27,10 @@ usage:
   ultrafast ops --pack illustrated               the extra ops for illustrated films, on one line each
   ultrafast schema                               the document format as JSON Schema (draft 2020-12),
                                              for editors, validators and structured outputs
-  ultrafast check  <doc.json>                    find problems without rendering: unknown ops,
+  ultrafast check  <doc.json> [--no-gpu]         find problems without rendering: unknown ops,
                                              misspelled params, bad values, broken shaders, missing files,
-                                             node and timing keys ultrafast ignores
+                                             node and timing keys ultrafast ignores, things that should
+                                             touch and don't (--no-gpu: all but the shaders and files)
   ultrafast outline '<text params JSON>' [--base DIR]
                                              a line of text as SVG path data (for path morphs and vector work)
   ultrafast measure '<text params JSON>' [--base DIR]
@@ -227,6 +228,7 @@ fn main() -> Result<()> {
     let pos: Vec<String> = {
         const BOOL_FLAGS: &[&str] = &[
             "--headless",
+            "--no-gpu",
             "--live-edits",
             "--no-log",
             "--no-audio",
@@ -434,18 +436,32 @@ fn main() -> Result<()> {
                     "message": format!("{what} is given twice: only the last one counts"),
                 }));
             }
+            // What should touch and doesn't is worked out without drawing.
+            issues.extend(
+                ultrafast_render::snap::misses(&doc, path.parent().unwrap_or(Path::new(".")))
+                    .into_iter()
+                    .map(|p| serde_json::json!({ "node": p.node, "severity": p.severity(), "message": p.message })),
+            );
             // Render one small frame to surface plan errors, shader compile
             // errors and missing files as well.
-            let mut r = renderer(&path)?;
-            match r.try_small(&doc) {
-                Ok(()) => {}
-                Err(e) => issues.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() })),
-            }
-            for d in r.diagnostics() {
-                issues.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
-            }
-            for (node, message) in r.camera_notes(&doc) {
-                issues.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
+            let mut r = if has("--no-gpu") { None } else { Some(renderer(&path)?) };
+            if let Some(r) = &mut r {
+                let mut drawn = Vec::new();
+                match r.try_small(&doc) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        drawn.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() }))
+                    }
+                }
+                for d in r.diagnostics() {
+                    drawn.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+                }
+                for (node, message) in r.camera_notes(&doc) {
+                    drawn.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
+                }
+                // (A name that is wrong was said before.)
+                drawn.retain(|i| !issues.contains(i));
+                issues.extend(drawn);
             }
             let errors = issues.iter().filter(|i| i["severity"] == "error").count();
             println!(

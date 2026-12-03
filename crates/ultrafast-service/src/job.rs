@@ -1216,12 +1216,18 @@ impl Engine {
             return answer(issues);
         }
         let rendered = self.with_document(&req.document, None, Some(0.0), grants, |r, m| {
-            let mut found = Vec::new();
+            let mut found: Vec<Value> = ultrafast_render::snap::misses(&m.doc, r.base_dir())
+                .into_iter()
+                .map(|p| serde_json::json!({"node": p.node, "severity": p.severity(), "message": p.message}))
+                .collect();
             if let Err(e) = r.try_small(&m.doc) {
                 found.push(serde_json::json!({"node": "", "severity": "error", "message": e.to_string()}));
             }
             for d in r.diagnostics() {
-                found.push(serde_json::json!({"node": d.node, "severity": d.severity(), "message": d.message}));
+                let said = serde_json::json!({"node": d.node, "severity": d.severity(), "message": d.message});
+                if !found.contains(&said) {
+                    found.push(said);
+                }
             }
             for (node, message) in r.camera_notes(&m.doc) {
                 found.push(serde_json::json!({"node": node, "severity": "warning", "message": message}));

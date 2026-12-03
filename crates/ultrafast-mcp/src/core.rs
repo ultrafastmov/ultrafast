@@ -338,18 +338,28 @@ pub fn render_exact(r: &mut Renderer, doc: &Document, t: f64) -> Result<Vec<u8>,
 /// reports (shader compiles, missing files and fonts).
 pub fn check(r: &mut Renderer, doc: &Document) -> Value {
     let mut issues = issues_json(doc);
+    let missed = ultrafast_render::snap::misses(doc, r.base_dir());
+    issues.extend(
+        missed
+            .into_iter()
+            .map(|p| json!({ "node": p.node, "severity": p.severity(), "message": p.message })),
+    );
     let mode = r.mode();
     r.set_mode(Mode::Exact);
+    let mut drawn = Vec::new();
     if let Err(e) = r.try_small(doc) {
-        issues.push(json!({ "node": "", "severity": "error", "message": e.to_string() }));
+        drawn.push(json!({ "node": "", "severity": "error", "message": e.to_string() }));
     }
     r.set_mode(mode);
     for d in r.diagnostics() {
-        issues.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+        drawn.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
     }
     for (node, message) in r.camera_notes(doc) {
-        issues.push(json!({ "node": node, "severity": "warning", "message": message }));
+        drawn.push(json!({ "node": node, "severity": "warning", "message": message }));
     }
+    // (A name that is wrong was said before.)
+    drawn.retain(|i| !issues.contains(i));
+    issues.extend(drawn);
     json_text(&json!({ "issues": issues }))
 }
 
