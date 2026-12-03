@@ -131,13 +131,15 @@ impl Track {
         })
     }
 
-    pub fn write(&mut self, data: &[u8], pts: u64, dts: u64, key: bool) -> io::Result<()> {
+    /// Takes a frame. Whether everything so far is in the file now.
+    pub fn write(&mut self, data: &[u8], pts: u64, dts: u64, key: bool) -> io::Result<bool> {
         self.ts.write(data, pts, dts, key)?;
-        if self.flushed.elapsed() >= Self::HOLD {
+        let flush = self.flushed.elapsed() >= Self::HOLD;
+        if flush {
             self.ts.flush()?;
             self.flushed = Instant::now();
         }
-        Ok(())
+        Ok(flush)
     }
 
     /// Everything is in the file.

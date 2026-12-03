@@ -38,7 +38,7 @@ fn one_encoder_is_enough() {
     let Some(s) = scratch("one-encoder") else { return };
     // One worker's pieces each have the place of the one before.
     let one = said(export(&s, "one.mp4", "1", "1", &["--workers", "1"]));
-    assert!(!one.contains("waiting"), "{one}");
+    assert!(!one.contains("waiting for one"), "{one}");
     same_frames(&s.path("whole.mp4"), &s.path("one.mp4"));
     // The second worker has none: the first makes the film.
     let two = said(export(&s, "two.mp4", "1", "1", &["--workers", "2"]));
@@ -74,7 +74,7 @@ fn a_new_export_without_an_encoder_waits_and_says_so() {
     let t = std::time::Instant::now();
     let said2 = said(export(&s, "now.mp4", "0", "0", &["--to", "0.5"]));
     assert!(said2.contains("exporting through ffmpeg"), "{said2}");
-    assert!(!said2.contains("waiting"), "{said2}");
+    assert!(!said2.contains("waiting for one"), "{said2}");
     assert!(t.elapsed().as_secs_f64() < 20.0);
 }
 

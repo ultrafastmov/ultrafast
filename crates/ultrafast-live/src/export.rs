@@ -1363,6 +1363,7 @@ mod metal {
 #[cfg(any(target_os = "linux", windows))]
 mod nvenc {
     use super::*;
+    use crate::ahead::{self, Ahead};
     use crate::mux::{Mux, stream_of, time_of};
     use crate::pieces::Writer;
     use ultrafast_gpu::{Bindings, BufferBinding};
@@ -1400,6 +1401,10 @@ mod nvenc {
     }
     /// Finished frames queued for the encoder thread.
     const QUEUED: usize = 2;
+
+    /// How many frames apart to ask whether the GPU has room for one more
+    /// encoder.
+    const ROOM_EVERY: u64 = 32;
 
     /// How much finer H.264 key frames are coded than the rate control
     /// would. Without B-frames NVENC codes a key frame hardly finer than
@@ -1467,8 +1472,8 @@ mod nvenc {
     /// until the export has run a while, then in files.
     enum Held<'a> {
         Waiting(Vec<Unit>, usize),
-        /// The files are being started.
-        Starting(Vec<Unit>, std::sync::mpsc::Receiver<bool>),
+        /// The files are being started, with the frames until then.
+        Starting(Vec<Unit>, std::sync::mpsc::Receiver<Held<'a>>),
         Kept(Box<Writer<'a, 'a>>),
         Off,
     }
@@ -1494,19 +1499,21 @@ mod nvenc {
                     if since.elapsed() < aside.after && bytes < Self::MOST {
                         Held::Waiting(units, bytes)
                     } else {
-                        // The film's keys take a moment: not on this thread.
+                        // The film's keys take a moment, and so do files on
+                        // the disk: not on this thread.
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         scope.spawn(move || {
-                            let _ = tx.send(aside.start());
+                            let files = aside.start().then(|| Held::files(aside, stream)).flatten();
+                            let _ = tx.send(Held::put(files, units));
                         });
-                        Held::Starting(units, rx)
+                        Held::Starting(Vec::new(), rx)
                     }
                 }
                 Held::Starting(mut units, rx) => {
                     units.push(unit);
                     match rx.try_recv() {
                         Err(std::sync::mpsc::TryRecvError::Empty) => Held::Starting(units, rx),
-                        Ok(true) => Held::put(Held::files(aside, stream), units),
+                        Ok(Held::Kept(files)) => Held::put(Some(files), units),
                         _ => Held::Off,
                     }
                 }
@@ -1533,9 +1540,12 @@ mod nvenc {
         }
 
         /// The frames have stopped coming: all are in files.
-        fn finish(self, aside: &'a Aside<'a>, stream: crate::ts::Stream) {
+        fn finish(self) {
             let held = match self {
-                Held::Starting(units, rx) if rx.recv() == Ok(true) => Held::put(Held::files(aside, stream), units),
+                Held::Starting(units, rx) => match rx.recv() {
+                    Ok(Held::Kept(files)) => Held::put(Some(files), units),
+                    _ => Held::Off,
+                },
                 held => held,
             };
             if let Held::Kept(mut files) = held {
@@ -1619,12 +1629,14 @@ mod nvenc {
         let bufs: Vec<ultrafast_gpu::Buffer> = (0..slots).map(|i| enc.buffer(i).clone()).collect();
         let mut timing = ExportTiming::default();
         let encoded = AtomicU64::new(0);
+        // Whether the GPU has room for one more encoder than is needed.
+        let room = AtomicBool::new(false);
         // NVENC runs on its own thread: handing it frames and taking their
         // bitstreams overlaps rendering the next ones. This thread waits for
         // each frame's GPU work, then queues the frame's buffer for it.
         let result = std::thread::scope(|scope| -> Result<(), String> {
             let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(QUEUED);
-            let (enc, sink, encoded) = (&mut enc, &mut sink, &encoded);
+            let (enc, sink, encoded, anew, spare) = (&mut enc, &mut sink, &encoded, &anew, &room);
             let worker = scope.spawn(move || -> Result<f64, String> {
                 let mut busy = 0.0;
                 let mut held = match aside {
@@ -1646,8 +1658,12 @@ mod nvenc {
                     Ok(())
                 };
                 let done = (|| {
+                    let mut ahead = Ahead::new(anew);
                     for (frame, slot) in (0u64..).zip(rx) {
                         let e0 = Instant::now();
+                        if frame == 0 {
+                            ahead.begin(0, e0);
+                        }
                         if anew.binary_search(&frame).is_ok() {
                             let patience = run.patience.max(PATIENCE_LEAST);
                             let (mut waited, mut said) = (std::time::Duration::ZERO, false);
@@ -1663,6 +1679,10 @@ mod nvenc {
                                 (None, true) => no_encoder(waited, &e),
                                 (None, false) => e,
                             })?;
+                            ahead.begin(frame, Instant::now());
+                        }
+                        if ahead.soon(frame, e0) && spare.load(Ordering::Relaxed) && ahead.may() {
+                            enc.prepare();
                         }
                         enc.encode(slot, &mut write)?;
                         busy += e0.elapsed().as_secs_f64();
@@ -1670,9 +1690,7 @@ mod nvenc {
                     }
                     enc.finish(&mut write)
                 })();
-                if let Some(aside) = aside {
-                    held.finish(aside, stream);
-                }
+                held.finish();
                 done.map(|()| busy)
             });
             let mut inflight: VecDeque<(ultrafast_gpu::Submitted, usize)> = VecDeque::new();
@@ -1698,6 +1716,10 @@ mod nvenc {
                 for i in 0..total {
                     if !run.go_on(i)? {
                         break;
+                    }
+                    if i.is_multiple_of(ROOM_EVERY) && !anew.is_empty() {
+                        let m = renderer.device().memory_state();
+                        room.store(ahead::room(&m, t.width, t.height), Ordering::Relaxed);
                     }
                     while inflight.len() >= in_flight {
                         if !hand_over(&mut inflight, &mut timing)? {

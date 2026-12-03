@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use ultrafast_graph::{Document, Node, NodeId, Param, Timing};
 use ultrafast_render::{media_path, ops};
 
@@ -40,9 +41,14 @@ impl<'a> Keys<'a> {
         // Sound is mixed in at the end, whatever the parts are.
         let target = Target { audio: None, ..*target };
         let engine = std::env::current_exe().ok().map(|p| stamp(&p));
-        // Parts of different encoders don't join.
+        // Parts of different encoders don't join. (How many there may be, and
+        // when they are opened, makes no difference to what they make.)
+        let same = |k: &str| ["ULTRAFAST_NVENC_SESSIONS", "ULTRAFAST_NVENC_AHEAD"].contains(&k);
         let mut encoder: Vec<_> = std::env::vars_os()
-            .filter(|(k, _)| k.to_string_lossy().starts_with("ULTRAFAST_NVENC"))
+            .filter(|(k, _)| {
+                let k = k.to_string_lossy();
+                k.starts_with("ULTRAFAST_NVENC") && !same(&k)
+            })
             .collect();
         encoder.sort();
         let mut h = blake3::Hasher::new();
@@ -440,10 +446,20 @@ pub fn left(dir: &Path) -> bool {
 pub struct Shelf {
     dir: PathBuf,
     manifest: Manifest,
+    /// When the list was written, and whether it has changed since.
+    written: Option<Instant>,
+    changed: bool,
+    /// When the parts being made were started, by their stems.
+    started: HashMap<String, Instant>,
 }
 
 impl Shelf {
     const LIST: &str = "parts.json";
+
+    /// How long the list may be behind, and how long a part takes to make
+    /// that may be lost with it if this process stops: each writing of it
+    /// waits for the disk, as long as a few light frames take.
+    pub const HOLD: Duration = Duration::from_secs(1);
 
     /// The shelf in `dir`, with the parts whose files are still as they
     /// were written.
@@ -456,6 +472,9 @@ impl Shelf {
         Shelf {
             dir: dir.to_path_buf(),
             manifest,
+            written: None,
+            changed: false,
+            started: HashMap::new(),
         }
     }
 
@@ -496,7 +515,9 @@ impl Shelf {
     /// is theirs.
     pub fn start(&mut self, stem: &str, frames: Range<u64>, key: String) -> Result<(), String> {
         self.manifest.making.insert(stem.to_string(), Making { frames, key });
-        self.write()
+        self.started.insert(stem.to_string(), Instant::now());
+        self.changed = true;
+        self.save(Self::HOLD)
     }
 
     /// Whether the parts of a finished export stay.
@@ -535,8 +556,18 @@ impl Shelf {
     pub fn put(&mut self, name: &str, frames: Range<u64>, key: String) -> Result<(), String> {
         let file = stamp(&self.dir.join(name)).ok_or_else(|| format!("{name} is gone"))?;
         self.manifest.parts.insert(name.to_string(), Kept { frames, key, file });
-        if let Some((stem, _)) = name.split_once('.') {
-            self.manifest.making.remove(stem);
+        let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+        self.manifest.making.remove(stem);
+        self.changed = true;
+        // (What took long to make is not left to chance.)
+        let quick = self.started.remove(stem).is_some_and(|t| t.elapsed() < Self::HOLD);
+        self.save(if quick { Self::HOLD } else { Duration::ZERO })
+    }
+
+    /// Writes the list, if it has changed and was not written for `age`.
+    pub fn save(&mut self, age: Duration) -> Result<(), String> {
+        if !self.changed || self.written.is_some_and(|w| w.elapsed() < age) {
+            return Ok(());
         }
         self.write()
     }
@@ -566,7 +597,8 @@ impl Shelf {
             .sum()
     }
 
-    fn write(&self) -> Result<(), String> {
+    fn write(&mut self) -> Result<(), String> {
+        (self.written, self.changed) = (Some(Instant::now()), false);
         let path = self.dir.join(Self::LIST);
         let new = self.dir.join("parts.json.new");
         let text = serde_json::to_vec_pretty(&self.manifest).unwrap_or_default();
@@ -899,6 +931,7 @@ mod tests {
                         .unwrap();
                 }
             }
+            s.save(Duration::ZERO).unwrap();
             // One that was never begun as a part of this film.
             std::fs::write(dir.join(format!("part0002000{UNFINISHED}")), "what").unwrap();
         };
@@ -925,6 +958,48 @@ mod tests {
         assert_eq!(s.usable(&(0..3000), all, key), vec![1000..1006]);
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(files.len(), 2, "its list and one part: {files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However quickly parts are made, the list waits for the disk now and
+    /// then; what took long to make is on it at once.
+    #[test]
+    fn the_list_is_written_now_and_then() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Shelf::open(&dir);
+        s.begin(false, |_| String::new()).unwrap();
+        let make = |s: &mut Shelf, n: u64, took: Duration| {
+            let (name, frames) = (format!("part{n}.ts"), n * 100..n * 100 + 100);
+            s.start(&format!("part{n}"), frames.clone(), "k".into()).unwrap();
+            let since = Instant::now().checked_sub(took).unwrap();
+            s.started.insert(format!("part{n}"), since);
+            std::fs::write(dir.join(&name), "frames").unwrap();
+            s.put(&name, frames, "k".into()).unwrap();
+        };
+        // (Just written: as if for an hour.)
+        s.written = Instant::now().checked_add(Duration::from_secs(3600));
+        let listed = || Shelf::open(&dir).frames();
+        for n in 0..3 {
+            make(&mut s, n, Duration::ZERO);
+        }
+        assert_eq!((s.frames(), listed()), (300, 0));
+        s.save(Shelf::HOLD).unwrap();
+        assert_eq!(listed(), 0);
+        s.save(Duration::ZERO).unwrap();
+        assert_eq!(listed(), 300);
+        s.written = Instant::now().checked_add(Duration::from_secs(3600));
+        make(&mut s, 3, Duration::ZERO);
+        assert_eq!(listed(), 300);
+        make(&mut s, 4, Shelf::HOLD);
+        assert_eq!(listed(), 500);
+        // Or when it was written long enough ago.
+        make(&mut s, 5, Duration::ZERO);
+        assert_eq!(listed(), 500);
+        s.written = Instant::now().checked_sub(Shelf::HOLD);
+        s.save(Shelf::HOLD).unwrap();
+        assert_eq!(listed(), 600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

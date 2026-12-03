@@ -50,8 +50,8 @@ fn start_anew(e: &mut Encoder, first: u64) {
     assert_eq!(got, [(first, true), (first + 1, false), (first + 2, false)]);
 }
 
-/// Opens an encoder ("+a"), starts it anew after a few frames ("*a"), uses
-/// and closes it ("-a"), or waits (".").
+/// Opens an encoder ("+a"), starts it anew after a few frames ("*a") with a
+/// session opened ahead (">a"), uses and closes it ("-a"), or waits (".").
 fn follow(steps: &str) -> Result<(), String> {
     let device = Device::new().map_err(|e| e.to_string())?;
     let mut encoders = std::collections::HashMap::new();
@@ -65,6 +65,7 @@ fn follow(steps: &str) -> Result<(), String> {
                 start_anew(e, *frames);
                 *frames += 3;
             }
+            (">", name) => encoders.get_mut(name).unwrap().0.prepare(),
             ("-", name) => {
                 let (mut e, _) = encoders.remove(name).unwrap();
                 assert!(encode(&mut e) > 100);
@@ -141,5 +142,18 @@ fn encoders_start_anew_in_any_order() {
         "+a +b *a *a . *a -a . -b",
         // The second of two, then both in turn.
         "+a +b *b . *a *b *a *b . -a *b -b",
+    ]);
+}
+
+/// One that has the next session open before it closes the one it has.
+#[test]
+fn sessions_are_opened_ahead_in_any_order() {
+    all_hold(&[
+        // The only one: its first session stays until it is done.
+        "+a >a *a . >a *a >a *a . -a",
+        // Opened for nothing, and again once none was left.
+        "+a >a . -a +b >b *b >b -b . +c >c *c -c",
+        // The first of two, then the second, then both.
+        "+a +b >a *a . >b *b *b >a >b *a *b . -a >b *b . -b",
     ]);
 }

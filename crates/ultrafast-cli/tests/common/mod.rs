@@ -46,6 +46,7 @@ impl Scratch {
             .args(args)
             .env("ULTRAFAST_CACHE_DIR", self.path("cache"))
             .env("ULTRAFAST_LOOK_LOCK", self.path("look.lock"))
+            .env("ULTRAFAST_NVENC_AHEAD", self.path("ahead.lock"))
             .env("ULTRAFAST_KEEP_AFTER", "0")
             .stdin(Stdio::null());
         // Tests started in the background ignore Ctrl-C, and so would it.

@@ -31,6 +31,8 @@
 //! | `stats` | | timings, transfers, kernels, diagnostics |
 //! | `quit` | | stops the session |
 
+#[cfg(any(target_os = "linux", windows))]
+mod ahead;
 pub mod audio_mix;
 pub mod estimate;
 pub mod export;

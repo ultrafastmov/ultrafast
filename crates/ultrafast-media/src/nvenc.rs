@@ -606,13 +606,11 @@ impl Session {
     }
 }
 
-/// One frame's input: the Vulkan buffer kernels write, as CUDA and NVENC
-/// see it.
+/// One frame's input: the Vulkan buffer kernels write, as CUDA sees it.
 struct Slot {
     buffer: Buffer,
     memory: sys::CUexternalMemory,
     ptr: sys::CUdeviceptr,
-    registered: sys::NV_ENC_REGISTERED_PTR,
 }
 
 // SAFETY: the session and CUDA handles are used by one thread at a time
@@ -630,6 +628,8 @@ pub struct Encoder {
     /// owns one.
     owned: Option<[u8; 16]>,
     slots: Vec<Slot>,
+    /// The session's own handles of the input buffers.
+    registered: Vec<sys::NV_ENC_REGISTERED_PTR>,
     /// Output buffers, one handed over with each frame and read back only
     /// once DEPTH frames are queued, so the encoder works while the GPU
     /// renders the next frames. The encoder fills them in the order they
@@ -659,6 +659,11 @@ pub struct Encoder {
     opened: (Codec, f64, EncodeRate, Option<u32>),
     /// The frame the session it has started at.
     anew: u64,
+    /// The session it starts anew with, being opened (see
+    /// [`Encoder::prepare`]), in an encoder without input buffers.
+    next: Option<std::thread::JoinHandle<Result<Encoder, String>>>,
+    /// The session it had before, being closed.
+    before: Option<std::thread::JoinHandle<()>>,
 }
 
 /// One encoded frame, as the encoder writes them: in decode order.
@@ -715,6 +720,7 @@ impl Encoder {
                 ctx,
                 owned: own.then(|| device.uuid()),
                 slots: Vec::new(),
+                registered: Vec::new(),
                 bitstreams: Vec::new(),
                 queued: Default::default(),
                 ready: 0,
@@ -729,6 +735,8 @@ impl Encoder {
                 key_every: 0,
                 opened: (codec, fps, rate, split),
                 anew: 0,
+                next: None,
+                before: None,
             };
             enc.place = Some(Place::take(|| enc.open_session())?);
             for _ in 0..slots {
@@ -968,20 +976,10 @@ impl Encoder {
         let (buffer, handle, size) = device.create_exported_buffer(len).map_err(|e| e.to_string())?;
         let cuda = &self.cuda;
         let (memory, ptr) = self.with_ctx(|| unsafe { import_memory(cuda, handle, size, len) })?;
-        let mut slot = Slot {
-            buffer,
-            memory,
-            ptr,
-            registered: null_mut(),
-        };
-        match self.register(ptr) {
-            Ok(registered) => slot.registered = registered,
-            Err(e) => {
-                self.release_slot(&slot);
-                return Err(e);
-            }
-        }
-        self.slots.push(slot);
+        // (Let go of with the encoder, also if it can't be registered.)
+        self.slots.push(Slot { buffer, memory, ptr });
+        let registered = self.register(ptr)?;
+        self.registered.push(registered);
         Ok(())
     }
 
@@ -1008,26 +1006,23 @@ impl Encoder {
 
     /// Takes back the session's handle of every input buffer, which stays.
     fn unregister(&mut self) {
-        let mut slots = std::mem::take(&mut self.slots);
+        let registered = std::mem::take(&mut self.registered);
+        if registered.is_empty() {
+            return;
+        }
         let _ = self.with_ctx(|| {
-            for s in &mut slots {
-                let registered = std::mem::replace(&mut s.registered, null_mut());
-                if !registered.is_null() {
-                    // SAFETY: registered by this encoder in this session.
-                    unsafe { self.api.nvEncUnregisterResource.unwrap()(self.session, registered) };
-                }
+            for r in registered {
+                // SAFETY: registered by this encoder in this session, once.
+                unsafe { self.api.nvEncUnregisterResource.unwrap()(self.session, r) };
             }
             Ok(())
         });
-        self.slots = slots;
     }
 
+    /// Lets go of an input buffer no session has a handle of.
     fn release_slot(&self, s: &Slot) {
         // SAFETY: handles created by this encoder, released once.
         let _ = self.with_ctx(|| unsafe {
-            if !s.registered.is_null() {
-                self.api.nvEncUnregisterResource.unwrap()(self.session, s.registered);
-            }
             (self.cuda.mem_free)(s.ptr);
             (self.cuda.destroy_memory)(s.memory);
             Ok(())
@@ -1050,7 +1045,7 @@ impl Encoder {
     pub fn encode(&mut self, i: usize, out: &mut dyn FnMut(Packet) -> Result<(), String>) -> Result<(), String> {
         let api = &*self.api;
         let session = self.session;
-        let registered = self.slots[i].registered;
+        let registered = self.registered[i];
         // (Counted from where its session started, as the first frame of a
         // session is in one that has just been opened.)
         let frame = self.frames - self.anew;
@@ -1183,9 +1178,10 @@ impl Encoder {
     /// through `out`, the next one is a key frame, and nothing is left of
     /// what the encoder learned from those before it.
     ///
-    /// The session is opened again for that. Resetting it is not enough: its
-    /// rate control keeps what it saw before, which shows in some pictures
-    /// only, a second into what follows.
+    /// The session is another one for that: the one [`Encoder::prepare`]
+    /// opened, or else its own closed and opened again. Resetting it is not
+    /// enough: its rate control keeps what it saw before, which shows in some
+    /// pictures only, a second into what follows.
     ///
     /// Other programs may have taken the session in between (or the GPU's
     /// memory): it is asked for until there is one, or until `wait`, told for
@@ -1196,6 +1192,15 @@ impl Encoder {
         out: &mut dyn FnMut(Packet) -> Result<(), String>,
     ) -> Result<(), String> {
         self.finish(out)?;
+        self.anew = self.frames;
+        self.next_bitstream = 0;
+        if let Some(next) = self.next.take()
+            && let Ok(Ok(next)) = next.join()
+        {
+            self.go_on_with(next);
+            return Ok(());
+        }
+        self.wait_for_end();
         self.unregister();
         let session = self.empty_session();
         match self.place.take() {
@@ -1206,8 +1211,6 @@ impl Encoder {
                 }
             }
         }
-        self.anew = self.frames;
-        self.next_bitstream = 0;
         let since = std::time::Instant::now();
         self.place = loop {
             match Place::take(|| self.open_session()) {
@@ -1216,8 +1219,89 @@ impl Encoder {
                 Err(_) => std::thread::sleep(ASK_AGAIN),
             }
         };
-        for i in 0..self.slots.len() {
-            self.slots[i].registered = self.register(self.slots[i].ptr)?;
+        self.register_all(&self.inputs())
+    }
+
+    /// Opens the session that [`Encoder::restart`] goes on with, on a thread
+    /// of its own: opening one and closing the one before takes 36 ms (45 at
+    /// 4K), which frames that come fast would wait for. Until then it is one
+    /// more of the sessions the GPU allows, and of the GPU's memory. If it
+    /// can't be had, starting anew opens one itself.
+    pub fn prepare(&mut self) {
+        if self.next.is_some() || self.before.as_ref().is_some_and(|b| !b.is_finished()) {
+            return;
+        }
+        self.wait_for_end();
+        let inputs = self.inputs();
+        let mut next = Encoder {
+            cuda: self.cuda,
+            api: self.api.clone(),
+            session: null_mut(),
+            place: None,
+            ctx: self.ctx,
+            owned: None,
+            slots: Vec::new(),
+            registered: Vec::new(),
+            bitstreams: Vec::new(),
+            queued: Default::default(),
+            ready: 0,
+            mapped: Vec::new(),
+            next_bitstream: 0,
+            width: self.width,
+            height: self.height,
+            pitch: self.pitch,
+            frames: 0,
+            b_frames: 0,
+            key_map: Vec::new(),
+            key_every: 0,
+            opened: self.opened,
+            anew: 0,
+            next: None,
+            before: None,
+        };
+        let open = std::thread::Builder::new().name("ultrafast-nvenc-next".into());
+        self.next = open
+            .spawn(move || {
+                next.place = Some(Place::take(|| next.open_session())?);
+                next.register_all(&inputs)?;
+                Ok(next)
+            })
+            .ok();
+    }
+
+    /// Goes on with the session of `next`; its own is closed on a thread of
+    /// its own.
+    fn go_on_with(&mut self, mut next: Encoder) {
+        use std::mem::swap;
+        swap(&mut self.session, &mut next.session);
+        swap(&mut self.place, &mut next.place);
+        swap(&mut self.registered, &mut next.registered);
+        swap(&mut self.bitstreams, &mut next.bitstreams);
+        swap(&mut self.b_frames, &mut next.b_frames);
+        swap(&mut self.key_map, &mut next.key_map);
+        swap(&mut self.key_every, &mut next.key_every);
+        self.wait_for_end();
+        let end = std::thread::Builder::new().name("ultrafast-nvenc-end".into());
+        self.before = end.spawn(move || drop(next)).ok();
+    }
+
+    /// Waits until the session it had before is closed.
+    fn wait_for_end(&mut self) {
+        if let Some(before) = self.before.take() {
+            let _ = before.join();
+        }
+    }
+
+    /// The input buffers, as CUDA sees them.
+    fn inputs(&self) -> Vec<sys::CUdeviceptr> {
+        self.slots.iter().map(|s| s.ptr).collect()
+    }
+
+    /// Makes the session's own handles of the input buffers at `inputs`.
+    fn register_all(&mut self, inputs: &[sys::CUdeviceptr]) -> Result<(), String> {
+        for ptr in inputs {
+            let registered = self.register(*ptr)?;
+            self.registered.push(registered);
         }
         Ok(())
     }
@@ -1310,6 +1394,11 @@ fn nv(r: sys::NVENCSTATUS, what: &str) -> Result<(), String> {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        // The session it would have gone on with, and the one it had before.
+        if let Some(next) = self.next.take() {
+            drop(next.join());
+        }
+        self.wait_for_end();
         // The frames it was stopped with, then what they were in.
         let mapped = std::mem::take(&mut self.mapped);
         if !self.session.is_null() && !mapped.is_empty() {
@@ -1321,6 +1410,7 @@ impl Drop for Encoder {
                 Ok(())
             });
         }
+        self.unregister();
         let slots = std::mem::take(&mut self.slots);
         for s in &slots {
             self.release_slot(s);

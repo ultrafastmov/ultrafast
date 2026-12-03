@@ -20,8 +20,11 @@ use ultrafast_graph::Document;
 /// so that pieces cost no extra key frames there.
 const LONG: u64 = crate::ffmpeg::GOP as u64;
 
-/// The fewest frames a piece has: shorter shots share one.
-const SHORT: u64 = 24;
+/// The fewest frames a piece has at `fps`, a second's: shorter shots share
+/// one, as each piece has an encoder of its own.
+fn short(fps: f64) -> u64 {
+    (fps.round() as u64).max(24)
+}
 
 /// Whether `target` can be encoded in pieces. Not where the encoder has to
 /// see the whole film, to keep to an average or a limit, or is not one that
@@ -49,6 +52,7 @@ pub fn starts(film: &Document, target: &Target) -> Vec<u64> {
         .map(|s| on_clock(s.first)..on_clock(s.end))
         .collect();
     let total = on_clock(film.format.frame_count());
+    let short = short(target.fps);
     let mut out: Vec<u64> = Vec::new();
     let mut add = |from: u64, to: u64| {
         if to <= from {
@@ -56,13 +60,13 @@ pub fn starts(film: &Document, target: &Target) -> Vec<u64> {
         }
         // (A short one goes with the one before it.)
         let mut at = match out.last() {
-            Some(l) if from < l + SHORT => l + LONG,
+            Some(l) if from < l + short => l + LONG,
             _ => {
                 out.push(from);
                 from + LONG
             }
         };
-        while at + SHORT <= to {
+        while at + short <= to {
             out.push(at);
             at += LONG;
         }
@@ -155,6 +159,15 @@ impl<'a> Pieces<'a> {
         let time = |i: u64| i as f64 / self.clock.fps;
         let keys = self.keys.get_or_init(self.make_keys);
         keys.part(time(frames.start), time(frames.end.max(frames.start + 1) - 1))
+    }
+
+    /// Writes the list of them down, unless it was written less than `age`
+    /// ago. (One that can't be written costs the next export more.)
+    #[cfg(any(target_os = "linux", windows))]
+    fn save(&self, age: std::time::Duration) {
+        if let Some((shelf, _)) = &mut *self.shelf() {
+            let _ = shelf.save(age);
+        }
     }
 
     /// The pieces that are done, in order.
@@ -265,22 +278,27 @@ impl<'p, 'a> Writer<'p, 'a> {
         let shown = shown.checked_sub(since).ok_or(std::io::ErrorKind::InvalidData)?;
         let pts = crate::mux::time_of(shown, fps);
         let dts = crate::mux::time_of(self.frames, fps);
-        self.track.write(data, pts, dts, key)?;
+        if self.track.write(data, pts, dts, key)? {
+            self.pieces.save(Shelf::HOLD);
+        }
         self.frames += 1;
         Ok(())
     }
 
     /// The run's frames are all there: the last piece is whole.
     pub fn finish(self) -> std::io::Result<()> {
-        if self.frames == 0 {
-            return Ok(());
+        if self.frames > 0 {
+            self.pieces.end(self.start..self.start + self.frames, self.track)?;
         }
-        self.pieces.end(self.start..self.start + self.frames, self.track)
+        self.pieces.save(std::time::Duration::ZERO);
+        Ok(())
     }
 
     /// It stops in the middle of a piece: what it has of it is in its file.
     pub fn flush(&mut self) -> std::io::Result<()> {
-        self.track.flush()
+        self.track.flush()?;
+        self.pieces.save(std::time::Duration::ZERO);
+        Ok(())
     }
 }
 

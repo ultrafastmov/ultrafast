@@ -577,33 +577,43 @@ mod tests {
             args.extend(video_args(&t, encoder));
             args.extend(mux_args(&t, 0));
             args.push(path);
-            let mut child = Command::new("ffmpeg")
-                .args(&args)
-                .stdin(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            // (Where ffmpeg stops early, what it says is the reason.)
-            let mut sent = Ok(());
-            for f in 0..n {
-                let mut frame = Vec::new();
-                for y in 0..h {
-                    for x in 0..w {
-                        let rgba = [x as f32 / w as f32, y as f32 / h as f32, f as f32 / n as f32, 0.5];
-                        match pixels {
-                            Pixels::Rgba8 => frame.extend(rgba.map(|c| (c * 255.0) as u8)),
-                            _ => rgba.iter().for_each(|&c| frame.extend(half(c).to_le_bytes())),
+            // (Where ffmpeg stops early, what it says is the reason. Other
+            // programs may have taken every encoder since it was asked
+            // whether this one opens: then again.)
+            let mut tries = 0;
+            let (res, sent) = loop {
+                let mut child = Command::new("ffmpeg")
+                    .args(&args)
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                let mut sent = Ok(());
+                for f in 0..n {
+                    let mut frame = Vec::new();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let rgba = [x as f32 / w as f32, y as f32 / h as f32, f as f32 / n as f32, 0.5];
+                            match pixels {
+                                Pixels::Rgba8 => frame.extend(rgba.map(|c| (c * 255.0) as u8)),
+                                _ => rgba.iter().for_each(|&c| frame.extend(half(c).to_le_bytes())),
+                            }
                         }
                     }
+                    sent = stdin.write_all(&frame);
+                    if sent.is_err() {
+                        break;
+                    }
                 }
-                sent = stdin.write_all(&frame);
-                if sent.is_err() {
-                    break;
+                drop(stdin);
+                let res = child.wait_with_output().unwrap();
+                tries += 1;
+                if tries == 20 || !String::from_utf8_lossy(&res.stderr).contains("OpenEncodeSessionEx failed") {
+                    break (res, sent);
                 }
-            }
-            drop(stdin);
-            let res = child.wait_with_output().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            };
             assert!(
                 res.status.success() && sent.is_ok(),
                 "{name} ({json}): ffmpeg {}\n{}, {sent:?}\n{}",
