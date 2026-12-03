@@ -278,7 +278,20 @@ impl<'a> Rigs<'a> {
             match e.act.does {
                 Does::PickUp => {
                     if let Some(hand) = &e.hand {
-                        line(id, Param::Text(hand.clone()), e.at, next.min(e.until), &[]);
+                        // (Put down on a spot, it stays where the hand left it.)
+                        let left = |o: &&Event| {
+                            after(o)
+                                && o.act.does == Does::PutDown
+                                && o.act.named.is_none()
+                                && (o.graph, o.rig) == (e.graph, e.rig)
+                                && (o.at - next).abs() < 1e-9
+                        };
+                        let stay = Param::Text("stay".into());
+                        let more: &[(&str, Param)] = match all.iter().any(|o| left(&o)) {
+                            true => &[("then", stay)],
+                            false => &[],
+                        };
+                        line(id, Param::Text(hand.clone()), e.at, next.min(e.until), more);
                     }
                 }
                 Does::PutDown => {

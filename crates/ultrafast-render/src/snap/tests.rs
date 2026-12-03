@@ -925,6 +925,20 @@ fn figures_in_parts_do_things_with_what_is_around_them() {
     assert!(far(log(1.0), [590.0, 790.0]) < 1e-6, "{:?}", log(1.0));
     assert!(far(log(3.0), hand(3.0)) < 0.1, "{:?} {:?}", log(3.0), hand(3.0));
     assert!(far(log(4.5), [640.0, 690.0]) < 1.0, "{:?}", log(4.5));
+
+    // Left on a plain spot, it is left on purpose; messages name things as
+    // they were written.
+    let nodes = json!({"dot": dot, "log_at": dot,
+        "log": {"op": "transform", "inputs": {"source": "log_at"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+        "man": {"op": "person", "params": {"position": [500, 800]}, "items": [
+            {"do": "pick_up", "what": "log", "at": 2}, {"do": "put_down", "at": 4, "to": [640, 690]}]},
+        "out": {"op": "over", "inputs": ["man", "log"]}});
+    assert_eq!(said(nodes.clone(), json!({"person": part})), Vec::<String>::new());
+    let mut wrong = nodes;
+    wrong["man"]["items"][0]["what"] = json!("lgo");
+    let found = said(wrong, json!({"person": part}));
+    assert!(found.iter().any(|m| m.contains("there is no `lgo` (did you mean `log`?)")), "{found:?}");
+    assert!(found.iter().all(|m| !m.contains('\u{2}')), "{found:?}");
 }
 
 /// The hand goes to the cup until the moment the cup is in the hand: neither

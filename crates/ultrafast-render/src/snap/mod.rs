@@ -44,12 +44,37 @@ pub struct Problem {
 }
 
 impl Problem {
+    /// The same, with the names in it as they were written (not marked with
+    /// the graph they were written in).
+    pub(crate) fn plain(mut self) -> Problem {
+        for s in [&mut self.node, &mut self.message] {
+            *s = without_marks(s);
+        }
+        self
+    }
+
     pub fn severity(&self) -> &'static str {
         match self.error {
             true => "error",
             false => "warning",
         }
     }
+}
+
+/// A text with the marks of names taken out.
+fn without_marks(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('\u{2}') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('\u{2}') {
+            Some(j) => rest = &after[j + 1..],
+            None => rest = after,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What a param written `"$name"` takes.
@@ -287,7 +312,7 @@ pub fn misses(doc: &Document, base: &Path) -> Vec<Problem> {
     }
     .laid_out(doc);
     match laid {
-        Ok((flat, Some(holds))) => check::all(&flat, &holds),
+        Ok((flat, Some(holds))) => check::all(&flat, &holds).into_iter().map(Problem::plain).collect(),
         // (What can't be laid out says so where it is drawn.)
         _ => Vec::new(),
     }

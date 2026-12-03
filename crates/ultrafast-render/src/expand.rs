@@ -385,7 +385,8 @@ impl Expander<'_> {
         if let Some(h) = &mut holds {
             snap::attach(&mut f, h);
             let bad = h.problems.iter().filter(|p| p.error);
-            self.report(bad.map(|p| (p.node.clone(), p.message.clone())).collect());
+            let bad = bad.map(|p| p.clone().plain()).map(|p| (p.node, p.message));
+            self.report(bad.collect());
         }
         if instances::used_by(&f.doc) {
             let problems = instances::attach(&mut f, self.fonts, self.base_dir);
