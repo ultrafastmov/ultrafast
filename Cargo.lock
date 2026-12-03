@@ -2882,6 +2882,7 @@ version = "0.2.3"
 dependencies = [
  "blake3",
  "cpal",
+ "image",
  "png",
  "serde",
  "serde_json",
@@ -2889,6 +2890,7 @@ dependencies = [
  "ultrafast-graph",
  "ultrafast-media",
  "ultrafast-render",
+ "ultrafast-shaderc",
  "winit",
 ]
 

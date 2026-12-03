@@ -188,6 +188,24 @@ const FRAME: &str = "Render one exact frame of the document and look at it (an i
 
 const SHEET: &str = "A labeled contact sheet of frames in one image: the fastest way to see a film's motion and pacing. Give `times` in seconds, or `count` evenly spaced frames (default 9).";
 
+const LOOK: &str = "Check the film and see it, in one call: problems in the document, and images. With no arguments: a frame of every shot, on labeled sheets. `shot`: that shot from its start to its end (times count from its start); `at`: moments; `motion`: a movement frame by frame, cut to what moves, with when it moves most and when nothing does; `part`: a part of the frame close up. `changed`: only what looks different than at the last look, as it was and as it is, with the place that changed outlined (use it after every edit). Frames are the export's own, and one that would come out as before isn't drawn again.";
+
+/// What a look can be asked to show.
+fn look_props() -> serde_json::Map<String, Value> {
+    let Value::Object(props) = json!({
+        "shot": { "type": ["string", "array"], "items": { "type": "string" }, "description": "A shot's name, or several" },
+        "at": { "type": "array", "items": { "type": "number" }, "description": "Moments in seconds (from the shot's start when a shot is named)" },
+        "changed": { "type": "boolean", "description": "Only what looks different than at the last look, before and after" },
+        "motion": { "type": ["boolean", "array"], "items": { "type": "number" }, "description": "Frames in a row: [from, seconds], or true for the whole of the shot named" },
+        "part": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height] in the document's px: that part, close up" },
+        "count": { "type": "integer", "minimum": 1, "description": "How many frames, of the film or of each shot" },
+        "size": { "type": "string", "description": "The size frames are drawn at (default: one that fits the sheet): 1080p, 4k, WxH" }
+    }) else {
+        unreachable!("an object")
+    };
+    props
+}
+
 const INSPECT: &str = "What is on screen at time `t`: every visible element (text, path, shape, image, video) with the document node to edit, its bounds in the frame and, for text, its words. Use it to find which node to change at a moment without reading the whole document.";
 
 const PROFILE: &str = "Where the document's GPU time goes: renders some frames with every render group timed on its own and returns milliseconds per frame per group (named by the nodes it renders) and the motion-blur samples each runs. Use it when a film renders slowly.";
@@ -289,6 +307,20 @@ pub fn local() -> Value {
             READ
         ),
         tool(
+            "ultrafast_look",
+            "Look at the film",
+            LOOK,
+            object(
+                {
+                    let mut props = look_props();
+                    props.insert("path".into(), path.clone());
+                    Value::Object(props)
+                },
+                &["path"]
+            ),
+            READ
+        ),
+        tool(
             "ultrafast_sheet",
             "Contact sheet",
             SHEET,
@@ -315,9 +347,13 @@ pub fn local() -> Value {
         tool(
             "ultrafast_edit",
             "Edit document",
-            "Apply an edit batch to the document file, atomically, and get back the kind of change and any problems on the nodes it touched.",
+            "Apply an edit batch to the document file, atomically, and get back the kind of change and any problems on the nodes it touched. With `look`, also what looks different now, before and after (or what `look` asks for, as in ultrafast_look): change and look in one call.",
             object(
-                json!({ "path": path, "edits": { "type": "array", "items": { "type": "object" }, "description": EDITS } }),
+                json!({
+                    "path": path,
+                    "edits": { "type": "array", "items": { "type": "object" }, "description": EDITS },
+                    "look": { "type": ["boolean", "object"], "description": "true: what changed, before and after; or ultrafast_look's arguments, e.g. {\"shot\": \"intro\"}" }
+                }),
                 &["path", "edits"]
             ),
             OVERWRITE
@@ -325,10 +361,13 @@ pub fn local() -> Value {
         tool(
             "ultrafast_export",
             "Export video",
-            "Encode the document to a file: MP4, MOV, MKV or WebM video (H.264, HEVC, AV1, VP9 or ProRes, transparent where the codec can be), a GIF, a PNG or EXR sequence (`out` a folder ending in `/` or a pattern like `frames/{frame:05}.png`), or sound alone (.wav, .mp3, .m4a, .flac, .opus). Any size from the same document, another frame rate, four quality levels. The format follows `out`'s extension. Replaces `out` if it exists. Call it again after an export that stopped, and it goes on from there.",
+            "Encode the document to a file: MP4, MOV, MKV or WebM video (H.264, HEVC, AV1, VP9 or ProRes, transparent where the codec can be), a GIF, a PNG or EXR sequence (`out` a folder ending in `/` or a pattern like `frames/{frame:05}.png`), or sound alone (.wav, .mp3, .m4a, .flac, .opus). Any size from the same document, another frame rate, four quality levels. The format follows `out`'s extension. Replaces `out` if it exists. Renders in a process of its own: returns when it is done, or after `wait` seconds with how far it is (call it again, with the same arguments, to go on waiting; the other tools work meanwhile). Called after an export that stopped, it goes on from there.",
             object(
                 with_export(json!({
                     "path": path,
+                    "preview": { "type": "boolean", "description": "The whole film to watch, with its sound, small and quick (540p, half the frames of a 60 fps film, no motion blur); after an edit only the shots that changed are rendered again" },
+                    "wait": { "type": "number", "description": "Seconds to wait at most (default 200; 0: start it and return)" },
+                    "stop": { "type": "boolean", "description": "Stop the export that is writing `out`; its frames are kept" },
                     "out": { "type": "string", "description": "Output file (its extension picks the format), or a folder for an image sequence: an absolute path, or one relative to your project folder" },
                     "from": { "type": "number", "description": "Start in seconds (default 0)" },
                     "to": { "type": "number", "description": "End in seconds (default: the whole film)" }
@@ -679,8 +718,13 @@ pub fn instructions(remote: bool) -> String {
     } else {
         "Documents are JSON files; tools take their `path`. Paths are absolute or relative to your project folder (the client's root), and results name files by absolute path. Edit with ultrafast_edit or by writing the file; the server reloads it."
     };
+    let look = if remote {
+        "ultrafast_check until clean, ultrafast_sheet and ultrafast_frame to look"
+    } else {
+        "ultrafast_look to check and see it (with `changed` after every edit, before and after side by side)"
+    };
     format!(
-        "ultrafast renders videos on the GPU from JSON documents: a `format` (size, fps, duration), `nodes` (each an op with params and timing) and an `output`. {doc} The loop: ultrafast_ops for the vocabulary, ultrafast_new for a starting point, ultrafast_check until clean, ultrafast_sheet and ultrafast_frame to look, ultrafast_inspect to find the node behind something, ultrafast_review and fix what it reports, then ultrafast_export (ultrafast_estimate first quotes the cost; ultrafast_batch makes one video per row of data). Always look at a sheet before exporting."
+        "ultrafast renders videos on the GPU from JSON documents: a `format` (size, fps, duration), `nodes` (each an op with params and timing) and an `output`. {doc} The loop: ultrafast_ops for the vocabulary, ultrafast_new for a starting point, {look}, ultrafast_inspect to find the node behind something, ultrafast_review and fix what it reports, then ultrafast_export, once (ultrafast_estimate first quotes the cost; ultrafast_batch makes one video per row of data). Always look before exporting."
     )
 }
 
@@ -705,7 +749,7 @@ mod tests {
             names.dedup();
             assert_eq!(names.len(), n);
         }
-        assert_eq!(local().as_array().unwrap().len(), 20);
+        assert_eq!(local().as_array().unwrap().len(), 21);
         assert_eq!(remote().as_array().unwrap().len(), 16);
     }
 

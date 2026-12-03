@@ -29,8 +29,10 @@ use crate::master::Loudness;
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), target_os = "linux", windows))]
 use crate::output::Rate;
 use crate::output::{Container, Quality, Settings, Target, VideoCodec};
-use crate::parts::{self, Board, Short};
+use crate::parts::{self, Board, Short, Splits};
+use crate::pieces::{self, Pieces, stem};
 use crate::resume::{self, Shelf};
+use crate::store;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportOptions {
@@ -89,6 +91,7 @@ pub fn parts_folder(path: &Path) -> PathBuf {
 /// Forgets what earlier exports to `path` kept, so the next one renders
 /// every frame.
 pub fn forget(path: &Path) -> Result<(), String> {
+    store::forget(path);
     let dir = parts_folder(path);
     if !dir.is_dir() {
         return Ok(());
@@ -286,7 +289,7 @@ pub fn export_video(
 /// renderer; does nothing for exports that don't use NVENC.
 pub fn prewarm(target: &Target) {
     #[cfg(any(target_os = "linux", windows))]
-    if nvenc::takes(target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0") {
+    if may_use_nvenc(target) {
         ultrafast_media::nvenc::prewarm();
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -304,22 +307,22 @@ pub fn export_target(
 ) -> Result<ExportReport, String> {
     if opts.keep != Keep::Nothing && keeps(&target) {
         let dir = parts_folder(path);
-        if opts.keep == Keep::Always || resume::left(&dir) {
+        if opts.keep == Keep::Always || resume::left(&dir) || is_store(path, &target) {
             let (device, base) = (renderer.device().clone(), renderer.base_dir().to_path_buf());
             return export_parts(&device, &base, doc, path, target, opts, Workers::Exactly(1), progress);
         }
         let own = tuned(doc, &target);
         let film = own.as_ref().unwrap_or(doc);
         let (base, gpu) = (renderer.base_dir().to_path_buf(), renderer.device().name());
+        let starts = piece_starts(film, &base, &target);
+        let make_keys = || resume::Keys::new(by_shot(film, &base), &base, &target, &gpu);
+        let clock = Clock::of(&target, &film.format, &opts);
         let aside = Aside {
-            dir,
-            clock: Clock::of(&target, &film.format, &opts),
+            pieces: Pieces::new(dir, clock, starts, &make_keys),
             after: keep_after(),
-            make_keys: &|| resume::Keys::new(by_shot(film, &base), &base, &target, &gpu),
-            keys: Default::default(),
-            shelf: Default::default(),
         };
         let run = Run {
+            starts: &aside.pieces.starts,
             aside: Some(&aside),
             tuned: true,
             ..Run::file(&opts)
@@ -329,6 +332,11 @@ pub fn export_target(
             .and_then(|r| Ok((r, out.finish()?)));
         return match done {
             Ok((mut report, bytes)) => {
+                if aside.started() && holds_pieces(&target) {
+                    let frames = clock.first..clock.first + clock.total;
+                    let all = pieces::within(&aside.pieces.starts, &frames);
+                    write_down(path, frames, all, &aside.pieces);
+                }
                 aside.clear();
                 report.bytes = bytes;
                 Ok(report)
@@ -339,7 +347,7 @@ pub fn export_target(
                         &opts,
                         &format!(
                             "what it has done is kept in {}: the same command goes on from there",
-                            aside.dir.display()
+                            aside.pieces.dir.display()
                         ),
                     );
                 }
@@ -348,14 +356,57 @@ pub fn export_target(
         };
     }
     let out = Partial::new(path, &target);
-    let mut report = export_target_as(renderer, doc, &out.file, target, opts, progress, Run::file(&opts))?;
+    let starts = piece_starts(doc, renderer.base_dir(), &target);
+    let run = Run {
+        starts: &starts,
+        ..Run::file(&opts)
+    };
+    let mut report = export_target_as(renderer, doc, &out.file, target, opts, progress, run)?;
     report.bytes = out.finish()?;
     Ok(report)
 }
 
+/// Whether a film that is written as `target` can be a store of its pieces.
+fn holds_pieces(target: &Target) -> bool {
+    pieces::apply(target) && matches!(target.container, Container::Mp4 | Container::Mov)
+}
+
+/// Whether the film at `path` is one whose pieces are known.
+fn is_store(path: &Path, target: &Target) -> bool {
+    holds_pieces(target) && store::read(path).is_some()
+}
+
+/// Writes down what the film at `path` is made of.
+fn write_down(path: &Path, frames: std::ops::Range<u64>, all: Vec<std::ops::Range<u64>>, pieces: &Pieces) {
+    let keyed = all
+        .into_iter()
+        .map(|p| {
+            let key = pieces.key(&p);
+            (p, key)
+        })
+        .collect();
+    store::write(path, frames, keyed);
+}
+
+/// Where the film's pieces start (see [`pieces::starts`]).
+fn piece_starts(film: &Document, base: &Path, target: &Target) -> Vec<u64> {
+    if !pieces::apply(target) {
+        return Vec::new();
+    }
+    match film.uses_shots() {
+        // (The words its shots start on.)
+        true => {
+            let mut d = film.clone();
+            let _ = d.load_cues(base);
+            pieces::starts(&d, target)
+        }
+        false => pieces::starts(film, target),
+    }
+}
+
 /// The film as the keys of its parts see it: shot by shot where it has
 /// shots, so that one that changes is rendered again alone.
-fn by_shot<'a>(film: &'a Document, base: &Path) -> std::borrow::Cow<'a, Document> {
+pub(crate) fn by_shot<'a>(film: &'a Document, base: &Path) -> std::borrow::Cow<'a, Document> {
     if !film.uses_shots() {
         return std::borrow::Cow::Borrowed(film);
     }
@@ -443,6 +494,12 @@ struct Run<'a> {
     /// The encoder its parts are made with, once known (None: it has none).
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     way: Option<&'a std::sync::Mutex<Option<Way>>>,
+    /// Where pieces start, on the output's own clock.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    starts: &'a [u64],
+    /// Where a part's pieces go.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    pieces: Option<&'a Pieces<'a>>,
     /// Where a whole file's frames are kept too, in case it stops.
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     aside: Option<&'a Aside<'a>>,
@@ -462,6 +519,8 @@ impl<'a> Run<'a> {
         Run {
             whole: Whole::File,
             way: None,
+            starts: &[],
+            pieces: None,
             aside: None,
             deadline: opts.deadline,
             cancel: opts.cancel,
@@ -472,8 +531,9 @@ impl<'a> Run<'a> {
     }
 
     /// Whether to render the run's frame `i`, or it ends there. Asked before
-    /// every frame.
+    /// every frame, and a look that is being drawn goes first.
     fn go_on(&self, i: u64) -> Result<bool, String> {
+        crate::turns::give_way();
         let set = |f: Option<&AtomicBool>| f.is_some_and(|f| f.load(Ordering::Relaxed));
         if set(self.cancel) || set(self.board.map(|(b, _)| &b.stop)) {
             return Err(CANCELLED.into());
@@ -487,17 +547,11 @@ impl<'a> Run<'a> {
 }
 
 /// What a film written in one go keeps on the side once it has run a while:
-/// its frames, as the parts an export goes on from.
+/// its pieces, which an export goes on from.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 struct Aside<'a> {
-    dir: PathBuf,
-    clock: Clock,
+    pieces: Pieces<'a>,
     after: std::time::Duration,
-    /// The film's keys, which take a moment to make.
-    make_keys: &'a (dyn Fn() -> resume::Keys<'a> + Sync),
-    keys: std::sync::OnceLock<resume::Keys<'a>>,
-    /// Held once frames are kept.
-    shelf: std::sync::Mutex<Option<(Shelf, std::fs::File)>>,
 }
 
 impl Aside<'_> {
@@ -505,63 +559,32 @@ impl Aside<'_> {
     /// nothing can be written).
     #[cfg(any(target_os = "linux", windows))]
     fn start(&self) -> bool {
+        let p = &self.pieces;
         let begin = || {
-            std::fs::create_dir_all(&self.dir).ok()?;
-            let lock = parts_lock(&self.dir).ok()?;
+            std::fs::create_dir_all(&p.dir).ok()?;
+            let lock = parts_lock(&p.dir).ok()?;
             // (Nothing there that could be used: this is not that export.)
-            resume::remove_parts(&self.dir, |_| true);
-            let mut shelf = Shelf::open(&self.dir);
+            resume::remove_parts(&p.dir, |_| true);
+            let mut shelf = Shelf::open(&p.dir);
             shelf.begin(false, |_| String::new()).ok()?;
-            self.keys.get_or_init(self.make_keys);
-            Some((shelf, lock))
+            p.keys.get_or_init(p.make_keys);
+            Some((shelf, Some(lock)))
         };
         let held = begin();
-        let mut shelf = self.shelf.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shelf = p.shelf();
         *shelf = held;
         shelf.is_some()
     }
 
-    /// The frames `from..to` of the export, on the output's own clock, and
-    /// their key.
-    #[cfg(any(target_os = "linux", windows))]
-    fn frames(&self, from: u64, to: u64) -> (std::ops::Range<u64>, String) {
-        let f = self.clock.first + from..self.clock.first + to.min(self.clock.total);
-        let time = |i: u64| i as f64 / self.clock.fps;
-        let keys = self.keys.get_or_init(self.make_keys);
-        (f.clone(), keys.part(time(f.start), time(f.end - 1)))
-    }
-
-    /// The part that starts at the export's frame `from` is being made.
-    #[cfg(any(target_os = "linux", windows))]
-    fn begin_part(&self, from: u64, stream: crate::ts::Stream) -> Option<crate::mux::Track> {
-        let stem = part_stem(self.clock.first + from);
-        let (frames, key) = self.frames(from, from + crate::mux::PIECE_MOST);
-        let mut shelf = self.shelf.lock().unwrap_or_else(|e| e.into_inner());
-        shelf.as_mut()?.0.start(&stem, frames, key).ok()?;
-        crate::mux::Track::create(&self.dir.join(stem + resume::UNFINISHED), stream).ok()
-    }
-
-    /// The part of the frames `from..to` is done.
-    #[cfg(any(target_os = "linux", windows))]
-    fn end_part(&self, from: u64, to: u64, track: crate::mux::Track) -> Option<()> {
-        track.finish().ok()?;
-        let stem = part_stem(self.clock.first + from);
-        let name = format!("{stem}.ts");
-        std::fs::rename(self.dir.join(stem + resume::UNFINISHED), self.dir.join(&name)).ok()?;
-        let (frames, key) = self.frames(from, to);
-        let mut shelf = self.shelf.lock().unwrap_or_else(|e| e.into_inner());
-        shelf.as_mut()?.0.put(&name, frames, key).ok()
-    }
-
     fn started(&self) -> bool {
-        self.shelf.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.pieces.shelf().is_some()
     }
 
     /// Takes away what was kept.
     fn clear(&self) {
         if self.started() {
             Scratch {
-                dir: Some(self.dir.clone()),
+                dir: Some(self.pieces.dir.clone()),
                 keep: true,
                 _lock: None,
             }
@@ -570,59 +593,9 @@ impl Aside<'_> {
     }
 }
 
-/// A whole film's frames on the side (see [`Aside`]), one part after another.
-#[cfg(any(target_os = "linux", windows))]
-struct Pieces<'a> {
-    aside: &'a Aside<'a>,
-    stream: crate::ts::Stream,
-    track: crate::mux::Track,
-    /// The frame the part starts at, and the frames it has.
-    start: u64,
-    frames: u64,
-}
-
-#[cfg(any(target_os = "linux", windows))]
-impl<'a> Pieces<'a> {
-    fn start(aside: &'a Aside<'a>, stream: crate::ts::Stream) -> Option<Pieces<'a>> {
-        Some(Pieces {
-            aside,
-            stream,
-            track: aside.begin_part(0, stream)?,
-            start: 0,
-            frames: 0,
-        })
-    }
-
-    /// Takes the film's next unit, shown as frame `shown` (in the order of
-    /// showing, shifted as the encoder does). None when it can't be kept.
-    fn write(mut self, data: &[u8], shown: u64, key: bool) -> Option<Pieces<'a>> {
-        // A key frame starts anew: every frame before it is there.
-        if key && self.frames >= parts::PART_FRAMES {
-            let next = self.start + self.frames;
-            let track = self.aside.begin_part(next, self.stream)?;
-            let done = std::mem::replace(&mut self.track, track);
-            self.aside.end_part(self.start, next, done)?;
-            (self.start, self.frames) = (next, 0);
-        }
-        // Its times count from the part's own first frame.
-        let fps = self.aside.clock.fps;
-        let pts = crate::mux::time_of(shown.checked_sub(self.start)?, fps);
-        let dts = crate::mux::time_of(self.frames, fps);
-        self.track.write(data, pts, dts, key).ok()?;
-        self.frames += 1;
-        Some(self)
-    }
-}
-
-/// The name of the part whose first frame is `first` on the output's own
-/// clock, whatever range of it is exported.
-fn part_stem(first: u64) -> String {
-    format!("part{first:07}")
-}
-
 /// `doc` with the motion blur `target`'s quality level renders it with
 /// (None: as it is).
-fn tuned(doc: &Document, target: &Target) -> Option<Document> {
+pub(crate) fn tuned(doc: &Document, target: &Target) -> Option<Document> {
     let fmt = doc.format;
     let mb = target.quality.motion_blur(fmt.motion_blur);
     (mb != fmt.motion_blur.filter(|m| m.samples > 1)).then(|| {
@@ -681,7 +654,7 @@ fn export_frames(
         return metal::export(renderer, doc, path, target, clock, progress, run);
     }
     #[cfg(any(target_os = "linux", windows))]
-    if nvenc::takes(&target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0") {
+    if may_use_nvenc(&target) {
         // The others wait for the first to know which encoder it is.
         let mut way = run.way.map(|w| w.lock().unwrap_or_else(|e| e.into_inner()));
         let known = way.as_deref().copied().flatten();
@@ -718,6 +691,17 @@ fn export_frames(
         way.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Way::Other);
     }
     export_ffmpeg(renderer, doc, path, target, clock, opts, progress, run)
+}
+
+/// Whether NVENC may encode `target` (`ULTRAFAST_NVENC=0`: it may not).
+fn may_use_nvenc(target: &Target) -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    return nvenc::takes(target) && std::env::var_os("ULTRAFAST_NVENC").is_none_or(|v| v != "0");
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = target;
+        false
+    }
 }
 
 /// The error of a part that can't be encoded as the others were.
@@ -1284,7 +1268,8 @@ mod metal {
 #[cfg(any(target_os = "linux", windows))]
 mod nvenc {
     use super::*;
-    use crate::mux::{Mux, Track, stream_of, time_of};
+    use crate::mux::{Mux, stream_of, time_of};
+    use crate::pieces::Writer;
     use ultrafast_gpu::{Bindings, BufferBinding};
     use ultrafast_media::EncodeRate;
     use ultrafast_media::nvenc::Encoder;
@@ -1383,7 +1368,7 @@ mod nvenc {
         Waiting(Vec<Unit>, usize),
         /// The files are being started.
         Starting(Vec<Unit>, std::sync::mpsc::Receiver<bool>),
-        Kept(Pieces<'a>),
+        Kept(Box<Writer<'a, 'a>>),
         Off,
     }
 
@@ -1420,49 +1405,59 @@ mod nvenc {
                     units.push(unit);
                     match rx.try_recv() {
                         Err(std::sync::mpsc::TryRecvError::Empty) => Held::Starting(units, rx),
-                        Ok(true) => Held::put(Pieces::start(aside, stream), units),
+                        Ok(true) => Held::put(Held::files(aside, stream), units),
                         _ => Held::Off,
                     }
                 }
-                Held::Kept(pieces) => Held::put(Some(pieces), vec![unit]),
+                Held::Kept(files) => Held::put(Some(files), vec![unit]),
                 Held::Off => Held::Off,
             };
         }
 
+        fn files(aside: &'a Aside<'a>, stream: crate::ts::Stream) -> Option<Box<Writer<'a, 'a>>> {
+            let c = aside.pieces.clock;
+            let film = c.first..c.first + c.total;
+            Writer::start(&aside.pieces, film, stream).ok().map(Box::new)
+        }
+
         /// (A disk that can't keep them doesn't stop the film.)
-        fn put(pieces: Option<Pieces<'a>>, units: Vec<Unit>) -> Held<'a> {
-            let kept = units
-                .iter()
-                .try_fold(pieces, |p, u| p.map(|p| p.write(&u.data, u.shown, u.key)))
-                .flatten();
-            kept.map_or(Held::Off, Held::Kept)
+        fn put(files: Option<Box<Writer<'a, 'a>>>, units: Vec<Unit>) -> Held<'a> {
+            let Some(mut files) = files else { return Held::Off };
+            for u in units {
+                if files.write(&u.data, u.shown, u.key).is_err() {
+                    return Held::Off;
+                }
+            }
+            Held::Kept(files)
         }
 
         /// The frames have stopped coming: all are in files.
         fn finish(self, aside: &'a Aside<'a>, stream: crate::ts::Stream) {
             let held = match self {
-                Held::Starting(units, rx) if rx.recv() == Ok(true) => Held::put(Pieces::start(aside, stream), units),
+                Held::Starting(units, rx) if rx.recv() == Ok(true) => Held::put(Held::files(aside, stream), units),
                 held => held,
             };
-            if let Held::Kept(mut pieces) = held {
-                let _ = pieces.track.flush();
+            if let Held::Kept(mut files) = held {
+                let _ = files.flush();
             }
         }
     }
 
     /// Where the encoder's frames go.
-    enum Sink {
+    enum Sink<'a> {
         /// The film's file.
         File(Mux),
-        /// A part's.
-        Part(Track),
+        /// The files of a part's pieces.
+        Part(Box<Writer<'a, 'a>>),
     }
 
-    impl Sink {
-        fn write(&mut self, data: &[u8], pts: u64, dts: u64, key: bool) -> Result<(), String> {
+    impl Sink<'_> {
+        /// Takes the next unit, shown as frame `shown`, and decoded as frame
+        /// `decoded`.
+        fn write(&mut self, data: &[u8], shown: u64, decoded: u64, fps: f64, key: bool) -> Result<(), String> {
             match self {
-                Sink::File(mux) => mux.write(data, pts, dts, key),
-                Sink::Part(track) => track.write(data, pts, dts, key).map_err(|e| format!("the part: {e}")),
+                Sink::File(mux) => mux.write(data, time_of(shown, fps), time_of(decoded, fps), key),
+                Sink::Part(files) => files.write(data, shown, key).map_err(|e| format!("the part: {e}")),
             }
         }
     }
@@ -1482,9 +1477,10 @@ mod nvenc {
         let in_flight = in_flight();
         let slots = enc.slots();
         let stream = stream_of(&t);
+        let frames = clock.first..clock.first + total;
         let mut loudness = None;
-        let mut sink = match run.whole {
-            Whole::File => {
+        let mut sink = match run.pieces {
+            None => {
                 let sound = match t.audio {
                     Some(_) => audio_wav(renderer.base_dir(), doc, clock.span(), path)?,
                     None => None,
@@ -1492,11 +1488,18 @@ mod nvenc {
                 loudness = sound.as_ref().and_then(|s| s.loudness);
                 Sink::File(Mux::start(path, &t, clock.first, sound.map(|s| s.wav))?)
             }
-            Whole::Run => {
-                let file = path.with_extension("ts");
-                Sink::Part(Track::create(&file, stream).map_err(|e| format!("{}: {e}", file.display()))?)
+            Some(pieces) => {
+                let files = Writer::start(pieces, frames.clone(), stream);
+                let files = files.map_err(|e| format!("{}: {e}", pieces.dir.display()))?;
+                Sink::Part(Box::new(files))
             }
         };
+        // Each piece is encoded on its own: where they start, in this run.
+        let anew: Vec<u64> = pieces::within(run.starts, &frames)
+            .iter()
+            .skip(1)
+            .map(|p| p.start - clock.first)
+            .collect();
         // Frame i is shown at i and decoded in turn, shifted by the frames
         // the encoder may reorder so decoding never comes after showing;
         // ffmpeg starts the file at the first frame's time.
@@ -1529,10 +1532,8 @@ mod nvenc {
                 };
                 let mut decoded = 0u64;
                 let mut write = |p: ultrafast_media::nvenc::Packet| {
-                    let pts = time_of(p.frame + reorder, t.fps);
-                    let dts = time_of(decoded, t.fps);
+                    sink.write(p.data, p.frame + reorder, decoded, t.fps, p.key)?;
                     decoded += 1;
-                    sink.write(p.data, pts, dts, p.key)?;
                     if let Some(aside) = aside {
                         let unit = Unit {
                             data: p.data.to_vec(),
@@ -1544,8 +1545,11 @@ mod nvenc {
                     Ok(())
                 };
                 let done = (|| {
-                    for slot in rx {
+                    for (frame, slot) in (0u64..).zip(rx) {
                         let e0 = Instant::now();
+                        if anew.binary_search(&frame).is_ok() {
+                            enc.restart(&mut write)?;
+                        }
                         enc.encode(slot, &mut write)?;
                         busy += e0.elapsed().as_secs_f64();
                         encoded.fetch_add(1, Ordering::Relaxed);
@@ -1635,11 +1639,11 @@ mod nvenc {
                 mux.stop();
                 return Err(e);
             }
-            (Sink::Part(track), r) => {
-                // What it has is in the file either way.
-                let kept = track.finish().map_err(|e| format!("the part: {e}"));
-                r?;
-                kept?;
+            (Sink::Part(files), Ok(())) => files.finish().map_err(|e| format!("the part: {e}"))?,
+            (Sink::Part(mut files), Err(e)) => {
+                // What it has of the piece it is in is in its file.
+                let _ = files.flush();
+                return Err(e);
             }
         }
         let seconds = start.elapsed().as_secs_f64();
@@ -1806,8 +1810,10 @@ fn export_parts(
         ));
     }
     let parts_kept = opts.keep != Keep::Nothing && keeps(&target);
-    // One worker goes in one go, unless an earlier export left parts.
-    let one = most == 1 && opts.keep != Keep::Always && !(parts_kept && resume::left(&parts_folder(path)));
+    // One worker goes in one go, unless an earlier export left parts, or a
+    // film.
+    let left = parts_kept && (resume::left(&parts_folder(path)) || is_store(path, &target));
+    let one = most == 1 && opts.keep != Keep::Always && !left;
     if target.video.is_none() || target.container == Container::Gif || one {
         let mut r = Renderer::new_on_demand(device.fork().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         r.set_base_dir(base);
@@ -1837,70 +1843,125 @@ fn export_parts(
         scratch.clear_parts();
     }
     let out = Partial::new(path, &target);
-    // Parts go by their first frame on the output's own clock, whatever
-    // range of it is exported, and by the encoder they are made with.
-    let stem_of = |start: u64| part_stem(clock.first + start);
-    let name_of = |start: u64, way: Way| match way {
-        Way::Nvenc => format!("{}.ts", stem_of(start)),
-        Way::Other => format!("{}.{}", stem_of(start), target.container.name()),
-    };
-    // What it is written as by any encoder but NVENC.
-    let file_of = |start: u64| match sequence {
-        true => path.to_path_buf(),
-        false => parts_dir.join(name_of(start, Way::Other)),
-    };
     let own = tuned(doc, &target);
     let film = own.as_ref().unwrap_or(doc);
-    // What earlier exports left that still holds.
-    let whole = 0..clock.total;
-    let shots = parts_kept.then(|| by_shot(film, base));
-    let keys = shots.map(|film| resume::Keys::new(film, base, &target, &device.name()));
-    // The key of frames of the output's own clock.
-    let key_of = |f: &std::ops::Range<u64>| {
-        let time = |i: u64| i as f64 / clock.fps;
-        keys.as_ref()
-            .map(|k| k.part(time(f.start), time(f.end - 1)))
-            .unwrap_or_default()
+    let gpu = device.name();
+    let make_keys = || resume::Keys::new(by_shot(film, base), base, &target, &gpu);
+    let in_pieces = !sequence && pieces::apply(&target);
+    let pieces = Pieces::new(
+        parts_dir.clone(),
+        clock,
+        match in_pieces {
+            true => piece_starts(film, base, &target),
+            false => Vec::new(),
+        },
+        &make_keys,
+    );
+    // Parts go by their first frame on the output's own clock, whatever
+    // range of it is exported, and by the encoder they are made with.
+    let name_of = |first: u64, way: Way| match way {
+        Way::Nvenc => format!("{}.ts", stem(first)),
+        Way::Other => format!("{}.{}", stem(first), target.container.name()),
     };
-    let on_clock = |f: &std::ops::Range<u64>| clock.first + f.start..clock.first + f.end;
-    let off_clock = |f: &std::ops::Range<u64>| f.start - clock.first..f.end - clock.first;
-    let mut shelf = parts_kept.then(|| Shelf::open(&parts_dir));
+    // What a run is written as by any encoder but NVENC.
+    let file_of = |start: u64| match sequence {
+        true => path.to_path_buf(),
+        false => parts_dir.join(name_of(clock.first + start, Way::Other)),
+    };
+    // What earlier exports left that still holds.
+    let whole = clock.first..clock.first + clock.total;
+    let all = pieces::within(&pieces.starts, &whole);
     let mut kept: Vec<std::ops::Range<u64>> = Vec::new();
     let mut made = None;
-    if let Some(shelf) = &mut shelf {
-        shelf.begin(opts.keep == Keep::Always, key_of)?;
-        // Parts of one encoder: NVENC's where there are any.
+    let mut stays = false;
+    if parts_kept {
+        let mut shelf = Shelf::open(&parts_dir);
+        shelf.begin(opts.keep == Keep::Always, |f| pieces.key(f))?;
+        // Parts of one encoder: NVENC's where there are any, and it may
+        // encode the others.
         for way in [Way::Nvenc, Way::Other] {
-            let of = |f: &std::ops::Range<u64>, name: &str| name == name_of(f.start - clock.first, way);
-            let usable = shelf.usable(&on_clock(&whole), of, key_of);
+            if way == Way::Nvenc && !may_use_nvenc(&target) {
+                continue;
+            }
+            let of = |f: &std::ops::Range<u64>, name: &str| name == name_of(f.start, way);
+            let mut usable = shelf.usable(&whole, of, |f| pieces.key(f));
+            if way == Way::Nvenc && in_pieces {
+                usable = pieces::own(usable, &all);
+            }
             if !usable.is_empty() {
-                kept = usable.iter().map(off_clock).collect();
-                made = Some(way);
+                (kept, made) = (usable, Some(way));
                 break;
             }
         }
+        stays = shelf.stays();
+        *pieces.shelf() = Some((shelf, None));
     }
-    let stays = shelf.as_ref().is_some_and(|s| s.stays());
-    let shelf = std::sync::Mutex::new(shelf);
+    // And what the film that is there has, by the piece's first frame: where
+    // in the film it is.
+    let mut in_film: std::collections::BTreeMap<u64, u64> = Default::default();
+    let mut film_there = None;
+    if parts_kept
+        && made != Some(Way::Other)
+        && may_use_nvenc(&target)
+        && holds_pieces(&target)
+        && let Some(record) = store::read(path)
+        && let Ok(old) = crate::mp4::Film::open(path)
+        && old.frames() == record.frames.end - record.frames.start
+    {
+        kept.sort_by_key(|f| f.start);
+        // (Whole pieces, and of this film: one that is mended is the film
+        // rendered whole.)
+        for gap in resume::gaps(&whole, &kept) {
+            for (p, key) in &record.pieces {
+                let at = p.start.wrapping_sub(record.frames.start);
+                let fits = p.start >= gap.start && p.end <= gap.end && old.starts_at(at);
+                if fits && all.contains(p) && pieces.key(p) == *key {
+                    in_film.insert(p.start, at);
+                    kept.push(p.clone());
+                }
+            }
+        }
+        if !in_film.is_empty() {
+            made = Some(Way::Nvenc);
+            film_there = Some(old);
+        }
+    }
     let way = std::sync::Mutex::new(made);
     let way_now = || *way.lock().unwrap_or_else(|e| e.into_inner());
+    let on_clock = |f: &std::ops::Range<u64>| clock.first + f.start..clock.first + f.end;
+    let off_clock = |f: &std::ops::Range<u64>| f.start - clock.first..f.end - clock.first;
     kept.sort_by_key(|f| f.start);
+    let there: Vec<std::ops::Range<u64>> = kept.iter().map(off_clock).collect();
     let reused: u64 = kept.iter().map(|f| f.end - f.start).sum();
-    let cuts = crate::estimate::cuts(film, clock.fps, clock.first, clock.first + clock.total);
+    let cuts = crate::estimate::cuts(film, clock.fps, whole.start, whole.end);
     let cuts: Vec<u64> = cuts.iter().map(|c| c - clock.first).collect();
+    let starts: Vec<u64> = all.iter().skip(1).map(|p| p.start - clock.first).collect();
     // As many parts as the workers make of the whole film, or what is left.
     let workers_for = |frames: u64| match workers {
         Workers::Exactly(_) => most,
         Workers::Auto => most.min((frames / AUTO_PART).max(1)),
     };
-    let ranges: Vec<std::ops::Range<u64>> = resume::gaps(&whole, &kept)
+    let ranges: Vec<std::ops::Range<u64>> = resume::gaps(&(0..clock.total), &there)
         .iter()
-        .flat_map(|gap| parts::split_at(gap, workers_for(gap.end - gap.start), &cuts))
+        .flat_map(|gap| {
+            let workers = workers_for(gap.end - gap.start);
+            match in_pieces {
+                true => pieces::shared_out(gap, workers, &starts),
+                false => parts::split_at(gap, workers, &cuts),
+            }
+        })
         .collect();
     if reused > 0 {
+        let rest = match ranges.is_empty() {
+            true => "there is nothing to render".to_string(),
+            false => format!("rendering {}", named(film, &clock, &ranges)),
+        };
         note(
             &opts,
-            &format!("{reused} of {} frames are there already, from earlier", clock.total),
+            &format!(
+                "{reused} of {} frames are there already, from earlier: {rest}",
+                clock.total
+            ),
         );
     }
     let budget = device.memory_bytes() / 3 / most;
@@ -1909,7 +1970,12 @@ fn export_parts(
     let start = Instant::now();
     // Starting a part in the middle of a simulation replays it from its
     // start: those films keep to the parts they were cut into.
-    let board = Board::new(&ranges, &kept, !resume::simulated(film));
+    let splits = match resume::simulated(film) {
+        true => Splits::Never,
+        false if in_pieces => Splits::At(starts),
+        false => Splits::Anywhere,
+    };
+    let board = Board::new(&ranges, &there, splits);
     let gpu_us = AtomicU64::new(0);
     // Frames in finished parts, and in the part each worker is on.
     let finished = AtomicU64::new(reused);
@@ -1930,6 +1996,8 @@ fn export_parts(
     let run = Run {
         whole: Whole::Run,
         way: (!sequence).then_some(&way),
+        starts: &pieces.starts,
+        pieces: Some(&pieces),
         aside: None,
         deadline: opts.deadline,
         cancel: opts.cancel,
@@ -1951,11 +2019,6 @@ fn export_parts(
         let (mut renderer, mut last) = (None, None);
         while let Some(taken) = board.take(last) {
             let start = taken.frames.start;
-            if let Some(s) = shelf.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                let frames = on_clock(&taken.frames);
-                // (Unless it is, it is made again if this export stops in it.)
-                let _ = s.start(&stem_of(start), frames.clone(), key_of(&frames));
-            }
             let made = match renderer.take() {
                 Some(r) => Ok(r),
                 None => renderer_for(),
@@ -1983,15 +2046,9 @@ fn export_parts(
                     },
                 )?;
                 renderer = Some(r);
-                match way_now() {
-                    Some(Way::Nvenc) => {
-                        let to = parts_dir.join(name_of(start, Way::Nvenc));
-                        std::fs::rename(part.file.with_extension("ts"), &to)
-                            .map_err(|e| format!("{}: {e}", to.display()))?;
-                    }
-                    _ => {
-                        part.finish()?;
-                    }
+                // (NVENC's pieces are in their files.)
+                if way_now() != Some(Way::Nvenc) {
+                    part.finish()?;
                 }
                 Ok(report)
             });
@@ -2000,11 +2057,14 @@ fn export_parts(
                 Ok(report) => {
                     timing.add(&report.timing);
                     let frames = board.done(start);
-                    let name = name_of(start, way_now().unwrap_or(Way::Other));
-                    if let Some(s) = shelf.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                        && let Err(e) = s.put(&name, on_clock(&frames), key_of(&on_clock(&frames)))
-                    {
-                        note(&opts, &format!("{e}: this part will not be kept"));
+                    if way_now() != Some(Way::Nvenc) && parts_kept {
+                        let run = on_clock(&frames);
+                        let (name, key) = (name_of(run.start, Way::Other), pieces.key(&run));
+                        if let Some((s, _)) = &mut *pieces.shelf()
+                            && let Err(e) = s.put(&name, run, key)
+                        {
+                            note(&opts, &format!("{e}: this part will not be kept"));
+                        }
                     }
                     finished.fetch_add(frames.end - frames.start, Ordering::Relaxed);
                     last = Some(frames.end);
@@ -2091,7 +2151,7 @@ fn export_parts(
         }
     });
     if let Some(e) = board.failed() {
-        if let Some(s) = &*shelf.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some((s, _)) = &*pieces.shelf() {
             let frames = s.frames() + resume::unfinished_frames(&parts_dir);
             if frames > 0 && (s.frames() > 0 || start.elapsed() >= keep_after()) {
                 note(
@@ -2115,7 +2175,23 @@ fn export_parts(
     progress(clock.total, clock.total);
     let mut loudness = None;
     let way = way_now().unwrap_or(Way::Other);
-    let parts = board.finished();
+    // What the film is put together from, and the frames each has.
+    let parts: Vec<std::ops::Range<u64>> = match way {
+        Way::Nvenc => {
+            let made = pieces.finished().into_iter().chain(kept);
+            // (One that was made twice counts once.)
+            let all: std::collections::BTreeMap<u64, u64> = made.map(|p| (p.start, p.end)).collect();
+            all.into_iter().map(|(a, b)| off_clock(&(a..b))).collect()
+        }
+        Way::Other => board.finished(),
+    };
+    let name = |part: &std::ops::Range<u64>| name_of(clock.first + part.start, way);
+    if let Some(hole) = resume::gaps(&(0..clock.total), &parts).first() {
+        return Err(format!(
+            "frames {} to {} are missing from what was rendered: this is a bug (--fresh renders everything)",
+            hole.start, hole.end
+        ));
+    }
     if sequence {
         write_sidecar(base, doc, path, &target, clock, &opts.settings)?;
     } else {
@@ -2125,21 +2201,23 @@ fn export_parts(
             None => None,
         };
         loudness = sound.as_ref().and_then(|s| s.loudness);
-        join_parts(
-            parts
-                .iter()
-                .map(|r| (parts_dir.join(name_of(r.start, way)), r.clone()))
-                .collect(),
-            way,
-            &out.file,
-            &target,
-            clock,
-            sound.map(|s| s.wav),
-        )
-        .map_err(|e| match e {
+        let files: Vec<(From, std::ops::Range<u64>)> = parts
+            .iter()
+            .map(|p| match in_film.get(&(clock.first + p.start)) {
+                Some(at) => (From::Film(*at), p.clone()),
+                None => (From::File(parts_dir.join(name(p))), p.clone()),
+            })
+            .collect();
+        let sound = sound.map(|s| s.wav);
+        join_parts(&files, film_there, way, &out.file, &target, clock, sound).map_err(|e| match e {
             Unjoined::Damaged(n, e) => {
-                if let Some(s) = shelf.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    s.forget(&name_of(parts[n].start, way));
+                match &files[n].0 {
+                    From::File(_) => {
+                        if let Some((s, _)) = &mut *pieces.shelf() {
+                            s.forget(&name(&parts[n]));
+                        }
+                    }
+                    From::Film(_) => store::forget(path),
                 }
                 format!("{e}: this part is damaged; the same command renders it again")
             }
@@ -2147,10 +2225,18 @@ fn export_parts(
         })?;
     }
     let bytes = out.finish()?;
+    if parts_kept
+        && way == Way::Nvenc
+        && holds_pieces(&target)
+        && (reused > 0 || stays || start.elapsed() >= keep_after())
+    {
+        let all = parts.iter().map(on_clock).collect();
+        write_down(path, whole, all, &pieces);
+    }
     if stays {
         // Those the film has now, and no others.
-        let names = parts.iter().map(|r| name_of(r.start, way)).collect();
-        if let Some(s) = shelf.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let names = parts.iter().map(name).collect();
+        if let Some((s, _)) = &mut *pieces.shelf() {
             s.keep_only(&names)?;
         }
     } else {
@@ -2172,6 +2258,44 @@ fn export_parts(
     })
 }
 
+/// The shots these runs of an export's frames are of, and when they are.
+fn named(film: &Document, clock: &Clock, runs: &[std::ops::Range<u64>]) -> String {
+    const SHOWN: usize = 8;
+    // Runs that follow each other are one stretch of the film.
+    let mut spans: Vec<std::ops::Range<u64>> = Vec::new();
+    for r in runs {
+        match spans.last_mut() {
+            Some(last) if last.end == r.start => last.end = r.end,
+            _ => spans.push(r.clone()),
+        }
+    }
+    let shots = crate::scenes::scenes(film);
+    let time = |s: f64| format!("{}:{:05.2}", s as u64 / 60, s % 60.0);
+    let said: Vec<String> = spans
+        .iter()
+        .take(SHOWN)
+        .map(|r| {
+            let (a, b) = (clock.time(r.start), clock.time(r.end));
+            let frame = |s: f64| (s * film.format.fps).round() as u64;
+            let inside: Vec<&str> = shots
+                .iter()
+                .filter(|s| s.first < frame(b) && s.end > frame(a))
+                .map(|s| s.name.as_str())
+                .collect();
+            let names = match inside.as_slice() {
+                [] => String::new(),
+                [one] => format!("{one} "),
+                [first, .., last] => format!("{first} to {last} "),
+            };
+            format!("{names}({} to {})", time(a), time(b))
+        })
+        .collect();
+    match spans.len() - said.len() {
+        0 => said.join(", "),
+        n => format!("{} and {n} more", said.join(", ")),
+    }
+}
+
 /// Why parts don't make a film.
 pub(crate) enum Unjoined {
     /// This part (of those given) doesn't hold its frames.
@@ -2180,10 +2304,24 @@ pub(crate) enum Unjoined {
     Other(String),
 }
 
-/// Puts an export's parts (their files, and the frames each holds) into the
-/// film `path`, as they are, with the sound.
+/// Where a part's frames are.
+#[cfg(any(target_os = "linux", windows))]
+use crate::mux::Source as From;
+
+/// Where a part's frames are.
+#[cfg(not(any(target_os = "linux", windows)))]
+enum From {
+    File(PathBuf),
+    #[allow(dead_code)]
+    Film(u64),
+}
+
+/// Puts an export's parts (where each is, and the frames it holds) into the
+/// film `path`, as they are, with the sound. `film` is the one that was
+/// there before.
 fn join_parts(
-    parts: Vec<(PathBuf, std::ops::Range<u64>)>,
+    parts: &[(From, std::ops::Range<u64>)],
+    film: Option<crate::mp4::Film>,
     way: Way,
     path: &Path,
     target: &Target,
@@ -2192,17 +2330,24 @@ fn join_parts(
 ) -> Result<(), Unjoined> {
     #[cfg(any(target_os = "linux", windows))]
     if way == Way::Nvenc {
-        let parts = parts.iter().map(|(file, frames)| (file.as_path(), frames.clone()));
-        return crate::mux::join(parts, path, target, clock.first, wav);
+        return crate::mux::join(parts, film, path, target, clock.first, wav);
     }
+    let _ = film;
+    let files: Vec<&Path> = parts
+        .iter()
+        .filter_map(|(from, _)| match from {
+            From::File(path) => Some(path.as_path()),
+            From::Film(_) => None,
+        })
+        .collect();
     let _ = way;
-    let Some(dir) = parts.first().and_then(|(f, _)| f.parent()) else {
+    let Some(dir) = files.first().and_then(|f| f.parent()) else {
         return Err(Unjoined::Other("no frames to join".into()));
     };
     let list = dir.join("parts.txt");
-    let entries: String = parts
+    let entries: String = files
         .iter()
-        .map(|(f, _)| format!("file '{}'\n", f.file_name().unwrap().to_string_lossy()))
+        .map(|f| format!("file '{}'\n", f.file_name().unwrap_or_default().to_string_lossy()))
         .collect();
     std::fs::write(&list, entries).map_err(|e| Unjoined::Other(e.to_string()))?;
     let mut args: Vec<String> = [
@@ -2341,6 +2486,22 @@ mod tests {
         assert_eq!(rate_arg(30.0), "30");
         assert_eq!(rate_arg(30000.0 / 1001.0), "30000/1001");
         assert_eq!(rate_arg(24000.0 / 1001.0), "24000/1001");
+    }
+
+    #[test]
+    fn what_is_rendered_is_named_by_shot() {
+        let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 60, "duration": 200}, "output": "film",
+            "nodes": {"a": {"op": "solid"}, "film": {"op": "sequence", "items": [
+                {"id": "one", "source": "a"}, {"id": "two", "source": "a", "start": 70}, {"id": "three", "source": "a", "start": 90}]}}});
+        let d = Document::from_json(&d.to_string()).unwrap();
+        let clock = Clock::new(30.0, 0.0, 200.0);
+        assert_eq!(named(&d, &clock, &[2100..2700]), "two (1:10.00 to 1:30.00)");
+        assert_eq!(
+            named(&d, &clock, &[0..30, 2400..2700, 2700..2760]),
+            "one (0:00.00 to 0:01.00), two to three (1:20.00 to 1:32.00)"
+        );
+        let many: Vec<_> = (0..12).map(|i| i * 10..i * 10 + 2).collect();
+        assert!(named(&d, &clock, &many).ends_with(" and 4 more"));
     }
 
     /// Sound that a killed export left goes; that of one still running, or

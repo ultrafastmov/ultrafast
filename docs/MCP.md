@@ -3,7 +3,7 @@
 ultrafast serves agents as Model Context Protocol tools two ways:
 
 - **`uf mcp`** (stdio): on the agent's machine, renders on its GPU, and
-  documents are files there. 20 tools.
+  documents are files there. 21 tools.
 - **`/mcp` on the render service** (Streamable HTTP, behind the server's API
   key): for agents that can't run a local process (agent frameworks, hosted
   agents, GPU-less sandboxes). Documents travel inline and exports come back
@@ -30,7 +30,7 @@ Codex (`~/.codex/config.toml`):
 [mcp_servers.ultrafast]
 command = "uf"
 args = ["mcp"]
-tool_timeout_sec = 300   # exports of long films outlast the 60 s default
+tool_timeout_sec = 300   # a long export answers within 200 s, past the 60 s default
 default_tools_approval_mode = "approve"   # or codex exec refuses edit and export
 ```
 
@@ -76,11 +76,12 @@ says to use an absolute path. Results name files by absolute path.
 | `ultrafast_new` | write a template (`vertical`, `title`, `square`, `promo`, `explainer`, `product`) to a path |
 | `ultrafast_check` | problems in a document, static and render-time |
 | `ultrafast_frame` | one exact frame, returned as an image as the export shows it (black where nothing is drawn; `alpha: true` shows transparency as a checkerboard) |
+| `ultrafast_look` | check the film and see it, in one call: a frame of every shot, one shot, moments, a movement frame by frame, a part close up, or what looks different since the last look (before and after), returned as images |
 | `ultrafast_sheet` | a labeled contact sheet of frames, returned as an image |
 | `ultrafast_review` | renders the film and reports unreadable, too-brief, clipped, overlapping or tiny text, unsafe areas and seizure-risk flashing |
 | `ultrafast_inspect` | what is on screen at a time: each element's node, bounds and words |
-| `ultrafast_edit` | apply an edit batch to the document file (atomic) |
-| `ultrafast_export` | encode to MP4, MOV/ProRes, MKV, WebM, GIF, PNG or EXR sequences or sound alone, at any size, frame rate and quality level (`format`, `codec`, `quality`, `size`, `fps`, `alpha`, ...) |
+| `ultrafast_edit` | apply an edit batch to the document file (atomic); with `look`, also what changed, as images |
+| `ultrafast_export` | encode to MP4, MOV/ProRes, MKV, WebM, GIF, PNG or EXR sequences or sound alone, at any size, frame rate and quality level (`format`, `codec`, `quality`, `size`, `fps`, `alpha`, ...). Renders in a process of its own and answers within `wait` seconds (200): done, or how far it is; called again, it goes on waiting. `stop` stops it, `preview` makes a small, quick film to watch |
 | `ultrafast_estimate` | rendered minutes, GPU seconds and time to first frame, before rendering |
 | `ultrafast_batch` | one document, a video per row of a data file (CSV, JSON, JSON lines) or inline rows |
 | `ultrafast_profile` | GPU ms per render group (which nodes cost what), for slow films |

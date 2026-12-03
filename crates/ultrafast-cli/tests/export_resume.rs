@@ -436,7 +436,22 @@ fn frames_of_another_film_are_not_used() {
     same_film(&s.0.join("out.mp4"), &s.0.join("fresh.mp4"));
 }
 
-/// A part that isn't what it was recorded as is found, and rendered again.
+/// Writes over the second half of the third finished part, as a bad disk
+/// would: its size and its time are as they were.
+fn damage(s: &Scratch) -> PathBuf {
+    let part = s.kept(|n| n.ends_with(".ts")).remove(2);
+    let was = part.metadata().unwrap();
+    let mut bytes = std::fs::read(&part).unwrap();
+    let half = bytes.len() / 2;
+    bytes[half..].fill(0);
+    std::fs::write(&part, bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(&part).unwrap();
+    f.set_modified(was.modified().unwrap()).unwrap();
+    part
+}
+
+/// A part that isn't what it was recorded as is found. Its frames come out of
+/// the film, where that is still there, and are rendered again otherwise.
 #[test]
 fn a_damaged_part_is_rendered_again() {
     if !ffmpeg() {
@@ -447,23 +462,31 @@ fn a_damaged_part_is_rendered_again() {
         return;
     }
     s.run(&["--keep-parts"]);
-    let part = s.kept(|n| n.ends_with(".ts")).remove(2);
-    let was = part.metadata().unwrap();
-    let mut bytes = std::fs::read(&part).unwrap();
-    let half = bytes.len() / 2;
-    bytes[half..].fill(0);
-    std::fs::write(&part, bytes).unwrap();
-    let f = std::fs::File::options().write(true).open(&part).unwrap();
-    f.set_modified(was.modified().unwrap()).unwrap();
-    let o = s.export(&["--keep-parts"]).output().unwrap();
-    let said1 = String::from_utf8_lossy(&o.stderr).into_owned();
-    assert_eq!(o.status.code(), Some(1), "{said1}");
-    assert!(said1.contains("damaged"), "{said1}");
-    assert!(!part.exists());
+    let out = s.0.join("out.mp4");
+    std::fs::copy(&out, s.0.join("first.mp4")).unwrap();
+    let found = |part: &Path| {
+        let o = s.export(&["--keep-parts"]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(1), "{said}");
+        assert!(said.contains("damaged"), "{said}");
+        assert!(!part.exists());
+    };
+    // The film has the frames the part had.
+    found(&damage(&s));
+    let said1 = s.run(&["--keep-parts"]);
+    assert_eq!(reused(&said1), FRAMES, "{said1}");
+    in_order(&out);
+    same_film(&out, &s.0.join("first.mp4"));
+    // Without it they are rendered: those of one part, no others.
+    s.run(&["--keep-parts", "--fresh"]);
+    let part = damage(&s);
+    std::fs::remove_file(&out).unwrap();
+    found(&part);
     let said2 = s.run(&["--keep-parts"]);
     let n = reused(&said2);
     assert!(n > FRAMES / 2 && n < FRAMES, "{said2}");
-    in_order(&s.0.join("out.mp4"));
+    in_order(&out);
+    same_film(&out, &s.0.join("first.mp4"));
 }
 
 #[test]

@@ -4,11 +4,12 @@
 
 use crate::export::{Temp, Unjoined, ffmpeg_command, mp4_clock};
 use crate::ffmpeg;
+use crate::mp4::Film;
 use crate::output::{Container, Target, VideoCodec};
 use crate::ts::{Stream, TsReader, TsWriter};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::time::{Duration, Instant};
 
@@ -113,10 +114,6 @@ impl Mux {
     }
 }
 
-/// The most frames a part on the side has: it ends at the first key frame
-/// after [`crate::parts::PART_FRAMES`].
-pub(crate) const PIECE_MOST: u64 = crate::parts::PART_FRAMES + ffmpeg::GOP as u64;
-
 /// Encoded frames in a file of their own: a part of an export.
 pub(crate) struct Track {
     ts: TsWriter<BufWriter<File>>,
@@ -155,10 +152,28 @@ impl Track {
     }
 }
 
-/// Puts the parts of an export (files [`Track`] wrote, each with the frames
-/// it holds, in order) into one film.
-pub(crate) fn join<'a>(
-    parts: impl Iterator<Item = (&'a Path, std::ops::Range<u64>)>,
+/// Where the frames of a part are.
+pub(crate) enum Source {
+    /// In a file [`Track`] wrote.
+    File(PathBuf),
+    /// In the film that was there before, from this frame of its own on.
+    Film(u64),
+}
+
+impl Source {
+    fn name(&self) -> String {
+        match self {
+            Source::File(path) => path.display().to_string(),
+            Source::Film(_) => "the film that is there".into(),
+        }
+    }
+}
+
+/// Puts the parts of an export (where each is, and the frames it holds, in
+/// order) into one film. `film` is the one that was there before.
+pub(crate) fn join(
+    parts: &[(Source, std::ops::Range<u64>)],
+    mut film: Option<Film>,
     path: &Path,
     t: &Target,
     first: u64,
@@ -166,21 +181,36 @@ pub(crate) fn join<'a>(
 ) -> Result<(), Unjoined> {
     let mut mux = Mux::start(path, t, first, sound).map_err(Unjoined::Other)?;
     let written = (|| -> Result<(), Unjoined> {
-        for (n, (file, frames)) in parts.enumerate() {
-            let damaged = |e: String| Unjoined::Damaged(n, format!("{}: {e}", file.display()));
-            let f = File::open(file).map_err(|e| damaged(e.to_string()))?;
-            let mut units = TsReader::new(BufReader::with_capacity(1 << 20, f));
+        for (n, (source, frames)) in parts.iter().enumerate() {
+            let damaged = |e: String| Unjoined::Damaged(n, format!("{}: {e}", source.name()));
+            let mut units = match source {
+                Source::File(path) => {
+                    let f = File::open(path).map_err(|e| damaged(e.to_string()))?;
+                    Some(TsReader::new(BufReader::with_capacity(1 << 20, f)))
+                }
+                Source::Film(_) => None,
+            };
             // A part's times count from its own first frame, and every part
             // was made with the same settings: decoded in turn, and shown as
             // many frames later as the part says.
             for i in frames.clone() {
-                let (u, _) = units
-                    .next_unit()
-                    .map_err(|e| damaged(e.to_string()))?
-                    .ok_or_else(|| damaged(format!("frame {i} is missing")))?;
-                let pts = time_of(frames.start + frame_at(u.pts, t.fps), t.fps);
-                mux.write(&u.data, pts, time_of(i, t.fps), u.key)
-                    .map_err(Unjoined::Other)?;
+                let of_part = i - frames.start;
+                let (data, shown, key) = match (&mut units, source, &mut film) {
+                    (Some(units), _, _) => {
+                        let (u, _) = units
+                            .next_unit()
+                            .map_err(|e| damaged(e.to_string()))?
+                            .ok_or_else(|| damaged(format!("frame {i} is missing")))?;
+                        (u.data, frame_at(u.pts, t.fps), u.key)
+                    }
+                    (None, Source::Film(from), Some(film)) => {
+                        let u = film.unit(from + of_part).map_err(|e| damaged(e.to_string()))?;
+                        (u.data, of_part.saturating_add_signed(u.later), u.key)
+                    }
+                    _ => return Err(damaged("it is gone".into())),
+                };
+                let pts = time_of(frames.start + shown, t.fps);
+                mux.write(&data, pts, time_of(i, t.fps), key).map_err(Unjoined::Other)?;
             }
         }
         Ok(())

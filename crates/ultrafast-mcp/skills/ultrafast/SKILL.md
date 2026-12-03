@@ -44,13 +44,14 @@ looked at.
 |---|---|---|
 | start | `ultrafast_new` (`vertical`, `title`, `square`, `promo`, `explainer`, `product`) or write the JSON | `uf new promo film.json` |
 | vocabulary | `ultrafast_ops` (every op on one line), `ultrafast_ops {"ops": ["text", "captions"]}` for their params, `ultrafast_ops {"pack": "illustrated"}` for illustrated films | `uf ops --index`, `uf ops text captions`, `uf ops --pack illustrated` |
-| check | `ultrafast_check` | `uf check film.json` |
-| look | `ultrafast_sheet` (whole film), `ultrafast_frame` (one moment) | `uf sheet film.json --count 9 --out sheet.png`, `uf render film.json --at 2.5 --out f.png` |
+| check and look | `ultrafast_look` (a frame of every shot; `shot`, `at`, `motion`, `part` for closer; `changed` after every edit) | `uf look film.json`, `--shot`, `--at`, `--motion`, `--part`, `--changed` |
+| | on a remote server: `ultrafast_check`, then `ultrafast_sheet` and `ultrafast_frame` | |
 | find | `ultrafast_inspect` (what is on screen at `t`, and which node) | `uf inspect film.json --at 2.5` |
-| change | `ultrafast_edit` (atomic edit batch) | edit the file, or `uf edit film.json edits.json` |
+| change | `ultrafast_edit` (atomic edit batch; `look: true` shows what changed, before and after) | edit the file, or `uf edit film.json edits.json`, then `uf look film.json --changed` |
 | review | `ultrafast_review` (`safe: "social"` for vertical video) | `uf review film.json --safe social` |
 | cost | `ultrafast_estimate` with the export settings (rendered minutes, GPU seconds) | `uf estimate film.json --size 4k` (`--memory`: GPU memory and the workers that fit) |
-| export | `ultrafast_export` (settings below) | `uf export film.json film.mp4 --quality high` |
+| watch it whole | `ultrafast_export` with `preview: true` | `uf preview film.json` |
+| export, once | `ultrafast_export` (settings below) | `uf export film.json film.mp4 --quality high` (long: `--background`, then `uf wait film.mp4`) |
 | many versions | `ultrafast_batch` (one video per row of data) | `uf batch film.json --data rows.csv --out 'out/{name}.mp4'` |
 
 Rules:
@@ -58,10 +59,19 @@ Rules:
 - **Read the op before you use it.** Params are exact: look up any op you
   haven't used in this session with `ultrafast_ops` (`ops: [...]`, several
   in one call).
-- **Check until clean.** Fix every error and warning `check` reports.
-- **Look before you speak.** Make a contact sheet after the first draft and
-  after every visual change. Compare it with what was asked: words, timing,
-  framing, contrast, nothing cut off or empty.
+- **Check until clean.** Fix every error and warning a look (or `check`)
+  reports.
+- **Look before you speak.** Look at the whole film after the first draft, and
+  at what changed after every edit (`changed`: before and after, side by
+  side). Compare it with what was asked: words, timing, framing, contrast,
+  nothing cut off or empty.
+- **Don't render the final film to find out what is wrong with it.** Looks and
+  the preview show the same frames for a fraction of the time. Make every
+  change first, then export once. If something does need fixing afterwards,
+  run the same export again: only what changed is rendered.
+- **Don't sit and wait.** `ultrafast_export` returns after 200 seconds with how
+  far it is; call it again to go on waiting (`uf wait film.mp4` does the same).
+  You can look at other frames meanwhile.
 - **Review before export.** Fix every finding and review again until it
   reports none. Each finding names a node, a time span and a fix. If you
   keep one deliberately, say which one and why.
@@ -85,7 +95,7 @@ The format follows the output's extension; the settings are the same in
 
 | want | settings |
 |---|---|
-| a quick look at the motion | `quality: "draft"` (no motion blur, fastest), often with `size: "720p"` |
+| the whole film to watch, quickly | `preview: true` (`uf preview film.json`) |
 | the deliverable | the defaults: H.264 MP4, `quality: "standard"` |
 | an upload that gets re-encoded (YouTube, social) | `quality: "high"`, and `size: "4k"` when it should be 4K |
 | a master for editing or archiving | `.mov` with `codec: "prores"` (`prores_profile: "hq"` by default), `quality: "master"` |

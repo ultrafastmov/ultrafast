@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use ultrafast_graph::{Document, Node};
+use ultrafast_graph::{Document, Node, NodeId, Param, Timing};
 use ultrafast_render::{media_path, ops};
 
 /// Ops whose picture depends on every frame before it.
@@ -24,6 +24,9 @@ pub struct Keys<'a> {
     /// Each node's own content: its JSON, the files it names as they are
     /// now, and for an instance everything a component can hold.
     nodes: HashMap<String, [u8; 32]>,
+    /// What lays the shots of sequences over one another (see [`joins`]):
+    /// its content without when it does that, where that may be left out.
+    joins: HashMap<String, Option<[u8; 32]>>,
     /// What every part depends on: the engine, the GPU, the format, what is
     /// written.
     base: [u8; 32],
@@ -75,8 +78,20 @@ impl<'a> Keys<'a> {
                 (id.clone(), *h.finalize().as_bytes())
             })
             .collect();
+        let joins = joins(&doc)
+            .into_iter()
+            .map(|(id, n, free)| {
+                let always = Node {
+                    timing: None,
+                    ..n.clone()
+                };
+                let whenever = || content(&serde_json::to_value(&always).unwrap_or_default(), dir);
+                (id.to_string(), free.then(whenever))
+            })
+            .collect();
         Keys {
             nodes,
+            joins,
             base,
             simulated: simulated(&doc),
             doc,
@@ -86,60 +101,193 @@ impl<'a> Keys<'a> {
     /// The key of the frames whose first is at `first` seconds and whose last
     /// is at `last`.
     pub fn part(&self, first: f64, last: f64) -> String {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut stack = vec![self.doc.output.as_str()];
+        let mut h = blake3::Hasher::new();
+        h.update(&self.base);
+        let say = |id: Option<&str>, h: &mut blake3::Hasher| {
+            h.update(id.unwrap_or_default().as_bytes());
+            h.update(b"\0");
+        };
+        let top = self.stands(&self.doc.output, first, last);
+        say(top, &mut h);
+        let mut stack: Vec<&str> = top.into_iter().collect();
         // A simulation shows what came before: everything counts.
         if self.simulated {
             stack.extend(self.nodes.keys().map(String::as_str));
         }
+        // Each node, and what stands at its inputs.
+        let mut seen: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            if seen.contains_key(id) {
                 continue;
             }
-            if let Some(n) = self.doc.nodes.get(id) {
-                stack.extend(self.shown(id, n, first, last));
-            }
+            let n = self.doc.nodes.get(id);
+            let shown = n.map_or(Vec::new(), |n| self.shown(id, n, first, last));
+            let at_inputs: Vec<Option<&str>> = shown.into_iter().map(|s| self.stands(s, first, last)).collect();
+            stack.extend(at_inputs.iter().flatten());
+            seen.insert(id, at_inputs);
         }
-        let mut ids: Vec<&str> = seen.into_iter().collect();
-        ids.sort_unstable();
-        let mut h = blake3::Hasher::new();
-        h.update(&self.base);
-        for id in ids {
-            h.update(id.as_bytes());
+        for (id, at_inputs) in seen {
+            say(Some(id), &mut h);
+            h.update(self.content(id, first, last));
+            at_inputs.into_iter().for_each(|s| say(s, &mut h));
             h.update(b"\0");
-            h.update(self.nodes.get(id).unwrap_or(&[0; 32]));
         }
         h.finalize().to_hex().to_string()
     }
 
+    /// What counts of a node in the frames from `first` to `last`. What lays
+    /// a shot over another all through them is the same wherever its cuts
+    /// are.
+    fn content(&self, id: &str, first: f64, last: f64) -> &[u8; 32] {
+        let on = |t: Timing| t.in_point.is_none_or(|at| at <= first) && t.out_point.is_none_or(|out| out > last);
+        let on = |id: &str| self.doc.nodes.get(id).and_then(|n| n.timing).is_some_and(on);
+        let whenever = self.joins.get(id).and_then(Option::as_ref);
+        whenever
+            .filter(|_| on(id))
+            .or_else(|| self.nodes.get(id))
+            .unwrap_or(&[0; 32])
+    }
+
+    /// What shows in the frames from `first` to `last` where the node `id`
+    /// is read: itself, or under the shots of a sequence that are not on
+    /// then, the one that is (None: nothing).
+    fn stands<'n>(&'n self, id: &'n str, first: f64, last: f64) -> Option<&'n str> {
+        let mut at = id;
+        // (No longer a walk than there are nodes: one that holds itself is
+        // refused elsewhere.)
+        for _ in 0..=self.doc.nodes.len() {
+            let (Some(n), Some(join)) = (self.doc.nodes.get(at), self.joins.get(at)) else {
+                break;
+            };
+            let Some(next) = self.passes(at, n, first, last) else {
+                break;
+            };
+            // (How a shot that counts when it comes is come to, counts.)
+            let into = n.op == "transition" && n.inputs.get("b").map(String::as_str) == next;
+            if into && join.is_none() {
+                break;
+            }
+            at = next?;
+        }
+        Some(at)
+    }
+
     /// The inputs of a node that show in the frames from `first` to `last`:
-    /// all of them, or where its window is shut throughout, the one it passes
-    /// on. (Windows are judged at frames' own times, under motion blur too.)
+    /// all of them, or the one it passes on.
     fn shown<'n>(&self, id: &str, n: &'n Node, first: f64, last: f64) -> Vec<&'n str> {
-        let all = || n.sources().map(String::as_str).collect();
+        match self.passes(id, n, first, last) {
+            None => n.sources().map(String::as_str).collect(),
+            Some(one) => one.into_iter().collect(),
+        }
+    }
+
+    /// The input a node passes on in the frames from `first` to `last`, if
+    /// that is all it does in them: its window is shut throughout, or it is a
+    /// transition that is yet to start, or over. (Some(None): it shows
+    /// nothing. Windows are judged at frames' own times, under motion blur
+    /// too.)
+    fn passes<'n>(&self, id: &str, n: &'n Node, first: f64, last: f64) -> Option<Option<&'n str>> {
+        if let Some((start, end)) = runs(n, self.doc.format.fps) {
+            let input = |port: &str| n.inputs.get(port).map(|s| Some(s.as_str()));
+            return match () {
+                () if last < start => input("a"),
+                () if first >= end => input("b"),
+                () => None,
+            };
+        }
         let shut = n
             .timing
             .as_ref()
             .filter(|_| n.timing_cues.is_none())
             .is_some_and(|t| t.out_point.is_some_and(|out| out <= first) || t.in_point.is_some_and(|at| at > last));
         if !shut || self.doc.components.contains_key(&n.op) {
-            return all();
+            return None;
         }
         // A list of layers shows its bottom one (a single one, nothing).
         if let Some(layers) = n.layers() {
             let under = layers.first().filter(|_| layers.len() > 1);
-            return under.map(|s| s.as_str()).into_iter().collect();
+            return Some(under.map(|s| s.as_str()));
         }
-        let Ok(def) = ops::resolve(id, n) else { return all() };
-        let Ok(ports) = ops::connected_ports(def, id, n) else {
-            return all();
-        };
-        ops::passthrough(def, ports.len())
-            .and_then(|i| n.inputs.get(&ports[i]))
-            .map(String::as_str)
-            .into_iter()
-            .collect()
+        let def = ops::resolve(id, n).ok()?;
+        let ports = ops::connected_ports(def, id, n).ok()?;
+        let through = ops::passthrough(def, ports.len()).and_then(|i| n.inputs.get(&ports[i]));
+        Some(through.map(String::as_str))
     }
+}
+
+/// When a transition runs, where plain numbers say so: from, and up to.
+fn runs(n: &Node, fps: f64) -> Option<(f64, f64)> {
+    if n.op != "transition" || n.timing.is_some() || n.timing_cues.is_some() {
+        return None;
+    }
+    let number = |name: &str, or: f64| match n.params.get(name) {
+        None => Some(or),
+        Some(Param::Number(v)) => Some(*v),
+        Some(_) => None,
+    };
+    let start = number("at", 0.0)?;
+    // (As the renderer has it: a frame at least.)
+    let long = number("duration", 0.8)?.max(1.0 / fps.max(1e-6));
+    (start.is_finite() && long.is_finite()).then_some((start, start + long))
+}
+
+/// What lays the shots of sequences over one another, their cuts and the
+/// transitions between them, and whether a shot that is on is drawn the same
+/// whenever it comes and goes. Shots share no nodes (see
+/// [`Document::with_shots`]), so one that isn't on changes nothing in those
+/// that are. But where much in a shot reads the same node, how that is drawn
+/// may depend on when things are on.
+fn joins(doc: &Document) -> Vec<(&str, &Node, bool)> {
+    let mut known = HashMap::new();
+    let mut shot = |id: &NodeId| {
+        let op = &doc.nodes.get(id).filter(|n| n.op.starts_with("sequence:"))?.op;
+        Some(!*known.entry(op).or_insert_with(|| crowded(doc, op, 0)))
+    };
+    let mut crossings: HashMap<&str, bool> = HashMap::new();
+    for (id, n) in doc.nodes.iter().filter(|(_, n)| n.op == "transition") {
+        if let Some(free) = n.inputs.get("b").and_then(&mut shot) {
+            crossings.insert(id, free);
+        }
+    }
+    let window_alone = |t: &Timing| {
+        *t == Timing {
+            in_point: t.in_point,
+            out_point: t.out_point,
+            ..Default::default()
+        }
+    };
+    let mut free = |id: &str, n: &Node| match n.op.as_str() {
+        "transition" => crossings.get(id).copied(),
+        "over" if n.timing_cues.is_none() && n.timing.as_ref().is_some_and(window_alone) => {
+            let top = n.inputs.get("fg")?;
+            crossings.get(top.as_str()).copied().or_else(|| shot(top))
+        }
+        _ => None,
+    };
+    doc.nodes
+        .iter()
+        .filter_map(|(id, n)| Some((id.as_str(), n, free(id, n)?)))
+        .collect()
+}
+
+/// The most readers a node of a shot has for that. (The renderer looks at
+/// when they are on where there are more than its most copies of a heavy
+/// layer; some nodes stand for two.)
+const READERS: usize = 2;
+
+/// Whether the component `name` has a node that many others in it read.
+fn crowded(doc: &Document, name: &str, depth: usize) -> bool {
+    let Some(c) = doc.components.get(name) else {
+        return false;
+    };
+    if depth > 16 {
+        return true;
+    }
+    let mut reads: HashMap<&str, usize> = HashMap::new();
+    for s in c.nodes.values().flat_map(Node::sources) {
+        *reads.entry(s.as_str()).or_default() += 1;
+    }
+    reads.values().any(|r| *r > READERS) || c.nodes.values().any(|n| crowded(doc, &n.op, depth + 1))
 }
 
 /// What a component's picture depends on: its own nodes (sound is mixed in at
@@ -200,7 +348,7 @@ fn content(v: &serde_json::Value, dir: &Path) -> [u8; 32] {
 
 /// What tells a file apart from another version of itself (a folder: from
 /// when its files were other ones): its size, and when it was written (ns).
-fn stamp(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn stamp(path: &Path) -> Option<(u64, u64)> {
     let time = |m: &std::fs::Metadata| {
         m.modified()
             .ok()
@@ -554,6 +702,130 @@ mod tests {
                 "sound is mixed in at the end"
             );
         }
+    }
+
+    /// Shots of a sequence, as `(id, color, start, transition)`, in a film of
+    /// 30 s.
+    fn shots(items: &[(&str, &str, f64, &str)]) -> Document {
+        let mut nodes = serde_json::json!({});
+        let mut list = Vec::new();
+        for (id, color, start, transition) in items {
+            nodes[format!("look-{id}")] = serde_json::json!({"op": "solid", "params": {"color": color}});
+            list.push(
+                serde_json::json!({"id": id, "source": format!("look-{id}"), "start": start,
+                "transition": transition, "transition_time": 1}),
+            );
+        }
+        nodes["film"] = serde_json::json!({"op": "sequence", "items": list});
+        let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30},
+            "output": "film", "nodes": nodes});
+        Document::from_json(&d.to_string()).unwrap().with_shots().doc
+    }
+
+    /// Parts that differ between two films, of those of 5 s each.
+    fn other_parts(a: &Document, b: &Document) -> Vec<usize> {
+        let frame = 1.0 / 30.0;
+        (0..6)
+            .filter(|i| {
+                let (from, to) = (5.0 * *i as f64, 5.0 * (*i + 1) as f64 - frame);
+                key(a, from, to) != key(b, from, to)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_that_moves_changes_the_parts_at_it_alone() {
+        let film = |one: f64, two: f64| {
+            shots(&[
+                ("a", "#ff0000", 0.0, "cut"),
+                ("b", "#00ff00", one, "cut"),
+                ("c", "#0000ff", two, "cut"),
+            ])
+        };
+        // A shot's clock starts with it, so all of the one that starts there
+        // is another. The one before it and the one after it stay.
+        assert_eq!(other_parts(&film(10.0, 20.0), &film(12.0, 20.0)), [2, 3]);
+        // A long shot stays up to the part its end is in.
+        assert_eq!(other_parts(&film(5.0, 20.0), &film(5.0, 22.0)), [4, 5]);
+        assert!(other_parts(&film(5.0, 22.0), &film(5.0, 22.0)).is_empty());
+    }
+
+    #[test]
+    fn a_shot_put_in_between_changes_the_parts_it_is_in_alone() {
+        let a = shots(&[("a", "#ff0000", 0.0, "cut"), ("c", "#0000ff", 20.0, "cut")]);
+        let b = shots(&[
+            ("a", "#ff0000", 0.0, "cut"),
+            ("b", "#00ff00", 10.0, "cut"),
+            ("c", "#0000ff", 20.0, "cut"),
+        ]);
+        // (And the last shot's: what is under it is another's.)
+        let other = other_parts(&a, &b);
+        assert_eq!(other[..2], [2, 3], "{other:?}");
+        assert!(!other.contains(&0) && !other.contains(&1), "{other:?}");
+    }
+
+    #[test]
+    fn a_shot_past_a_transition_changes_its_own_parts_alone() {
+        let film = |last: &str| {
+            shots(&[
+                ("a", "#ff0000", 0.0, "cut"),
+                ("b", "#00ff00", 10.0, "crossfade"),
+                ("c", last, 20.0, "crossfade"),
+            ])
+        };
+        // It fades in from 20 s on.
+        assert_eq!(other_parts(&film("#0000ff"), &film("#0000fe")), [4, 5]);
+        // The one it comes from is under it until the fade is over (21 s).
+        let film = |middle: &str| {
+            shots(&[
+                ("a", "#ff0000", 0.0, "cut"),
+                ("b", middle, 10.0, "crossfade"),
+                ("c", "#0000ff", 20.0, "crossfade"),
+            ])
+        };
+        assert_eq!(other_parts(&film("#00ff00"), &film("#00fe00")), [2, 3, 4]);
+    }
+
+    /// Where layers may be drawn in another way when others come and go, they
+    /// all count.
+    #[test]
+    fn windows_count_where_shots_share_layers() {
+        let film = |cut: f64| {
+            let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+            "nodes": {
+                "paper": {"op": "solid", "params": {"color": "#202020"}},
+                "red": {"op": "solid", "params": {"color": "#ff0000"}},
+                "one": {"op": "over", "inputs": {"fg": "red", "bg": "paper"}, "timing": {"in": 0, "out": cut}},
+                "film": {"op": "over", "inputs": {"fg": "red", "bg": "one"}, "timing": {"in": cut, "out": 30}}
+            }});
+            Document::from_json(&d.to_string()).unwrap()
+        };
+        assert_eq!(other_parts(&film(10.0), &film(12.0)), [0, 1, 2, 3, 4, 5]);
+        // So they do for a shot with a layer that much of it reads, but not
+        // for the others.
+        let film = |cut: f64, readers: usize| {
+            let mut nodes = serde_json::json!({"ball": {"op": "path", "params": {"kind": "circle", "radius": 5, "center": [10, 10]}},
+                "other": {"op": "solid", "params": {"color": "#ff0000"}}, "last": {"op": "solid", "params": {"color": "#0000ff"}}});
+            let ids: Vec<String> = (0..3).map(|i| format!("t{i}")).collect();
+            for (i, id) in ids.iter().enumerate() {
+                let source = if i < readers {
+                    "ball".to_string()
+                } else {
+                    format!("ball{i}")
+                };
+                nodes[&source] = nodes["ball"].clone();
+                nodes[id] =
+                    serde_json::json!({"op": "transform", "inputs": {"source": source}, "params": {"scale": 1 + i}});
+            }
+            nodes["all"] = serde_json::json!({"op": "over", "inputs": ids});
+            nodes["film"] = serde_json::json!({"op": "sequence", "items": [{"source": "all"}, {"source": "other", "start": cut},
+                {"source": "last", "start": 20}]});
+            let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30},
+                "output": "film", "nodes": nodes});
+            Document::from_json(&d.to_string()).unwrap().with_shots().doc
+        };
+        assert_eq!(other_parts(&film(10.0, 3), &film(12.0, 3)), [0, 1, 2, 3]);
+        assert_eq!(other_parts(&film(10.0, 2), &film(12.0, 2)), [2, 3]);
     }
 
     #[test]

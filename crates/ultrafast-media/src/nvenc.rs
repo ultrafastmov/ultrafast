@@ -153,6 +153,7 @@ const BITSTREAM_VER: u32 = struct_version(1);
 const PIC_PARAMS_VER: u32 = struct_version(7) | (1 << 31);
 const LOCK_VER: u32 = struct_version(2) | (1 << 31);
 const CAPS_PARAM_VER: u32 = struct_version(1);
+const RECONFIGURE_VER: u32 = struct_version(2) | (1 << 31);
 const FUNCTION_LIST_VER: u32 = struct_version(2);
 /// CUDA_EXTERNAL_MEMORY_DEDICATED (cuda.h).
 const CUDA_DEDICATED: u32 = 1;
@@ -638,6 +639,12 @@ pub struct Encoder {
     /// the frames from one key frame to the next.
     key_map: Vec<i8>,
     key_every: u32,
+    /// What the session was opened with.
+    setup: Option<Box<(sys::NV_ENC_INITIALIZE_PARAMS, sys::NV_ENC_CONFIG)>>,
+    /// The frame it last started anew at, and whether the next one has to be
+    /// made a key frame.
+    anew: u64,
+    force_key: bool,
 }
 
 /// One encoded frame, as the encoder writes them: in decode order.
@@ -705,6 +712,9 @@ impl Encoder {
                 b_frames: 0,
                 key_map: Vec::new(),
                 key_every: 0,
+                setup: None,
+                anew: 0,
+                force_key: false,
             };
             let split = std::env::var("ULTRAFAST_NVENC_SPLIT").ok().and_then(|v| v.parse().ok());
             let place = Place::take(|| {
@@ -925,6 +935,8 @@ impl Encoder {
             unsafe { api.nvEncInitializeEncoder.unwrap()(session, &mut init) },
             "nvEncInitializeEncoder",
         )?;
+        init.encodeConfig = null_mut();
+        self.setup = Some(Box::new((init, cfg)));
         for _ in 0..DEPTH + b_frames as usize + 1 {
             let mut bs: sys::NV_ENC_CREATE_BITSTREAM_BUFFER = zeroed();
             bs.version = BITSTREAM_VER;
@@ -1025,11 +1037,14 @@ impl Encoder {
             pic.pictureStruct = sys::_NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             pic.inputTimeStamp = frame;
             pic.frameIdx = frame as u32;
-            // The encoder makes every `key_every`th frame from the first a
-            // key frame.
-            if !self.key_map.is_empty() && frame.is_multiple_of(self.key_every as u64) {
+            // The encoder makes every `key_every`th frame from where it
+            // started a key frame.
+            if !self.key_map.is_empty() && (frame - self.anew).is_multiple_of(self.key_every as u64) {
                 pic.qpDeltaMap = self.key_map.as_ptr().cast_mut();
                 pic.qpDeltaMapSize = self.key_map.len() as u32;
+            }
+            if self.force_key {
+                pic.encodePicFlags = sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR as u32;
             }
             match api.nvEncEncodePicture.unwrap()(session, &mut pic) {
                 sys::_NVENCSTATUS_NV_ENC_SUCCESS => Ok((map.mappedResource, false)),
@@ -1048,6 +1063,7 @@ impl Encoder {
         }
         self.next_bitstream = (b + 1) % self.bitstreams.len();
         self.frames += 1;
+        self.force_key = false;
         while self.queued.len() >= DEPTH && self.ready > 0 {
             self.drain_one(out)?;
         }
@@ -1124,6 +1140,35 @@ impl Encoder {
         while !self.queued.is_empty() {
             self.drain_one(out)?;
         }
+        Ok(())
+    }
+
+    /// Starts anew, as an encoder just opened would: the frames it holds
+    /// come out through `out`, the next one is a key frame, and the rate
+    /// control knows nothing of those before it.
+    pub fn restart(&mut self, out: &mut dyn FnMut(Packet) -> Result<(), String>) -> Result<(), String> {
+        self.finish(out)?;
+        self.anew = self.frames;
+        let mut params: sys::NV_ENC_RECONFIGURE_PARAMS = zeroed();
+        let Some((init, cfg)) = self.setup.as_deref_mut() else {
+            return Ok(());
+        };
+        params.version = RECONFIGURE_VER;
+        params.reInitEncodeParams = *init;
+        params.reInitEncodeParams.encodeConfig = cfg;
+        params.set_resetEncoder(1);
+        params.set_forceIDR(1);
+        let (api, session) = (&*self.api, self.session);
+        let reset = self.with_ctx(|| {
+            self.call(
+                // SAFETY: the session's own parameters, which live through
+                // the call.
+                unsafe { api.nvEncReconfigureEncoder.unwrap()(session, &mut params) },
+                "nvEncReconfigureEncoder",
+            )
+        });
+        // A driver that won't: a key frame all the same.
+        self.force_key = reset.is_err();
         Ok(())
     }
 
