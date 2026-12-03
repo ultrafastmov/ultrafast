@@ -217,17 +217,25 @@ pub fn unknown_param(doc: &Document, op: &str, k: &str) -> Option<String> {
     if let Some(c) = component(doc, op) {
         // Declared, or used as `$k` inside: every param an instance sets
         // reaches its nodes.
-        let used = c.nodes.values().any(|n| {
-            n.params
-                .values()
-                .any(|v| matches!(v, Param::Text(s) if s.strip_prefix('$') == Some(k)))
-        });
-        return (!c.params.contains_key(k) && !used).then(|| {
-            format!(
-                "component `{op}` has no param `{k}`{}",
-                hint(&mut c.params.keys().map(String::as_str))
-            )
-        });
+        if c.params.contains_key(k)
+            || (k == ultrafast_graph::settings::PRESET && !c.presets.is_empty())
+            || c.reads().contains(k)
+        {
+            return None;
+        }
+        // Or taken by the node the rest goes to.
+        let rest = c.rest.as_ref().and_then(|r| c.nodes.get(r));
+        if let Some(n) = rest.filter(|n| n.op != op) {
+            unknown_param(doc, &n.op, k)?;
+        }
+        let of_rest = rest.and_then(|n| find(&n.op));
+        let of_rest = of_rest
+            .into_iter()
+            .flat_map(|s| all_params(s).map(|p| p.0.trim_end_matches('*')));
+        return Some(format!(
+            "component `{op}` has no param `{k}`{}",
+            hint(&mut c.params.keys().map(String::as_str).chain(of_rest))
+        ));
     }
     let s = find(op)?;
     op_param(s, k)
@@ -387,6 +395,13 @@ pub fn check(doc: &Document) -> Vec<Issue> {
             message: unread_message(doc, u),
         });
     }
+    for t in doc.pack_troubles() {
+        out.push(Issue {
+            node: t.node.clone(),
+            severity: if t.error { "error" } else { "info" },
+            message: t.message.clone(),
+        });
+    }
     let mut issue = |node: &str, severity: &'static str, message: String| {
         out.push(Issue {
             node: node.to_string(),
@@ -396,8 +411,15 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     };
     let mut graphs: Vec<(String, &std::collections::BTreeMap<String, ultrafast_graph::Node>)> =
         vec![(String::new(), &doc.nodes)];
-    for (name, c) in &doc.components {
+    // (What it has from packs is checked when a pack is built.)
+    for (name, c) in doc.own_components() {
         graphs.push((format!("{name}/"), &c.nodes));
+        for (point, why) in c.point_problems(&|op| component(doc, op)) {
+            issue(name, "error", format!("point `{point}`: {why}"));
+        }
+        if let Some(r) = c.rest.as_ref().filter(|r| !c.nodes.contains_key(*r)) {
+            issue(name, "error", format!("`rest`: no node `{r}` in the component"));
+        }
     }
     for (prefix, nodes) in graphs {
         for (id, node) in nodes {
@@ -419,13 +441,33 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 }
                 for p in node.inputs.keys() {
                     if !c.inputs.contains(p) {
-                        issue(&path, "warning", format!("component `{}` has no input `{p}`", node.op));
+                        let have = match c.inputs.is_empty() {
+                            true => "it takes none".to_string(),
+                            false => format!("it takes {}", c.inputs.join(", ")),
+                        };
+                        issue(
+                            &path,
+                            "warning",
+                            format!("component `{}` has no input `{p}` ({have})", node.op),
+                        );
                     }
+                }
+                if let Err(why) = c.given(&node.params) {
+                    issue(&path, "error", why);
                 }
                 continue;
             }
             let Some(schema) = find(&node.op) else {
-                issue(&path, "error", format!("unknown op `{}`", node.op));
+                match ultrafast_graph::pack::split(&node.op) {
+                    // (What is wrong with a pack that was looked for is said.)
+                    Some(_) if doc.packs_read() => {}
+                    Some((pack, _)) => issue(
+                        &path,
+                        "error",
+                        format!("`{}`: pack `{pack}` was not looked for here", node.op),
+                    ),
+                    None => issue(&path, "error", format!("unknown op `{}`", node.op)),
+                }
                 continue;
             };
             if let Some(Param::Text(s)) = node.params.get("tones")
@@ -452,6 +494,16 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                             if let Param::Expr { expr } = v {
                                 for e in expr.errors() {
                                     issue(&path, "error", format!("param `{k}`: {e}"));
+                                }
+                                for name in expr.settings().into_iter().filter(|_| prefix.is_empty()) {
+                                    issue(
+                                        &path,
+                                        "error",
+                                        format!(
+                                            "param `{k}`: `${name}` is a component's setting: the document's own nodes \
+                                             have none"
+                                        ),
+                                    );
                                 }
                             }
                             // What expands before its instance's clock is known.
@@ -555,7 +607,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
         }
     }
     let mut unlit = lights_on_nothing(doc, &doc.nodes, "");
-    for (name, c) in &doc.components {
+    for (name, c) in doc.own_components() {
         unlit.extend(lights_on_nothing(doc, &c.nodes, &format!("{name}/")));
     }
     for id in unlit {
@@ -566,7 +618,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
         );
     }
     let mut idle = idle_clocks(doc, &doc.nodes, "");
-    for (name, c) in &doc.components {
+    for (name, c) in doc.own_components() {
         idle.extend(idle_clocks(doc, &c.nodes, &format!("{name}/")));
     }
     // (A film that stamps a clock on everything would say it thousands of

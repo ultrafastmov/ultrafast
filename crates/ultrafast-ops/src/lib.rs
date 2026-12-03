@@ -16,6 +16,7 @@ pub mod batch;
 pub mod builtins;
 pub mod json_schema;
 pub mod ops;
+pub mod packs;
 pub mod schema;
 pub mod templates;
 

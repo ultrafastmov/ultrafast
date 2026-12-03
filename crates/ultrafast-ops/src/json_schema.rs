@@ -180,6 +180,11 @@ pub fn json_schema() -> Value {
                 "description": "every node by id",
                 "additionalProperties": { "$ref": "#/$defs/node" },
             },
+            "packs": {
+                "type": "object",
+                "description": "the packs whose parts it uses (`\"op\": \"story:house\"`): name to version and fingerprint, as `uf ops --pack NAME` says them",
+                "additionalProperties": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-z0-9.]+)?(#[0-9a-f]{8,64})?$" },
+            },
             "components": {
                 "type": "object",
                 "description": "reusable sub-graphs: a node whose op names one is an instance",
@@ -247,7 +252,19 @@ pub fn json_schema() -> Value {
                         "description": "exposed params and their defaults; \"$name\" inside the component refers to one",
                         "additionalProperties": { "$ref": "#/$defs/value" },
                     },
+                    "presets": {
+                        "type": "object",
+                        "description": "named sets of its params; an instance's `preset` names one or several",
+                        "additionalProperties": { "type": "object", "additionalProperties": { "$ref": "#/$defs/value" } },
+                    },
+                    "rest": { "type": "string", "description": "the node inside that takes params the component has none of" },
+                    "points": {
+                        "type": "object",
+                        "description": "named points of what it draws, for what is attached to it",
+                        "additionalProperties": { "$ref": "#/$defs/point" },
+                    },
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "image input port names" },
+                    "optional": { "type": "array", "items": { "type": "string" }, "description": "those of its inputs an instance can do without" },
                 },
             },
             "component_param": {
@@ -418,6 +435,21 @@ pub fn json_schema() -> Value {
                 },
             },
         },
+    });
+    schema["$defs"]["point"] = json!({
+        "anyOf": [
+            { "type": "array", "items": num, "minItems": 2, "maxItems": 2, "description": "px, on the component's output" },
+            {
+                "type": "object",
+                "properties": {
+                    "on": { "type": "string", "description": "an inner node, `node#bone`, or an inner component's `node.point`" },
+                    "at": { "type": "array", "items": num, "minItems": 2, "maxItems": 2, "description": "px of what that moves" },
+                    "angle": { "type": "number", "description": "the way it faces, degrees" },
+                    "along": { "type": "string", "description": "SVG path data, for a point that is a line" },
+                },
+                "additionalProperties": false,
+            },
+        ],
     });
     schema["$defs"]["item"] = json!({
         "type": "object",
