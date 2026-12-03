@@ -693,7 +693,7 @@ pub fn import(data: &[u8], resources: Option<&Path>, fit: Option<[f64; 2]>) -> R
             nodes: b.nodes,
             output: "svg_out".into(),
             params: cparams,
-            inputs: Vec::new(),
+            ..Default::default()
         },
         size: [w * k, h * k],
         warnings: b.warnings,

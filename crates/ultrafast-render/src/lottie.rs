@@ -2180,7 +2180,7 @@ pub fn import(
             nodes,
             output: "lottie_out".into(),
             params,
-            inputs: Vec::new(),
+            ..Default::default()
         },
         size: [w * k, h * k],
         duration: (op - ip) / fr,

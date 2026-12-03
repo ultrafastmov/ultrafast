@@ -15,6 +15,7 @@ pub mod expr;
 mod flatten;
 mod items;
 pub mod mix;
+pub mod points;
 pub mod rig;
 pub mod sequence;
 mod timing;
@@ -28,6 +29,7 @@ pub use edit::{Change, Edit, EditError, parse_edits};
 pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef};
 pub use mix::Mix;
+pub use points::Point;
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
