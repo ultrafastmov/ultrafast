@@ -153,7 +153,10 @@ fn what_is_not_the_pack_it_was_made_with_is_not_drawn() {
     let error = |r: &mut Renderer, d: &Document| r.render_rgba8(d, 0.0).map(|_| ()).unwrap_err().to_string();
     // Another version, a part there is none of, a pack that isn't there.
     let e = error(&mut r, &uses("2.0.0"));
-    assert!(e.contains("`toys` 2.0.0 is not on this computer (there is 1.0.0)"), "{e}");
+    assert!(
+        e.contains("`toys` 2.0.0 is not on this computer (there is 1.0.0)"),
+        "{e}"
+    );
     let e = error(&mut r, &p.doc(json!({"o": {"op": "toys:lamb"}})));
     assert!(e.contains("no part `lamb` (did you mean `lamp`?)"), "{e}");
     let e = error(&mut r, &p.doc(json!({"o": {"op": "other:thing"}})));
@@ -178,12 +181,16 @@ fn edits_bring_in_the_parts_they_name() {
         node: serde_json::from_value(json!({"op": "toys:lamp", "params": {"position": [60, 150]}})).unwrap(),
     }])
     .unwrap();
-    doc.apply(&[ultrafast_graph::Edit::SetOutput { node: "lamp".into() }]).unwrap();
+    doc.apply(&[ultrafast_graph::Edit::SetOutput { node: "lamp".into() }])
+        .unwrap();
     assert_eq!(doc.borrowed().len(), 2);
     let px = r.render_rgba8(&doc, 0.0).unwrap().0;
     assert_eq!(at(&px, 60, 120), [0x40, 0x40, 0x40, 255]);
     // Taken out again, its parts go with it.
-    doc.apply(&[ultrafast_graph::Edit::SetOutput { node: "o".into() }, ultrafast_graph::Edit::RemoveNode { id: "lamp".into() }])
-        .unwrap();
+    doc.apply(&[
+        ultrafast_graph::Edit::SetOutput { node: "o".into() },
+        ultrafast_graph::Edit::RemoveNode { id: "lamp".into() },
+    ])
+    .unwrap();
     assert!(doc.borrowed().is_empty());
 }

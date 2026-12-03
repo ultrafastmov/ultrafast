@@ -883,6 +883,38 @@ fn a_named_reach_is_looked_at_too() {
     );
 }
 
+/// What a part doesn't take itself goes on to its figure, names too: they mean
+/// what they do where they were written.
+#[test]
+fn a_figure_in_a_part_is_told_names() {
+    let person = json!({
+        "body": art(), "arm": art(), "hand": art(),
+        // (A thing of the part's own with the same name.)
+        "cup_at": {"op": "transform", "inputs": {"source": "body"}, "params": {"anchor": [0, 0], "position": [1, 2]}},
+        "figure": man()});
+    let parts = json!({
+        "person": {"output": "figure", "rest": "figure", "params": {"coat": "#123456"}, "nodes": person},
+        "king": {"output": "m", "rest": "m", "params": {"crown": 1}, "nodes": {"m": {"op": "person", "params": {"coat": "#800000"}}}}});
+    for (op, inside) in [("person", "who/hand"), ("king", "who/m/hand")] {
+        let nodes = json!({
+            "cup": art(),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [790, 660]], [6, [815, 640]]]}}},
+            "who": {"op": op, "params": {"position": [700, 900], "reach_arm_near": "cup_at"}},
+            // (Another of the same part, told a place.)
+            "also": {"op": op, "params": {"position": [300, 900], "reach_arm_near": [390, 660]}},
+            "out": {"op": "over", "inputs": ["who", "also", "cup_at"]}});
+        assert_eq!(said(nodes.clone(), parts.clone()), Vec::<String>::new(), "{op}");
+        let flat = laid(&film(nodes, parts.clone()));
+        for t in [0.0, 2.5, 5.9] {
+            let cup = lands(&flat, "cup", [0.0, 0.0], t);
+            assert!(far(lands(&flat, inside, [40.0, -190.0], t), cup) < 1e-3, "{op} at {t}");
+            let other = lands(&flat, &inside.replace("who", "also"), [40.0, -190.0], t);
+            assert!(far(other, [390.0, 660.0]) < 1e-3, "{op} at {t}: {other:?}");
+        }
+    }
+}
+
 /// A bolt on a folding door is squashed with it, and turns with it.
 #[test]
 fn what_is_drawn_on_a_thing_is_stretched_with_it() {

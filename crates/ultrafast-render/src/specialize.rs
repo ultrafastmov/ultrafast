@@ -20,8 +20,8 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
     loop {
         let before = holds.len();
         for (name, c) in &doc.components {
-            let any = |n: &Node| takes(n) || given.names(name, n) || holds.contains(&n.op);
-            if !holds.contains(name) && c.nodes.values().any(any) {
+            let any = |(id, n): (&String, &Node)| takes(n) || given.names(doc, name, id, n) || holds.contains(&n.op);
+            if !holds.contains(name) && c.nodes.iter().any(any) {
                 holds.insert(name.clone());
             }
         }
@@ -183,7 +183,11 @@ mod tests {
         assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].items.len(), 1);
         // What was given is given once, whatever its node has become since.
         let c = w.components.get_mut("subs@a").unwrap();
-        c.nodes.get_mut("c").unwrap().params.insert("size".into(), Param::Number(7.0));
+        c.nodes
+            .get_mut("c")
+            .unwrap()
+            .params
+            .insert("size".into(), Param::Number(7.0));
         assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].params["size"], Param::Number(7.0));
         let p = &d.components["subs@a"].nodes["c"].params;
         assert_eq!(p["color"], Param::Text("#f00".into()));

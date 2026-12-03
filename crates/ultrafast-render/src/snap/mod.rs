@@ -72,27 +72,59 @@ fn taken(p: &Param) -> Option<&str> {
 /// Params of components that an instance names a point in.
 pub struct Given(BTreeSet<(String, String)>);
 
+/// What a component's own settings are, by component: anything else its
+/// instances say goes to its `rest` node.
+struct Settings<'a> {
+    doc: &'a Document,
+    own: HashMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> Settings<'a> {
+    fn of(doc: &'a Document) -> Settings<'a> {
+        let own = doc
+            .components
+            .iter()
+            .filter(|(_, c)| c.rest.is_some())
+            .map(|(name, c)| {
+                let mut own = c.reads();
+                own.extend(c.params.keys().map(String::as_str));
+                own.insert(ultrafast_graph::settings::PRESET);
+                (name.as_str(), own)
+            });
+        Settings {
+            doc,
+            own: own.collect(),
+        }
+    }
+
+    /// The node `k` of an instance of a component goes to, when it is none of
+    /// its own settings.
+    fn rest(&self, component: &str, k: &str) -> Option<(&'a NodeId, &'a Node)> {
+        let c = self.doc.components.get(component)?;
+        let id = c.rest.as_ref().filter(|_| !self.own[component].contains(k))?;
+        Some((id, c.nodes.get(id)?))
+    }
+
+    /// Whether `k` of an instance of a component ends up as a point that can
+    /// follow another.
+    fn follows(&self, component: &str, k: &str, depth: usize) -> bool {
+        let ends = |op: &str, k: &str| {
+            schema::can_follow(op, k)
+                || depth < 16 && self.doc.components.contains_key(op) && self.follows(op, k, depth + 1)
+        };
+        let Some(c) = self.doc.components.get(component) else {
+            return false;
+        };
+        let takes = |n: &Node| n.params.iter().any(|(p, v)| taken(v) == Some(k) && ends(&n.op, p));
+        c.nodes.values().any(takes) || self.rest(component, k).is_some_and(|(_, n)| ends(&n.op, k))
+    }
+}
+
 impl Given {
     pub fn of(doc: &Document) -> Given {
-        // Those that end up as a point.
-        let mut points: BTreeSet<(String, String)> = BTreeSet::new();
+        // The params a text is given to somewhere.
+        let settings = Settings::of(doc);
         let has = |of: &BTreeSet<(String, String)>, c: &str, p: &str| of.contains(&(c.to_string(), p.to_string()));
-        loop {
-            let mut more = Vec::new();
-            for (name, c) in &doc.components {
-                for n in c.nodes.values() {
-                    let ends = |k: &str| schema::can_follow(&n.op, k) || has(&points, &n.op, k);
-                    let of = n.params.iter().filter(|(k, _)| ends(k));
-                    more.extend(of.filter_map(|(_, v)| Some((name.clone(), taken(v)?.to_string()))));
-                }
-            }
-            let before = points.len();
-            points.extend(more);
-            if points.len() == before {
-                break;
-            }
-        }
-        // Of those, the ones a text is given to somewhere.
         let mut texts: BTreeSet<(String, String)> = BTreeSet::new();
         let text = |p: &Param| matches!(p, Param::Text(s) if may_name(s));
         for (name, c) in &doc.components {
@@ -112,21 +144,37 @@ impl Given {
             for (name, c) in &doc.components {
                 look(Some(name), &c.nodes);
             }
+            for (c, k) in &texts {
+                if let Some((_, n)) = settings.rest(c, k)
+                    && doc.components.contains_key(&n.op)
+                {
+                    more.push((n.op.clone(), k.clone()));
+                }
+            }
             let before = texts.len();
             texts.extend(more);
             if texts.len() == before {
                 break;
             }
         }
-        Given(points.intersection(&texts).cloned().collect())
+        // Of those, the ones that end up as a point.
+        Given(texts.into_iter().filter(|(c, k)| settings.follows(c, k, 0)).collect())
     }
 
     /// Whether a node of `component` is given the name of a point.
-    pub fn names(&self, component: &str, n: &Node) -> bool {
-        n.params.iter().any(|(k, v)| {
-            schema::can_follow(&n.op, k)
-                && taken(v).is_some_and(|p| self.0.contains(&(component.to_string(), p.to_string())))
-        })
+    pub fn names(&self, doc: &Document, component: &str, id: &str, n: &Node) -> bool {
+        let has = |k: &str| self.0.contains(&(component.to_string(), k.to_string()));
+        let mine = n
+            .params
+            .iter()
+            .any(|(k, v)| schema::can_follow(&n.op, k) && taken(v).is_some_and(has));
+        let c = &doc.components[component];
+        let rest = || {
+            let of = self.0.iter().filter(|(c, _)| c == component);
+            of.map(|(_, k)| k)
+                .any(|k| schema::can_follow(&n.op, k) && !c.params.contains_key(k))
+        };
+        mine || c.rest.as_deref() == Some(id) && rest()
     }
 
     /// Notes the graph that gives an instance of `component` its names.
