@@ -50,6 +50,7 @@ mod specialize;
 pub mod svg;
 pub mod swarm;
 pub mod tables;
+mod texture;
 pub mod transitions;
 
 // Text, vector geometry, the face camera and the op vocabulary live in CPU
@@ -3188,7 +3189,9 @@ impl Renderer {
                 (rc.node, outer, key, lt, on)
             });
             let lit = match (&g.raster, raster_geo) {
-                (Some(rc), Some((rn, _, _, _, true))) if plan.nodes[rn].lit.is_some() => {
+                (Some(rc), Some((rn, _, _, _, true)))
+                    if plan.nodes[rn].lit.is_some() || doc.nodes.get(&plan.nodes[rn].id).is_some_and(texture::on) =>
+                {
                     let d = 1.0 / px as f64;
                     let color = [4, 5, 6, 7].map(|i| self.scratch[i]);
                     light::Paint::of(plan, doc, rn, &rc.transforms, ops::Affine::scale(d, d), when, color)

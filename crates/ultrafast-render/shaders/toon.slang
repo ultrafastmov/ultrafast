@@ -25,10 +25,10 @@ float toon_cov(int base, float2 p, int rw, int rh) {
 // device texels, [12] lit width, [13] shade width, [14] lit strength, [15]
 // shade strength, [16] reach (0: none), [17..21] base, [21..25] shade,
 // [25..29] lit (linear premultiplied), [29] the light's px per device texel
-// (for its reach).
+// (for its reach). With a texture: [30..43], as `textured` reads them.
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void k_toon(uint3 id: SV_DispatchThreadID) {
+void ENTRY_POINT(uint3 id: SV_DispatchThreadID) {
     uint tw, th;
     OUT.GetDimensions(tw, th);
     if (id.x >= tw || id.y >= th) return;
@@ -59,5 +59,8 @@ void k_toon(uint3 id: SV_DispatchThreadID) {
     float shade = P[13] > 0.0 ? P[15] * (1.0 - toon_cov(edge, p - d * P[13], rw, rh)) : 0.0;
     float4 c = lerp(pf4(17), pf4(21), shade);
     c = lerp(c, pf4(25), lit);
+#ifdef TEXTURED
+    c = textured(c, p + 0.5 + float2(P[6], P[7]), 30);
+#endif
     OUT.Store(id.xy, c * cov);
 }

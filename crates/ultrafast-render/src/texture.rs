@@ -1,0 +1,282 @@
+//! Textures, fills, soft edges and outlines of paths.
+//!
+//! A `texture` is painted with its shape, in the shape's own space
+//! ([`Texture`]): no layer of its own. The rest stands for a few other nodes
+//! ([`expand`]), the last one under the path's own id.
+
+use crate::expand::Expansion;
+use crate::looks::{Nodes, node};
+use crate::{geom, ops};
+use std::hash::{Hash, Hasher};
+use ultrafast_graph::{Document, Node, NodeId, Param, Timing};
+
+/// The names of textures, in the order `tx_value` numbers them from 1.
+pub const NAMES: &[&str] = &[
+    "paper", "grain", "brush", "hatch", "stipple", "mottle", "weave", "fur", "halftone",
+];
+
+/// The texture of a path at a moment.
+#[derive(Debug, Clone)]
+pub(crate) struct Texture {
+    /// What `textured` reads, in order.
+    params: [f32; 13],
+}
+
+/// The texture a path names, from 1.
+fn kind(n: &Node) -> Option<usize> {
+    let name = ops::text(n, "texture").filter(|_| n.op == "path")?;
+    NAMES.iter().position(|k| *k == name).map(|k| k + 1)
+}
+
+/// Whether a path is painted with a texture.
+pub(crate) fn on(n: &Node) -> bool {
+    kind(n).is_some()
+}
+
+impl Texture {
+    /// The texture of path `n` at its own time `t`; `local` maps its space to
+    /// device texels.
+    pub fn of(n: &Node, t: f64, local: ops::Affine) -> Option<Texture> {
+        let kind = kind(n)?;
+        let num = |k: &str, d: f64| {
+            n.params
+                .get(k)
+                .and_then(|p| p.eval(t))
+                .and_then(|v| v.first().copied())
+                .unwrap_or(d)
+        };
+        let amount = num("texture_amount", 0.35).clamp(0.0, 4.0);
+        let scale = num("texture_scale", 1.0);
+        if amount <= 0.0 || scale.abs() < 1e-6 {
+            return None;
+        }
+        let turn = num("texture_angle", 0.0).to_radians();
+        // The texture's space to the shape's, and on to the texels.
+        let from = local
+            .mul(ops::Affine::rotate(turn))
+            .mul(ops::Affine::scale(scale, scale));
+        let to = from.inverse()?.0;
+        let px = to[0].hypot(to[1]).max(to[2].hypot(to[3]));
+        let ink = match n.params.get("texture_color") {
+            Some(Param::Text(s)) => ops::parse_hex(s),
+            Some(p) => p
+                .eval(t)
+                .filter(|v| v.len() >= 3)
+                .map(|v| [v[0], v[1], v[2], v.get(3).copied().unwrap_or(1.0)]),
+            None => None,
+        };
+        let [r, g, b, a] = ink.unwrap_or([0.0; 4]);
+        let lin = ops::srgb_to_linear;
+        let params = [
+            kind as f64,
+            amount,
+            to[0],
+            to[1],
+            to[2],
+            to[3],
+            to[4],
+            to[5],
+            px,
+            lin(r),
+            lin(g),
+            lin(b),
+            a,
+        ];
+        params.iter().all(|v| v.is_finite()).then(|| Texture {
+            params: params.map(|v| v as f32),
+        })
+    }
+
+    pub fn params(&self) -> &[f32] {
+        &self.params
+    }
+
+    pub fn hash(&self, h: &mut impl Hasher) {
+        self.params.iter().for_each(|v| v.to_bits().hash(h));
+    }
+}
+
+fn positive(n: &Node, name: &str) -> bool {
+    n.params.get(name).is_some_and(|p| match p {
+        Param::Number(v) => *v > 0.0,
+        _ => true,
+    })
+}
+
+fn stands_for_more(n: &Node) -> bool {
+    n.op == "path"
+        && (n.inputs.contains_key("fill")
+            || positive(n, "feather")
+            || (n.params.contains_key("stroke_color") && positive(n, "stroke")))
+}
+
+pub fn used_by(doc: &Document) -> bool {
+    doc.nodes.values().any(stands_for_more)
+}
+
+/// Every such path of `doc` as the nodes it stands for.
+pub fn expand(doc: &Document) -> Expansion {
+    let mut d = doc.clone();
+    for (id, n) in doc.nodes.iter().filter(|(_, n)| stands_for_more(n)) {
+        d.nodes.extend(nodes(id, n));
+    }
+    (d, Vec::new())
+}
+
+/// The clock of `n`, with no window.
+fn clock(n: &Node) -> Option<Timing> {
+    n.timing.map(|t| Timing {
+        in_point: None,
+        out_point: None,
+        ..t
+    })
+}
+
+fn nodes(id: &str, n: &Node) -> Nodes {
+    let mut out = Nodes::new();
+    let mut shape = n.clone();
+    let fill = shape.inputs.remove("fill");
+    let feather = shape.params.remove("feather").filter(|_| positive(n, "feather"));
+    let line = shape.params.remove("stroke_color").filter(|_| positive(n, "stroke"));
+    // Only the shape has the window: with no shape the rest shows nothing.
+    let clocked = |mut x: Node| {
+        x.timing = clock(n);
+        x
+    };
+    // Its outline, over it: drawn as it is, not lit.
+    let outline = line.map(|color| {
+        let mut l = n.clone();
+        l.inputs.clear();
+        for k in ["feather", "stroke_color", "texture", "tones", "limb"] {
+            l.params.remove(k);
+        }
+        l.params.insert("color".into(), color);
+        l.params.insert("toon".into(), Param::Bool(false));
+        for k in geom::STROKE_PARAMS {
+            shape.params.remove(*k);
+        }
+        l
+    });
+    let mut top: NodeId = format!("{id}/shape");
+    if let Some(fill) = fill {
+        // The fill moves with the shape. Multiplied by the shape in white it
+        // takes the light the shape is under.
+        let mut moved = node("transform", [], [("source", fill)]);
+        // (A path's own are the origin; a transform's the frame's center.)
+        let origin = || Param::Vector(vec![0.0, 0.0]);
+        for (k, default) in [
+            ("position", Some(origin())),
+            ("anchor", Some(origin())),
+            ("scale", None),
+            ("rotation", None),
+        ] {
+            if let Some(p) = n.params.get(k).cloned().or(default) {
+                moved.params.insert(k.into(), p);
+            }
+        }
+        shape.params.insert("color".into(), Param::Text("#ffffff".into()));
+        let (moved_id, paint_id, cut_id) = (format!("{id}/fill"), format!("{id}/paint"), format!("{id}/cut"));
+        let paint = node(
+            "blend",
+            [("mode", Param::Text("multiply".into()))],
+            [("fg", top.clone()), ("bg", moved_id.clone())],
+        );
+        let cut = node("mask", [], [("source", paint_id.clone()), ("matte", top.clone())]);
+        out.insert(top, shape);
+        out.insert(moved_id, clocked(moved));
+        out.insert(paint_id, clocked(paint));
+        out.insert(cut_id.clone(), clocked(cut));
+        top = cut_id;
+    } else {
+        out.insert(top.clone(), shape);
+    }
+    if let Some(line) = outline {
+        let (line_id, inked) = (format!("{id}/line"), format!("{id}/inked"));
+        out.insert(line_id.clone(), line);
+        out.insert(inked.clone(), node("over", [], [("fg", line_id), ("bg", top)]));
+        top = inked;
+    }
+    if let Some(radius) = feather {
+        let soft = format!("{id}/soft");
+        out.insert(
+            soft.clone(),
+            clocked(node("blur", [("radius", radius)], [("source", top)])),
+        );
+        top = soft;
+    }
+    // The last of them is the path, to what reads it.
+    let last = out.remove(&top).expect("the last node made");
+    out.insert(id.to_string(), last);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn expanded(nodes: Value) -> std::collections::BTreeMap<NodeId, Node> {
+        let doc = Document::from_json(
+            &json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
+            "output": "p", "nodes": nodes})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(used_by(&doc));
+        expand(&doc).0.nodes
+    }
+
+    #[test]
+    fn a_fill_rides_its_shape() {
+        let n = expanded(json!({"g": {"op": "gradient"},
+            "p": {"op": "path", "inputs": {"fill": "g"}, "params": {"kind": "circle", "position": [5, 6], "rotation": 30},
+                "timing": {"in": 1, "out": 2, "offset": 1}}}));
+        assert_eq!(n["p"].op, "mask");
+        assert_eq!(n["p"].inputs["matte"], "p/shape");
+        assert_eq!(n["p/fill"].params["position"], Param::Vector(vec![5.0, 6.0]));
+        assert_eq!(n["p/fill"].params["rotation"], Param::Number(30.0));
+        assert_eq!(n["p/fill"].params["anchor"], Param::Vector(vec![0.0, 0.0]));
+        assert!(n["p/shape"].inputs.is_empty());
+        // Only the shape has the window; all have the clock.
+        assert_eq!(n["p/shape"].timing.unwrap().in_point, Some(1.0));
+        assert!(!n["p"].timing.unwrap().has_window());
+        assert_eq!(n["p/fill"].timing.unwrap().offset, 1.0);
+    }
+
+    #[test]
+    fn an_outline_and_a_soft_edge() {
+        let n = expanded(
+            json!({"p": {"op": "path", "params": {"kind": "circle", "color": "#ff0000", "stroke": 4,
+            "dash": [3, 2], "stroke_color": "#000000", "feather": 2}}}),
+        );
+        assert_eq!(n["p"].op, "blur");
+        assert_eq!(n["p"].inputs["source"], "p/inked");
+        assert_eq!(n["p/line"].params["color"], Param::Text("#000000".into()));
+        assert_eq!(n["p/line"].params["stroke"], Param::Number(4.0));
+        assert_eq!(n["p/line"].params["toon"], Param::Bool(false));
+        assert!(!n["p/shape"].params.contains_key("stroke") && !n["p/shape"].params.contains_key("dash"));
+        // An outline alone is a stroked path, as ever.
+        let doc = Document::from_json(
+            r##"{"version":1,"format":{"width":9,"height":9,"fps":30,"duration":1},"output":"p",
+            "nodes":{"p":{"op":"path","params":{"kind":"circle","stroke":4,"texture":"paper"}}}}"##,
+        )
+        .unwrap();
+        assert!(!used_by(&doc));
+    }
+
+    #[test]
+    fn a_texture_is_in_its_shapes_space() {
+        let n: Node =
+            serde_json::from_value(json!({"op": "path", "params": {"texture": "fur", "texture_scale": 2}})).unwrap();
+        // A camera that doubles the shape at (10, 20): 4 texels a px of it.
+        let local = ops::Affine::translate(10.0, 20.0).mul(ops::Affine::scale(2.0, 2.0));
+        let t = Texture::of(&n, 0.0, local).unwrap();
+        let p = t.params();
+        assert_eq!(p[0], 8.0);
+        assert!((p[2] - 0.25).abs() < 1e-6 && (p[8] - 0.25).abs() < 1e-6, "{p:?}");
+        // The shape's origin is the texture's.
+        assert!((p[2] * 10.0 + p[4] * 20.0 + p[6]).abs() < 1e-5, "{p:?}");
+        let plain: Node = serde_json::from_value(json!({"op": "path", "params": {"texture_amount": 1}})).unwrap();
+        assert!(Texture::of(&plain, 0.0, local).is_none());
+    }
+}

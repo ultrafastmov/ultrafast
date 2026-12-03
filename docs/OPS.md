@@ -75,8 +75,8 @@ video clip, hardware decoded
 - `loop`: bool = false - wrap at the clip's end (else hold the last frame)
 - `time`: number - explicit source time (animate for time remapping)
 
-## path
-vector path (SVG data or preset), GPU exact-coverage raster
+## path(fill)
+vector path (SVG data or preset), GPU exact-coverage raster; `fill` paints it with any node, in the path's own space
 - `to`: text - SVG path data to morph toward; several separated by | to morph through each in turn
 - `morph`: number = 0 - 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it
 - `d`: text - SVG path data
@@ -91,6 +91,15 @@ vector path (SVG data or preset), GPU exact-coverage raster
 - `fill_rule`: enum(nonzero|evenodd) = nonzero - fill rule
 - `trim_start`: number = 0 - 0..1 of length
 - `trim_end`: number = 1 - 0..1 of length (animate for draw-on)
+- `stroke_color`: color - with `stroke`: fill with `color` and outline in this
+- `rough`: vec2|number = 0 - an uneven, hand-cut edge: [how far px, how long each unevenness is px]
+- `boil`: number = 0 - times a second a rough edge is drawn anew
+- `feather`: number = 0 - softens the edge px
+- `texture`: enum(none|paper|grain|brush|hatch|stipple|mottle|weave|fur|halftone) = none - marks that shade the paint and move, turn and zoom with the shape
+- `texture_amount`: number = 0.35 - 0..1, how strong
+- `texture_scale`: number = 1 - size of the marks
+- `texture_angle`: number = 0 - degrees: which way strokes, threads and hairs run
+- `texture_color`: color - color of the marks (else darker and lighter paint)
 - `stroke`: number = 0 - stroke width px; 0 fills
 - `join`: enum(miter|round|bevel) = miter - stroke joins
 - `cap`: enum(butt|round|square) = butt - stroke caps
@@ -784,3 +793,5 @@ copperplate engraving: tone to hatching, contours inked, dark backdrop left as p
 - `paper_g`: number = 0.88 
 - `paper_r`: number = 0.93 
 - `spacing`: number = 6.0 
+
+Illustrated films (flat drawn figures, lit scenes) have 4 more ops: toon, relight, light_pool, cast_shadow. `uf ops --pack illustrated` lists them.

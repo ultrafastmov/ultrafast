@@ -454,16 +454,68 @@ pub(crate) struct Paint {
     per_texel: f32,
     /// Shade and lit colors, linear straight RGB, and the base.
     tones: [[f32; 3]; 3],
+    texture: Option<texture::Texture>,
     /// The other paths of its limb: id, their transform, their time, a key.
     pub limb: Vec<(NodeId, ops::Affine, f64, u64)>,
     pub key: u64,
 }
 
 impl Paint {
-    /// The light of plan node `rn` (a path whose absorbed transforms are
-    /// `transforms`, `device` the map from frame px to device texels).
-    /// `color`: the path's own, as packed. None when nothing lights it now.
+    /// How plan node `rn` is painted, when it is lit or textured: `device` is
+    /// the map from frame px to device texels, `transforms` what the path
+    /// absorbed, `color` its own, as packed. None for flat paint.
     pub fn of(
+        plan: &Plan,
+        doc: &Document,
+        rn: usize,
+        transforms: &[usize],
+        device: ops::Affine,
+        when: At,
+        color: [f32; 4],
+    ) -> Option<Paint> {
+        let pn = &plan.nodes[rn];
+        let (lt, on) = local_time(pn, when);
+        let path = doc.nodes.get(&pn.id).filter(|_| on)?;
+        let local = device
+            .mul(absorbed(plan, doc, transforms, when))
+            .mul(geom::placement_affine(path, lt));
+        let texture = texture::Texture::of(path, lt, local);
+        let mut paint = match Self::lit(plan, doc, rn, transforms, device, when, color) {
+            Some(lit) => lit,
+            None if texture.is_some() => Self::flat(color),
+            None => return None,
+        };
+        if let Some(texture) = texture {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            paint.key.hash(&mut h);
+            texture.hash(&mut h);
+            paint.key = h.finish() | 1;
+            paint.texture = Some(texture);
+        }
+        Some(paint)
+    }
+
+    /// Paint of one color, unlit.
+    fn flat(color: [f32; 4]) -> Paint {
+        let a = color[3].max(1e-6);
+        let c = [color[0] / a, color[1] / a, color[2] / a];
+        Paint {
+            kind: 0.0,
+            at: [1.0, 0.0],
+            widths: [0.0; 2],
+            fixed: true,
+            strengths: [0.0; 2],
+            reach: 0.0,
+            per_texel: 1.0,
+            tones: [c; 3],
+            texture: None,
+            limb: Vec::new(),
+            key: 1,
+        }
+    }
+
+    /// The light of a path. None when nothing lights it now.
+    fn lit(
         plan: &Plan,
         doc: &Document,
         rn: usize,
@@ -553,6 +605,7 @@ impl Paint {
             reach: num(light, "reach", lt, 0.0).max(0.0) as f32,
             per_texel: (1.0 / light_scale) as f32,
             tones,
+            texture: None,
             limb,
             key: 0,
         };
@@ -690,7 +743,18 @@ impl Renderer {
         }
         let tool = |r: &Self, name: &str, code: &str| r.kernels.tool(name, code).map_err(RenderError::Setup);
         let cover = tool(self, "toon_cover", include_str!("../shaders/toon_cover.slang"))?;
-        let toon = tool(self, "toon", include_str!("../shaders/toon.slang"))?;
+        let toon = match &paint.texture {
+            None => tool(self, "toon", include_str!("../shaders/toon.slang"))?,
+            Some(_) => tool(
+                self,
+                "toon_textured",
+                concat!(
+                    "#define TEXTURED 1\n",
+                    include_str!("../shaders/textures.slang"),
+                    include_str!("../shaders/toon.slang")
+                ),
+            )?,
+        };
         let rule = self.scratch[8];
         for plane in 0..planes {
             let mut p = hdr.to_vec();
@@ -727,6 +791,9 @@ impl Renderer {
             p.extend([c[0] * alpha, c[1] * alpha, c[2] * alpha, alpha]);
         }
         p.push(paint.per_texel);
+        if let Some(texture) = &paint.texture {
+            p.extend_from_slice(texture.params());
+        }
         list.dispatch_ex(
             &toon,
             &tex,
@@ -1052,6 +1119,7 @@ mod tests {
             reach: 0.0,
             per_texel: 1.0,
             tones: [[0.0; 3]; 3],
+            texture: None,
             limb: Vec::new(),
             key: 1,
         };

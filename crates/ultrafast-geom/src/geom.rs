@@ -1520,6 +1520,28 @@ fn to_kurbo(a: Affine) -> kurbo::Affine {
     kurbo::Affine::new(a.0)
 }
 
+/// What says how a path is outlined.
+pub const STROKE_PARAMS: &[&str] = &["stroke", "join", "cap", "dash", "dash_offset"];
+
+/// The param that makes a path's edge uneven.
+const ROUGH: &str = "rough";
+
+/// How often a rough edge has been drawn again by `t` (`boil` times a
+/// second).
+fn redrawn(node: &Node, t: f64) -> u32 {
+    let boil = node
+        .params
+        .get("boil")
+        .and_then(|p| p.eval(t))
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0.0);
+    if node.params.contains_key(ROUGH) && boil > 0.0 {
+        (t * boil + 1e-6).floor().rem_euclid(4096.0) as u32
+    } else {
+        0
+    }
+}
+
 fn stroke_style(r: &Reader) -> Result<Option<kurbo::Stroke>, GeomError> {
     let width = r.num("stroke", 0.0);
     if width <= 0.0 {
@@ -1695,6 +1717,15 @@ pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Resul
         None => local,
     };
     let local = trim(&local, r.num("trim_start", 0.0), r.num("trim_end", 1.0));
+    let local = match node.params.contains_key(ROUGH) {
+        true => {
+            let v = r.vecn(ROUGH, &[0.0, 14.0]);
+            // (One number is how far; `vecn` would spread it over both.)
+            let one = node.params[ROUGH].eval(t).is_some_and(|v| v.len() == 1);
+            crate::rough::rough(&local, v[0], if one { 14.0 } else { v[1] }, redrawn(node, t))
+        }
+        false => local,
+    };
     let xf = outer.mul(placement_affine(node, t));
     let mut g = Geometry::empty();
     match stroke_style(&r)? {
@@ -3010,6 +3041,8 @@ pub fn geometry_key(node: &Node, t: f64, outer: &Affine) -> u64 {
     for v in outer.0 {
         v.to_bits().hash(&mut h);
     }
+    // A rough edge that is drawn again and again.
+    redrawn(node, t).hash(&mut h);
     // Scrambling text changes characters on its own clock until it is done.
     if node
         .params

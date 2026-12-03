@@ -15,6 +15,7 @@ pub mod fontfetch;
 pub mod geom;
 pub mod lru;
 pub mod markup;
+pub mod rough;
 
 use ultrafast_graph::{Node, NodeId, Param};
 

@@ -584,6 +584,8 @@ export interface VideoNode {
 export interface PathParams {
   /** pivot in the node's own space, px. Default: [0,0]. */
   anchor?: Param<number | [number, number]>;
+  /** times a second a rough edge is drawn anew. Default: 0. */
+  boil?: Param<number>;
   /** stroke caps. Default: butt. */
   cap?: Param<"butt" | "round" | "square">;
   /** preset center. Default: frame center. */
@@ -596,6 +598,8 @@ export interface PathParams {
   dash?: Param<number[]>;
   /** dash phase px. Default: 0. */
   dash_offset?: Param<number>;
+  /** softens the edge px. Default: 0. */
+  feather?: Param<number>;
   /** fill rule. Default: nonzero. */
   fill_rule?: Param<"nonzero" | "evenodd">;
   /** star inner radius. Default: 0.45 r. */
@@ -620,6 +624,8 @@ export interface PathParams {
   radius?: Param<number>;
   /** degrees, clockwise. Default: 0. */
   rotation?: Param<number>;
+  /** an uneven, hand-cut edge: [how far px, how long each unevenness is px]. Default: 0. */
+  rough?: Param<number | [number, number]>;
   /** scale around the anchor. Default: [1,1]. */
   scale?: Param<number | [number, number]>;
   /** under `toon`: width of its shaded edge px. Default: the light's. */
@@ -628,6 +634,18 @@ export interface PathParams {
   sides?: Param<number>;
   /** stroke width px; 0 fills. Default: 0. */
   stroke?: Param<number>;
+  /** with `stroke`: fill with `color` and outline in this */
+  stroke_color?: Param<Color>;
+  /** marks that shade the paint and move, turn and zoom with the shape. Default: none. */
+  texture?: Param<"none" | "paper" | "grain" | "brush" | "hatch" | "stipple" | "mottle" | "weave" | "fur" | "halftone">;
+  /** 0..1, how strong. Default: 0.35. */
+  texture_amount?: Param<number>;
+  /** degrees: which way strokes, threads and hairs run. Default: 0. */
+  texture_angle?: Param<number>;
+  /** color of the marks (else darker and lighter paint) */
+  texture_color?: Param<Color>;
+  /** size of the marks. Default: 1. */
+  texture_scale?: Param<number>;
   /** SVG path data to morph toward; several separated by | to morph through each in turn */
   to?: Param<string>;
   /** under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e" */
@@ -644,6 +662,8 @@ export interface PathParams {
 export interface PathNode {
   op: "path";
   params?: PathParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { fill?: string };
   timing?: Timing;
 }
 

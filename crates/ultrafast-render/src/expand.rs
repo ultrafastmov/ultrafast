@@ -33,6 +33,10 @@ const PASSES: &[ExpandPass] = &[
         run: Renderer::pass_transitions,
     },
     ExpandPass {
+        used_by: |d| anywhere(d, texture::used_by),
+        run: Renderer::pass_textures,
+    },
+    ExpandPass {
         used_by: |d| uses_op(d, looks::OPS),
         run: Renderer::pass_looks,
     },
@@ -114,6 +118,20 @@ pub(crate) type Expansion = (Document, Vec<(String, String)>);
 fn uses_op(doc: &Document, ops: &[&str]) -> bool {
     let any = |nodes: &BTreeMap<String, ultrafast_graph::Node>| nodes.values().any(|n| ops.contains(&n.op.as_str()));
     any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
+}
+
+/// Whether `used_by` finds something in the document or one of its
+/// components.
+fn anywhere(doc: &Document, used_by: UsedBy) -> bool {
+    used_by(doc)
+        || doc.components.values().any(|c| {
+            used_by(&Document::of_graph(
+                doc.version,
+                doc.format,
+                c.output.clone(),
+                c.nodes.clone(),
+            ))
+        })
 }
 
 /// Runs a node expansion on the document and inside every component (a
@@ -346,6 +364,10 @@ impl Renderer {
 
     fn pass_cameras(&mut self, doc: &Document) -> Document {
         self.everywhere(doc, camera2d::used_by, camera2d::expand)
+    }
+
+    fn pass_textures(&mut self, doc: &Document) -> Document {
+        self.everywhere(doc, texture::used_by, texture::expand)
     }
 
     fn pass_looks(&mut self, doc: &Document) -> Document {

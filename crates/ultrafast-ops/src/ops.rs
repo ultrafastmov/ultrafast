@@ -211,6 +211,8 @@ pub fn time_varying(def: &OpDef, node: &Node) -> bool {
         || def.form == Form::Sim
         // A shader that reads the clock animates by itself.
         || (def.name == "shader" && text(node, "code").is_some_and(|c| c.contains("time(")))
+        // A rough edge that is drawn again and again.
+        || (def.name == "path" && node.params.contains_key("rough") && node.params.contains_key("boil"))
         || (def.name == "image" && text(node, "src").is_some_and(|s| s.contains("{frame")))
 }
 

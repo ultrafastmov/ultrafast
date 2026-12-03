@@ -331,6 +331,16 @@ Around it:
 - A gradient's `steps` are flat bands with edges one pixel wide, whatever
   zooms it.
 
+### Textures, fills and rough edges
+
+A path's `texture` is painted with it (`texture.rs`, `textures.slang`): the
+pass that paints a lit path also works out the marks, in the shape's own
+space, so a textured path costs one raster and one texture. An unlit one is
+painted by the same pass, with no light. `fill`, `feather` and an outline
+(`stroke_color`) stand for a few other nodes. `rough` moves the outline by a
+smooth random field fixed in the shape's space, before it is flattened, so
+shapes that share an edge stay joined.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

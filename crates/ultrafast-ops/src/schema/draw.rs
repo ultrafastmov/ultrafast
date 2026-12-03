@@ -152,8 +152,8 @@ pub(super) const OPS: &[OpSchema] = &[
     },
     OpSchema {
         name: "path",
-        summary: "vector path (SVG data or preset), GPU exact-coverage raster",
-        ports: &[],
+        summary: "vector path (SVG data or preset), GPU exact-coverage raster; `fill` paints it with any node, in the path's own space",
+        ports: &["fill"],
         params: &[
             (
                 "to",
@@ -194,6 +194,40 @@ pub(super) const OPS: &[OpSchema] = &[
             ("fill_rule", "enum(nonzero|evenodd)", "nonzero", "fill rule"),
             ("trim_start", "number", "0", "0..1 of length"),
             ("trim_end", "number", "1", "0..1 of length (animate for draw-on)"),
+            (
+                "stroke_color",
+                "color",
+                "",
+                "with `stroke`: fill with `color` and outline in this",
+            ),
+            (
+                "rough",
+                "vec2|number",
+                "0",
+                "an uneven, hand-cut edge: [how far px, how long each unevenness is px]",
+            ),
+            ("boil", "number", "0", "times a second a rough edge is drawn anew"),
+            ("feather", "number", "0", "softens the edge px"),
+            (
+                "texture",
+                "enum(none|paper|grain|brush|hatch|stipple|mottle|weave|fur|halftone)",
+                "none",
+                "marks that shade the paint and move, turn and zoom with the shape",
+            ),
+            ("texture_amount", "number", "0.35", "0..1, how strong"),
+            ("texture_scale", "number", "1", "size of the marks"),
+            (
+                "texture_angle",
+                "number",
+                "0",
+                "degrees: which way strokes, threads and hairs run",
+            ),
+            (
+                "texture_color",
+                "color",
+                "",
+                "color of the marks (else darker and lighter paint)",
+            ),
         ],
         extra: &[STROKE, PLACEMENT, UNDER_LIGHT],
         items: &[],

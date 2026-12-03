@@ -519,7 +519,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 }
                 let optional = matches!(
                     node.op.as_str(),
-                    "shader" | "raymarch" | "mesh" | "particles" | "fluid" | "feedback" | "stack"
+                    "path" | "shader" | "raymarch" | "mesh" | "particles" | "fluid" | "feedback" | "stack"
                 );
                 for p in schema.ports {
                     if !optional && !node.inputs.contains_key(*p) {

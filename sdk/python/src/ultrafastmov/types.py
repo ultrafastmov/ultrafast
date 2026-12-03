@@ -39,33 +39,18 @@ class EaseSpring(TypedDict, total=False):
     spring: Numbers  # damping ratio, oscillations
 
 
-Ease = Union[Literal['linear', 'hold', 'in_quad', 'out_quad', 'in_out_quad', 'in_cubic', 'out_cubic', 'in_out_cubic', 'in_sine', 'out_sine', 'in_out_sine', 'in_expo', 'out_expo', 'in_out_expo', 'out_back', 'in_back', 'in_out_back', 'out_elastic', 'out_bounce', 'strike', 'spring'], "EaseBezier", "EaseSpring"]
-
-
-#: a word cue: @s02 (a section's start), @s02/fire#2+0.1 (the second fire in it, 0.1 s later), @s02.end, or a name from the document's cues
-Cue = str
-
-
-#: seconds, or a word cue
-Time = Union[float, "Cue"]
+Ease = Union[Literal['linear', 'hold', 'in_quad', 'out_quad', 'in_out_quad', 'in_cubic', 'out_cubic', 'in_out_cubic', 'in_sine', 'out_sine', 'in_out_sine', 'in_expo', 'out_expo', 'in_out_expo', 'out_back', 'in_back', 'in_out_back', 'out_elastic', 'out_bounce', 'spring'], "EaseBezier", "EaseSpring"]
 
 
 class Key(TypedDict, total=False):
     ease: Ease  # the ease into the next key. Default: linear.
-    ease_in: Ease  # shapes the arrival at this key. Default: linear.
-    t: Time
+    t: float  # seconds
     v: Union[float, Numbers, str]  # a number, a list or a #hex colour
 
 
-#: a key written short: [t, v], [t, v, ease] or [t, v, ease, ease_in]
-KeyTuple = List[Any]
-
-
 class AnimatedKeys(TypedDict, total=False):
-    interp: Literal['smooth', 'flow']  # one curve through every key, without stops and without overshoot (eases but `hold` don't apply): smooth starts and ends at rest, flow is moving at both ends
-    keys: List[Union[Key, KeyTuple]]
+    keys: List[Key]
     repeat: Literal['cycle', 'pingpong']  # after the last key
-    space: Literal['log']  # by ratio, for zooms: equal steps look equal
 
 
 class AnimatedExpr(TypedDict, total=False):
@@ -116,35 +101,16 @@ class AnimatedAudio(TypedDict, total=False):
 Animated = Union["AnimatedKeys", "AnimatedExpr", "AnimatedWiggle", "AnimatedOscillate", "AnimatedAudio"]
 
 
-class Duck(TypedDict, total=False):
-    """it dips while another bus is heard"""
-    attack: float  # seconds to go down. Default: 0.06.
-    by: float  # dB down. Default: 9.
-    release: float  # seconds to come back. Default: 0.7.
-    under: str  # the bus it makes room for
-
-
-class Bus(TypedDict, total=False):
-    """sounds leveled together"""
-    duck: Duck  # it dips while another bus is heard
-    gain_db: float  # louder or softer than that. Default: 0.
-    loudness: float  # LUFS, before it dips. Default: as it is.
-
-
 Color = Union[str, Numbers]
-
-
-#: one entry of a node's items; its other keys are params
-Item = Dict[str, Any]
 
 
 Timing = TypedDict(
     "Timing",
     {
-        'in': "Time",  # on screen from this time (parent seconds)
+        'in': float,  # on screen from this time (parent seconds)
         'loop': float,  # local time wraps at this duration
-        'offset': "Time",  # where local time zero sits in parent time. Default: 0.
-        'out': "Time",  # on screen until this time
+        'offset': float,  # where local time zero sits in parent time. Default: 0.
+        'out': float,  # on screen until this time
         'speed': float,  # local seconds per parent second; negative plays backwards. Default: 1.
     },
     total=False,
@@ -152,8 +118,7 @@ Timing = TypedDict(
 
 
 class Node(TypedDict, total=False):
-    inputs: Union[Dict[str, str], List[str]]  # port name to the id of the node feeding it; a list is the ports in0, in1, ... in order (an `over`'s layers, bottom first)
-    items: List[Item]  # an ordered list, for the ops that take one
+    inputs: Dict[str, str]  # port name to the id of the node feeding it
     op: str  # an op or the name of a component
     params: Dict[str, Any]
     timing: Timing
@@ -168,12 +133,6 @@ class Component(TypedDict, total=False):
 
 #: inside a component: the value of the component's param of this name
 ComponentParam = str
-
-
-class Cues(TypedDict, total=False):
-    """where word cues look"""
-    names: Dict[str, Time]  # moments by name: @name is one
-    src: str  # the spoken words' times (any file `captions` reads, or sections with words), relative to the document
 
 
 class MotionBlur(TypedDict, total=False):
@@ -191,17 +150,11 @@ class Format(TypedDict, total=False):
     width: int  # px
 
 
-#: how the sounds are mixed; its other keys are buses, the groups `audio` nodes name in `bus`
-Mix = Dict[str, Any]
-
-
 class Document(TypedDict, total=False):
     """ultrafast document, version 1"""
     components: Dict[str, Component]  # reusable sub-graphs: a node whose op names one is an instance
-    cues: Cues
     format: Format
     meta: Dict[str, Any]  # free-form notes and tool data; not rendered
-    mix: Mix
     nodes: Dict[str, Node]  # every node by id
     output: str  # id of the node to render
     version: Literal[1]  # the document format's version; changes within a version are additive
@@ -223,7 +176,6 @@ class GradientParams(TypedDict, total=False):
     radius: Union[float, Animated, ComponentParam]  # radial radius px. Default: max(w,h)/2.
     space: Union[Literal['linear', 'srgb'], Animated, ComponentParam]  # interpolation space; srgb matches CSS/Figma. Default: linear.
     start: Union[float, Vec2, Animated, ComponentParam]  # linear: start point px. Default: [0,0].
-    steps: Union[float, Animated, ComponentParam]  # 2+: that many flat bands instead of a smooth blend. Default: 0.
     stops: Union[str, Numbers, Animated, ComponentParam]  # "0:#ff0000, 1:#0000ff" or [pos,r,g,b,a,...], up to 8
 
 
@@ -232,18 +184,13 @@ class ShapeParams(TypedDict, total=False):
     center: Union[float, Vec2, Animated, ComponentParam]  # center px. Default: frame center.
     color: Union[Color, Animated, ComponentParam]  # fill (or stroke) color. Default: #ffffff.
     kind: Union[Literal['rect', 'ellipse', 'circle'], Animated, ComponentParam]  # shape. Default: rect.
-    limb: Union[str, Animated, ComponentParam]  # under `toon`: paths with one name are shaded as one outline, so joints show no seams
-    lit_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its lit edge px. Default: the light's.
     opacity: Union[float, Animated, ComponentParam]  # 0..1, fades the shape. Default: 1.
     radius: Union[float, Animated, ComponentParam]  # corner radius px. Default: 0.
     rotation: Union[float, Animated, ComponentParam]  # degrees. Default: 0.
     scale: Union[float, Vec2, Animated, ComponentParam]  # scale about the center (size, corners and stroke). Default: 1.
-    shade_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its shaded edge px. Default: the light's.
     size: Union[float, Vec2, Animated, ComponentParam]  # width and height px. Default: [w/4,w/4].
     softness: Union[float, Animated, ComponentParam]  # edge softness in output pixels. Default: 1.
     stroke: Union[float, Animated, ComponentParam]  # outline width px; 0 fills. Default: 0.
-    tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
-    toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
 
 
 class CheckerParams(TypedDict, total=False):
@@ -283,7 +230,7 @@ class VideoParams(TypedDict, total=False):
     space: Union[Literal['linear', 'srgb'], Animated, ComponentParam]  # interpolation space when scaled; srgb filters the encoded values as browsers do. Default: linear.
     speed: Union[float, Animated, ComponentParam]  # playback rate. Default: 1.
     src: Union[str, Animated, ComponentParam]  # file path
-    start: Union[float, Animated, ComponentParam, Cue]  # source seconds at local time 0. Default: 0.
+    start: Union[float, Animated, ComponentParam]  # source seconds at local time 0. Default: 0.
     time: Union[float, Animated, ComponentParam]  # explicit source time (animate for time remapping)
 
 
@@ -300,8 +247,6 @@ class PathParams(TypedDict, total=False):
     inner_radius: Union[float, Animated, ComponentParam]  # star inner radius. Default: 0.45 r.
     join: Union[Literal['miter', 'round', 'bevel'], Animated, ComponentParam]  # stroke joins. Default: miter.
     kind: Union[Literal['star', 'polygon', 'circle', 'line', 'polyline', 'polygon_points'], Animated, ComponentParam]  # preset instead of d
-    limb: Union[str, Animated, ComponentParam]  # under `toon`: paths with one name are shaded as one outline, so joints show no seams
-    lit_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its lit edge px. Default: the light's.
     morph: Union[float, Animated, ComponentParam]  # 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it. Default: 0.
     opacity: Union[float, Animated, ComponentParam]  # 0..1, fades the whole node (animate for fades). Default: 1.
     points: Union[Numbers, Animated, ComponentParam]  # flat [x0,y0,x1,y1,...] for line/polyline/polygon_points
@@ -309,12 +254,9 @@ class PathParams(TypedDict, total=False):
     radius: Union[float, Animated, ComponentParam]  # preset radius. Default: h/4.
     rotation: Union[float, Animated, ComponentParam]  # degrees, clockwise. Default: 0.
     scale: Union[float, Vec2, Animated, ComponentParam]  # scale around the anchor. Default: [1,1].
-    shade_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its shaded edge px. Default: the light's.
     sides: Union[float, Animated, ComponentParam]  # star points / polygon sides. Default: 5 / 6.
     stroke: Union[float, Animated, ComponentParam]  # stroke width px; 0 fills. Default: 0.
     to: Union[str, Animated, ComponentParam]  # SVG path data to morph toward; several separated by | to morph through each in turn
-    tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
-    toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
     trim_end: Union[float, Animated, ComponentParam]  # 0..1 of length (animate for draw-on). Default: 1.
     trim_start: Union[float, Animated, ComponentParam]  # 0..1 of length. Default: 0.
 
@@ -519,32 +461,6 @@ class BlurParams(TypedDict, total=False):
     radius: Union[float, Animated, ComponentParam]  # sigma px. Default: 8.
 
 
-class Scene2dParams(TypedDict, total=False):
-    """Params of a `scene2d` node."""
-
-
-class Camera2dParams(TypedDict, total=False):
-    """Params of a `camera2d` node."""
-    aperture: Union[float, Animated, ComponentParam]  # blur px per unit of depth away from `focus`. Default: 0.
-    drift: Union[float, Animated, ComponentParam]  # slow wander px, keeps a still shot alive. Default: 0.
-    focus: Union[float, Animated, ComponentParam]  # the depth that is sharp. Default: 1.
-    haze: Union[Color, Animated, ComponentParam]  # air: layers farther than the subject fade toward it
-    haze_amount: Union[float, Animated, ComponentParam]  # 0..1, how far the farthest fades. Default: 0.35.
-    look: Union[float, Vec2, Animated, ComponentParam]  # the world point at the frame's center px. Default: frame center.
-    roll: Union[float, Animated, ComponentParam]  # degrees. Default: 0.
-    seed: Union[float, Animated, ComponentParam]  # another drift and shake. Default: 1.
-    shake: Union[float, Animated, ComponentParam]  # handheld or impact shake px; animate it down to 0. Default: 0.
-    zoom: Union[float, Animated, ComponentParam]  # keys of it move by ratio, so a push feels even. Default: 1.
-
-
-class SequenceParams(TypedDict, total=False):
-    """Params of a `sequence` node."""
-
-
-class GroupParams(TypedDict, total=False):
-    """Params of a `group` node."""
-
-
 class MeshParams(TypedDict, total=False):
     """Params of a `mesh` node."""
     align: Union[Literal['left', 'center', 'right'], Animated, ComponentParam]  # primitive text: alignment. Default: center.
@@ -677,7 +593,7 @@ class FluidParams(TypedDict, total=False):
     pressure_iterations: Union[float, Animated, ComponentParam]  # incompressibility solver iterations. Default: 24.
     resolution: Union[float, Animated, ComponentParam]  # velocity grid, fraction of the frame. Default: 0.25.
     seed: Union[float, Animated, ComponentParam]  # turbulence pattern. Default: 1.
-    start: Union[float, Animated, ComponentParam, Cue]  # local time the simulation starts (blank before). Default: 0.
+    start: Union[float, Animated, ComponentParam]  # local time the simulation starts (blank before). Default: 0.
     stir: Union[float, Animated, ComponentParam]  # push away from the edges of the `stir` image. Default: 2500.
     substeps: Union[float, Animated, ComponentParam]  # steps per frame (1..8). Default: 1.
     swirl: Union[float, Animated, ComponentParam]  # spin around the edges of the `stir` image. Default: 0.
@@ -692,7 +608,7 @@ class FeedbackParams(TypedDict, total=False):
     """Params of a `feedback` node."""
     code: Union[str, Animated, ComponentParam]  # Slang source defining update()
     resolution: Union[float, Animated, ComponentParam]  # state grid, fraction of the frame. Default: 1.
-    start: Union[float, Animated, ComponentParam, Cue]  # local time the simulation starts (blank before). Default: 0.
+    start: Union[float, Animated, ComponentParam]  # local time the simulation starts (blank before). Default: 0.
     substeps: Union[float, Animated, ComponentParam]  # updates per frame (1..64). Default: 1.
     u: Union[Numbers, Animated, ComponentParam]  # up to 16 values, param(i)
     u0: Union[float, Animated, ComponentParam]  # u0..u15 individually (animatable)
@@ -722,7 +638,7 @@ class RaymarchParams(TypedDict, total=False):
 
 class TransitionParams(TypedDict, total=False):
     """Params of a `transition` node."""
-    at: Union[float, Animated, ComponentParam, Cue]  # start, seconds. Default: 0.
+    at: Union[float, Animated, ComponentParam]  # start, seconds. Default: 0.
     center: Union[float, Vec2, Animated, ComponentParam]  # iris and zoom center px. Default: frame center.
     color: Union[Color, Animated, ComponentParam]  # dip color; wipe and dissolve edge glow color (dissolve: ember #ff9a4a). Default: #000000.
     direction: Union[float, Animated, ComponentParam]  # degrees: 0 moves rightward, 90 downward. Default: 0.
@@ -795,7 +711,7 @@ class LottieParams(TypedDict, total=False):
 
 class CodeParams(TypedDict, total=False):
     """Params of a `code` node."""
-    at: Union[float, Animated, ComponentParam, Cue]  # when typing starts. Default: 0.
+    at: Union[float, Animated, ComponentParam]  # when typing starts. Default: 0.
     background: Union[bool, Animated, ComponentParam]  # the panel and its shadow. Default: true.
     caret: Union[bool, Animated, ComponentParam]  # a blinking caret while and after typing. Default: true.
     code: Union[str, Animated, ComponentParam]  # the source (\n between lines; tabs become 4 spaces)
@@ -821,7 +737,7 @@ class StackParams(TypedDict, total=False):
     """Params of a `stack` node."""
     align: Union[Literal['start', 'center', 'end'], Animated, ComponentParam]  # children across the stack. Default: start.
     anchor: Union[Literal['top_left', 'top', 'top_right', 'left', 'center', 'right', 'bottom_left', 'bottom', 'bottom_right'], Animated, ComponentParam]  # which point of the block sits at position. Default: top_left.
-    at: Union[float, Animated, ComponentParam, Cue]  # seconds at which children are measured (when their entrances have landed). Default: 0.
+    at: Union[float, Animated, ComponentParam]  # seconds at which children are measured (when their entrances have landed). Default: 0.
     direction: Union[Literal['column', 'row'], Animated, ComponentParam]  # stack downward or rightward. Default: column.
     gap: Union[float, Animated, ComponentParam]  # px between children. Default: 24.
     position: Union[float, Vec2, Animated, ComponentParam]  # where the block's anchor goes. Default: [0,0].
@@ -833,7 +749,7 @@ class ClipCameraParams(TypedDict, total=False):
     faces: Union[str, Animated, ComponentParam]  # face tracks, inline as JSON text or a file: {sourceWidth, sourceHeight, fps, frames: [{frame, faces: [{id, x, y, w, h, talk, focus}]}], shots: [{startFrame, endFrame, protect, cinematicScope}]}; omit it and the clip's faces, who is talking and its cuts are tracked from the footage (`ultrafast faces` writes the same). Default: tracked from src.
     opacity: Union[float, Animated, ComponentParam]  # 0..1. Default: 1.
     src: Union[str, Animated, ComponentParam]  # source video
-    start: Union[float, Animated, ComponentParam, Cue]  # source seconds where the clip begins. Default: 0.
+    start: Union[float, Animated, ComponentParam]  # source seconds where the clip begins. Default: 0.
     tuning: Union[str, Animated, ComponentParam]  # camera tuning overrides as JSON
 
 
@@ -877,60 +793,15 @@ class SvgParams(TypedDict, total=False):
 AudioParams = TypedDict(
     "AudioParams",
     {
-        'at': Union[float, "Animated", "ComponentParam", "Cue"],  # the same as `from`; seconds, or a word cue. Default: 0.
-        'bus': Union[str, "Animated", "ComponentParam"],  # the group of the document's `mix` it belongs to
         'duration': Union[float, "Animated", "ComponentParam"],  # seconds it plays from `from` (0: until the source ends). Default: 0.
-        'fade_in': Union[float, "Animated", "ComponentParam"],  # seconds it rises over. Default: 0.
-        'fade_out': Union[float, "Animated", "ComponentParam"],  # seconds it falls over, to where it ends. Default: 0.
-        'from': Union[float, "Animated", "ComponentParam", "Cue"],  # local seconds the sound starts at (silent before). Default: 0.
+        'from': Union[float, "Animated", "ComponentParam"],  # local seconds the sound starts at (silent before). Default: 0.
         'gain': Union[float, "Animated", "ComponentParam"],  # linear, animatable. Default: 1.
-        'gain_db': Union[float, "Animated", "ComponentParam"],  # dB louder or softer, animatable. Default: 0.
         'rate': Union[float, "Animated", "ComponentParam"],  # playback speed with the pitch kept (time stretched). Default: 1.
         'src': Union[str, "Animated", "ComponentParam"],  # any media file with audio
-        'start': Union[float, "Animated", "ComponentParam", "Cue"],  # source seconds playing at local time `from`. Default: 0.
+        'start': Union[float, "Animated", "ComponentParam"],  # source seconds playing at local time `from`. Default: 0.
     },
     total=False,
 )
-
-
-class ToonParams(TypedDict, total=False):
-    """Params of a `toon` node."""
-    angle: Union[float, Animated, ComponentParam]  # direction: where the light comes from, degrees (-90 above, 0 right). Default: -120.
-    flicker: Union[float, Animated, ComponentParam]  # 0..1, how much the lit edges waver. Default: 0.
-    kind: Union[Literal['direction', 'point'], Animated, ComponentParam]  # light from far away, or from a point. Default: direction.
-    light: Union[float, Vec2, Animated, ComponentParam]  # point: where the light is, px. Default: frame center.
-    lit: Union[float, Animated, ComponentParam]  # 0..1, strength of the lit edges. Default: 1.
-    lit_width: Union[float, Animated, ComponentParam]  # width of lit edges px, in each shape's own space. Default: 6.5.
-    mood: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # how a color splits into base, lit and shade. Default: day.
-    mood_b: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood `mood_mix` blends toward. Default: day.
-    mood_mix: Union[float, Animated, ComponentParam]  # 0 = mood, 1 = mood_b; animate it to relight. Default: 0.
-    reach: Union[float, Animated, ComponentParam]  # point: the lit edges fade out by this far from it, px; 0 = never. Default: 0.
-    shade: Union[float, Animated, ComponentParam]  # 0..1, strength of the shaded edges. Default: 1.
-    shade_width: Union[float, Animated, ComponentParam]  # width of shaded edges px. Default: 12.
-
-
-class RelightParams(TypedDict, total=False):
-    """Params of a `relight` node."""
-    amount: Union[float, Animated, ComponentParam]  # 0 = as it was, 1 = all that color; animate it. Default: 0.5.
-    color: Union[Color, Animated, ComponentParam]  # the color it fades toward. Default: #1c2456.
-
-
-class LightPoolParams(TypedDict, total=False):
-    """Params of a `light_pool` node."""
-    center: Union[float, Vec2, Animated, ComponentParam]  # its middle px. Default: frame center.
-    color: Union[Color, Animated, ComponentParam]  # the light's color; its alpha is the middle's strength. Default: #ff9a4a.
-    flicker: Union[float, Animated, ComponentParam]  # 0..1, how much its size wavers. Default: 0.
-    radius: Union[float, Animated, ComponentParam]  # its outer edge px. Default: 400.
-    squash: Union[float, Animated, ComponentParam]  # height over width: 1 a circle, less lies flatter on the ground. Default: 0.31.
-    steps: Union[float, Animated, ComponentParam]  # bands, 1..16. Default: 5.
-
-
-class CastShadowParams(TypedDict, total=False):
-    """Params of a `cast_shadow` node."""
-    color: Union[Color, Animated, ComponentParam]  # shadow color, its alpha the strength. Default: #1b0d2080.
-    foot: Union[float, Vec2, Animated, ComponentParam]  # where the source stands px: the shadow starts there. Default: [w/2, 0.8h].
-    length: Union[float, Animated, ComponentParam]  # shadow length over the source's height. Default: 0.5.
-    light: Union[float, Vec2, Animated, ComponentParam]  # the light on screen px: the shadow falls away from it. Default: [w/4, 0.6h].
 
 
 class DropShadowParams(TypedDict, total=False):
@@ -1140,10 +1011,6 @@ Op = Literal[
     'tile',
     'displace',
     'blur',
-    'scene2d',
-    'camera2d',
-    'sequence',
-    'group',
     'mesh',
     'light',
     'camera',
@@ -1162,10 +1029,6 @@ Op = Literal[
     'captions',
     'svg',
     'audio',
-    'toon',
-    'relight',
-    'light_pool',
-    'cast_shadow',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1220,10 +1083,6 @@ OPS: Tuple[str, ...] = (
     'tile',
     'displace',
     'blur',
-    'scene2d',
-    'camera2d',
-    'sequence',
-    'group',
     'mesh',
     'light',
     'camera',
@@ -1242,10 +1101,6 @@ OPS: Tuple[str, ...] = (
     'captions',
     'svg',
     'audio',
-    'toon',
-    'relight',
-    'light_pool',
-    'cast_shadow',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1302,10 +1157,6 @@ PARAMS: Dict[str, Any] = {
     'tile': TileParams,
     'displace': DisplaceParams,
     'blur': BlurParams,
-    'scene2d': Scene2dParams,
-    'camera2d': Camera2dParams,
-    'sequence': SequenceParams,
-    'group': GroupParams,
     'mesh': MeshParams,
     'light': LightParams,
     'camera': CameraParams,
@@ -1324,10 +1175,6 @@ PARAMS: Dict[str, Any] = {
     'captions': CaptionsParams,
     'svg': SvgParams,
     'audio': AudioParams,
-    'toon': ToonParams,
-    'relight': RelightParams,
-    'light_pool': LightPoolParams,
-    'cast_shadow': CastShadowParams,
     'drop_shadow': DropShadowParams,
     'glow': GlowParams,
     'vignette': VignetteParams,
@@ -1384,10 +1231,6 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     'tile': ('source',),
     'displace': ('map', 'source'),
     'blur': ('source',),
-    'scene2d': (),
-    'camera2d': ('scene',),
-    'sequence': (),
-    'group': ('source',),
     'mesh': ('texture',),
     'light': (),
     'camera': (),
@@ -1406,10 +1249,6 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     'captions': (),
     'svg': (),
     'audio': (),
-    'toon': ('source',),
-    'relight': ('source',),
-    'light_pool': (),
-    'cast_shadow': ('source',),
     'drop_shadow': ('source',),
     'glow': ('source',),
     'vignette': ('source',),
@@ -1441,10 +1280,7 @@ __all__ = [
     'EaseBezier',
     'EaseSpring',
     'Ease',
-    'Cue',
-    'Time',
     'Key',
-    'KeyTuple',
     'AnimatedKeys',
     'AnimatedExpr',
     'Value',
@@ -1455,18 +1291,13 @@ __all__ = [
     'Audio',
     'AnimatedAudio',
     'Animated',
-    'Duck',
-    'Bus',
     'Color',
-    'Item',
     'Timing',
     'Node',
     'Component',
     'ComponentParam',
-    'Cues',
     'MotionBlur',
     'Format',
-    'Mix',
     'Document',
     'SolidParams',
     'GradientParams',
@@ -1499,10 +1330,6 @@ __all__ = [
     'TileParams',
     'DisplaceParams',
     'BlurParams',
-    'Scene2dParams',
-    'Camera2dParams',
-    'SequenceParams',
-    'GroupParams',
     'MeshParams',
     'LightParams',
     'CameraParams',
@@ -1521,10 +1348,6 @@ __all__ = [
     'CaptionsParams',
     'SvgParams',
     'AudioParams',
-    'ToonParams',
-    'RelightParams',
-    'LightPoolParams',
-    'CastShadowParams',
     'DropShadowParams',
     'GlowParams',
     'VignetteParams',

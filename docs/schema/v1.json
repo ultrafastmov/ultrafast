@@ -1630,6 +1630,15 @@
           },
           "then": {
             "properties": {
+              "inputs": {
+                "properties": {
+                  "fill": {
+                    "description": "id of the node on this port",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
               "params": {
                 "properties": {
                   "anchor": {
@@ -1657,6 +1666,20 @@
                       }
                     ],
                     "description": "pivot in the node's own space, px. Default: [0,0]."
+                  },
+                  "boil": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "times a second a rough edge is drawn anew. Default: 0."
                   },
                   "cap": {
                     "anyOf": [
@@ -1760,6 +1783,20 @@
                       }
                     ],
                     "description": "dash phase px. Default: 0."
+                  },
+                  "feather": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "softens the edge px. Default: 0."
                   },
                   "fill_rule": {
                     "anyOf": [
@@ -1958,6 +1995,39 @@
                     ],
                     "description": "degrees, clockwise. Default: 0."
                   },
+                  "rough": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "anyOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "items": {
+                                  "type": "number"
+                                },
+                                "maxItems": 2,
+                                "minItems": 2,
+                                "type": "array"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "number"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "an uneven, hand-cut edge: [how far px, how long each unevenness is px]. Default: 0."
+                  },
                   "scale": {
                     "anyOf": [
                       {
@@ -2032,6 +2102,101 @@
                       }
                     ],
                     "description": "stroke width px; 0 fills. Default: 0."
+                  },
+                  "stroke_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "with `stroke`: fill with `color` and outline in this"
+                  },
+                  "texture": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "none",
+                          "paper",
+                          "grain",
+                          "brush",
+                          "hatch",
+                          "stipple",
+                          "mottle",
+                          "weave",
+                          "fur",
+                          "halftone"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "marks that shade the paint and move, turn and zoom with the shape. Default: none."
+                  },
+                  "texture_amount": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how strong. Default: 0.35."
+                  },
+                  "texture_angle": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees: which way strokes, threads and hairs run. Default: 0."
+                  },
+                  "texture_color": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "color of the marks (else darker and lighter paint)"
+                  },
+                  "texture_scale": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "size of the marks. Default: 1."
                   },
                   "to": {
                     "anyOf": [
