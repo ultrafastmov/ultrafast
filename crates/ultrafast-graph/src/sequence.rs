@@ -77,6 +77,7 @@ impl Document {
             reader: Reader {
                 cues: self.cues.as_ref(),
                 problems: Vec::new(),
+                missing: Vec::new(),
             },
             main: self.output.clone(),
         };
@@ -257,11 +258,7 @@ impl Expander<'_> {
         let mut ports = BTreeSet::new();
         let mut params = BTreeSet::new();
         let refer = |p: &Param, params: &mut BTreeSet<String>| {
-            if let Param::Text(s) = p
-                && let Some(r) = s.strip_prefix('$').filter(|r| !r.starts_with('$'))
-            {
-                params.insert(r.to_string());
-            }
+            params.extend(p.settings().into_iter().map(String::from));
         };
         if !prefix.is_empty() {
             for n in inside.values() {

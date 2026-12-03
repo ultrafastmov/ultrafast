@@ -7,9 +7,10 @@
 //! boundaries and nothing is rendered twice.
 //!
 //! Inside a component, a param written as the string `"$name"` takes the
-//! instance's value for `name` (or the component's default), and an input
-//! written as `"$port"` connects to whatever the instance's `port` input is
-//! wired to. The instance's `timing` applies to every node inside it.
+//! instance's value for `name` (or the component's default), an expression
+//! reads it as `$name`, and an input written as `"$port"` connects to
+//! whatever the instance's `port` input is wired to. The instance's `timing`
+//! applies to every node inside it.
 
 use crate::cues::{CueProblem, Cues, on_clock};
 use crate::timing::Timing;
@@ -27,6 +28,18 @@ pub struct Component {
     /// Image input port names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
+    /// Those of its inputs an instance can do without: nothing is there then
+    /// (the people of a place).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional: Vec<String>,
+    /// Named sets of its params (`night`): the instance's `preset` names
+    /// one, or several, the later ones over the earlier.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, BTreeMap<String, Param>>,
+    /// The node that takes the params the component itself has none of (a
+    /// figure's rig).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<NodeId>,
     /// Named points of what it draws, for what is attached to it.
     #[serde(
         default,
@@ -44,7 +57,14 @@ pub struct Flat {
     pub chains: HashMap<NodeId, Vec<Timing>>,
     /// Cues that could not be read, or may not mean what they say, by node.
     pub cue_problems: Vec<(NodeId, CueProblem)>,
+    /// Nodes that are parts of packs which aren't there, and why; nothing is
+    /// in their place.
+    pub missing: Vec<(NodeId, String)>,
 }
+
+/// The most nodes a document may stand for: components that hold one another
+/// many times over must not fill the memory.
+const MAX_NODES: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
 
 impl Document {
     /// Whether rendering needs [`Document::flatten`] (components or timing).
@@ -55,7 +75,7 @@ impl Document {
             || self.uses_shots()
             || self.nodes.values().any(|n| {
                 n.timing.is_some()
-                    || n.params.values().any(|p| matches!(p, Param::Audio { .. }))
+                    || n.params.values().any(|p| !p.sounds().is_empty())
                     || n.layers().is_some()
                     || n.uses_cues()
             })
@@ -74,6 +94,7 @@ impl Document {
         let mut cues = Reader {
             cues: self.cues.as_ref(),
             problems: Vec::new(),
+            missing: Vec::new(),
         };
         let ids = self.expand(
             &self.nodes,
@@ -108,6 +129,7 @@ impl Document {
             doc,
             chains,
             cue_problems: cues.problems,
+            missing: cues.missing,
         })
     }
 
@@ -133,6 +155,7 @@ impl Document {
         let mut cues = Reader {
             cues: self.cues.as_ref(),
             problems: Vec::new(),
+            missing: Vec::new(),
         };
         for (id, n) in self.nodes.iter_mut() {
             n.timing = cues.timing(n, id, &[]);
@@ -249,13 +272,31 @@ impl Document {
                     for p in &comp.inputs {
                         if let Some(src) = node.inputs.get(p) {
                             inner_ports.insert(p.clone(), resolve_input(src)?);
+                        } else if comp.optional.contains(p) {
+                            let empty = format!("{prefix}{id}/__no_{p}");
+                            out.insert(empty.clone(), clear());
+                            inner_ports.insert(p.clone(), empty);
                         }
                     }
-                    let mut inner_params = comp.params.clone();
-                    inner_params.extend(substituted);
+                    let given = comp
+                        .given(&substituted)
+                        .map_err(|e| DocumentError::Component(format!("`{prefix}{id}`: {e}")))?;
+                    let inner_params = given.values;
+                    let mut own = None;
+                    if !given.rest.is_empty() {
+                        let mut c = comp.clone();
+                        c.give_rest(&given.rest);
+                        own = Some(c);
+                    }
+                    let nodes = own.as_ref().map_or(&comp.nodes, |c| &c.nodes);
+                    if out.len() > MAX_NODES {
+                        return Err(DocumentError::Component(format!(
+                            "too many nodes (over {MAX_NODES}) at `{prefix}{id}`"
+                        )));
+                    }
                     stack.push(node.op.clone());
                     self.expand(
-                        &comp.nodes,
+                        nodes,
                         &format!("{prefix}{id}/"),
                         &node_chain,
                         &inner_ports,
@@ -269,25 +310,18 @@ impl Document {
                     if let Some(t) = windowed {
                         let inner =
                             self.output_id(&comp.nodes, &comp.output, &format!("{prefix}{id}/"), stack.len())?;
-                        let through = comp
-                            .inputs
-                            .iter()
+                        // (What is put into a place is gone with it.)
+                        let ports = || comp.inputs.iter().filter(|p| !comp.optional.contains(p));
+                        let through = ports()
                             .find(|p| p.as_str() == "source" && inner_ports.contains_key(*p))
-                            .or_else(|| comp.inputs.iter().find(|p| inner_ports.contains_key(*p)))
+                            .or_else(|| ports().find(|p| inner_ports.contains_key(*p)))
                             .map(|p| inner_ports[p].clone());
                         let a = match through {
                             Some(src) => src,
                             None => {
-                                let clear = format!("{prefix}{id}/__clear");
-                                out.insert(
-                                    clear.clone(),
-                                    Node {
-                                        op: "solid".into(),
-                                        params: [("color".to_string(), Param::Text("#00000000".into()))].into(),
-                                        ..Default::default()
-                                    },
-                                );
-                                clear
+                                let empty = format!("{prefix}{id}/__clear");
+                                out.insert(empty.clone(), clear());
+                                empty
                             }
                         };
                         let gate = format!("{prefix}{id}/__gate");
@@ -304,6 +338,11 @@ impl Document {
                         gate_chain.push(t);
                         chains.insert(gate, gate_chain);
                     }
+                }
+                None if let Some(why) = self.part_missing(&node.op) => {
+                    let flat_id = format!("{prefix}{id}");
+                    cues.missing.push((flat_id.clone(), why));
+                    out.insert(flat_id, clear());
                 }
                 None => {
                     let flat_id = format!("{prefix}{id}");
@@ -340,10 +379,21 @@ impl Document {
     }
 }
 
+/// An empty layer.
+fn clear() -> Node {
+    Node {
+        op: "solid".into(),
+        params: [("color".to_string(), Param::Text("#00000000".into()))].into(),
+        ..Default::default()
+    }
+}
+
 /// Reads cues as seconds on the clock of the node they are in.
 pub(crate) struct Reader<'a> {
     pub cues: Option<&'a Cues>,
     pub problems: Vec<(NodeId, CueProblem)>,
+    /// Parts of packs that aren't there (see [`Flat::missing`]).
+    pub missing: Vec<(NodeId, String)>,
 }
 
 impl Reader<'_> {
@@ -409,16 +459,9 @@ fn lay_over(
     let mut under = layers[0].clone();
     let mut rest = &layers[1..];
     if rest.is_empty() {
-        let clear = format!("{id}/__clear");
-        out.insert(
-            clear.clone(),
-            Node {
-                op: "solid".into(),
-                params: [("color".to_string(), Param::Text("#00000000".into()))].into(),
-                ..Default::default()
-            },
-        );
-        under = clear;
+        let empty = format!("{id}/__clear");
+        out.insert(empty.clone(), clear());
+        under = empty;
         rest = layers;
     }
     for (k, layer) in rest.iter().enumerate() {
@@ -442,31 +485,25 @@ fn lay_over(
     }
 }
 
+/// The params of a node inside the instance at `prefix`, with the settings'
+/// `values` in. (A document's own nodes have no settings.)
 fn substitute(
     params: &BTreeMap<String, Param>,
     values: &BTreeMap<String, Param>,
     prefix: &str,
 ) -> Result<BTreeMap<String, Param>, DocumentError> {
-    // Only `$identifier` inside a component refers to a param; anything else
-    // (a shell prompt in a text layer, prices) is literal text.
-    let is_ref = |s: &str| {
-        !prefix.is_empty()
-            && s.strip_prefix('$').is_some_and(|r| {
-                r.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-    };
+    if prefix.is_empty() {
+        return Ok(params.clone());
+    }
     params
         .iter()
         .map(|(k, v)| {
             let v = match v {
-                Param::Text(s) if is_ref(s) => values
-                    .get(&s[1..])
-                    .cloned()
-                    .ok_or_else(|| DocumentError::Component(format!("param `{s}` is not defined at `{prefix}`")))?,
                 // `$$` escapes a literal leading dollar sign.
-                Param::Text(s) if !prefix.is_empty() && s.starts_with("$$") => Param::Text(s[1..].to_string()),
-                v => v.clone(),
+                Param::Text(s) if s.starts_with("$$") => Param::Text(s[1..].to_string()),
+                v => v
+                    .with_settings(values)
+                    .map_err(|e| DocumentError::Component(format!("{e} at `{prefix}`")))?,
             };
             Ok((k.clone(), v))
         })
@@ -477,6 +514,37 @@ fn substitute(
 mod tests {
     use super::*;
     use crate::timing::resolve_chain;
+
+    #[test]
+    fn a_place_can_do_without_the_inputs_it_says() {
+        let doc = |uses: &str| {
+            Document::from_json(&format!(
+                r##"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":4}},"output":"o",
+                "components":{{"room":{{"inputs":["people","light"],"optional":["people"],"output":"all",
+                  "nodes":{{"wall":{{"op":"solid"}},
+                    "all":{{"op":"over","inputs":["wall","$people","$light"]}}}}}}}},
+                "nodes":{{"lamp":{{"op":"solid"}},"family":{{"op":"solid"}},"o":{uses}}}}}"##
+            ))
+            .unwrap()
+        };
+        let flat = |uses: &str| doc(uses).flatten().map(|f| f.doc);
+        // Nobody is in it: an empty layer is.
+        let d = flat(r#"{"op":"room","inputs":{"light":"lamp"}}"#).unwrap();
+        let empty = &d.nodes["o/__no_people"];
+        assert_eq!(empty.params["color"], Param::Text("#00000000".into()));
+        assert!(d.nodes.values().any(|n| n.inputs.values().any(|s| s == "o/__no_people")));
+        // Somebody is.
+        let d = flat(r#"{"op":"room","inputs":{"light":"lamp","people":"family"}}"#).unwrap();
+        assert!(!d.nodes.contains_key("o/__no_people"));
+        assert!(d.nodes.values().any(|n| n.inputs.values().any(|s| s == "family")));
+        // Outside its window it is gone with the people in it, but shows what
+        // it can't do without, as any effect does.
+        let d = flat(r#"{"op":"room","inputs":{"light":"lamp","people":"family"},"timing":{"in":1}}"#).unwrap();
+        assert_eq!(d.nodes["o/__gate"].inputs["a"], "lamp");
+        // An input it doesn't call optional is needed.
+        let e = flat(r#"{"op":"room","inputs":{"people":"family"}}"#).unwrap_err();
+        assert!(e.to_string().contains("`$light` is not connected"), "{e}");
+    }
 
     #[test]
     fn instances_expand_with_params_ports_and_timing() {

@@ -121,7 +121,7 @@ impl Component {
             let after = |sep: char| {
                 on.match_indices(sep)
                     .filter_map(|(i, _)| Some((self.nodes.get(&on[..i])?, &on[i + 1..])))
-                    .last()
+                    .next_back()
             };
             if let Some((node, item)) = after('#') {
                 if !node.items.iter().enumerate().any(|(k, i)| i.name(k) == item) {

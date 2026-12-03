@@ -4,14 +4,18 @@
 //! document loads (errors point at the expression), evaluated per frame.
 //!
 //! Variables: `t` (the node's local time, seconds), `pi`, `tau`, `e`, and
-//! `@name`: a named cue (see [`crate::cues`]) on the same clock.
+//! `@name`: a named cue (see [`crate::cues`]) on the same clock. Inside a
+//! component, `$name` is one of its settings (`$at.y` the second number of
+//! it), read when an instance gives it a value.
 //! Operators: `+ - * / %`, `^` (power), unary `-`, comparisons `< > <= >=`
 //! (1 or 0), parentheses. Functions: sin cos tan asin acos atan atan2 abs
 //! sign floor ceil round fract sqrt exp ln log10 pow min max clamp mix
 //! smoothstep step saw tri square noise (smooth value noise, about -1..1)
 //! hash (0..1) wiggle(freq, amp[, seed]).
 
+use crate::Param;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Ast {
@@ -19,6 +23,11 @@ enum Ast {
     Var(char),
     /// A cue by name (`@fire`), until flattening reads it.
     Cue(String),
+    /// One number of a component's setting (`$open`, `$at.y`), until an
+    /// instance's value takes its place.
+    Setting(String, usize),
+    /// One number of a setting that changes with time.
+    Of(Box<Param>, usize),
     Neg(Box<Ast>),
     Bin(char, Box<Ast>, Box<Ast>),
     Call(String, Vec<Ast>),
@@ -76,46 +85,130 @@ impl Expr {
             .collect()
     }
 
-    /// The cues it names (`@fire`).
-    pub fn cues(&self) -> impl Iterator<Item = &str> {
-        fn walk<'a>(a: &'a Ast, out: &mut Vec<&'a str>) {
-            match a {
-                Ast::Cue(c) => out.push(c),
-                Ast::Neg(x) => walk(x, out),
-                Ast::Bin(_, x, y) => {
-                    walk(x, out);
-                    walk(y, out);
-                }
-                Ast::Call(_, args) => args.iter().for_each(|x| walk(x, out)),
-                Ast::Num(_) | Ast::Var(_) => {}
+    /// Whether it names a cue (`@fire`), itself or in a setting it reads.
+    pub fn uses_cues(&self) -> bool {
+        let mut found = false;
+        self.each(&mut |a| {
+            found |= match a {
+                Ast::Cue(_) => true,
+                Ast::Of(p, _) => p.uses_cues(""),
+                _ => false,
             }
-        }
-        let mut out = Vec::new();
-        for a in self.ast.iter().flatten() {
-            walk(a, &mut out);
-        }
-        out.into_iter()
+        });
+        found
     }
 
     /// The expression with its cues as seconds.
     pub fn bound(&self, time: &mut dyn FnMut(&str) -> f64) -> Expr {
-        fn walk(a: &mut Ast, time: &mut dyn FnMut(&str) -> f64) {
-            match a {
-                Ast::Cue(c) => *a = Ast::Num(time(c)),
-                Ast::Neg(x) => walk(x, time),
-                Ast::Bin(_, x, y) => {
-                    walk(x, time);
-                    walk(y, time);
-                }
-                Ast::Call(_, args) => args.iter_mut().for_each(|x| walk(x, time)),
-                Ast::Num(_) | Ast::Var(_) => {}
-            }
-        }
         let mut e = self.clone();
         for a in e.ast.iter_mut().flatten() {
-            walk(a, time);
+            a.each_mut(&mut |a| match a {
+                Ast::Cue(c) => *a = Ast::Num(time(c)),
+                Ast::Of(p, _) => {
+                    if let Some(read) = p.with_cues("", time) {
+                        **p = read;
+                    }
+                }
+                _ => {}
+            });
         }
         e
+    }
+
+    /// The component's settings it reads (`open` for `$open`).
+    pub fn settings(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for a in self.ast.iter().flatten() {
+            a.each(&mut |a| {
+                if let Ast::Setting(name, _) = a
+                    && !out.contains(&name.as_str())
+                {
+                    out.push(name);
+                }
+            });
+        }
+        out
+    }
+
+    /// The values it has once its settings have theirs: plain numbers when
+    /// nothing in it changes with time, else an expression. An error names
+    /// the setting that has no value, or one that is no number.
+    pub fn with_settings(&self, values: &BTreeMap<String, Param>) -> Result<Param, String> {
+        let mut e = self.clone();
+        let mut wrong = None;
+        let mut given: BTreeMap<String, &Param> = BTreeMap::new();
+        for a in e.ast.iter_mut().flatten() {
+            a.each_mut(&mut |a| {
+                let Ast::Setting(name, k) = a else { return };
+                let Some(v) = values.get(name) else {
+                    wrong = Some(format!("`${name}` is not defined"));
+                    return;
+                };
+                given.insert(name.clone(), v);
+                let one = |v: &[f64]| v.get(*k).or(v.last().filter(|_| v.len() == 1)).copied();
+                *a = match v {
+                    Param::Number(n) => Ast::Num(*n),
+                    Param::Bool(b) => Ast::Num(f64::from(*b)),
+                    Param::Vector(v) => match one(v) {
+                        Some(n) => Ast::Num(n),
+                        None => {
+                            wrong = Some(format!("`${name}` has {} numbers", v.len()));
+                            return;
+                        }
+                    },
+                    Param::Text(t) => {
+                        wrong = Some(format!("`${name}` is the text \"{t}\", not a number"));
+                        return;
+                    }
+                    moving => Ast::Of(Box::new(moving.clone()), *k),
+                };
+            });
+        }
+        if let Some(why) = wrong {
+            return Err(format!("expression `{}`: {why}", self.src.join(", ")));
+        }
+        if e.ast.iter().all(|a| a.as_ref().is_ok_and(Ast::is_still)) {
+            let v = e.eval(0.0);
+            return Ok(match (e.scalar, v.as_slice()) {
+                (true, [n]) => Param::Number(*n),
+                _ => Param::Vector(v),
+            });
+        }
+        // (The text tells expressions apart: it says the values too.)
+        if !given.is_empty() {
+            let given = serde_json::to_string(&given).unwrap_or_default();
+            for s in &mut e.src {
+                *s = format!("{s} with {given}");
+            }
+        }
+        Ok(Param::Expr { expr: e })
+    }
+
+    /// Calls `f` on the settings' values it holds that change with time.
+    pub fn held<'a>(&'a self, f: &mut dyn FnMut(&'a Param)) {
+        for a in self.ast.iter().flatten() {
+            a.each(&mut |a| {
+                if let Ast::Of(p, _) = a {
+                    f(p);
+                }
+            });
+        }
+    }
+
+    pub fn held_mut(&mut self, f: &mut dyn FnMut(&mut Param)) {
+        for a in self.ast.iter_mut().flatten() {
+            a.each_mut(&mut |a| {
+                if let Ast::Of(p, _) = a {
+                    f(p);
+                }
+            });
+        }
+    }
+
+    fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Ast)) {
+        for a in self.ast.iter().flatten() {
+            a.each(f);
+        }
     }
 
     /// Problems with the expressions, one line each.
@@ -125,6 +218,47 @@ impl Expr {
             .zip(&self.ast)
             .filter_map(|(s, a)| a.as_ref().err().map(|e| format!("expression `{s}`: {e}")))
             .collect()
+    }
+}
+
+impl Ast {
+    fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Ast)) {
+        f(self);
+        match self {
+            Ast::Neg(x) => x.each(f),
+            Ast::Bin(_, x, y) => {
+                x.each(f);
+                y.each(f);
+            }
+            Ast::Call(_, args) => args.iter().for_each(|x| x.each(f)),
+            Ast::Num(_) | Ast::Var(_) | Ast::Cue(_) | Ast::Setting(..) | Ast::Of(..) => {}
+        }
+    }
+
+    fn each_mut(&mut self, f: &mut dyn FnMut(&mut Ast)) {
+        f(self);
+        match self {
+            Ast::Neg(x) => x.each_mut(f),
+            Ast::Bin(_, x, y) => {
+                x.each_mut(f);
+                y.each_mut(f);
+            }
+            Ast::Call(_, args) => args.iter_mut().for_each(|x| x.each_mut(f)),
+            Ast::Num(_) | Ast::Var(_) | Ast::Cue(_) | Ast::Setting(..) | Ast::Of(..) => {}
+        }
+    }
+
+    /// Whether it is the same at any time.
+    fn is_still(&self) -> bool {
+        let mut still = true;
+        self.each(&mut |a| {
+            still &= match a {
+                Ast::Var(_) | Ast::Cue(_) | Ast::Setting(..) | Ast::Of(..) => false,
+                Ast::Call(f, _) => f != "wiggle",
+                _ => true,
+            }
+        });
+        still
     }
 }
 
@@ -253,6 +387,25 @@ impl P<'_> {
                     name => Ok(Ast::Cue(name.to_string())),
                 }
             }
+            Some(b'$') => {
+                self.i += 1;
+                let start = self.i;
+                while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+                    self.i += 1;
+                }
+                let name = std::str::from_utf8(&self.s[start..self.i]).unwrap().to_string();
+                if name.is_empty() {
+                    return Err("`$` takes the name of a setting".into());
+                }
+                let place = match self.s.get(self.i..self.i + 2) {
+                    Some([b'.', c]) => b"xyzw".iter().position(|n| n == c),
+                    _ => None,
+                };
+                if place.is_some() {
+                    self.i += 2;
+                }
+                Ok(Ast::Setting(name, place.unwrap_or(0)))
+            }
             Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = self.i;
                 while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
@@ -333,7 +486,12 @@ fn eval(a: &Ast, t: f64) -> f64 {
     match a {
         Ast::Num(v) => *v,
         Ast::Var(_) => t,
-        Ast::Cue(_) => 0.0,
+        Ast::Cue(_) | Ast::Setting(..) => 0.0,
+        Ast::Of(p, k) => {
+            let v = p.eval_vals(t);
+            let v = v.as_deref().unwrap_or(&[]);
+            v.get(*k).or(v.last().filter(|_| v.len() == 1)).copied().unwrap_or(0.0)
+        }
         Ast::Neg(x) => -eval(x, t),
         Ast::Bin(op, x, y) => {
             let (x, y) = (eval(x, t), eval(y, t));
@@ -430,5 +588,57 @@ mod tests {
         assert!(parse("foo(1)").is_err());
         assert!(parse("x + 1").is_err());
         assert!(parse("min(1)").is_err());
+    }
+
+    #[test]
+    fn settings_take_an_instances_values() {
+        let x = |json: &str| serde_json::from_str::<Expr>(json).unwrap();
+        let values: BTreeMap<String, Param> = [
+            ("open".to_string(), Param::Number(0.5)),
+            ("at".to_string(), Param::Vector(vec![3.0, 4.0])),
+            ("flip".to_string(), Param::Bool(true)),
+            ("name".to_string(), Param::Text("red".into())),
+            (
+                "go".to_string(),
+                serde_json::from_str(r#"{"keys": [[0, 0], [2, 10]]}"#).unwrap(),
+            ),
+        ]
+        .into();
+        // Nothing that moves: plain numbers.
+        let p = x(r#""$open * 80 + $at.y""#).with_settings(&values).unwrap();
+        assert_eq!(p, Param::Number(44.0));
+        let p = x(r#"["$open * (1 - 2 * $flip)", "$open"]"#)
+            .with_settings(&values)
+            .unwrap();
+        assert_eq!(p, Param::Vector(vec![-0.5, 0.5]));
+        // What moves stays an expression.
+        let e = x(r#""$go * 2 + t""#);
+        assert_eq!(e.settings(), ["go"]);
+        let p = e.with_settings(&values).unwrap();
+        assert!(p.is_animated());
+        assert_eq!(p.eval(1.0).unwrap(), [11.0]);
+        assert!(
+            x(r#""$open + wiggle(1, 2)""#)
+                .with_settings(&values)
+                .unwrap()
+                .is_animated()
+        );
+        // Two instances' values never look the same.
+        let other: BTreeMap<String, Param> = [(
+            "go".to_string(),
+            serde_json::from_str(r#"{"keys": [[0, 0], [2, 11]]}"#).unwrap(),
+        )]
+        .into();
+        let q = e.with_settings(&other).unwrap();
+        assert_ne!(p, q);
+        assert_ne!(serde_json::to_string(&p).unwrap(), serde_json::to_string(&q).unwrap());
+        // What can't be read says so.
+        let e = |s: &str| x(s).with_settings(&values).unwrap_err();
+        assert!(e(r#""$nope + 1""#).contains("`$nope` is not defined"));
+        assert!(e(r#""$name + 1""#).contains("not a number"));
+        assert!(e(r#""$at.z""#).contains("has 2 numbers"));
+        assert!(x(r#""$ + 1""#).errors()[0].contains("takes the name of a setting"));
+        // A number stands for every place of a vector.
+        assert_eq!(x(r#""$open.y""#).with_settings(&values).unwrap(), Param::Number(0.5));
     }
 }
