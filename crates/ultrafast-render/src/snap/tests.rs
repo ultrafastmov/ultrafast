@@ -866,6 +866,53 @@ fn a_cup_is_taken_between_two_frames() {
     }
 }
 
+/// A figure looks at a thing for a while, in a part too, and turns there and
+/// back.
+#[test]
+fn a_figure_looks_at_a_thing_for_a_while() {
+    // (Its head's art is a dot far in front of its pivot, so it says the turn.)
+    let figure = with(
+        man(),
+        json!({"params": {"position": [700, 900], "look_amount": {"keys": [[0, 1], [6, 1]]}}}),
+    );
+    let part = json!({"person": {"output": "figure", "nodes": {"body": art(), "arm": art(), "hand": art(), "figure": figure}}});
+    let nodes = |list: Json| {
+        with(
+            json!({
+                "cup": art(), "man": {"op": "person"},
+                "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [1100, 300]}},
+                "out": {"op": "over", "inputs": ["man", "cup_at"]}}),
+            list,
+        )
+    };
+    let film_of = |list: Json| film(nodes(list), part.clone());
+    let free = laid(&film_of(json!({})));
+    let timed = snap(json!([{"what": "man.look", "to": "cup_at", "from": 1, "until": 3}]));
+    let held = laid(&film_of(json!({"list": timed.clone()})));
+    assert_eq!(misses(&film_of(json!({"list": timed})), Path::new(".")), Vec::new());
+    let params = |flat: &Flat, t: f64| {
+        let n = flat
+            .doc
+            .nodes
+            .iter()
+            .find(|(id, n)| n.op == "transform" && id.ends_with("head"));
+        n.map(|(_, n)| crate::ops::transform_affine(n, &flat.doc.format, t).0)
+            .unwrap_or_else(|| panic!("no head in {:?}", flat.doc.nodes.keys()))
+    };
+    let turned = |t: f64| {
+        let (a, b) = (params(&free, t), params(&held, t));
+        (0..6).map(|k| (a[k] - b[k]).abs()).fold(0.0, f64::max)
+    };
+    assert!(
+        turned(0.6) < 1e-9 && turned(3.4) < 1e-9,
+        "{} {}",
+        turned(0.6),
+        turned(3.4)
+    );
+    assert!(turned(1.0) > 1e-3 && turned(2.9) > 1e-3 && turned(0.85) > 1e-4 && turned(3.15) > 1e-4);
+    assert!(turned(0.85) < turned(1.0) && turned(3.15) < turned(2.9));
+}
+
 /// An arm told by name what to reach for says when it can't.
 #[test]
 fn a_named_reach_is_looked_at_too() {

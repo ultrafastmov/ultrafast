@@ -30,6 +30,9 @@ pub(crate) enum Moves {
     /// A camera's `look`: where the frame's middle is, and the depth of the
     /// layer its point is on, a hold.
     Look { home: P, depths: Vec<Option<Spot>> },
+    /// A figure's `look`. Numbers: the point, and how much it turns there
+    /// (`amount`: as much as it was told).
+    Gaze { amount: Option<Param> },
 }
 
 /// A bone lines stick by a point of it.
@@ -51,6 +54,7 @@ impl Moves {
             }
             Moves::Param => vec![0.0; 2],
             Moves::Look { home, .. } => home.to_vec(),
+            Moves::Gaze { .. } => vec![0.0; 3],
         }
     }
 }
@@ -164,7 +168,7 @@ impl Solved {
         let (t, frame) = (local(&self.list, when.t), local(&self.list, when.frame));
         match self.moves {
             Moves::Drawing => snap::now(&self.spans, t, frame, true, 0.0),
-            Moves::Limb { .. } => snap::now(&self.spans, t, frame, false, LIMB),
+            Moves::Limb { .. } | Moves::Gaze { .. } => snap::now(&self.spans, t, frame, false, LIMB),
             Moves::Param | Moves::Look { .. } => snap::now(&self.spans, t, frame, false, 0.0),
         }
     }
@@ -406,10 +410,7 @@ impl Solved {
         match &self.moves {
             Moves::Drawing => numbers(self.moved(now, when)),
             Moves::Limb { bones, .. } => {
-                let (a, b) = (self.point(now.from, when, t), self.point(now.to, when, t));
-                let w = |p: &Option<(P, f64)>| p.map_or(0.0, |p| p.1);
-                let much = w(&a) + (w(&b) - w(&a)) * now.u;
-                let p = self.between(a, b, &now);
+                let (p, much) = self.reach(&now, when, t);
                 let mut v = vec![p[0], p[1], much];
                 let held = match (now.to, now.from) {
                     (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(&self.holds[i].by),
@@ -428,6 +429,11 @@ impl Solved {
                 v
             }
             Moves::Param => self.value(now, when, t).to_vec(),
+            Moves::Gaze { amount } => {
+                let (p, much) = self.reach(&now, when, t);
+                let told = amount.as_ref().and_then(|a| a.eval(t)?.first().copied());
+                vec![p[0], p[1], much * told.unwrap_or(1.0)]
+            }
             Moves::Look { home, depths } => {
                 let i = match (now.to, now.from) {
                     (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(i),
@@ -441,6 +447,14 @@ impl Solved {
                 vec![of(0), of(1)]
             }
         }
+    }
+
+    /// Where something turns or reaches, and how much.
+    fn reach(&self, now: &Now, when: When, t: f64) -> (P, f64) {
+        let (a, b) = (self.point(now.from, when, t), self.point(now.to, when, t));
+        let w = |p: &Option<(P, f64)>| p.map_or(0.0, |p| p.1);
+        let much = w(&a) + (w(&b) - w(&a)) * now.u;
+        (self.between(a, b, now), much)
     }
 
     /// Between two points, on its way.
