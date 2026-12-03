@@ -1263,7 +1263,7 @@ mod tests {
         let sizes = p.sizes();
         assert_eq!(sizes["p0"], Size::ONE);
         assert_eq!(sizes["p3"].nodes, 64);
-        assert_eq!(sizes["p40"], Size::ENDLESS);
+        assert_eq!(sizes["p40"].nodes, u64::MAX);
         assert_eq!(sizes["ring"], Size::ENDLESS);
         // Used all the same, it is refused instead of filling the memory.
         for (part, why) in [
@@ -1441,7 +1441,7 @@ mod tests {
         }
         let some: Vec<(&str, &str)> = others.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         assert_eq!(troubles(&one(r#""n": {"op": ":p4"}"#, ""), &some), "");
-        refused("more than 50000 nodes", one(r#""n": {"op": ":p11"}"#, ""), &some);
+        refused("stands for 100000000000 nodes", one(r#""n": {"op": ":p11"}"#, ""), &some);
         let chain: Vec<(String, String)> = (0..3_000)
             .map(|k| (format!("c{k}"), one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": "word"}}}}"#, k + 1), "")))
             .collect();
