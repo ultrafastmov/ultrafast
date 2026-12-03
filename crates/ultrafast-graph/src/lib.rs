@@ -285,6 +285,41 @@ impl Param {
     }
 }
 
+/// A param read as `N` numbers at many times, found by its name once: one
+/// number stands for all of them, and what is missing is 0.
+pub enum Nums<'a, const N: usize> {
+    /// The same at any time.
+    Always([f64; N]),
+    /// The param, and what there is when it has no numbers.
+    Over(&'a Param, [f64; N]),
+}
+
+impl<'a, const N: usize> Nums<'a, N> {
+    /// `node`'s `name`; `default` when it has none.
+    pub fn of(node: &'a Node, name: &str, default: [f64; N]) -> Self {
+        match node.params.get(name) {
+            None => Nums::Always(default),
+            Some(p) if p.is_animated() => Nums::Over(p, default),
+            Some(p) => Nums::Always(Nums::Over(p, default).at(0.0)),
+        }
+    }
+
+    /// At local time `t`.
+    pub fn at(&self, t: f64) -> [f64; N] {
+        match self {
+            Nums::Always(v) => *v,
+            Nums::Over(p, default) => {
+                let mut v = [0.0; N];
+                match p.eval_to(t, &mut v) {
+                    None => *default,
+                    Some(1) => [v[0]; N],
+                    Some(_) => v,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Node {
     /// Operation name, for example `solid`, `shape`, `over`.

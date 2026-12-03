@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use ultrafast_graph::{Format, Node, Param};
+use ultrafast_graph::{Format, Node, Nums, Param};
 use unicode_script::{Script, UnicodeScript};
 
 /// Flattened geometry ready for upload: per segment two float4s,
@@ -1491,12 +1491,7 @@ impl Reader<'_> {
     /// `name` as `N` numbers, as [`Reader::vecn`] reads it: one number stands
     /// for all of them, and what is missing is 0.
     fn arr<const N: usize>(&self, name: &str, default: [f64; N]) -> [f64; N] {
-        let mut v = [0.0; N];
-        match self.node.params.get(name).and_then(|p| p.eval_to(self.t, &mut v)) {
-            None => default,
-            Some(1) => [v[0]; N],
-            Some(_) => v,
-        }
+        Nums::of(self.node, name, default).at(self.t)
     }
     fn num(&self, name: &str, default: f64) -> f64 {
         self.arr(name, [default])[0]
@@ -1516,14 +1511,41 @@ impl Reader<'_> {
 /// The node's own placement: position, anchor, scale, rotation (degrees).
 /// Unlike the `transform` op, geometry stays vector until rasterization.
 fn placement(r: &Reader, default_anchor: [f64; 2]) -> Affine {
-    let pos = r.arr("position", default_anchor);
-    let anchor = r.arr("anchor", default_anchor);
-    let scale = r.arr("scale", [1.0, 1.0]);
-    let rot = r.num("rotation", 0.0).to_radians();
-    Affine::translate(pos[0], pos[1])
-        .mul(Affine::rotate(rot))
-        .mul(Affine::scale(scale[0], scale[1]))
-        .mul(Affine::translate(-anchor[0], -anchor[1]))
+    Placement::of(r.node, default_anchor).at(r.t)
+}
+
+/// A node's own placement, its params found once: for asking at many times.
+pub struct Placement<'a> {
+    position: Nums<'a, 2>,
+    anchor: Nums<'a, 2>,
+    scale: Nums<'a, 2>,
+    rotation: Nums<'a, 1>,
+}
+
+impl<'a> Placement<'a> {
+    fn of(node: &'a Node, default_anchor: [f64; 2]) -> Self {
+        Placement {
+            position: Nums::of(node, "position", default_anchor),
+            anchor: Nums::of(node, "anchor", default_anchor),
+            scale: Nums::of(node, "scale", [1.0, 1.0]),
+            rotation: Nums::of(node, "rotation", [0.0]),
+        }
+    }
+
+    /// A path's (None: a shape's is in its outline).
+    pub fn of_path(node: &'a Node) -> Option<Self> {
+        (!node.params.contains_key(SHAPE)).then(|| Placement::of(node, [0.0, 0.0]))
+    }
+
+    /// At the node's own time `t`.
+    pub fn at(&self, t: f64) -> Affine {
+        let (pos, anchor, scale) = (self.position.at(t), self.anchor.at(t), self.scale.at(t));
+        let rot = self.rotation.at(t)[0].to_radians();
+        Affine::translate(pos[0], pos[1])
+            .mul(Affine::rotate(rot))
+            .mul(Affine::scale(scale[0], scale[1]))
+            .mul(Affine::translate(-anchor[0], -anchor[1]))
+    }
 }
 
 fn to_kurbo(a: Affine) -> kurbo::Affine {
@@ -2969,11 +2991,7 @@ pub fn text_node(
 /// The node's own placement affine at `t` (position, anchor, scale,
 /// rotation), as text and path geometry apply it.
 pub fn placement_affine(node: &Node, t: f64) -> Affine {
-    // (A shape's are in its outline.)
-    if node.params.contains_key(SHAPE) {
-        return Affine::IDENTITY;
-    }
-    placement(&Reader { id: "", node, t }, [0.0, 0.0])
+    Placement::of_path(node).map_or(Affine::IDENTITY, |p| p.at(t))
 }
 
 /// Hash of what a geometry's shape depends on apart from where it is
