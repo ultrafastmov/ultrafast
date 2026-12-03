@@ -315,6 +315,12 @@ shots one after another, each on a clock that starts at 0: moving a shot moves a
 ## group(source)
 part of a picture on its own clock: its `timing` (window, offset, speed, loop) reaches everything under it
 
+## snap
+things that stay where they touch, a line each: a point of one stuck to a point of another (a cup in a hand, a foot on a rung, a shadow under its owner, a camera's look on a hoof) through any camera, depth and blur; nothing reads it
+
+## touch
+points that should meet, a line each: moves nothing, `check` says where and when one misses and by how many px; nothing reads it
+
 ## mesh(texture)
 3D mesh (scene object for render3d); with items, thousands of blocks in one (buildings, roofs, columns)
 - `primitive`: enum(cube|plane|sphere|cylinder|cone|torus|text|path) = cube - unit-sized primitive, or extruded text / SVG path; with items, what each is unless it says
@@ -395,6 +401,7 @@ a 2D layer pinned to a point of a 3D `scene`: a label that follows a building, a
 - `anchor`: vec2 = [0,0] - the layer's point that lies there (a figure's feet) px
 - `offset`: vec2 = [0,0] - px it is moved by in the frame
 - `units`: number = 0 - px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size
+- `behind`: bool = true when it has `units` - what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden
 
 ## swarm
 particles that assemble into text (or a path) and scatter: progress 0..1
