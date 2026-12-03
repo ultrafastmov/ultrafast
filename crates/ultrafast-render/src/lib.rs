@@ -2179,11 +2179,16 @@ impl Renderer {
         };
         let n = match mb.max_samples {
             Some(max) if max > mb.samples => {
+                let (t0, t1) = (t - span / 2.0, t + span / 2.0);
+                let shown = match self.no_skip {
+                    true => live_groups(&active.plan, t),
+                    false => live_shown(&active.plan, doc, t, &[t0, t1]),
+                };
+                self.place_moving(&active.plan, doc, &moving, &shown, t)?;
                 // Motion measured in device texels: a larger view takes more
                 // samples for the same move, so it blurs as smoothly.
                 mb.samples_for(
-                    self.motion_extent_px(&active.plan, doc, &moving, t - span / 2.0, t + span / 2.0)
-                        / self.view.px as f64,
+                    self.motion_extent_px(&active.plan, doc, &moving, &shown, t0, t1) / self.view.px as f64,
                 )
             }
             _ => mb.samples,
@@ -2587,9 +2592,40 @@ impl Renderer {
         Ok(())
     }
 
+    /// Finds where every vector layer that moves is at the frame's own time
+    /// `t`, for [`Renderer::motion_extent_px`]: a frame takes the samples it
+    /// needs whichever frame was drawn before it, or none.
+    fn place_moving(
+        &mut self,
+        plan: &Plan,
+        doc: &Document,
+        moving: &[bool],
+        shown: &[bool],
+        t: f64,
+    ) -> Result<(), RenderError> {
+        let when = self.at(t);
+        let d = 1.0 / self.view.px as f64;
+        for (gi, g) in plan.groups.iter().enumerate() {
+            let Some(rc) = g.raster.as_ref().filter(|_| g.kind == GroupKind::Raster && shown[gi]) else {
+                continue;
+            };
+            let rn = &plan.nodes[rc.node];
+            let (lt, on) = local_time(rn, when);
+            if !on || !(moving[rc.node] || rc.transforms.iter().any(|&ti| moving[ti])) {
+                continue;
+            }
+            let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
+            let key = geom::geometry_key(&doc.nodes[&rn.id], lt, &outer);
+            self.encoding = Some(gi);
+            self.geometry(&rn.id, doc, lt, outer, key)?;
+        }
+        Ok(())
+    }
+
     /// How far (px) the fastest moving layer travels over the shutter
     /// [t0, t1], which sets how many samples an adaptive motion blur takes.
-    /// A vector layer is measured on its bounds as last drawn under its own
+    /// A vector layer (of a group `shown` now) is measured on its bounds at
+    /// the frame's time ([`Renderer::place_moving`]) under its own
     /// placement and the transforms it absorbs; any other moving transform
     /// on the corners of what it moves (its source's bounds); both mapped
     /// into the frame by the transforms after them, and only while on
@@ -2597,7 +2633,15 @@ impl Renderer {
     /// frame's corners, shapes and waves by their own measures. What it
     /// cannot measure (shaders, glyph animation) adds nothing: those take
     /// the format's `samples`.
-    fn motion_extent_px(&self, plan: &Plan, doc: &Document, moving: &[bool], t0: f64, t1: f64) -> f64 {
+    fn motion_extent_px(
+        &self,
+        plan: &Plan,
+        doc: &Document,
+        moving: &[bool],
+        shown: &[bool],
+        t0: f64,
+        t1: f64,
+    ) -> f64 {
         let (w, h) = (doc.format.width as f64, doc.format.height as f64);
         let tm = (t0 + t1) / 2.0;
         let n = plan.nodes.len();
@@ -2644,12 +2688,12 @@ impl Renderer {
         };
         let mut chained = vec![false; n];
         let mut most = 0.0f64;
-        for g in &plan.groups {
+        for (gi, g) in plan.groups.iter().enumerate() {
             let Some(rc) = g.raster.as_ref() else { continue };
             for &ti in &rc.transforms {
                 chained[ti] = true;
             }
-            if !moving[rc.node] && !rc.transforms.iter().any(|&ti| moving[ti]) {
+            if !shown[gi] || !moving[rc.node] && !rc.transforms.iter().any(|&ti| moving[ti]) {
                 continue;
             }
             let rn = &plan.nodes[rc.node];
