@@ -43,6 +43,7 @@ fn one_encoder_is_enough() {
     // The second worker has none: the first makes the film.
     let two = said(export(&s, "two.mp4", "1", "1", &["--workers", "2"]));
     assert!(two.contains("going on with 1 worker"), "{two}");
+    assert!(!two.contains("again"), "{two}");
     same_frames(&s.path("whole.mp4"), &s.path("two.mp4"));
 }
 

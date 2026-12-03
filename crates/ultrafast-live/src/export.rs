@@ -329,6 +329,7 @@ pub fn export_target(
         };
         let out = Partial::new(path, &target);
         let done = export_target_as(renderer, film, &out.file, target, opts, progress, run)
+            .map_err(final_error)
             .and_then(|r| Ok((r, out.finish()?)));
         return match done {
             Ok((mut report, bytes)) => {
@@ -361,7 +362,7 @@ pub fn export_target(
         starts: &starts,
         ..Run::file(&opts)
     };
-    let mut report = export_target_as(renderer, doc, &out.file, target, opts, progress, run)?;
+    let mut report = export_target_as(renderer, doc, &out.file, target, opts, progress, run).map_err(final_error)?;
     report.bytes = out.finish()?;
     Ok(report)
 }
@@ -778,7 +779,21 @@ fn no_encoder(waited: std::time::Duration, e: &str) -> String {
         0.0 => String::new(),
         s => format!(", and none came free in {s} s"),
     };
-    format!("{NO_ENCODER}{waited}: {e}. Run the same command again when other programs are done with some")
+    format!("{NO_ENCODER}{waited}: {e}")
+}
+
+/// The error an export ends with: where every encoder is in use, what to do.
+#[cfg(any(target_os = "linux", windows))]
+fn final_error(e: String) -> String {
+    match e.starts_with(NO_ENCODER) {
+        true => format!("{e}. Run the same command again when other programs are done with some"),
+        false => e,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn final_error(e: String) -> String {
+    e
 }
 
 /// A wait for an encoder that takes this long is told.
@@ -2182,7 +2197,7 @@ fn export_parts(
                     }
                     Short::Again => last = None,
                     Short::Fail => {
-                        board.fail(e);
+                        board.fail(final_error(e));
                         return timing;
                     }
                 },
