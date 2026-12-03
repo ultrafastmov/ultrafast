@@ -14732,6 +14732,578 @@
           "if": {
             "properties": {
               "op": {
+                "const": "rig"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "bend": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "forward",
+                            "back"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "the upper bone: which way the joint under it goes"
+                    },
+                    "blink": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: it shuts when the figure blinks"
+                    },
+                    "breath": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: how much it moves with breath"
+                    },
+                    "lag": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: s it follows late: tails, hair, cloth"
+                    },
+                    "leg": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "near",
+                            "far",
+                            "near_fore",
+                            "far_fore",
+                            "near_hind",
+                            "far_hind"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "the upper bone of a leg: which one (two legs: near, far)"
+                    },
+                    "looks": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "no",
+                            "head",
+                            "eyes"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: it turns (head) or shifts (eyes) toward `look`"
+                    },
+                    "mouth": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: it opens when the figure talks"
+                    },
+                    "parent": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: the bone that holds it"
+                    },
+                    "pivot": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: the point it turns about, at rest px"
+                    },
+                    "pose": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a pose: its name; its other keys are bones and the degrees each turns"
+                    },
+                    "shift": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a pose: px the whole figure moves"
+                    },
+                    "swing": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone: degrees it swings with each stride (arms: 20 and -20)"
+                    },
+                    "tip": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "maxItems": 2,
+                              "minItems": 2,
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "the lower bone of an arm or leg: where it ends (wrist, sole) px"
+                    }
+                  }
+                },
+                "type": "array"
+              },
+              "params": {
+                "patternProperties": {
+                  "^move_.+$": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "move_<bone>: px, with all it holds. Default: [0,0]."
+                  },
+                  "^pose_.+$": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "pose_<name>: 0..1, how much of a pose; several add up. Default: 0."
+                  },
+                  "^reach_.+$": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "reach_<bone>: the point of the scene the arm or leg that starts with it reaches, px"
+                  },
+                  "^reach_mix_.+$": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "reach_mix_<bone>: 0..1, how much it reaches. Default: 1."
+                  },
+                  "^turn_.+$": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "turn_<bone>: degrees on top of its poses. Default: 0."
+                  }
+                },
+                "properties": {
+                  "blink": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "1: it blinks now and then. Default: 0."
+                  },
+                  "breathe": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how much it breathes; 1 is calm. Default: 0."
+                  },
+                  "flip": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "it faces left. Default: false."
+                  },
+                  "gait": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "none",
+                          "idle",
+                          "walk",
+                          "run",
+                          "trot",
+                          "gallop"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how its legs step as it travels; idle: feet stay where they stand; none: legs are joints like any others. Default: none."
+                  },
+                  "in_place": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "it steps, and `travel` does not move it. Default: false."
+                  },
+                  "lift": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px feet lift. Default: by its gait and legs."
+                  },
+                  "look": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the point of the scene its head and eyes turn to, px"
+                  },
+                  "look_amount": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1. Default: 1."
+                  },
+                  "mouth": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how open its mouth is; drive it with {\"audio\": ...} to follow a voice. Default: 0."
+                  },
+                  "planted": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how much feet keep to the ground (0: legs as posed). Default: 1."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "where it stands px. Default: [0,0]."
+                  },
+                  "scale": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "size. Default: 1."
+                  },
+                  "seed": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "other blinks and chatter. Default: 1."
+                  },
+                  "stride": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px a stride takes it, before `scale`. Default: by its gait and legs."
+                  },
+                  "talk": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how much its mouth chatters. Default: 0."
+                  },
+                  "travel": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px it has gone the way it faces; animate it, and feet stay where they land. Default: 0."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
                 "const": "drop_shadow"
               }
             },
@@ -16722,6 +17294,7 @@
                 "frost",
                 "mist",
                 "steam",
+                "rig",
                 "drop_shadow",
                 "glow",
                 "vignette",

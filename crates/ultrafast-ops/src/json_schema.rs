@@ -73,7 +73,9 @@ pub fn json_schema() -> Value {
                 s["description"] = json!(desc);
             }
             // `axis_<tag>`: one param per variable-font axis.
-            if let Some(prefix) = name.strip_suffix("<tag>") {
+            if let Some(prefix) = name.strip_suffix('*') {
+                patterns.insert(format!("^{prefix}.+$"), s);
+            } else if let Some(prefix) = name.strip_suffix("<tag>") {
                 patterns.insert(format!("^{prefix}[A-Za-z0-9]{{4}}$"), s);
             } else {
                 props.insert(name.to_string(), s);

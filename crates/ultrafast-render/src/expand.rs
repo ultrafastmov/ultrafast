@@ -33,6 +33,10 @@ const PASSES: &[ExpandPass] = &[
         run: Renderer::pass_transitions,
     },
     ExpandPass {
+        used_by: |d| anywhere(d, rig::used_by),
+        run: Renderer::pass_rigs,
+    },
+    ExpandPass {
         used_by: |d| anywhere(d, effects::used_by),
         run: Renderer::pass_effects,
     },
@@ -79,6 +83,7 @@ const PER_INSTANCE: &[&str] = &[
     "cast_shadow",
     "scene2d",
     "camera2d",
+    "rig",
 ];
 
 /// An empty layer.
@@ -376,6 +381,26 @@ impl Renderer {
         self.everywhere(doc, camera2d::used_by, camera2d::expand)
     }
 
+    /// Rigs, with what follows a voice read first: their motion is worked
+    /// out here, before the rest of the film's sound is.
+    fn pass_rigs(&mut self, doc: &Document) -> Document {
+        let mut d = doc.clone();
+        let duration = d.format.duration;
+        let mut all: Vec<&mut ultrafast_graph::Node> = d.nodes.values_mut().collect();
+        all.extend(d.components.values_mut().flat_map(|c| c.nodes.values_mut()));
+        for n in all.into_iter().filter(|n| n.op == "rig") {
+            for p in n.params.values_mut() {
+                if let ultrafast_graph::Param::Audio { audio } = p {
+                    let audio = audio.clone();
+                    if let Some(keys) = self.audio_keys(&audio, duration) {
+                        *p = keys;
+                    }
+                }
+            }
+        }
+        self.everywhere(&d, rig::used_by, rig::expand)
+    }
+
     fn pass_effects(&mut self, doc: &Document) -> Document {
         self.everywhere(doc, effects::used_by, effects::expand)
     }
@@ -655,30 +680,42 @@ impl Renderer {
                 let ultrafast_graph::Param::Audio { audio } = p else {
                     continue;
                 };
-                let Some(env) = self.envelope(audio) else { continue };
-                let (lo, hi) = (
-                    audio.range.first().copied().unwrap_or(0.0),
-                    audio.range.get(1).copied().unwrap_or(1.0),
-                );
-                let n = (duration * 60.0).ceil() as usize + 1;
-                let keys: Vec<ultrafast_graph::Key> = (0..n)
-                    .map(|i| {
-                        let t = i as f64 / 60.0;
-                        let k = ((t + audio.start) * 120.0).round().max(0.0) as usize;
-                        let v = env.get(k).copied().unwrap_or(0.0) as f64;
-                        ultrafast_graph::Key {
-                            t,
-                            v: vec![lo + (hi - lo) * v],
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                baked.push((id.clone(), name.clone(), ultrafast_graph::Param::keyed(keys)));
+                let Some(keys) = self.audio_keys(audio, duration) else {
+                    continue;
+                };
+                baked.push((id.clone(), name.clone(), keys));
             }
         }
         for (id, name, p) in baked {
             doc.nodes.get_mut(&id).unwrap().params.insert(name, p);
         }
+    }
+
+    /// A param that follows a soundtrack, as keys (60 per second).
+    fn audio_keys(
+        &mut self,
+        audio: &ultrafast_graph::driver::AudioDriver,
+        duration: f64,
+    ) -> Option<ultrafast_graph::Param> {
+        let env = self.envelope(audio)?;
+        let (lo, hi) = (
+            audio.range.first().copied().unwrap_or(0.0),
+            audio.range.get(1).copied().unwrap_or(1.0),
+        );
+        let n = (duration * 60.0).ceil() as usize + 1;
+        let keys: Vec<ultrafast_graph::Key> = (0..n)
+            .map(|i| {
+                let t = i as f64 / 60.0;
+                let k = ((t + audio.start) * 120.0).round().max(0.0) as usize;
+                let v = env.get(k).copied().unwrap_or(0.0) as f64;
+                ultrafast_graph::Key {
+                    t,
+                    v: vec![lo + (hi - lo) * v],
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Some(ultrafast_graph::Param::keyed(keys))
     }
 
     pub(crate) fn envelope(&mut self, a: &ultrafast_graph::driver::AudioDriver) -> Option<Arc<Vec<f32>>> {

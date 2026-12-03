@@ -15,6 +15,7 @@ pub mod expr;
 mod flatten;
 mod items;
 pub mod mix;
+pub mod rig;
 pub mod sequence;
 mod timing;
 mod vals;

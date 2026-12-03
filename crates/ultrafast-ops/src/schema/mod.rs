@@ -8,6 +8,7 @@ mod draw;
 mod effects;
 mod film;
 mod light;
+mod rig;
 mod simulate;
 mod three;
 
@@ -86,7 +87,11 @@ const FAMILIES: &[&[OpSchema]] = &[
 
 /// Ops only some films use, by pack: known like any other, and left out of
 /// the list agents read first.
-const PACKS: &[(&str, &[OpSchema])] = &[("illustrated", light::OPS), ("illustrated", effects::PACK)];
+const PACKS: &[(&str, &[OpSchema])] = &[
+    ("illustrated", light::OPS),
+    ("illustrated", effects::PACK),
+    ("illustrated", rig::OPS),
+];
 
 fn schemas() -> impl Iterator<Item = &'static OpSchema> {
     FAMILIES
@@ -134,6 +139,8 @@ fn op_param(s: &OpSchema, k: &str) -> Option<&'static P> {
             || (k.starts_with('u') && p.0 == "u0" && k[1..].parse::<u8>().is_ok_and(|i| i < 16))
             || (k.starts_with('k') && p.0 == "k0" && k[1..].parse::<u8>().is_ok_and(|i| i < 5))
             || (k.starts_with("axis_") && p.0 == "axis_<tag>" && (6..=9).contains(&k.len()))
+            // (A name with a `*` stands for any: `turn_*`.)
+            || p.0.strip_suffix('*').is_some_and(|stem| k.len() > stem.len() && k.starts_with(stem))
     })
 }
 
@@ -498,7 +505,20 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                     );
                 }
                 for (k, why, severity) in item_problems(schema, item) {
+                    // (A pose's items are named after bones.)
+                    if node.op == "rig" && ultrafast_graph::rig::Rig::takes(node, item, &k) && severity == "warning" {
+                        continue;
+                    }
                     issue(&path, severity, format!("`{k}`: {why}"));
+                }
+            }
+            if node.op == "rig" {
+                for w in ultrafast_graph::rig::Rig::of(node).1 {
+                    let at = match w.at.as_str() {
+                        "" => path.clone(),
+                        item => format!("{path}#{item}"),
+                    };
+                    issue(&at, if w.error { "error" } else { "warning" }, w.why);
                 }
             }
             if let Some(layers) = node.layers() {

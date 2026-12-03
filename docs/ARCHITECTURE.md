@@ -370,6 +370,22 @@ The particle pass stamps copies from the sheet. The sheet grows in steps as
 cameras close in, and holds fewer moments when they don't fit. A mirrored copy
 has a picture of its own, so light on it comes from the same side.
 
+### Figures
+
+A `rig` is a list of bones and poses (`ultrafast-graph/src/rig.rs`, no drawing
+in it). The whole figure is worked out once a moment: poses and turns add up,
+each bone is carried by its parent, and what reaches is bent to its point. A
+bone becomes one transform over its art, the figure one more over all of them.
+
+- A step goes by the distance travelled, not by a clock. A foot on the ground
+  goes back exactly as the body goes forward, so it stays where it landed. The
+  body sinks as far as the legs need to reach, and rises only while no foot is
+  down. A figure that slows down puts its feet together.
+- What follows late (`lag`) compares the figure now and a moment ago: no
+  memory between frames.
+- A param that follows a voice is turned into keys before the figure is worked
+  out.
+
 ### Scenes and cameras
 
 A `scene2d` lists flat layers at different depths; a `camera2d` looks at one

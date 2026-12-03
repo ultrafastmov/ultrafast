@@ -318,6 +318,7 @@ export type OpName =
   | "frost"
   | "mist"
   | "steam"
+  | "rig"
   | "drop_shadow"
   | "glow"
   | "vignette"
@@ -422,6 +423,7 @@ export const OPS: readonly OpName[] = [
   "frost",
   "mist",
   "steam",
+  "rig",
   "drop_shadow",
   "glow",
   "vignette",
@@ -2847,6 +2849,59 @@ export interface SteamNode {
   timing?: Timing;
 }
 
+/** Params of `rig`. */
+export interface RigParams {
+  /** 1: it blinks now and then. Default: 0. */
+  blink?: Param<number>;
+  /** how much it breathes; 1 is calm. Default: 0. */
+  breathe?: Param<number>;
+  /** it faces left. Default: false. */
+  flip?: Param<boolean>;
+  /** how its legs step as it travels; idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
+  gait?: Param<"none" | "idle" | "walk" | "run" | "trot" | "gallop">;
+  /** it steps, and `travel` does not move it. Default: false. */
+  in_place?: Param<boolean>;
+  /** px feet lift. Default: by its gait and legs. */
+  lift?: Param<number>;
+  /** the point of the scene its head and eyes turn to, px */
+  look?: Param<number | [number, number]>;
+  /** 0..1. Default: 1. */
+  look_amount?: Param<number>;
+  /** 0..1, how open its mouth is; drive it with {"audio": ...} to follow a voice. Default: 0. */
+  mouth?: Param<number>;
+  /** 0..1, how much feet keep to the ground (0: legs as posed). Default: 1. */
+  planted?: Param<number>;
+  /** where it stands px. Default: [0,0]. */
+  position?: Param<number | [number, number]>;
+  /** size. Default: 1. */
+  scale?: Param<number>;
+  /** other blinks and chatter. Default: 1. */
+  seed?: Param<number>;
+  /** px a stride takes it, before `scale`. Default: by its gait and legs. */
+  stride?: Param<number>;
+  /** 0..1, how much its mouth chatters. Default: 0. */
+  talk?: Param<number>;
+  /** px it has gone the way it faces; animate it, and feet stay where they land. Default: 0. */
+  travel?: Param<number>;
+  /** Keys matching `^move_.+$`: move_<bone>: px, with all it holds. Default: [0,0]. */
+  [key: `move_${string}`]: Param<number | [number, number]>;
+  /** Keys matching `^pose_.+$`: pose_<name>: 0..1, how much of a pose; several add up. Default: 0. */
+  [key: `pose_${string}`]: Param<number>;
+  /** Keys matching `^reach_.+$`: reach_<bone>: the point of the scene the arm or leg that starts with it reaches, px */
+  [key: `reach_${string}`]: Param<number | [number, number]>;
+  /** Keys matching `^reach_mix_.+$`: reach_mix_<bone>: 0..1, how much it reaches. Default: 1. */
+  [key: `reach_mix_${string}`]: Param<number>;
+  /** Keys matching `^turn_.+$`: turn_<bone>: degrees on top of its poses. Default: 0. */
+  [key: `turn_${string}`]: Param<number>;
+}
+
+/** A `rig` node. */
+export interface RigNode {
+  op: "rig";
+  params?: RigParams;
+  timing?: Timing;
+}
+
 /** Params of `drop_shadow`. */
 export interface DropShadowParams {
   /** Default: #000000. */
@@ -3378,6 +3433,7 @@ export type Node =
   | FrostNode
   | MistNode
   | SteamNode
+  | RigNode
   | DropShadowNode
   | GlowNode
   | VignetteNode
@@ -3482,6 +3538,7 @@ export interface OpParams {
   frost: FrostParams;
   mist: MistParams;
   steam: SteamParams;
+  rig: RigParams;
   drop_shadow: DropShadowParams;
   glow: GlowParams;
   vignette: VignetteParams;

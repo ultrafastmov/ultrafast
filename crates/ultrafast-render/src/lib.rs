@@ -46,6 +46,7 @@ mod raster;
 pub mod raymarch;
 mod reach;
 pub mod review;
+mod rig;
 pub mod scene3d;
 mod sim;
 mod specialize;

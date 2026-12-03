@@ -1,0 +1,121 @@
+//! Figures with bones. Each bone of a `rig` becomes one transform over its
+//! art, its place worked out for the whole figure once a moment
+//! (`ultrafast_graph::rig`), and the figure one more over all of them.
+
+use crate::expand::Expansion;
+use crate::looks::{Nodes, clear, node};
+use std::sync::Arc;
+use ultrafast_graph::computed::{Motion, Shared};
+use ultrafast_graph::rig::{PER_BONE, ROOT, Rig};
+use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing};
+
+pub fn used_by(doc: &Document) -> bool {
+    doc.nodes.values().any(|n| n.op == "rig")
+}
+
+/// Every rig of `doc` as the nodes it stands for.
+pub fn expand(doc: &Document) -> Expansion {
+    let mut d = doc.clone();
+    let mut problems = Vec::new();
+    for (id, n) in doc.nodes.iter().filter(|(_, n)| n.op == "rig") {
+        match Rig::of(n) {
+            (Some(rig), _) => d.nodes.extend(nodes(id, n, rig)),
+            (None, bad) => {
+                let why = bad.into_iter().filter(|w| w.error);
+                problems.extend(why.map(|w| (named(id, &w.at), w.why)));
+                d.nodes.insert(id.clone(), clear());
+            }
+        }
+    }
+    (d, problems)
+}
+
+fn named(id: &str, item: &str) -> String {
+    match item {
+        "" => id.to_string(),
+        item => format!("{id}#{item}"),
+    }
+}
+
+fn nodes(id: &str, n: &Node, rig: Rig) -> Nodes {
+    let bones: Vec<(String, Option<NodeId>, [f64; 2])> = rig
+        .bones()
+        .map(|(name, source, pivot)| (name.to_string(), source.cloned(), pivot))
+        .collect();
+    // (from, len) of the numbers a param is.
+    let of: Box<dyn Fn(usize, usize) -> Param> = if rig.moves() {
+        let shared: Arc<Shared> = Shared::new(rig);
+        Box::new(move |from, len| {
+            Param::Computed(Computed {
+                of: shared.clone(),
+                from,
+                len,
+            })
+        })
+    } else {
+        let all = rig.at(0.0);
+        Box::new(move |from, len| match len {
+            1 => Param::Number(all[from]),
+            _ => Param::Vector(all[from..from + len].to_vec()),
+        })
+    };
+    let clock = n.timing.map(|t| Timing {
+        in_point: None,
+        out_point: None,
+        ..t
+    });
+    let mut out = Nodes::new();
+    let mut shown: Vec<NodeId> = Vec::new();
+    for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
+        let Some(source) = source else { continue };
+        let at = ROOT + PER_BONE * b;
+        let mut t = node(
+            "transform",
+            [
+                ("anchor", Param::Vector(pivot.to_vec())),
+                ("position", of(at, 2)),
+                ("rotation", of(at + 2, 1)),
+                ("scale", of(at + 3, 2)),
+            ],
+            [("source", source)],
+        );
+        t.timing = clock;
+        let name = format!("{id}/{name}");
+        out.insert(name.clone(), t);
+        shown.push(name);
+    }
+    let all = format!("{id}/figure");
+    let mut over = node("over", [], []);
+    match shown.len() {
+        0 => over = clear(),
+        1 => over = node("opacity", [], [("source", shown[0].clone())]),
+        _ => {
+            for (k, s) in shown.into_iter().enumerate() {
+                over.inputs.insert(format!("in{k}"), s);
+            }
+        }
+    }
+    out.insert(all.clone(), over);
+    let mut whole = node(
+        "transform",
+        [
+            ("anchor", Param::Vector(vec![0.0, 0.0])),
+            ("position", of(0, 2)),
+            ("scale", of(2, 2)),
+        ],
+        [("source", all)],
+    );
+    whole.timing = clock;
+    let Some(window) = n.timing.filter(Timing::has_window) else {
+        out.insert(id.to_string(), whole);
+        return out;
+    };
+    // Outside its window a figure shows nothing.
+    let (stood, empty) = (format!("{id}/stood"), format!("{id}/empty"));
+    out.insert(stood.clone(), whole);
+    out.insert(empty.clone(), clear());
+    let mut gate = node("mix", [("t", Param::Number(1.0))], [("a", empty), ("b", stood)]);
+    gate.timing = Some(window);
+    out.insert(id.to_string(), gate);
+    out
+}

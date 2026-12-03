@@ -931,4 +931,4 @@ copperplate engraving: tone to hatching, contours inked, dark backdrop left as p
 - `paper_r`: number = 0.93 
 - `spacing`: number = 6.0 
 
-Illustrated films (flat drawn figures, lit scenes) have 18 more ops: toon, relight, light_pool, cast_shadow, moon, milky_way, aurora, torch, embers, ripples, splashes, drip_curtain, lightning, spindrift, breath, frost, mist, steam. `uf ops --pack illustrated` lists them.
+Illustrated films (flat drawn figures, lit scenes) have 19 more ops: toon, relight, light_pool, cast_shadow, moon, milky_way, aurora, torch, embers, ripples, splashes, drip_curtain, lightning, spindrift, breath, frost, mist, steam, rig. `uf ops --pack illustrated` lists them.
