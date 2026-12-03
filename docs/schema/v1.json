@@ -7068,6 +7068,20 @@
                     ],
                     "description": "the point it is pinned to. Default: [0,0,0]."
                   },
+                  "behind": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden. Default: true when it has `units`."
+                  },
                   "offset": {
                     "anyOf": [
                       {

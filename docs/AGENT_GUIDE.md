@@ -17,7 +17,10 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
 2. **Learn the vocabulary**: `ultrafast ops` (JSON: every op, its ports, params,
    types, defaults; built-in looks included). Human-readable: [OPS.md](OPS.md).
 3. **Check**: `ultrafast check film.json` reports unknown ops, misspelled params
-   (with suggestions), wrongly shaped values, broken shaders and missing files.
+   (with suggestions), wrongly shaped values, broken shaders and missing files,
+   and things that should touch and don't (`man.hand_near` misses `cup.handle`
+   by up to 14 px from 2.1 to 2.6 s). `--no-gpu` leaves out what needs a GPU.
+   Say what should touch in a `touch` list, or let a `snap` list keep it so.
 4. **Look**: `ultrafast sheet film.json --count 10` renders a labeled contact
    sheet: the fastest way to review motion in one image. `ultrafast render
    film.json --t 2.5 --out f.png` for one exact frame. `ultrafast inspect

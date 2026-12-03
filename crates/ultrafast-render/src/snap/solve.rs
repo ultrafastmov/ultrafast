@@ -4,7 +4,7 @@
 use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
 use crate::ops::Affine;
 use std::sync::{Arc, OnceLock};
-use ultrafast_graph::computed::{Motion, Shared};
+use ultrafast_graph::computed::{Motion, Shared, guessed};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
 use ultrafast_graph::{Computed, Format, Param, Timing};
@@ -30,6 +30,9 @@ pub(crate) enum Moves {
     /// A camera's `look`: where the frame's middle is, and the depth of the
     /// layer its point is on, a hold.
     Look { home: P, depths: Vec<Option<Spot>> },
+    /// A figure's `look`. Numbers: the point, and how much it turns there
+    /// (`amount`: as much as it was told).
+    Gaze { amount: Option<Param> },
 }
 
 /// A bone lines stick by a point of it.
@@ -51,6 +54,7 @@ impl Moves {
             }
             Moves::Param => vec![0.0; 2],
             Moves::Look { home, .. } => home.to_vec(),
+            Moves::Gaze { .. } => vec![0.0; 3],
         }
     }
 }
@@ -164,15 +168,16 @@ impl Solved {
         let (t, frame) = (local(&self.list, when.t), local(&self.list, when.frame));
         match self.moves {
             Moves::Drawing => snap::now(&self.spans, t, frame, true, 0.0),
-            Moves::Limb { .. } => snap::now(&self.spans, t, frame, false, LIMB),
+            Moves::Limb { .. } | Moves::Gaze { .. } => snap::now(&self.spans, t, frame, false, LIMB),
             Moves::Param | Moves::Look { .. } => snap::now(&self.spans, t, frame, false, 0.0),
         }
     }
 
-    /// The moment a hold lets go.
+    /// The last moment a hold still holds. (Not the one it lets go at: by
+    /// then what it was stuck to may be stuck to it, a cup that was reached
+    /// for and is now in the hand.)
     fn end(&self, i: usize) -> When {
-        let t = film_time(&self.list, self.spans[i].until);
-        When { t, frame: t }
+        When::just_before(film_time(&self.list, self.spans[i].until))
     }
 
     fn eval(&self, p: &Option<Param>, when: When) -> Option<Vec<f64>> {
@@ -307,20 +312,36 @@ impl Solved {
             };
             // As if it were drawn on it: turned, and mirrored, with it.
             let onto = self.onto(i, when);
+            let extra = extra.unwrap_or(0.0).to_radians();
+            if h.hold.size {
+                // And stretched as that is.
+                let (to, from) = match h.to.angle.zip(h.by.angle) {
+                    Some((to, by)) => (to.to_radians(), way(own, by)),
+                    None => (0.0, 0.0),
+                };
+                let on_it = turns(onto).mul(Affine::rotate(to + extra - from));
+                return self.at_spot(i, when, own, on_it);
+            }
             let flip = if onto.det() < 0.0 { -1.0 } else { 1.0 };
             let (to, from) = match h.to.angle.zip(h.by.angle) {
                 Some((to, by)) => (way(onto, to), way(own, by)),
                 None => (way(onto, 0.0), 0.0),
             };
-            turn = Affine::rotate(to + flip * extra.unwrap_or(0.0).to_radians())
+            turn = Affine::rotate(to + flip * extra)
                 .mul(Affine::scale(1.0, flip))
                 .mul(Affine::rotate(-from));
         }
-        let (q, s) = (self.spot(i, when), self.size(i, when));
-        let by = apply(own, h.by.at.at(when));
+        let s = self.size(i, when);
+        self.at_spot(i, when, own, turn.mul(Affine::scale(s, s)))
+    }
+
+    /// A drawing turned (and stretched) by `turn`, with its stuck point where
+    /// hold `i` puts it. `own`: how it moves by itself.
+    fn at_spot(&self, i: usize, when: When, own: Affine, turn: Affine) -> Affine {
+        let q = self.spot(i, when);
+        let by = apply(own, self.holds[i].by.at.at(when));
         Affine::translate(q[0], q[1])
             .mul(turn)
-            .mul(Affine::scale(s, s))
             .mul(Affine::translate(-by[0], -by[1]))
     }
 
@@ -389,10 +410,7 @@ impl Solved {
         match &self.moves {
             Moves::Drawing => numbers(self.moved(now, when)),
             Moves::Limb { bones, .. } => {
-                let (a, b) = (self.point(now.from, when, t), self.point(now.to, when, t));
-                let w = |p: &Option<(P, f64)>| p.map_or(0.0, |p| p.1);
-                let much = w(&a) + (w(&b) - w(&a)) * now.u;
-                let p = self.between(a, b, &now);
+                let (p, much) = self.reach(&now, when, t);
                 let mut v = vec![p[0], p[1], much];
                 let held = match (now.to, now.from) {
                     (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(&self.holds[i].by),
@@ -411,6 +429,11 @@ impl Solved {
                 v
             }
             Moves::Param => self.value(now, when, t).to_vec(),
+            Moves::Gaze { amount } => {
+                let (p, much) = self.reach(&now, when, t);
+                let told = amount.as_ref().and_then(|a| a.eval(t)?.first().copied());
+                vec![p[0], p[1], much * told.unwrap_or(1.0)]
+            }
             Moves::Look { home, depths } => {
                 let i = match (now.to, now.from) {
                     (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(i),
@@ -424,6 +447,14 @@ impl Solved {
                 vec![of(0), of(1)]
             }
         }
+    }
+
+    /// Where something turns or reaches, and how much.
+    fn reach(&self, now: &Now, when: When, t: f64) -> (P, f64) {
+        let (a, b) = (self.point(now.from, when, t), self.point(now.to, when, t));
+        let w = |p: &Option<(P, f64)>| p.map_or(0.0, |p| p.1);
+        let much = w(&a) + (w(&b) - w(&a)) * now.u;
+        (self.between(a, b, now), much)
     }
 
     /// Between two points, on its way.
@@ -532,7 +563,11 @@ impl Motion for Late {
     fn at(&self, t: f64) -> Vec<f64> {
         match self.0.solved.get() {
             Some(s) => s.at(t),
-            None => self.0.rest.clone(),
+            // (Asked while the film is still being laid out.)
+            None => {
+                guessed();
+                self.0.rest.clone()
+            }
         }
     }
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use ultrafast_graph::snap::{self, Tie};
 use ultrafast_graph::{Document, Node};
 use ultrafast_render::{media_path, ops};
 
@@ -27,6 +28,8 @@ pub struct Keys<'a> {
     /// written.
     base: [u8; 32],
     simulated: bool,
+    /// What is stuck to what.
+    ties: Vec<Tie>,
 }
 
 impl<'a> Keys<'a> {
@@ -79,6 +82,7 @@ impl<'a> Keys<'a> {
             nodes,
             base,
             simulated: simulated(doc),
+            ties: snap::ties(doc),
         }
     }
 
@@ -99,10 +103,24 @@ impl<'a> Keys<'a> {
                 stack.extend(self.shown(id, n, first, last));
             }
         }
+        // What it shows may be stuck to things it doesn't.
+        let mut held = vec![false; self.ties.len()];
+        loop {
+            let here = |t: &Tie| t.moves.as_ref().is_none_or(|id| seen.contains(id.as_str()));
+            let Some(k) = (0..held.len()).find(|k| !held[*k] && here(&self.ties[*k])) else {
+                break;
+            };
+            held[k] = true;
+            seen.extend(self.ties[k].on.iter().map(String::as_str));
+        }
         let mut ids: Vec<&str> = seen.into_iter().collect();
         ids.sort_unstable();
         let mut h = blake3::Hasher::new();
         h.update(&self.base);
+        for (t, _) in self.ties.iter().zip(&held).filter(|(_, held)| **held) {
+            h.update(t.said.as_bytes());
+            h.update(b"\0");
+        }
         for id in ids {
             h.update(id.as_bytes());
             h.update(b"\0");
@@ -436,6 +454,69 @@ mod tests {
                 "sound is mixed in at the end"
             );
         }
+    }
+
+    /// A cup is seen from 10 to 20 s, in the hand of a man seen until 10 s; the
+    /// list is the film's own.
+    #[test]
+    fn what_a_shot_is_stuck_to_changes_its_parts() {
+        let film = |man: f64, bird: f64, until: f64, after: f64| {
+            let d = Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+                "nodes": {
+                    "art": {"op": "path", "params": {"kind": "circle", "radius": 5, "center": [10, 10]}},
+                    "man": {"op": "transform", "inputs": {"source": "art"}, "params": {"position": [man, 10]}},
+                    "cup": {"op": "path", "params": {"kind": "circle", "radius": 2, "center": [10, 10]}},
+                    "bird": {"op": "path", "params": {"kind": "circle", "radius": bird, "center": [1, 1]}},
+                    "hat": {"op": "path", "params": {"kind": "circle", "radius": 3, "center": [1, 1]}},
+                    "paper": {"op": "solid", "params": {"color": "#202020"}},
+                    "one": {"op": "over", "inputs": {"fg": "man", "bg": "paper"}, "timing": {"in": 0, "out": 10}},
+                    "two": {"op": "over", "inputs": {"fg": "cup", "bg": "one"}, "timing": {"in": 10, "out": 20}},
+                    "film": {"op": "over", "inputs": {"fg": "hat", "bg": "two"}, "timing": {"in": 20, "out": 30}},
+                    "near": {"op": "over", "inputs": {"fg": "bird", "bg": "paper"}},
+                    "holds": {"op": "snap", "items": [
+                        {"what": "cup", "to": "man", "until": until},
+                        {"what": "hat", "to": [5, after]}]}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            [key(&d, 0.0, 9.0), key(&d, 12.0, 18.0), key(&d, 22.0, 28.0)]
+        };
+        let a = film(20.0, 4.0, 15.0, 5.0);
+        // The man moves: so does the cup. The hat and the paper stay.
+        let b = film(21.0, 4.0, 15.0, 5.0);
+        assert!(a[0] != b[0] && a[1] != b[1] && a[2] == b[2]);
+        // The hand lets go at another time.
+        let b = film(20.0, 4.0, 16.0, 5.0);
+        assert!(a[0] == b[0] && a[1] != b[1] && a[2] == b[2]);
+        // Another line is of other parts, what nothing holds of none.
+        let b = film(20.0, 4.0, 15.0, 6.0);
+        assert!(a[0] == b[0] && a[1] == b[1] && a[2] != b[2]);
+        assert_eq!(a, film(20.0, 9.0, 15.0, 5.0));
+    }
+
+    /// A light at a lamp is drawn again when the lamp moves.
+    #[test]
+    fn a_named_point_changes_the_parts_that_follow_it() {
+        let film = |lamp: f64| {
+            let d = Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+                "nodes": {
+                    "art": {"op": "path", "params": {"kind": "circle", "radius": 5, "center": [10, 10]}},
+                    "lamp": {"op": "transform", "inputs": {"source": "art"}, "params": {"position": [lamp, 10]}},
+                    "glow": {"op": "shape", "params": {"center": "lamp", "size": [8, 8]}},
+                    "paper": {"op": "solid", "params": {"color": "#202020"}},
+                    "one": {"op": "over", "inputs": {"fg": "lamp", "bg": "paper"}, "timing": {"in": 0, "out": 10}},
+                    "film": {"op": "over", "inputs": {"fg": "glow", "bg": "one"}, "timing": {"in": 10, "out": 20}}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            [key(&d, 0.0, 9.0), key(&d, 12.0, 18.0), key(&d, 22.0, 28.0)]
+        };
+        let (a, b) = (film(20.0), film(30.0));
+        assert!(a[0] != b[0] && a[1] != b[1] && a[2] == b[2]);
     }
 
     #[test]

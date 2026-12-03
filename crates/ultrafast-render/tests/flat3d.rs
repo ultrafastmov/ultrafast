@@ -9,12 +9,12 @@ const W: usize = 320;
 const H: usize = 200;
 
 fn draw(r: &mut Renderer, nodes: Value, t: f64) -> Vec<u8> {
-    let d = Document::from_json(
-        &json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 4},
-            "output": "o", "nodes": nodes})
-        .to_string(),
-    )
-    .unwrap();
+    draw_in(r, json!({"width": W, "height": H, "fps": 30, "duration": 4}), nodes, t)
+}
+
+fn draw_in(r: &mut Renderer, format: Value, nodes: Value, t: f64) -> Vec<u8> {
+    let d = Document::from_json(&json!({"version": 1, "format": format, "output": "o", "nodes": nodes}).to_string())
+        .unwrap();
     let px = r.render_rgba8(&d, t).unwrap().0;
     assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
     let issues = ultrafast_render::schema::check(&d);
@@ -152,4 +152,158 @@ fn a_pinned_layer_follows_its_point() {
     };
     let (a, b) = (mid(&draw(&mut r, n.clone(), 0.0)), mid(&draw(&mut r, n, 1.0)));
     assert!(a > 190 && b > 190, "{a} {b}");
+}
+
+/// A town with a low house in front and a tall one behind, and a person
+/// `units` px a world unit high pinned at `at`.
+fn street(at: Value, more: Value) -> Value {
+    let mut nodes = town(
+        json!({
+            "block": {"op": "mesh", "items": [
+                {"at": [4, -2, 4], "size": [2, 2.2, 2], "color": "#40a060"},
+                {"at": [-4, -2, -4], "size": [3, 6, 3], "color": "#a04060"},
+                {"at": [0, -2.2, 0], "size": [30, 0.2, 30], "color": "#d8c8a0"}]},
+            "scene": {"op": "render3d", "inputs": {"camera": "cam", "sun": "sun", "block": "block"},
+                "params": {"shading": "toon", "background": "#86b8d8"}},
+            "man": {"op": "path", "params": {"d": "M-8 -70L8 -70L8 0L-8 0Z", "color": "#202060"}},
+            "there": {"op": "pin3d", "inputs": {"source": "man", "scene": "scene"}, "params": {"at": at, "units": 20}},
+            "o": {"op": "over", "inputs": ["scene", "there"]}}),
+        json!({}),
+    );
+    for (k, v) in more.as_object().unwrap() {
+        nodes[k] = v.clone();
+    }
+    nodes
+}
+
+fn is_man(p: [u8; 4]) -> bool {
+    p.iter().zip([0x20, 0x20, 0x60]).all(|(a, b)| a.abs_diff(b) < 10)
+}
+
+fn man(px: &[u8]) -> usize {
+    (0..W * H)
+        .filter(|i| is_man([px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]]))
+        .count()
+}
+
+#[test]
+fn a_pinned_person_passes_behind_a_house() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    // In the open, behind the low house, and in front of the tall one.
+    let open = man(&draw(&mut r, street(json!([4, -2, -1]), json!({})), 0.0));
+    let behind = man(&draw(&mut r, street(json!([2.6, -2, 2.6]), json!({})), 0.0));
+    let before = man(&draw(&mut r, street(json!([-1, -2, -1]), json!({})), 0.0));
+    let label = man(&draw(
+        &mut r,
+        street(
+            json!([2.6, -2, 2.6]),
+            json!({"there": {"op": "pin3d", "inputs": {"source": "man", "scene": "scene"},
+                "params": {"at": [2.6, -2, 2.6], "units": 20, "behind": false}}}),
+        ),
+        0.0,
+    ));
+    assert!(open > 500 && before.abs_diff(open) < 20, "{open} {before}");
+    assert!(behind > 100 && behind < open * 7 / 10, "{behind} of {open}");
+    assert!(label.abs_diff(open) < 20, "{label} {open}");
+}
+
+#[test]
+fn its_edges_are_the_houses_edges() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let at = json!([2.6, -2, 2.6]);
+    let all = draw(&mut r, street(at.clone(), json!({})), 0.0);
+    // The same from its parts: the town, the house in front of them alone,
+    // and the person alone.
+    let only = |o: &str| json!({"o": {"op": "opacity", "inputs": {"source": o}}});
+    let town = draw(&mut r, street(at.clone(), only("scene")), 0.0);
+    let person = draw(&mut r, street(at.clone(), only("there")), 0.0);
+    let alone = draw(
+        &mut r,
+        street(
+            at.clone(),
+            json!({"o": {"op": "opacity", "inputs": {"source": "there"}},
+                "there": {"op": "pin3d", "inputs": {"source": "man", "scene": "scene"}, "params": {"at": at, "units": 20, "behind": false}}}),
+        ),
+        0.0,
+    );
+    let front = draw(
+        &mut r,
+        street(
+            json!([2.6, -2, 2.6]),
+            json!({"o": {"op": "opacity", "inputs": {"source": "scene"}},
+                "block": {"op": "mesh", "items": [{"at": [4, -2, 4], "size": [2, 2.2, 2], "color": "#40a060"}]},
+                "scene": {"op": "render3d", "inputs": {"camera": "cam", "sun": "sun", "block": "block"}, "params": {"shading": "toon"}}}),
+        ),
+        0.0,
+    );
+    let lin = |c: u8| {
+        let c = c as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    // (Straight colors; premultiplied, linear.)
+    let of = |px: &[u8], i: usize| {
+        let a = px[i * 4 + 3] as f64 / 255.0;
+        [0, 1, 2, 3].map(|k| if k == 3 { a } else { lin(px[i * 4 + k]) * a })
+    };
+    let (mut worst, mut mixed) = (0.0f64, 0);
+    for i in 0..W * H {
+        let (s, f, p) = (of(&town, i), of(&front, i), of(&alone, i));
+        let want = [0, 1, 2].map(|k| s[k] * (1.0 - p[3]) + p[3] * f[k] + (1.0 - f[3]) * p[k]);
+        let is = of(&all, i);
+        for k in 0..3 {
+            worst = worst.max((is[k] - want[k]).abs());
+        }
+        mixed += (f[3] > 0.1 && f[3] < 0.9 && p[3] > 0.5) as usize;
+    }
+    // (There are pixels on the house's edge over the person, or this says
+    // nothing.)
+    assert!(mixed > 10, "{mixed}");
+    assert!(worst < 0.02, "{worst}");
+    // The layer by itself is cut to where the person is.
+    let grown = (0..W * H)
+        .filter(|i| person[i * 4 + 3] > alone[i * 4 + 3].saturating_add(2))
+        .count();
+    assert_eq!(grown, 0);
+}
+
+#[test]
+fn they_walk_behind_it_frame_by_frame_and_blurred() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let walk = json!({"keys": [[0, [5.5, -2, -0.5]], [1, [-0.5, -2, 5.5]]]});
+    let mut seen = Vec::new();
+    for k in 0..=10 {
+        let t = k as f64 / 10.0;
+        seen.push(man(&draw(&mut r, street(walk.clone(), json!({})), t)));
+    }
+    let (most, least) = (*seen.iter().max().unwrap(), *seen.iter().min().unwrap());
+    assert!(seen[0] > 500 && least < most * 7 / 10, "{seen:?}");
+    // A camera that turns at the same time: what hides them turns too.
+    let mut nodes = street(walk, json!({}));
+    nodes["cam"]["params"]["orbit"] = json!({"keys": [[0, [35, 35.26, 50]], [1, [55, 35.26, 50]]]});
+    let turned = man(&draw(&mut r, nodes.clone(), 0.5));
+    assert!(turned < most * 8 / 10, "{turned} {most}");
+    // Blurred: where the house is in every sample, the person is in none.
+    let blur = json!({"width": W, "height": H, "fps": 30, "duration": 4, "motion_blur": {"samples": 8, "shutter": 1}});
+    let mut town = nodes.clone();
+    town["o"] = json!({"op": "opacity", "inputs": {"source": "scene"}});
+    let mut front = town.clone();
+    front["block"] = json!({"op": "mesh", "items": [{"at": [4, -2, 4], "size": [2, 2.2, 2], "color": "#40a060"}]});
+    front["scene"]["params"]["background"] = json!("#00000000");
+    let mut differ = 0;
+    for k in [12, 15, 18] {
+        let t = k as f64 / 30.0;
+        let all = draw_in(&mut r, blur.clone(), nodes.clone(), t);
+        let town = draw_in(&mut r, blur.clone(), town.clone(), t);
+        let front = draw_in(&mut r, blur.clone(), front.clone(), t);
+        for i in 0..W * H {
+            let same = (0..4).all(|c| all[i * 4 + c].abs_diff(town[i * 4 + c]) < 3);
+            assert!(same || front[i * 4 + 3] < 255, "at {t}: {} {}", i % W, i / W);
+            differ += !same as usize;
+        }
+    }
+    assert!(differ > 1500, "{differ}");
 }

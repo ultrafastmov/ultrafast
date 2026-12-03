@@ -10,7 +10,7 @@
 //   [36..52]   normal matrix (inverse-transpose of model), row-major
 //   [52..56]   base color (linear, straight alpha)
 //   [56] metallic  [57] roughness  [58] has texture  [59] opacity
-//   [60..63]   emissive (linear)
+//   [60..63]   emissive (linear)  [63] where a cut is (fs_front; 0: none)
 //   [64..67]   camera position  [67] light count
 //   [68..71]   ambient sky color  [71] ambient intensity
 //   [72..75]   ambient ground color
@@ -232,8 +232,7 @@ float4 glass(VOut i, float3 n, float3 v, float4 base) {
     return float4(col * alpha, alpha);
 }
 
-[shader("fragment")]
-float4 fs_mesh(VOut i) : SV_Target {
+float4 shade(VOut i) {
     float3 n = normalize(i.normal);
     float3 v = normalize(p3(64) - i.world);
     // Double-sided: light the side facing the camera.
@@ -354,4 +353,19 @@ float4 fs_mesh(VOut i) : SV_Target {
     }
     float alpha = saturate(base.a * P[59]);
     return float4(color * alpha, alpha);
+}
+
+[shader("fragment")]
+float4 fs_mesh(VOut i) : SV_Target {
+    return shade(i);
+}
+
+// What stands in front of a pinned layer: on the camera's side of the plane
+// through it, and above the ground it stands on. ([63] where those are: the
+// plane's normal, how far along it, the height.)
+[shader("fragment")]
+float4 fs_front(VOut i) : SV_Target {
+    uint c = uint(P[63] + 0.5);
+    if (dot(i.world, p3(c)) <= P[c + 3] || i.world.y <= P[c + 4]) discard;
+    return shade(i);
 }

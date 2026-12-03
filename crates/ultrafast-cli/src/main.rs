@@ -11,6 +11,7 @@ use ultrafast_render::{Mode, Renderer};
 mod export;
 mod gpulock;
 mod mcp;
+mod pack;
 mod serve;
 
 const USAGE: &str = "\
@@ -25,11 +26,27 @@ usage:
   ultrafast ops                                  op vocabulary (JSON): ports, params, types, defaults
   ultrafast ops --index | <op>... | --markdown   every op on one line | those ops' params | all, as Markdown
   ultrafast ops --pack illustrated               the extra ops for illustrated films, on one line each
+  ultrafast ops --pack NAME | NAME:PART...       the parts of a pack, with pictures | the settings of parts
+  ultrafast pack list | add <folder|file|https address> [--replace] | remove <name@version>
+                                             packs on this computer: finished drawings any document
+                                             can use, as {\"op\": \"name:part\"}. Adding one checks it and
+                                             copies it; nothing in a pack is ever run
+  ultrafast pack use    <doc.json> <name[@version]>
+                                             names a pack in a document, by version and fingerprint
+  ultrafast pack freeze <doc.json> [--out doc.json]
+                                             copies the parts a document uses into it, so it needs no
+                                             pack (and they can be changed)
+  ultrafast pack check  <folder>                 problems of a pack being made
+  ultrafast pack build  <folder> [--out file.ufpack|folder]
+                                             a pack in one file, with its fingerprints
+  ultrafast pack sheet  <folder|name[@version]> [--out DIR] [--only part,part]
+                                             draws the pictures of a pack's parts
   ultrafast schema                               the document format as JSON Schema (draft 2020-12),
                                              for editors, validators and structured outputs
-  ultrafast check  <doc.json>                    find problems without rendering: unknown ops,
+  ultrafast check  <doc.json> [--no-gpu]         find problems without rendering: unknown ops,
                                              misspelled params, bad values, broken shaders, missing files,
-                                             node and timing keys ultrafast ignores
+                                             node and timing keys ultrafast ignores, things that should
+                                             touch and don't (--no-gpu: all but the shaders and files)
   ultrafast outline '<text params JSON>' [--base DIR]
                                              a line of text as SVG path data (for path morphs and vector work)
   ultrafast measure '<text params JSON>' [--base DIR]
@@ -227,6 +244,7 @@ fn main() -> Result<()> {
     let pos: Vec<String> = {
         const BOOL_FLAGS: &[&str] = &[
             "--headless",
+            "--no-gpu",
             "--live-edits",
             "--no-log",
             "--no-audio",
@@ -239,6 +257,7 @@ fn main() -> Result<()> {
             "--wait",
             "--resume",
             "--keep-parts",
+            "--replace",
         ];
         let mut v = Vec::new();
         let mut i = 0;
@@ -278,8 +297,9 @@ fn main() -> Result<()> {
         "reconstruct",
         "layers",
     ];
+    let draws = JOBS.contains(&cmd.as_str()) || (cmd == "pack" && pos.get(1).is_some_and(|s| s == "sheet"));
     let _gpu = match gpulock::path(has("--wait")) {
-        Some(path) if JOBS.contains(&cmd.as_str()) => Some(
+        Some(path) if draws => Some(
             gpulock::take(&path, |text| say(&format!("ultrafast: {text}")))
                 .with_context(|| format!("the GPU lock {}", path.display()))?,
         ),
@@ -288,6 +308,11 @@ fn main() -> Result<()> {
 
     match cmd.as_str() {
         "mcp" => mcp::serve()?,
+        "pack" => pack::run(&pack::Args {
+            pos: &pos,
+            flag: &flag,
+            has: &has,
+        })?,
         "new" => {
             let name = pos
                 .get(1)
@@ -311,21 +336,29 @@ fn main() -> Result<()> {
         }
         "ops" => {
             let vocab = serde_json::to_value(ultrafast_render::schema::vocabulary())?;
+            let store = ultrafast_graph::pack::Store::beside(Path::new("."));
             if let Some(name) = flag("--pack").or(has("--pack").then(|| "illustrated".into())) {
-                // The ops only some films use.
-                match ultrafast_mcp::core::ops_pack(&vocab, &name, "uf ops rain toon") {
-                    Ok(md) => print!("{md}"),
+                // What only some films use: ops that come with ultrafast, or
+                // the parts of a pack that was added.
+                match ultrafast_mcp::core::pack_text(&vocab, &store, &name, "uf ops rain toon", "uf ops") {
+                    Ok((md, sheets)) => {
+                        print!("{md}");
+                        if !sheets.is_empty() {
+                            println!("\nPictures of the parts:");
+                            sheets.iter().for_each(|p| println!("{}", p.display()));
+                        }
+                    }
                     Err(e) => bail!("{e}"),
                 }
             } else if pos.len() > 1 {
                 // `uf ops text captions`: just those ops, as Markdown.
                 let want: Vec<&str> = pos[1..].iter().map(String::as_str).collect();
-                let (md, missing) = ultrafast_mcp::core::ops_detail(&vocab, &want);
+                let (md, missing) = ultrafast_mcp::core::ops_detail(&vocab, &store, &want);
                 if missing.len() < want.len() {
                     print!("{md}");
                 }
                 if !missing.is_empty() {
-                    bail!("not ops: {}; `uf ops --index` lists every op", missing.join(", "));
+                    bail!("{}; `uf ops --index` lists every op", missing.join("; "));
                 }
             } else if has("--index") {
                 // Every op on one line: what an agent reads first.
@@ -333,6 +366,10 @@ fn main() -> Result<()> {
                     "{}",
                     ultrafast_mcp::core::ops_index(&vocab, "uf ops text block", "uf ops --pack illustrated")
                 );
+                let packs = ultrafast_ops::packs::line(&store, "uf ops --pack NAME");
+                if !packs.is_empty() {
+                    println!("{packs}");
+                }
             } else if args.iter().any(|a| a == "--markdown") {
                 // One line per op and per param: a compact reference for an
                 // agent's context (docs/OPS.md).
@@ -397,7 +434,9 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
             let doc = match Document::from_json(&text) {
                 Ok(mut d) => {
-                    let _ = d.load_cues(path.parent().unwrap_or(Path::new(".")));
+                    let dir = path.parent().unwrap_or(Path::new("."));
+                    let _ = d.load_cues(dir);
+                    d.load_packs(std::sync::Arc::new(ultrafast_graph::pack::Store::beside(dir)));
                     d
                 }
                 // A document that cannot be read is the problem to report.
@@ -434,18 +473,32 @@ fn main() -> Result<()> {
                     "message": format!("{what} is given twice: only the last one counts"),
                 }));
             }
+            // What should touch and doesn't is worked out without drawing.
+            issues.extend(
+                ultrafast_render::snap::misses(&doc, path.parent().unwrap_or(Path::new(".")))
+                    .into_iter()
+                    .map(|p| serde_json::json!({ "node": p.node, "severity": p.severity(), "message": p.message })),
+            );
             // Render one small frame to surface plan errors, shader compile
             // errors and missing files as well.
-            let mut r = renderer(&path)?;
-            match r.try_small(&doc) {
-                Ok(()) => {}
-                Err(e) => issues.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() })),
-            }
-            for d in r.diagnostics() {
-                issues.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
-            }
-            for (node, message) in r.camera_notes(&doc) {
-                issues.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
+            let mut r = if has("--no-gpu") { None } else { Some(renderer(&path)?) };
+            if let Some(r) = &mut r {
+                let mut drawn = Vec::new();
+                match r.try_small(&doc) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        drawn.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() }))
+                    }
+                }
+                for d in r.diagnostics() {
+                    drawn.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+                }
+                for (node, message) in r.camera_notes(&doc) {
+                    drawn.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
+                }
+                // (A name that is wrong was said before.)
+                drawn.retain(|i| !issues.contains(i));
+                issues.extend(drawn);
             }
             let errors = issues.iter().filter(|i| i["severity"] == "error").count();
             println!(
@@ -1552,8 +1605,10 @@ fn report_diagnostics(r: &Renderer) {
 fn load(path: &Path) -> Result<Document> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut doc = Document::from_json(&s)?;
-    // (What can't be read is reported where its cues are used.)
-    let _ = doc.load_cues(path.parent().unwrap_or(Path::new(".")));
+    // (What can't be read is reported where it is used.)
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _ = doc.load_cues(dir);
+    doc.load_packs(std::sync::Arc::new(ultrafast_graph::pack::Store::beside(dir)));
     Ok(doc)
 }
 

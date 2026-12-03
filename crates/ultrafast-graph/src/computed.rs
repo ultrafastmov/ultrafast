@@ -63,6 +63,17 @@ pub fn probe<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (v, round < depth)
 }
 
+thread_local! {
+    /// How often a number that isn't known yet was asked for.
+    static GUESSES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Notes that a number which isn't known yet was asked for: whatever is being
+/// worked out from it now is not kept.
+pub fn guessed() {
+    GUESSES.set(GUESSES.get() + 1);
+}
+
 /// Takes the last one off again, however its work ends.
 struct Busy;
 
@@ -118,6 +129,7 @@ impl Shared {
         });
         let before = ROUND.replace(NOT_ROUND);
         let busy = Busy;
+        let guesses = GUESSES.get();
         let v = Arc::new(self.motion.at(t));
         drop(busy);
         let round = ROUND.get();
@@ -127,6 +139,9 @@ impl Shared {
             return v;
         }
         ROUND.set(before);
+        if GUESSES.get() != guesses {
+            return v;
+        }
         let mut kept = kept();
         if kept.len() >= KEPT {
             kept.pop_front();
@@ -226,6 +241,33 @@ mod tests {
         assert_eq!(hand.ring(), None);
         // What was worked out before stays.
         assert_eq!(cup.at(0.0)[0], 2.0);
+    }
+
+    #[test]
+    fn what_rests_on_a_guess_is_worked_out_again() {
+        use std::sync::OnceLock;
+        struct Later(Arc<OnceLock<f64>>);
+        impl Motion for Later {
+            fn at(&self, _: f64) -> Vec<f64> {
+                let known = self.0.get();
+                if known.is_none() {
+                    guessed();
+                }
+                vec![known.copied().unwrap_or(0.0)]
+            }
+        }
+        struct Twice(Arc<Shared>);
+        impl Motion for Twice {
+            fn at(&self, t: f64) -> Vec<f64> {
+                vec![2.0 * self.0.at(t)[0]]
+            }
+        }
+        let number = Arc::new(OnceLock::new());
+        let later = Shared::new(Later(number.clone()));
+        let twice = Shared::new(Twice(later.clone()));
+        assert_eq!((later.at(0.0)[0], twice.at(0.0)[0]), (0.0, 0.0));
+        number.set(21.0).unwrap();
+        assert_eq!((later.at(0.0)[0], twice.at(0.0)[0]), (21.0, 42.0));
     }
 
     #[test]

@@ -701,6 +701,12 @@ pub fn bounds(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect], r
             _ => input(0),
         },
         "over" | "blend" | "mix" => union(input(0), input(1)),
+        "composite" => match text(node, "operator").unwrap_or("over") {
+            "in" => intersect(input(0), input(1)),
+            "out" => input(0),
+            "atop" => input(1),
+            _ => union(input(0), input(1)),
+        },
         "transform" => {
             let b = input(0);
             let m = transform_affine(node, fmt, t);

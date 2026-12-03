@@ -6,7 +6,7 @@
 
 use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
-use ultrafast_graph::{Component, Document, Node, Param};
+use ultrafast_graph::{Component, Document, Item, Node, Param};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
@@ -20,8 +20,8 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
     loop {
         let before = holds.len();
         for (name, c) in &doc.components {
-            let any = |n: &Node| takes(n) || given.names(name, n) || holds.contains(&n.op);
-            if !holds.contains(name) && c.nodes.values().any(any) {
+            let any = |(id, n): (&String, &Node)| takes(n) || given.names(doc, name, id, n) || holds.contains(&n.op);
+            if !holds.contains(name) && c.nodes.iter().any(any) {
                 holds.insert(name.clone());
             }
         }
@@ -42,7 +42,8 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
                 given,
                 holds: &holds,
             };
-            node.op = from.copy_for(&node.op, &node.params, id, 0, &mut made);
+            let items = given_items(doc, node);
+            node.op = from.copy_for(&node.op, &node.params, &items, id, 0, &mut made);
         }
     }
     // Every use now has its own copy; the originals' nodes could not expand.
@@ -51,6 +52,14 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
     }
     out.components.extend(made);
     Some(out)
+}
+
+/// Takes the items an instance gives its component: the copy holds them.
+fn given_items(doc: &Document, node: &mut Node) -> Vec<Item> {
+    match doc.components.get(&node.op).is_some_and(|c| c.rest.is_some()) {
+        true => std::mem::take(&mut node.items),
+        false => Vec::new(),
+    }
 }
 
 struct Copied<'a> {
@@ -64,6 +73,7 @@ impl Copied<'_> {
         &self,
         name: &str,
         params: &BTreeMap<String, Param>,
+        items: &[Item],
         path: &str,
         depth: usize,
         made: &mut BTreeMap<String, Component>,
@@ -74,9 +84,17 @@ impl Copied<'_> {
         if depth > DEPTH {
             return name.to_string();
         }
-        let mut values = c.params.clone();
-        values.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // (A preset there is none of is said when the document is flattened.)
+        let given = c.given(params).unwrap_or_else(|_| ultrafast_graph::settings::Given {
+            values: c.params.clone().into_iter().chain(params.clone()).collect(),
+            ..Default::default()
+        });
+        let values = given.values;
         let mut copy = c.clone();
+        copy.give_rest(&given.rest, items);
+        // (Given once: the node may have become something else by the time the
+        // document is flattened.)
+        copy.rest = None;
         for (id, n) in copy.nodes.iter_mut() {
             n.params = substitute(&n.params, &values);
             for i in &mut n.items {
@@ -85,7 +103,8 @@ impl Copied<'_> {
             if self.holds.contains(&n.op) {
                 let op = n.op.clone();
                 self.given.scope(&op, &mut n.params, &format!("{path}/"));
-                n.op = self.copy_for(&op, &n.params, &format!("{path}/{id}"), depth + 1, made);
+                let items = given_items(self.doc, n);
+                n.op = self.copy_for(&op, &n.params, &items, &format!("{path}/{id}"), depth + 1, made);
             }
         }
         let named = format!("{name}@{path}");
@@ -94,24 +113,12 @@ impl Copied<'_> {
     }
 }
 
-/// `"$name"` params given their value (as flattening gives them; `$$`
-/// escapes stay for flattening to undo).
+/// Params with their settings' values in (as flattening gives them; what
+/// has none, and `$$` escapes, stay for flattening to see).
 fn substitute(params: &BTreeMap<String, Param>, values: &BTreeMap<String, Param>) -> BTreeMap<String, Param> {
-    let is_ref = |s: &str| {
-        s.strip_prefix('$').is_some_and(|r| {
-            r.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
     params
         .iter()
-        .map(|(k, v)| {
-            let v = match v {
-                Param::Text(s) if is_ref(s) => values.get(&s[1..]).cloned().unwrap_or_else(|| v.clone()),
-                v => v.clone(),
-            };
-            (k.clone(), v)
-        })
+        .map(|(k, v)| (k.clone(), v.with_settings(values).unwrap_or_else(|_| v.clone())))
         .collect()
 }
 
@@ -152,5 +159,39 @@ mod tests {
         assert!(!d.components.contains_key("subs") && !d.components.contains_key("card"));
         assert!(d.components.contains_key("plain"));
         assert!(per_instance(&doc, &given, |n| n.op == "block").is_none());
+    }
+
+    #[test]
+    fn copies_take_presets_and_what_goes_to_the_rest() {
+        let doc = Document::from_json(
+            r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":2},"output":"a",
+            "components":{"subs":{"output":"c","rest":"c","params":{"tint":"#fff"},
+              "presets":{"red":{"tint":"#f00","size":40}},
+              "nodes":{"c":{"op":"captions","params":{"color":"$tint"}}}}},
+            "nodes":{"a":{"op":"subs","params":{"preset":"red","words":"0 1 hi"}}}}"##,
+        )
+        .unwrap();
+        let given = Given::of(&doc);
+        let d = per_instance(&doc, &given, |n| n.op == "captions").unwrap();
+        // (Its items are in the copy, once.)
+        let mut with = doc.clone();
+        with.nodes.get_mut("a").unwrap().items = serde_json::from_str(r#"[{"do": "wave", "at": 1}]"#).unwrap();
+        let mut w = per_instance(&with, &Given::of(&with), |n| n.op == "captions").unwrap();
+        assert!(w.nodes["a"].items.is_empty());
+        assert_eq!(w.components["subs@a"].nodes["c"].items.len(), 1);
+        w.output = "a".into();
+        assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].items.len(), 1);
+        // What was given is given once, whatever its node has become since.
+        let c = w.components.get_mut("subs@a").unwrap();
+        c.nodes
+            .get_mut("c")
+            .unwrap()
+            .params
+            .insert("size".into(), Param::Number(7.0));
+        assert_eq!(w.flatten().unwrap().doc.nodes["a/c"].params["size"], Param::Number(7.0));
+        let p = &d.components["subs@a"].nodes["c"].params;
+        assert_eq!(p["color"], Param::Text("#f00".into()));
+        assert_eq!(p["size"], Param::Number(40.0));
+        assert_eq!(p["words"], Param::Text("0 1 hi".into()));
     }
 }

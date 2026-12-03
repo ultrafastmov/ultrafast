@@ -257,6 +257,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "0",
                 "px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size",
             ),
+            (
+                "behind",
+                "bool",
+                "true when it has `units`",
+                "what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden",
+            ),
         ],
         extra: &[],
         items: &[],

@@ -13,7 +13,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use ultrafast_graph::Document;
+use ultrafast_graph::pack::Store;
 use ultrafast_live::Session;
 use ultrafast_mcp::core;
 use ultrafast_mcp::rpc::{Info, Roots, Toolbox, json_text, text};
@@ -93,6 +95,15 @@ impl Local {
             return Ok(p.to_path_buf());
         }
         Ok(self.base(p)?.join(p))
+    }
+
+    /// The packs of a document in `dir`, or of the project folder.
+    fn packs(&self, dir: Option<&Path>) -> Arc<Store> {
+        let dir = match dir {
+            Some(d) => d.to_path_buf(),
+            None => self.base(Path::new(".")).unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        Arc::new(Store::beside(&dir))
     }
 
     /// The `path` argument, made absolute.
@@ -181,7 +192,7 @@ impl Toolbox for Local {
 impl Local {
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         match name {
-            "ultrafast_ops" => Ok(core::ops(a)),
+            "ultrafast_ops" => Ok(core::ops(a, &self.packs(None))),
             "ultrafast_new" => {
                 let p = self.path(a)?;
                 let src = core::template(a)?;
@@ -245,7 +256,8 @@ impl Local {
             "ultrafast_edit" => {
                 let p = self.path(a)?;
                 let src = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let doc = Document::from_json(&src).map_err(|e| e.to_string())?;
+                let mut doc = Document::from_json(&src).map_err(|e| e.to_string())?;
+                doc.load_packs(self.packs(p.parent()));
                 let (doc, report) = core::edit(doc, a)?;
                 std::fs::write(&p, doc.to_json()).map_err(|e| e.to_string())?;
                 Ok(json_text(&report))

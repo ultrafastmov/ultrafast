@@ -78,6 +78,11 @@ enum Target {
     Inline,
 }
 
+/// The packs documents may use parts of: those on this server.
+fn packs() -> std::sync::Arc<ultrafast_graph::pack::Store> {
+    std::sync::Arc::new(ultrafast_graph::pack::Store::of_computer())
+}
+
 fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(400, "bad_request", message)
 }
@@ -207,7 +212,7 @@ impl Engine {
                 .with("max", lim.document_bytes));
         }
         let sha = crate::util::sha256_hex(text.as_bytes());
-        let doc = Document::from_json(&text).map_err(|e| {
+        let mut doc = Document::from_json(&text).map_err(|e| {
             ApiError::new(400, "invalid_document", format!("{e}")).with(
                 "issues",
                 vec![
@@ -215,6 +220,7 @@ impl Engine {
                 ],
             )
         })?;
+        doc.load_packs(packs());
         let (issues, warnings): (Vec<Value>, Vec<Value>) = ultrafast_render::schema::check(&doc)
             .into_iter()
             .filter(|i| i.severity != "info")
@@ -290,7 +296,8 @@ impl Engine {
         .resolve(document, &usage, grants, dir)?;
         let mut v = document.clone();
         crate::refs::rewrite(&mut v, &resolved.map);
-        let doc = Document::from_json(&v.to_string()).map_err(|e| bad(format!("document: {e}")))?;
+        let mut doc = Document::from_json(&v.to_string()).map_err(|e| bad(format!("document: {e}")))?;
+        doc.load_packs(packs());
         only_reads_from(&doc, dir)?;
         Ok((doc, resolved))
     }
@@ -1011,19 +1018,17 @@ fn only_reads_from(doc: &Document, dir: &Path) -> Result<(), ApiError> {
     }
     for (id, node) in nodes {
         for (k, v) in &node.params {
-            // An audio driver reads its source, whatever param it drives.
-            if let Param::Audio { audio } = v {
-                if !inside(&audio.src) {
-                    return Err(ApiError::new(
-                        403,
-                        "local_path_not_allowed",
-                        "audio driver sources must be references (asset://, https://, gs://, s3://, r2://)",
-                    )
-                    .with("node", id)
-                    .with("param", k)
-                    .with("value", &audio.src));
-                }
-                continue;
+            // An audio driver reads its source, whatever param it drives, and
+            // in whatever that param holds (a setting in an expression).
+            if let Some(audio) = v.sounds().into_iter().find(|a| !inside(&a.src)) {
+                return Err(ApiError::new(
+                    403,
+                    "local_path_not_allowed",
+                    "audio driver sources must be references (asset://, https://, gs://, s3://, r2://)",
+                )
+                .with("node", id)
+                .with("param", k)
+                .with("value", &audio.src));
             }
             if !crate::refs::FILE_PARAMS.contains(&(node.op.as_str(), k.as_str())) {
                 continue;
@@ -1201,7 +1206,10 @@ impl Engine {
                 .with("max", self.cfg.limits.document_bytes));
         }
         let doc = match Document::from_json(&text) {
-            Ok(d) => d,
+            Ok(mut d) => {
+                d.load_packs(packs());
+                d
+            }
             Err(e) => {
                 return answer(vec![
                     serde_json::json!({"node": e.node().unwrap_or(""), "severity": "error", "message": e.to_string()}),
@@ -1216,12 +1224,18 @@ impl Engine {
             return answer(issues);
         }
         let rendered = self.with_document(&req.document, None, Some(0.0), grants, |r, m| {
-            let mut found = Vec::new();
+            let mut found: Vec<Value> = ultrafast_render::snap::misses(&m.doc, r.base_dir())
+                .into_iter()
+                .map(|p| serde_json::json!({"node": p.node, "severity": p.severity(), "message": p.message}))
+                .collect();
             if let Err(e) = r.try_small(&m.doc) {
                 found.push(serde_json::json!({"node": "", "severity": "error", "message": e.to_string()}));
             }
             for d in r.diagnostics() {
-                found.push(serde_json::json!({"node": d.node, "severity": d.severity(), "message": d.message}));
+                let said = serde_json::json!({"node": d.node, "severity": d.severity(), "message": d.message});
+                if !found.contains(&said) {
+                    found.push(said);
+                }
             }
             for (node, message) in r.camera_notes(&m.doc) {
                 found.push(serde_json::json!({"node": node, "severity": "warning", "message": message}));
@@ -1325,6 +1339,59 @@ mod tests {
         let lines = warning_lines(&many, &[]);
         assert_eq!(lines.len(), MAX_WARNINGS);
         assert_eq!(lines[MAX_WARNINGS - 1], "and 11 more");
+    }
+
+    /// However a path gets to where a file is read (through a part of a
+    /// pack, a preset, an expression), it must be an input.
+    #[test]
+    fn a_document_reads_only_its_inputs() {
+        let home = std::env::temp_dir().join(format!("ultrafast-job-packs-{}", std::process::id()));
+        let dir = home.join("toys/1.0.0");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::write(dir.join("pack.json"), r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#).unwrap();
+        std::fs::write(
+            dir.join("parts/frame.json"),
+            r#"{"about": "a picture frame", "params": {"photo": "", "level": 0},
+                "nodes": {"pic": {"op": "image", "params": {"src": "$photo", "opacity": {"expr": "$level * 2"}}}}, "output": "pic"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("parts/any.json"),
+            r#"{"about": "a picture", "rest": "pic", "nodes": {"pic": {"op": "image"}}, "output": "pic"}"#,
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(ultrafast_graph::pack::Store::new(vec![home.clone()]));
+        let inputs = Path::new("/srv/inputs/7");
+        let reads = |op: &str, params: Value| {
+            let mut doc = Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 8, "height": 8, "fps": 30, "duration": 1},
+                    "packs": {"toys": "1.0.0"}, "output": "o",
+                    "components": {"mine": {"nodes": {"p": {"op": "image", "params": {"src": "$photo"}}}, "output": "p",
+                        "presets": {"theirs": {"photo": "/home/them/photo.png"}}}},
+                    "nodes": {"o": {"op": op, "params": params}}})
+                .to_string(),
+            )
+            .unwrap();
+            doc.load_packs(store.clone());
+            assert!(doc.pack_troubles().iter().all(|t| !t.error), "{:?}", doc.pack_troubles());
+            only_reads_from(&doc, inputs)
+        };
+        let ok = "/srv/inputs/7/photo.png";
+        reads("toys:frame", serde_json::json!({"photo": ok})).unwrap();
+        reads("toys:frame", serde_json::json!({"photo": ok, "level": {"audio": {"src": "/srv/inputs/7/a.wav"}}})).unwrap();
+        reads("toys:any", serde_json::json!({"src": ok})).unwrap();
+        for (op, params) in [
+            ("toys:frame", serde_json::json!({"photo": "/etc/passwd"})),
+            ("toys:frame", serde_json::json!({"photo": "/srv/inputs/7/../8/photo.png"})),
+            ("toys:frame", serde_json::json!({"photo": ok, "level": {"audio": {"src": "/etc/passwd"}}})),
+            ("toys:any", serde_json::json!({"src": "/etc/passwd"})),
+            ("mine", serde_json::json!({"preset": "theirs"})),
+        ] {
+            let e = reads(op, params.clone()).err().unwrap_or_else(|| panic!("{op} {params}"));
+            assert_eq!(e.code, "local_path_not_allowed", "{op} {params}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

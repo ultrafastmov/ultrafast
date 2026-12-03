@@ -4,7 +4,11 @@
 
 use crate::rpc::{json_text, text};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use ultrafast_graph::pack::Store;
 use ultrafast_graph::{Document, Edit};
+use ultrafast_ops::packs;
 use ultrafast_render::{Mode, Renderer};
 
 /// Images larger than this as PNG go back as JPEG, so a sheet of busy
@@ -148,54 +152,147 @@ pub fn document_value(v: Option<&Value>) -> Result<Value, String> {
 }
 
 /// `ultrafast_ops`: with no `ops`, a one-line index of every op (name, input
-/// ports, what it does) or of a `pack`'s; with `ops`, those ops' params in
-/// full, as Markdown.
+/// ports, what it does) or of a `pack`'s (with pictures of its parts); with
+/// `ops`, those ops' params in full, as Markdown.
 /// The index is about a seventh of the whole reference, so an agent reads
 /// in full only the ops it uses.
-pub fn ops(args: &Value) -> Value {
+pub fn ops(args: &Value, store: &Store) -> Value {
     let vocab = ultrafast_render::schema::vocabulary();
     match args.get("ops").and_then(Value::as_array) {
         Some(names) if !names.is_empty() => {
             let want: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
-            let (mut md, missing) = ops_detail(&vocab, &want);
+            let (mut md, missing) = ops_detail(&vocab, store, &want);
             if !missing.is_empty() {
                 md += &format!(
-                    "\nNot ops: {}. `ultrafast_ops` with no arguments lists them all.\n",
-                    missing.join(", ")
+                    "\n{}. `ultrafast_ops` with no arguments lists every op.\n",
+                    missing.join("; ")
                 );
             }
             text(md)
         }
-        _ => {
-            let pack = args.get("pack").and_then(Value::as_str).filter(|p| !p.is_empty());
-            let index = match pack {
-                Some(p) => ops_pack(&vocab, p, r#"ultrafast_ops {"ops": ["rain", "toon"]}"#),
-                None => Ok(ops_index(
+        _ => match args.get("pack").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                let look = r#"ultrafast_ops {"ops": ["rain", "toon"]}"#;
+                match pack_text(&vocab, store, p, look, "ultrafast_ops") {
+                    Ok((md, sheets)) => with_pictures(md, &sheets),
+                    Err(e) => text(e),
+                }
+            }
+            None => {
+                let mut md = ops_index(
                     &vocab,
                     r#"ultrafast_ops {"ops": ["text", "block"]}"#,
                     r#"ultrafast_ops {"pack": "illustrated"}"#,
-                )),
-            };
-            text(index.unwrap_or_else(|e| e))
-        }
+                );
+                let packs = packs::line(store, r#"ultrafast_ops {"pack": "NAME"}"#);
+                if !packs.is_empty() {
+                    md += &format!("{packs}\n");
+                }
+                text(md)
+            }
+        },
     }
 }
 
-/// The params of the ops named in `want`, in full, as Markdown (what
-/// `ultrafast_ops` with `ops` and `uf ops text captions` return), and the
-/// names that aren't ops.
-pub fn ops_detail<'a>(vocab: &Value, want: &[&'a str]) -> (String, Vec<&'a str>) {
+/// A text with pictures after it (those that can be read).
+fn with_pictures(md: String, pictures: &[PathBuf]) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": md })];
+    for path in pictures.iter().take(MAX_PICTURES) {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_PICTURE_BYTES)
+            && let Some(img) = picture(path)
+        {
+            let img = img.to_rgba8();
+            let (w, h, px) = shrink(img.width(), img.height(), img.as_raw(), 1600);
+            if let Ok((data, mime)) = encode(w, h, &px) {
+                content.push(json!({ "type": "image", "data": base64(&data), "mimeType": mime }));
+            }
+        }
+    }
+    json!({ "content": content })
+}
+
+/// A picture from a pack, unless it is larger than pictures of parts are.
+fn picture(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PICTURE_SIDE);
+    limits.max_image_height = Some(MAX_PICTURE_SIDE);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+const MAX_PICTURE_SIDE: u32 = 4096;
+
+/// Pictures of a pack's parts that are sent at once, and how large each may
+/// be.
+const MAX_PICTURES: usize = 6;
+const MAX_PICTURE_BYTES: u64 = 16 << 20;
+
+/// The params of the ops and parts named in `want`, in full, as Markdown
+/// (what `ultrafast_ops` with `ops` and `uf ops text captions` return), and
+/// what is wrong with the names that are neither.
+pub fn ops_detail(vocab: &Value, store: &Store, want: &[&str]) -> (String, Vec<String>) {
     let all: Vec<&Value> = vocab.as_array().into_iter().flatten().collect();
     let mut md = String::from("Params: `name`: type = default - what it does.\n");
     for op in all.iter().filter(|op| want.contains(&op["op"].as_str().unwrap_or(""))) {
         md += &op_markdown(op);
     }
-    let missing = want
+    let parts: Vec<&str> = want.iter().copied().filter(|n| n.contains(':')).collect();
+    let (of_packs, mut wrong) = packs::details(store, &parts);
+    md += &of_packs;
+    let missing: Vec<&str> = want
         .iter()
         .copied()
-        .filter(|n| !all.iter().any(|op| op["op"] == *n))
+        .filter(|n| !n.contains(':') && !all.iter().any(|op| op["op"] == *n))
         .collect();
-    (md, missing)
+    if !missing.is_empty() {
+        wrong.push(format!("not ops: {}", missing.join(", ")));
+    }
+    (md, wrong)
+}
+
+/// What the pack `name` adds, and pictures of it: the ops of one that comes
+/// with ultrafast (`look` is how to get their params), or the parts of one
+/// on this computer (`tool` is what lists them). An unknown name is an error
+/// that says which there are.
+pub fn pack_text(
+    vocab: &Value,
+    store: &Store,
+    name: &str,
+    look: &str,
+    tool: &str,
+) -> Result<(String, Vec<PathBuf>), String> {
+    let built_in: BTreeSet<&str> = ops_of(vocab).filter_map(|o| o["pack"].as_str()).collect();
+    if built_in.contains(name) {
+        return ops_pack(vocab, name, look).map(|md| (md, Vec::new()));
+    }
+    // `name`, `name@version`, and `/` with some of its groups.
+    let (spec, groups) = match name.split_once('/') {
+        Some((n, g)) => (n, Some(g)),
+        None => (name, None),
+    };
+    let (plain, version) = match spec.split_once('@') {
+        Some((n, v)) => (n, Some(v)),
+        None => (spec, None),
+    };
+    let known = store.names();
+    if !known.contains(plain) {
+        let all: Vec<&str> = built_in.into_iter().chain(known.iter().map(String::as_str)).collect();
+        return Err(format!("no pack `{name}` (there is: {})", all.join(", ")));
+    }
+    let pack = store.find(plain, version)?;
+    let command = tool == "uf ops";
+    let ask = packs::Ask {
+        part: &|part| match command {
+            true => format!("uf ops {plain}:{part}"),
+            false => format!(r#"{tool} {{"ops": ["{plain}:{part}"]}}"#),
+        },
+        group: &|group| match command {
+            true => format!(r#"uf ops --pack "{spec}/{group}""#),
+            false => format!(r#"{tool} {{"pack": "{spec}/{group}"}}"#),
+        },
+    };
+    packs::list(&pack, groups, &ask)
 }
 
 /// Every op on one line: its name, input ports and what it does. `lookup`
@@ -338,18 +435,28 @@ pub fn render_exact(r: &mut Renderer, doc: &Document, t: f64) -> Result<Vec<u8>,
 /// reports (shader compiles, missing files and fonts).
 pub fn check(r: &mut Renderer, doc: &Document) -> Value {
     let mut issues = issues_json(doc);
+    let missed = ultrafast_render::snap::misses(doc, r.base_dir());
+    issues.extend(
+        missed
+            .into_iter()
+            .map(|p| json!({ "node": p.node, "severity": p.severity(), "message": p.message })),
+    );
     let mode = r.mode();
     r.set_mode(Mode::Exact);
+    let mut drawn = Vec::new();
     if let Err(e) = r.try_small(doc) {
-        issues.push(json!({ "node": "", "severity": "error", "message": e.to_string() }));
+        drawn.push(json!({ "node": "", "severity": "error", "message": e.to_string() }));
     }
     r.set_mode(mode);
     for d in r.diagnostics() {
-        issues.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
+        drawn.push(json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
     }
     for (node, message) in r.camera_notes(doc) {
-        issues.push(json!({ "node": node, "severity": "warning", "message": message }));
+        drawn.push(json!({ "node": node, "severity": "warning", "message": message }));
     }
+    // (A name that is wrong was said before.)
+    drawn.retain(|i| !issues.contains(i));
+    issues.extend(drawn);
     json_text(&json!({ "issues": issues }))
 }
 
@@ -647,18 +754,73 @@ mod tests {
 
     #[test]
     fn ops_lookup_names_unknown_ops() {
-        let r = ops(&json!({ "ops": ["text", "nope"] }));
+        let none = Store::default();
+        let r = ops(&json!({ "ops": ["text", "nope"] }), &none);
         let md = r["content"][0]["text"].as_str().unwrap();
         assert!(md.contains("## text\n"));
         assert!(md.contains("- `font`: "));
         assert!(!md.contains("## block"));
-        assert!(md.contains("Not ops: nope."));
-        // The detail itself leaves the wording of the unknown names to its
+        assert!(md.contains("not ops: nope."));
+        // The detail itself leaves what to do about the unknown names to its
         // caller (the tool, or `uf ops`).
         let vocab = ultrafast_render::schema::vocabulary();
-        let (md, missing) = ops_detail(&vocab, &["captions", "nope"]);
-        assert!(md.contains("## captions") && !md.contains("Not ops"));
-        assert_eq!(missing, ["nope"]);
+        let (md, missing) = ops_detail(&vocab, &none, &["captions", "nope", "toys:ball"]);
+        assert!(md.contains("## captions") && !md.contains("not ops"));
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        assert!(missing[0].contains("pack `toys` is not on this computer") && missing[1].contains("nope"));
+    }
+
+    /// A pack's list comes with its pictures; its parts are looked up as ops.
+    #[test]
+    fn a_pack_is_listed_with_pictures() {
+        let root = std::env::temp_dir().join(format!("ultrafast-mcp-pack-{}", std::process::id()));
+        let dir = root.join("toys/1.0.0");
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::create_dir_all(dir.join("sheets")).unwrap();
+        std::fs::write(
+            dir.join("pack.json"),
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("parts/ball.json"),
+            r##"{"about": "a ball", "docs": {"color": "its color"}, "params": {"color": "#f00"},
+                "nodes": {"x": {"op": "solid", "params": {"color": "$color"}}}, "output": "x"}"##,
+        )
+        .unwrap();
+        let mut png = std::fs::File::create(dir.join("sheets/sheet-1.png")).unwrap();
+        png::Encoder::new(&mut png, 2, 2)
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&[90; 4]))
+            .unwrap();
+        // (One that is no picture is left out.)
+        std::fs::write(dir.join("sheets/sheet-2.png"), "no").unwrap();
+        let store = Store::new(vec![root.clone()]);
+        let r = ops(&json!({ "pack": "toys" }), &store);
+        let content = r["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{content:?}");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        let md = content[0]["text"].as_str().unwrap();
+        assert!(md.contains("- `toys:ball`: a ball"), "{md}");
+        assert!(md.contains(r#"`ultrafast_ops {"ops": ["toys:ball"]}`"#), "{md}");
+        let r = ops(&json!({ "ops": ["toys:ball", "solid"] }), &store);
+        let md = r["content"][0]["text"].as_str().unwrap();
+        assert!(
+            md.contains("## toys:ball")
+                && md.contains("- `color`: color = #f00 - its color")
+                && md.contains("## solid")
+        );
+        let r = ops(&json!({}), &store);
+        let md = r["content"][0]["text"].as_str().unwrap();
+        assert!(md.contains("on this computer: toys 1.0.0 (Toys)."), "{md}");
+        let r = ops(&json!({ "pack": "toy" }), &store);
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("there is: illustrated, toys")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -667,7 +829,8 @@ mod tests {
         let listed = |o: &&Value| o["pack"].is_null();
         let n = vocab.as_array().unwrap().iter().filter(listed).count();
         assert!(n < vocab.as_array().unwrap().len());
-        let r = ops(&json!({}));
+        let none = Store::default();
+        let r = ops(&json!({}), &none);
         let md = r["content"][0]["text"].as_str().unwrap();
         assert_eq!(md.lines().filter(|l| l.starts_with("- `")).count(), n);
         assert!(md.contains("- `over(fg, bg)`: "));
@@ -680,14 +843,14 @@ mod tests {
             md.trim_end()
                 .ends_with(r#"`ultrafast_ops {"pack": "illustrated"}` lists them."#)
         );
-        let pack = ops(&json!({ "pack": "illustrated" }));
+        let pack = ops(&json!({ "pack": "illustrated" }), &none);
         let pack = pack["content"][0]["text"].as_str().unwrap();
         assert!(pack.contains("- `toon(source)`: ") && !pack.contains("- `over(fg, bg)`"));
         let lines = pack.lines().filter(|l| l.starts_with("- `")).count();
         assert_eq!(n + lines, vocab.as_array().unwrap().len());
-        let none = ops(&json!({ "pack": "nope" }));
+        let unknown = ops(&json!({ "pack": "nope" }), &none);
         assert!(
-            none["content"][0]["text"]
+            unknown["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("there is: illustrated")
@@ -695,7 +858,7 @@ mod tests {
         // Asking for every op gives the whole reference's sections.
         let names: Vec<Value> = vocab.as_array().unwrap().iter().map(|o| o["op"].clone()).collect();
         let n = names.len();
-        let full = ops(&json!({ "ops": names }));
+        let full = ops(&json!({ "ops": names }), &none);
         let full = full["content"][0]["text"].as_str().unwrap();
         assert_eq!(full.matches("\n## ").count(), n);
     }

@@ -78,6 +78,7 @@ impl Document {
             reader: Reader {
                 cues: self.cues.as_ref(),
                 problems: Vec::new(),
+                missing: Vec::new(),
             },
             main: self.output.clone(),
         };
@@ -280,15 +281,17 @@ impl Expander<'_> {
                 inside.insert(id.clone(), list);
             }
         }
+        // (What is passed into the component itself is shown as it comes.)
+        let mut output = source.clone();
+        if !prefix.is_empty() && source.starts_with('$') {
+            output = "given".to_string();
+            inside.insert(output.clone(), node("opacity", [], [("source", source.clone())]));
+        }
         // What the graph it is in is given, it is given too.
         let mut ports = BTreeSet::new();
         let mut params = BTreeSet::new();
         let refer = |p: &Param, params: &mut BTreeSet<String>| {
-            if let Param::Text(s) = p
-                && let Some(r) = s.strip_prefix('$').filter(|r| !r.starts_with('$'))
-            {
-                params.insert(r.to_string());
-            }
+            params.extend(p.settings().into_iter().map(String::from));
         };
         if !prefix.is_empty() {
             for n in inside.values() {
@@ -312,7 +315,7 @@ impl Expander<'_> {
             name.clone(),
             Component {
                 nodes: inside,
-                output: source.clone(),
+                output,
                 inputs: ports.iter().cloned().collect(),
                 ..Default::default()
             },
@@ -808,6 +811,29 @@ mod tests {
         assert!((clock(&d, "film/y/door", 60)).abs() < 1e-9);
         // It may ring on past the cut: no window closes it.
         assert!(flat.chains["film/y/door"].iter().all(|t| !t.has_window()));
+    }
+
+    #[test]
+    fn a_group_holds_what_its_component_is_given() {
+        let d = Document::from_json(
+            r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":4},"output":"o",
+            "components":{"room":{"inputs":["people"],"optional":["people"],"output":"all","nodes":{
+              "wall":{"op":"solid"},
+              "crew":{"op":"group","inputs":{"source":"$people"}},
+              "all":{"op":"over","inputs":["wall","crew"]}}}},
+            "nodes":{"family":{"op":"shape"},"o":{"op":"room","inputs":{"people":"family"}}}}"##,
+        )
+        .unwrap();
+        let flat = d.flatten().unwrap().doc;
+        assert!(
+            flat.nodes.values().any(|n| n.inputs.values().any(|s| s == "family")),
+            "{:?}",
+            flat.nodes.keys()
+        );
+        // With nobody in it, it is an empty layer.
+        let mut empty = d.clone();
+        empty.nodes.get_mut("o").unwrap().inputs.clear();
+        empty.flatten().unwrap();
     }
 
     #[test]

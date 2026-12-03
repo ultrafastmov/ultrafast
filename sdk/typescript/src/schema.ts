@@ -1507,6 +1507,8 @@ export interface Pin3dParams {
   anchor?: Param<number | [number, number]>;
   /** the point it is pinned to. Default: [0,0,0]. */
   at?: Param<number | [number, number, number]>;
+  /** what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden. Default: true when it has `units`. */
+  behind?: Param<boolean>;
   /** px it is moved by in the frame. Default: [0,0]. */
   offset?: Param<number | [number, number]>;
   /** px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size. Default: 0. */

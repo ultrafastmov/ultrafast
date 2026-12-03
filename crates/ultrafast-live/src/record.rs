@@ -74,6 +74,7 @@ pub fn summary(edits: &[Edit]) -> String {
         Edit::SetCues { .. } => "cues changed".into(),
         Edit::SetMix { .. } => "mix changed".into(),
         Edit::SetComponent { name, .. } => format!("component {name}"),
+        Edit::SetPacks { .. } => "packs".to_string(),
     };
     let mut parts: Vec<String> = edits.iter().take(2).map(one).collect();
     if edits.len() > 2 {

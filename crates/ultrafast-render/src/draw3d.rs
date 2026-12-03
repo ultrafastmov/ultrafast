@@ -20,6 +20,43 @@ pub(crate) fn scene_key(plan: &Plan, g: &plan::Group, doc: &Document, t: At) -> 
     h.finish()
 }
 
+/// The part of the frame a 3D pass draws (device texels).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Within {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    /// Nothing is to be drawn there.
+    empty: bool,
+}
+
+impl Within {
+    /// The frame's clip space to the part's.
+    fn clip(&self, frame: [u32; 2]) -> scene3d::Mat4 {
+        let (fw, fh) = (frame[0] as f32, frame[1] as f32);
+        let (w, h) = (self.w as f32, self.h as f32);
+        scene3d::Mat4([
+            fw / w,
+            0.0,
+            0.0,
+            (fw - 2.0 * self.x as f32) / w - 1.0,
+            0.0,
+            fh / h,
+            0.0,
+            1.0 - (fh - 2.0 * self.y as f32) / h,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ])
+    }
+}
+
 impl Renderer {
     /// Largest on-screen movement (frame px) of any mesh's bounds between
     /// t0 and t1; infinite when it cannot tell (meshes not built yet,
@@ -97,9 +134,103 @@ impl Renderer {
         }
     }
 
+    /// Where a group that draws what stands in front of a pinned layer draws
+    /// (device texels x, y, w, h): no further than that layer goes, over the
+    /// shutter when motion blur samples it. None: that layer is nowhere.
+    fn front_area(&self, plan: &Plan, g: &plan::Group, doc: &Document, t: f64) -> Option<[u32; 4]> {
+        let root = &plan.nodes[g.root];
+        let node = &doc.nodes[&root.id];
+        let v = self.view;
+        let times = match self.mb_sample {
+            Some((_, _, tc, span)) => vec![tc - span / 2.0, tc, tc + span / 2.0],
+            None => vec![t],
+        };
+        let mut all = ops::EMPTY;
+        for t in times {
+            let (lt, on) = local_time(root, self.at(t));
+            let r = flat3d::front_rect(node, lt).filter(|_| on);
+            // (Not known: anywhere in the frame.)
+            let r = match r {
+                Some(r) => r,
+                None if on && !node.params.contains_key(flat3d::BOX) => {
+                    [0.0, 0.0, doc.format.width as f64, doc.format.height as f64]
+                }
+                None => continue,
+            };
+            all = ops::union(all, r);
+        }
+        let px = v.px as f64;
+        let lo = |p: f64, most: u32| ((p / px).floor() - 1.0).clamp(0.0, most as f64) as u32;
+        let hi = |p: f64, most: u32| ((p / px).ceil() + 1.0).clamp(0.0, most as f64) as u32;
+        if all[0] >= all[2] || all[1] >= all[3] {
+            return None;
+        }
+        let (x0, y0) = (lo(all[0], v.w), lo(all[1], v.h));
+        let (x1, y1) = (hi(all[2], v.w), hi(all[3], v.h));
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        // In steps, so a walk doesn't need a texture of another size each
+        // frame.
+        let step = |n: u32| {
+            let by = match n {
+                0..=512 => 64,
+                513..=1024 => 128,
+                _ => 256,
+            };
+            n.div_ceil(by) * by
+        };
+        Some([x0, y0, step(x1 - x0), step(y1 - y0)])
+    }
+
+    /// Renders what of a scene stands in front of a layer pinned in it, as
+    /// far as that layer goes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_front(
+        &mut self,
+        plan: &Plan,
+        g: &plan::Group,
+        inputs: &[Placed],
+        prev: Option<Placed>,
+        doc: &Document,
+        t: f64,
+        list: &mut CommandList,
+    ) -> Result<Placed, RenderError> {
+        let area = self.front_area(plan, g, doc, t);
+        let [x, y, w, h] = area.unwrap_or([0, 0, 64, 64]);
+        let desc = TextureDesc {
+            width: w,
+            height: h,
+            format: PixelFormat::Rgba16Float,
+            cpu_readable: false,
+        };
+        let tex = match prev {
+            Some(p) if p.tex.desc() == desc => p.tex,
+            Some(p) => {
+                self.pool.give_back(p.tex);
+                self.pool.lease(&self.device, desc)?
+            }
+            None => self.pool.lease(&self.device, desc)?,
+        };
+        let within = Within {
+            x,
+            y,
+            w,
+            h,
+            empty: area.is_none(),
+        };
+        self.encode_render3d(plan, g, inputs, &tex, Some(within), doc, t, list)?;
+        Ok(Placed {
+            tex,
+            origin: [x as f32 * self.view.px, y as f32 * self.view.px],
+            scale: self.view.px,
+        })
+    }
+
     /// Renders a `render3d` group: every connected mesh, lit by the connected
     /// lights (the first directional light casts a shadow map), seen through
-    /// the connected camera, with depth and 4x MSAA.
+    /// the connected camera, with depth and 4x MSAA. `within`: only what
+    /// stands in front of a pinned layer, only there.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_render3d(
         &mut self,
@@ -107,6 +238,7 @@ impl Renderer {
         g: &plan::Group,
         inputs: &[Placed],
         out: &Texture,
+        within: Option<Within>,
         doc: &Document,
         t: f64,
         list: &mut CommandList,
@@ -194,10 +326,12 @@ impl Renderer {
                 .create_attachment(SHADOW, SHADOW, PixelFormat::Depth32Float, 1)?;
             self.three = Some(Three {
                 pipeline,
+                front_pipeline: None,
                 shadow_pipeline,
                 shadow_map,
                 shadow_depth,
-                attachments: None,
+                shadow_of: 0,
+                attachments: HashMap::new(),
                 dist_pipeline,
                 dof: None,
                 white,
@@ -206,8 +340,37 @@ impl Renderer {
             });
         }
 
+        if within.is_some() && self.three.as_ref().is_some_and(|t| t.front_pipeline.is_none()) {
+            let target = match self.device.backend() == "metal" {
+                true => ultrafast_shaderc::Target::Metal,
+                false => ultrafast_shaderc::Target::Spirv,
+            };
+            use ultrafast_shaderc::Stage;
+            let code = ultrafast_shaderc::Compiler::new()
+                .compile_stages(
+                    include_str!("../shaders/lib3d.slang"),
+                    &[("vs_mesh", Stage::Vertex), ("fs_front", Stage::Fragment)],
+                    target,
+                )
+                .map_err(|e| RenderError::Setup(e.to_string()))?;
+            let lib = self.device.library(&code.code)?;
+            let pipeline = self.device.draw_pipeline(
+                &lib,
+                "vs_mesh",
+                "fs_front",
+                SAMPLES,
+                true,
+                ultrafast_gpu::Blend::Opaque,
+                PixelFormat::Rgba16Float,
+            )?;
+            if let Some(three) = self.three.as_mut() {
+                three.front_pipeline = Some(pipeline);
+            }
+        }
+
         let root = &plan.nodes[g.root];
         let (root_t, active) = local_time(root, when);
+        let active = active && within.is_none_or(|w| !w.empty);
         let rp = Params {
             node: &doc.nodes[&root.id],
             t: root_t,
@@ -315,7 +478,11 @@ impl Renderer {
             lights.swap(0, i);
         }
         lights.truncate(16);
-        let view_proj = cam.view_proj(aspect);
+        let view_proj = match &within {
+            Some(w) => w.clip([dw, dh]).mul(&cam.view_proj(aspect)),
+            None => cam.view_proj(aspect),
+        };
+        let cut = within.and_then(|_| flat3d::Cut::of(rp.node, root_t, &cam));
         let (eye, target) = (cam.eye, cam.target);
         let seen_from = cam.seen_from();
         // Flat tones in place of shading, by the moods of `toon`.
@@ -336,19 +503,22 @@ impl Renderer {
             three.shadow_depth =
                 self.device
                     .create_attachment(shadow_size, shadow_size, PixelFormat::Depth32Float, 1)?;
+            three.shadow_of = 0;
         }
         let shadow_size = three.shadow_map.desc().width as f32;
-        if three
-            .attachments
-            .as_ref()
-            .is_none_or(|(c, _)| c.desc().width != dw || c.desc().height != dh)
-        {
-            three.attachments = Some((
-                self.device
-                    .create_attachment(dw, dh, PixelFormat::Rgba16Float, SAMPLES)?,
-                self.device
-                    .create_attachment(dw, dh, PixelFormat::Depth32Float, SAMPLES)?,
-            ));
+        let size = (out.desc().width, out.desc().height);
+        if !three.attachments.contains_key(&size) {
+            // (Few sizes at a time: the frame's, and its pinned layers'.)
+            if three.attachments.len() >= 24 {
+                three.attachments.clear();
+            }
+            let color = self
+                .device
+                .create_attachment(size.0, size.1, PixelFormat::Rgba16Float, SAMPLES)?;
+            let depth = self
+                .device
+                .create_attachment(size.0, size.1, PixelFormat::Depth32Float, SAMPLES)?;
+            three.attachments.insert(size, (color, depth));
         }
         struct MeshDraw {
             key: String,
@@ -452,6 +622,7 @@ impl Renderer {
                 texture.is_some() as u8 as f32,
                 p.num("opacity", 1.0),
             ]);
+            // ([63] is told with the cut, at the end.)
             prm.extend([emissive[0], emissive[1], emissive[2], 0.0]);
             prm.extend([seen_from[0], seen_from[1], seen_from[2], lights.len() as f32]);
             prm.extend([sky[0], sky[1], sky[2], ambient, ground[0], ground[1], ground[2], 0.0]);
@@ -581,9 +752,32 @@ impl Renderer {
                     }
                 }
             }
+            if let Some(c) = &cut {
+                d.params[63] = d.params.len() as f32;
+                d.params.extend(c.normal);
+                d.params.extend([c.along, c.floor]);
+            }
         }
 
-        if active && let Some((lvp, _)) = light_vp {
+        // The shadow map a pass of this frame made serves again for the same
+        // meshes under the same light: the samples of a camera move, and what
+        // stands in front of each pinned layer.
+        let shadow_of = light_vp.map_or(0, |(lvp, _)| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            lvp.0.map(f32::to_bits).hash(&mut h);
+            for d in &draws_params {
+                d.key.hash(&mut h);
+                three.blocks.get(&d.key).map(|b| b.0).hash(&mut h);
+                d.model.0.map(f32::to_bits).hash(&mut h);
+            }
+            h.finish() | 1
+        });
+        if active
+            && let Some((lvp, _)) = light_vp
+            && (three.shadow_of != shadow_of || self.no_skip)
+        {
+            three.shadow_of = shadow_of;
             let shadow_params: Vec<Vec<f32>> = draws_params
                 .iter()
                 .map(|d| {
@@ -628,7 +822,7 @@ impl Renderer {
         } else {
             ((eye[0] - target[0]).powi(2) + (eye[1] - target[1]).powi(2) + (eye[2] - target[2]).powi(2)).sqrt()
         };
-        let dof_on = active && aperture > 0.25 && !draws_params.is_empty();
+        let dof_on = active && within.is_none() && aperture > 0.25 && !draws_params.is_empty();
         if dof_on {
             if three
                 .dof
@@ -686,7 +880,7 @@ impl Renderer {
                 &dist_draws,
             );
         }
-        let (color, depth) = three.attachments.as_ref().unwrap();
+        let (color, depth) = &three.attachments[&size];
         // Glass draws after everything else, refracting the finished opaque
         // scene (which it samples instead of an albedo texture).
         let draws: Vec<ultrafast_gpu::Draw> = if active {
@@ -696,7 +890,10 @@ impl Renderer {
                 .map(|d| {
                     let (vb, ib, n, _) = &three.meshes[&d.key];
                     ultrafast_gpu::Draw {
-                        pipeline: &three.pipeline,
+                        pipeline: match &cut {
+                            Some(_) => three.front_pipeline.as_ref().unwrap_or(&three.pipeline),
+                            None => &three.pipeline,
+                        },
                         params: &d.params,
                         vertices: ultrafast_gpu::BufferBinding::Buffer(vb),
                         indices: ib,
@@ -742,7 +939,8 @@ impl Renderer {
             list.dispatch(&self.kernels.utility("k_dof_mix"), out, &[sharp, &soft, dist], &p);
             self.pool.give_back(soft);
         }
-        if active && draws_params.iter().any(|d| d.glass.is_some()) {
+        // (Glass in front of a pinned layer doesn't hide it.)
+        if active && within.is_none() && draws_params.iter().any(|d| d.glass.is_some()) {
             let frame = TextureDesc {
                 width: dw,
                 height: dh,
@@ -758,7 +956,7 @@ impl Renderer {
             );
             let glass_tex = self.pool.lease(&self.device, frame)?;
             let three = self.three.as_ref().unwrap();
-            let (color, depth) = three.attachments.as_ref().unwrap();
+            let (color, depth) = &three.attachments[&size];
             let glass: Vec<ultrafast_gpu::Draw> = draws_params
                 .iter()
                 .filter(|d| d.glass.is_some())

@@ -33,7 +33,7 @@ use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To};
-use ultrafast_graph::{Document, Flat, Node, NodeId, Param};
+use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
 /// What is wrong with a line.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +41,15 @@ pub struct Problem {
     pub node: String,
     pub message: String,
     pub error: bool,
+}
+
+impl Problem {
+    pub fn severity(&self) -> &'static str {
+        match self.error {
+            true => "error",
+            false => "warning",
+        }
+    }
 }
 
 /// Begins a text that names a point, with the graph it was written in: what a
@@ -63,27 +72,59 @@ fn taken(p: &Param) -> Option<&str> {
 /// Params of components that an instance names a point in.
 pub struct Given(BTreeSet<(String, String)>);
 
+/// What a component's own settings are, by component: anything else its
+/// instances say goes to its `rest` node.
+struct Settings<'a> {
+    doc: &'a Document,
+    own: HashMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> Settings<'a> {
+    fn of(doc: &'a Document) -> Settings<'a> {
+        let own = doc
+            .components
+            .iter()
+            .filter(|(_, c)| c.rest.is_some())
+            .map(|(name, c)| {
+                let mut own = c.reads();
+                own.extend(c.params.keys().map(String::as_str));
+                own.insert(ultrafast_graph::settings::PRESET);
+                (name.as_str(), own)
+            });
+        Settings {
+            doc,
+            own: own.collect(),
+        }
+    }
+
+    /// The node `k` of an instance of a component goes to, when it is none of
+    /// its own settings.
+    fn rest(&self, component: &str, k: &str) -> Option<(&'a NodeId, &'a Node)> {
+        let c = self.doc.components.get(component)?;
+        let id = c.rest.as_ref().filter(|_| !self.own[component].contains(k))?;
+        Some((id, c.nodes.get(id)?))
+    }
+
+    /// Whether `k` of an instance of a component ends up as a point that can
+    /// follow another.
+    fn follows(&self, component: &str, k: &str, depth: usize) -> bool {
+        let ends = |op: &str, k: &str| {
+            schema::can_follow(op, k)
+                || depth < 16 && self.doc.components.contains_key(op) && self.follows(op, k, depth + 1)
+        };
+        let Some(c) = self.doc.components.get(component) else {
+            return false;
+        };
+        let takes = |n: &Node| n.params.iter().any(|(p, v)| taken(v) == Some(k) && ends(&n.op, p));
+        c.nodes.values().any(takes) || self.rest(component, k).is_some_and(|(_, n)| ends(&n.op, k))
+    }
+}
+
 impl Given {
     pub fn of(doc: &Document) -> Given {
-        // Those that end up as a point.
-        let mut points: BTreeSet<(String, String)> = BTreeSet::new();
+        // The params a text is given to somewhere.
+        let settings = Settings::of(doc);
         let has = |of: &BTreeSet<(String, String)>, c: &str, p: &str| of.contains(&(c.to_string(), p.to_string()));
-        loop {
-            let mut more = Vec::new();
-            for (name, c) in &doc.components {
-                for n in c.nodes.values() {
-                    let ends = |k: &str| schema::is_point(&n.op, k) || has(&points, &n.op, k);
-                    let of = n.params.iter().filter(|(k, _)| ends(k));
-                    more.extend(of.filter_map(|(_, v)| Some((name.clone(), taken(v)?.to_string()))));
-                }
-            }
-            let before = points.len();
-            points.extend(more);
-            if points.len() == before {
-                break;
-            }
-        }
-        // Of those, the ones a text is given to somewhere.
         let mut texts: BTreeSet<(String, String)> = BTreeSet::new();
         let text = |p: &Param| matches!(p, Param::Text(s) if may_name(s));
         for (name, c) in &doc.components {
@@ -103,21 +144,37 @@ impl Given {
             for (name, c) in &doc.components {
                 look(Some(name), &c.nodes);
             }
+            for (c, k) in &texts {
+                if let Some((_, n)) = settings.rest(c, k)
+                    && doc.components.contains_key(&n.op)
+                {
+                    more.push((n.op.clone(), k.clone()));
+                }
+            }
             let before = texts.len();
             texts.extend(more);
             if texts.len() == before {
                 break;
             }
         }
-        Given(points.intersection(&texts).cloned().collect())
+        // Of those, the ones that end up as a point.
+        Given(texts.into_iter().filter(|(c, k)| settings.follows(c, k, 0)).collect())
     }
 
     /// Whether a node of `component` is given the name of a point.
-    pub fn names(&self, component: &str, n: &Node) -> bool {
-        n.params.iter().any(|(k, v)| {
-            schema::is_point(&n.op, k)
-                && taken(v).is_some_and(|p| self.0.contains(&(component.to_string(), p.to_string())))
-        })
+    pub fn names(&self, doc: &Document, component: &str, id: &str, n: &Node) -> bool {
+        let has = |k: &str| self.0.contains(&(component.to_string(), k.to_string()));
+        let mine = n
+            .params
+            .iter()
+            .any(|(k, v)| schema::can_follow(&n.op, k) && taken(v).is_some_and(has));
+        let c = &doc.components[component];
+        let rest = || {
+            let of = self.0.iter().filter(|(c, _)| c == component);
+            of.map(|(_, k)| k)
+                .any(|k| schema::can_follow(&n.op, k) && !c.params.contains_key(k))
+        };
+        mine || c.rest.as_deref() == Some(id) && rest()
     }
 
     /// Notes the graph that gives an instance of `component` its names.
@@ -137,7 +194,7 @@ impl Given {
 /// A point's name in a param of `n`: the params that hold one.
 fn named(n: &Node) -> impl Iterator<Item = (&String, &String)> {
     n.params.iter().filter_map(|(k, v)| match v {
-        Param::Text(s) if may_name(s) && schema::is_point(&n.op, k) => Some((k, s)),
+        Param::Text(s) if may_name(s) && schema::can_follow(&n.op, k) => Some((k, s)),
         _ => None,
     })
 }
@@ -165,7 +222,10 @@ enum Kind {
     /// The limb whose top is this bone.
     Limb(usize),
     Param(String),
+    /// A camera's look.
     Look,
+    /// Where a figure's head and eyes turn.
+    Gaze,
 }
 
 /// Something lines move, with its lines.
@@ -181,6 +241,8 @@ struct Mover {
     /// each it was told to reach by).
     rig: Option<Arc<Rig>>,
     bones: Vec<(usize, Option<Param>)>,
+    /// Of a gaze: how much it was told to turn.
+    amount: Option<Param>,
 }
 
 /// A line, and the graph it is read in.
@@ -269,11 +331,15 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
                 }
             }
             for (k, s) in named(n) {
-                let (graph, to) = match unscoped(s) {
-                    Some((p, name)) => (scene.graphs.iter().position(|x| x.prefix == p).unwrap_or(g), name),
-                    None => (g, s.as_str()),
+                // (Named from outside, messages name it from there.)
+                let (graph, to, called) = match unscoped(s) {
+                    Some((p, name)) => {
+                        let of = scene.graphs.iter().position(|x| x.prefix == p);
+                        (of.unwrap_or(g), name, format!("{prefix}{id}.{k}"))
+                    }
+                    None => (g, s.as_str(), format!("{id}.{k}")),
                 };
-                let hold = Hold::always(&format!("{prefix}{id}"), &format!("{id}.{k}"), to);
+                let hold = Hold::always(&format!("{prefix}{id}"), &called, to);
                 let what = Name {
                     node: id.clone(),
                     part: Part::Point(k.clone()),
@@ -397,6 +463,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
         }
         Kind::Param(k) => (told(k, "").map(|p| (p, None)), vec![0.0; 2]),
         Kind::Look => (told("look", "").map(|p| (p, None)), middle),
+        Kind::Gaze => (told("look", "").map(|p| (p, None)), vec![0.0; 3]),
     };
     Mover {
         graph: what.graph,
@@ -407,6 +474,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
         own,
         rig: what.limb.as_ref().map(|l| l.0.clone()),
         bones,
+        amount: told("look_amount", "").filter(|_| what.kind == Kind::Gaze),
     }
 }
 
@@ -439,12 +507,41 @@ fn kind_of(scene: &Scene, g: usize, name: &Name, depth: usize) -> Result<What, S
     if point && n.op == "camera2d" && part == "look" {
         return Ok(whole(Kind::Look));
     }
+    if point
+        && part == "look"
+        && let Some((graph, id)) = figure_of(scene, g, id, 0)
+    {
+        return Ok(What {
+            graph,
+            id,
+            kind: Kind::Gaze,
+            limb: None,
+        });
+    }
     let is_bone = n.op == "rig" && scene.rig(g, id).is_some_and(|r| r.bone(part).is_some());
-    if point && !is_bone && schema::is_point(&n.op, part) {
+    if point && !is_bone && schema::can_follow(&n.op, part) {
         return Ok(whole(Kind::Param(part.clone())));
     }
-    // (Any other point of it: the whole of it moves.)
+    // (Any other point of it, or one that is read once: the whole of it moves.)
     drawing()
+}
+
+/// The figure a thing shows, however it is wrapped, unless the thing has a
+/// point or a setting called `look` of its own.
+fn figure_of(scene: &Scene, g: usize, id: &str, depth: usize) -> Option<(usize, NodeId)> {
+    let n = scene.node(g, id)?;
+    if n.op == "rig" {
+        return Some((g, id.to_string()));
+    }
+    if depth > 16 {
+        return None;
+    }
+    if let Some(k) = scene.inside(g, id) {
+        let c = &scene.doc.components[scene.graphs[k].component.as_deref()?];
+        let own = c.points.contains_key("look") || c.params.contains_key("look");
+        return (!own).then(|| figure_of(scene, k, scene.output(k), depth + 1))?;
+    }
+    figure_of(scene, g, n.inputs.get("source")?, depth + 1)
 }
 
 /// The limb a name ends, when it names the end of one.
@@ -546,6 +643,12 @@ fn edit(d: &mut Document, scene: &Scene, m: &Mover) {
         Kind::Look => {
             if let Some(n) = nodes.get_mut(&m.id) {
                 n.params.insert("look".into(), numbers(POINT));
+            }
+        }
+        Kind::Gaze => {
+            if let Some(n) = nodes.get_mut(&m.id) {
+                n.params.insert("look".into(), numbers(POINT));
+                n.params.insert("look_amount".into(), numbers(MUCH));
             }
         }
     }
@@ -670,7 +773,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         let by = match &m.kind {
             Kind::Drawing => laid.own_point(m.graph, &m.id, &l.part, spot(&l.hold.at), 0),
             Kind::Limb(_) => by_limb(laid, m, l, spot(&l.hold.at)),
-            Kind::Param(_) | Kind::Look => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
+            Kind::Param(_) | Kind::Look | Kind::Gaze => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
         };
         let by = match by {
             Ok(p) => p,
@@ -733,8 +836,11 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     if holds.is_empty() {
         return None;
     }
-    let spans: Vec<Span> = holds.iter().map(|h| h.hold.when).collect();
     let f = &scene.doc.format;
+    let spans: Vec<Span> = holds
+        .iter()
+        .map(|h| on_frames(h.hold.when, &scene.graphs[list].chain, f.fps))
+        .collect();
     Some(Solved {
         moves: match &m.kind {
             Kind::Drawing => Moves::Drawing,
@@ -751,6 +857,9 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                 chain: scene.clock(m.graph, &m.id),
             },
             Kind::Param(_) => Moves::Param,
+            Kind::Gaze => Moves::Gaze {
+                amount: m.amount.clone(),
+            },
             Kind::Look => Moves::Look {
                 home: [f.width as f64 / 2.0, f.height as f64 / 2.0],
                 depths,
@@ -767,6 +876,30 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         spans,
         own: m.own.clone(),
     })
+}
+
+/// A hold that begins in the first frame that is in it, and ends in the first
+/// that no longer is (`list`: the clock of its list).
+fn on_frames(s: Span, list: &[Timing], fps: f64) -> Span {
+    let on = |l: f64| {
+        let frame = (places::film_time(list, l) * fps - 1e-3).ceil();
+        let there = places::local(list, frame / fps);
+        // (A clock that starts over or stands still has no such time.)
+        match (there - l).abs() * fps < 2.0 * speed(list).max(1.0) {
+            true => there,
+            false => l,
+        }
+    };
+    let (from, until) = (on(s.from), on(s.until));
+    match from < until {
+        true => Span { from, until, ..s },
+        false => s,
+    }
+}
+
+/// How fast a clock goes.
+fn speed(list: &[Timing]) -> f64 {
+    list.iter().map(|c| c.speed).product::<f64>().abs()
 }
 
 /// The point of a limb that a line sticks.

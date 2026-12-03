@@ -401,6 +401,7 @@ a 2D layer pinned to a point of a 3D `scene`: a label that follows a building, a
 - `anchor`: vec2 = [0,0] - the layer's point that lies there (a figure's feet) px
 - `offset`: vec2 = [0,0] - px it is moved by in the frame
 - `units`: number = 0 - px of the layer that are one world unit, so it is as large as what is around it; 0 keeps its size
+- `behind`: bool = true when it has `units` - what of the scene stands in front of it hides it (a person behind a house); a label isn't hidden
 
 ## swarm
 particles that assemble into text (or a path) and scatter: progress 0..1
