@@ -178,6 +178,8 @@ impl Hold {
     /// The holds a list says, and what is wrong with it.
     pub fn all(id: &str, n: &Node) -> (Vec<Hold>, Vec<Wrong>) {
         let (mut out, mut bad) = (Vec::new(), Vec::new());
+        // (What a figure does with things goes by the figure.)
+        let id = id.strip_suffix(crate::rig::THINGS).unwrap_or(id);
         for (k, i) in n.items.iter().enumerate() {
             let at = format!("{id}#{}", i.name(k));
             match Hold::of(&at, i) {

@@ -145,6 +145,16 @@ impl Act {
         })
     }
 
+    /// What messages about a thing it holds call it.
+    pub fn label(&self) -> String {
+        let name = Does::NAMES.iter().find(|n| n.1 == self.does).map_or("", |n| n.0);
+        match self.name.parse::<usize>() {
+            // (Without a name of its own it goes by its place.)
+            Ok(_) => format!("{name}@{}", self.at),
+            Err(_) => self.name.clone(),
+        }
+    }
+
     /// How far it got there, and back, at `t`: both 0..1.
     fn on_its_way(&self, t: f64) -> (f64, f64) {
         let part = |t: f64, from: f64, long: f64| match t >= from + long {

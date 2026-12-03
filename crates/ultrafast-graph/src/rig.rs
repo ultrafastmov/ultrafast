@@ -14,7 +14,7 @@ mod acts;
 mod body;
 mod things;
 
-pub use things::{GOES, with_holds};
+pub use things::{GOES, THINGS, with_holds};
 
 use acts::{Act, Stand};
 use body::{Bend, Body, End, Parts};

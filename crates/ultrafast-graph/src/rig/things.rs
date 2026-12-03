@@ -7,6 +7,9 @@ use super::*;
 use crate::snap::Name;
 use crate::{Document, NodeId, Timing};
 
+/// Ends the name of a list of holds that a rig's doings ask for: its lines go
+/// by the rig's name.
+pub const THINGS: &str = "/things";
 /// Where what an item does goes, when that is named: a param of the rig.
 pub const GOES: &str = "do_to_";
 /// Seconds before the moment a thing is taken at which its place is read: a
@@ -118,7 +121,7 @@ fn of_graph(nodes: &BTreeMap<NodeId, Node>, fps: f64) -> Vec<(NodeId, Node)> {
         }
     }
     let mut lists: BTreeMap<String, Vec<Item>> = BTreeMap::new();
-    for (k, e) in events.iter().enumerate() {
+    for e in &events {
         // The next thing that happens to it.
         let after = |o: &&Event| {
             o.thing == e.thing && (o.at > e.at || o.at == e.at && !std::ptr::eq(*o, e) && o.act.does != Does::PickUp)
@@ -140,13 +143,13 @@ fn of_graph(nodes: &BTreeMap<NodeId, Node>, fps: f64) -> Vec<(NodeId, Node)> {
                 params.insert("until".into(), Param::Number(until));
             }
             params.extend(more.iter().map(|(k, v)| (k.to_string(), v.clone())));
-            lists.entry(format!("{}/things", e.rig)).or_default().push(Item {
+            lists.entry(format!("{}{THINGS}", e.rig)).or_default().push(Item {
                 id: Some(id),
                 params,
                 ..Default::default()
             });
         };
-        let id = format!("{}{k}", e.act.name);
+        let id = e.act.label();
         match e.act.does {
             Does::PickUp => {
                 if let Some(hand) = &e.hand {
@@ -296,6 +299,11 @@ mod tests {
                 "log [300.0, 0.0] [8.5] - [0.5] [50.0]",
             ]
         );
+        let ids = |d: &Document| -> Vec<String> {
+            let (holds, _) = crate::snap::Hold::all("man/things", &d.nodes["man/things"]);
+            holds.into_iter().map(|h| h.id).collect()
+        };
+        assert_eq!(ids(&x), ["man#take", "man#put_down@4", "man#again", "man#throw@8"]);
         // The hand goes to what it takes, and where it puts it.
         let of = |k: &str| match &x.nodes["man"].params[k] {
             Param::Text(s) => s.clone(),
