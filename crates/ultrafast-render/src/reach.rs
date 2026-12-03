@@ -16,7 +16,7 @@
 //! layer that several of them share is drawn for the one that shows it
 //! biggest (see [`Reach::zoom`]).
 
-use crate::plan::{GroupKind, Plan};
+use crate::plan::{GroupKind, Plan, TexSource};
 use crate::{At, Spread, local_time, transitions};
 use ultrafast_graph::{Document, Format, Node};
 use ultrafast_ops::ops::{self, Form, Rect};
@@ -288,19 +288,22 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
     let mut all = vec![Need::UNREAD; n];
     let mut all_core = vec![Need::UNREAD; n];
     let mut all_zoom = vec![0.0f64; n];
+    // Everything read of a node, and what is read for itself rather than to
+    // be spread by a blur, at one of the instants.
+    let mut need = vec![Need::UNREAD; n];
+    let mut cores = vec![Need::UNREAD; n];
+    let mut zoom = vec![0.0f64; n];
     for &t in times {
         let t = At { t, frame: frame_t };
-        // Everything read of a node, and what is read for itself rather
-        // than to be spread by a blur.
-        let mut need = vec![Need::UNREAD; n];
-        let mut cores = vec![Need::UNREAD; n];
-        let mut zoom = vec![0.0f64; n];
+        for &i in &plan.open {
+            (need[i], cores[i], zoom[i]) = (Need::UNREAD, Need::UNREAD, 0.0);
+        }
         if let Some(last) = n.checked_sub(1) {
             need[last] = Need::exact(frame);
             cores[last] = Need::exact(frame);
             zoom[last] = 1.0;
         }
-        for i in (0..n).rev() {
+        for &i in plan.open.iter().rev() {
             let (ask, core) = (need[i], cores[i]);
             if ask == Need::UNREAD {
                 continue;
@@ -319,8 +322,9 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
             // spreads.
             let root = plan.group_of.get(i).copied().filter(|&g| g < plan.groups.len());
             let fused = root.is_some_and(|g| plan.groups[g].kind == GroupKind::Fused);
+            let stack = root.filter(|&g| plan.groups[g].kind == GroupKind::Stack);
             let (at, at_core) = match root.map(|g| plan.groups[g].kind) {
-                Some(GroupKind::Fused) => {
+                Some(GroupKind::Fused | GroupKind::Stack) => {
                     let r = Need::exact(elsewhere(ask, core, &doc.format).unwrap_or(frame));
                     (r, r)
                 }
@@ -362,7 +366,19 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 }
             }
             // What a kernel evaluates is drawn at the size the frame has.
-            let here = if fused { 1.0 } else { zoom[i] };
+            let here = if fused || stack.is_some() { 1.0 } else { zoom[i] };
+            // A stack reads its pictures wherever it is drawn (what else is
+            // in it is looked at nowhere).
+            if let Some(g) = stack {
+                for t in &plan.groups[g].textures {
+                    let TexSource::Group(s) = t else { continue };
+                    let src = plan.groups[*s].root;
+                    need[src].join(at);
+                    cores[src].join(at_core);
+                    zoom[src] = zoom[src].max(here);
+                }
+                continue;
+            }
             // Outside its window only the input it passes through shows.
             let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
             // A move is worked out once for all that depends on it here.
@@ -429,7 +445,7 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
             .groups
             .iter()
             .map(|g| match g.kind {
-                GroupKind::Fused => elsewhere(all[g.root], all_core[g.root], &doc.format),
+                GroupKind::Fused | GroupKind::Stack => elsewhere(all[g.root], all_core[g.root], &doc.format),
                 _ => None,
             })
             .collect(),

@@ -9,7 +9,7 @@
 //! | 1..=16  | input sampled images (T0..T15)   | texture(1..)     |
 //! | 17      | sampler (bilinear, clamp-to-zero)| sampler(0)       |
 //! | 18      | params storage buffer (arena)    | buffer(0)        |
-//! | 19..    | extra storage buffers (B1, B2)   | buffer(1..)      |
+//! | 19..    | extra storage buffers (B1..B5)   | buffer(1..)      |
 //!
 //! Images live in GENERAL layout for their whole life. Command lists track
 //! what each command reads and writes and put a memory barrier only before a
@@ -56,7 +56,7 @@ enum Dedicated {
 const MAX_INPUTS: u32 = 16;
 const BINDING_SAMPLER: u32 = 17;
 const BINDING_PARAMS: u32 = 18;
-const EXTRA_BUFFERS: u32 = 2;
+const EXTRA_BUFFERS: u32 = 5;
 /// Commands recorded before the GPU gets them. It starts on a long frame
 /// while the rest is being recorded; and handing over a very long one at
 /// once, the driver waits until the GPU has worked through most of it.
@@ -320,6 +320,8 @@ struct Inner {
     /// Device memory to count as other programs' ([`Device::pretend_others`]).
     others: std::sync::atomic::AtomicU64,
     timestamp_period: f64,
+    /// The most bytes of a buffer a kernel can read.
+    max_buffer: u64,
     queue_family: u32,
     name: String,
     /// The driver does the work on the CPU (llvmpipe, SwiftShader).
@@ -1266,6 +1268,7 @@ impl Device {
             ),
             others: Default::default(),
             timestamp_period: props.limits.timestamp_period as f64,
+            max_buffer: props.limits.max_storage_buffer_range as u64,
             queue_family,
             name,
             cpu,
@@ -1302,6 +1305,11 @@ impl Device {
 
     pub fn backend(&self) -> &'static str {
         "vulkan"
+    }
+
+    /// The most bytes of one buffer a kernel can read.
+    pub fn max_buffer(&self) -> u64 {
+        self.inner.max_buffer
     }
 
     /// Device-local memory this process uses (driver-reported with
@@ -2244,6 +2252,8 @@ impl Library {
 /// frame's arena (per-frame data such as dynamic geometry).
 pub enum BufferBinding<'a> {
     Buffer(&'a Buffer),
+    /// A buffer from a byte on (a multiple of 256).
+    From(&'a Buffer, usize),
     Data(&'a [u8]),
 }
 
@@ -2454,6 +2464,10 @@ impl CommandList {
                     .buffer(buf.inner.raw.buffer)
                     .offset(0)
                     .range(vk::WHOLE_SIZE)],
+                BufferBinding::From(buf, offset) => [vk::DescriptorBufferInfo::default()
+                    .buffer(buf.inner.raw.buffer)
+                    .offset(*offset as u64)
+                    .range(vk::WHOLE_SIZE)],
                 BufferBinding::Data(data) => {
                     let (b, o, l) = self.arena_write(data);
                     Counters::add(&inner.counters.uploads, 1);
@@ -2504,7 +2518,7 @@ impl CommandList {
             self.retained.push(Retained::Texture(t.inner.clone()));
         }
         for binding in b.buffers {
-            if let BufferBinding::Buffer(buf) = binding {
+            if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
                 self.retained.push(Retained::Buffer(buf.inner.clone()));
             }
         }
@@ -2523,7 +2537,7 @@ impl CommandList {
         let mut reads: Vec<u64> = inputs.iter().map(|t| t.inner.image.as_raw()).collect();
         let mut writes = vec![out.inner.image.as_raw()];
         for binding in b.buffers {
-            if let BufferBinding::Buffer(buf) = binding {
+            if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
                 reads.push(buf.inner.raw.buffer.as_raw());
                 writes.push(buf.inner.raw.buffer.as_raw());
             }
@@ -2619,6 +2633,13 @@ impl CommandList {
                     vk::DescriptorBufferInfo::default()
                         .buffer(b.inner.raw.buffer)
                         .offset(0)
+                        .range(vk::WHOLE_SIZE)
+                }
+                BufferBinding::From(b, offset) => {
+                    self.retained.push(Retained::Buffer(b.inner.clone()));
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(b.inner.raw.buffer)
+                        .offset(*offset as u64)
                         .range(vk::WHOLE_SIZE)
                 }
                 BufferBinding::Data(data) => {

@@ -1732,6 +1732,83 @@ pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Resul
     Ok(g)
 }
 
+/// A path's filled outline in its own space, not yet placed: its stroke's
+/// when it has one, as fine as it needs to be at `scale` device texels per
+/// unit.
+pub fn filled_outline(id: &str, node: &Node, fmt: &Format, t: f64, scale: f64) -> Result<BezPath, GeomError> {
+    let local = local_path(id, node, fmt, t)?;
+    Ok(match stroke_style(&Reader { id, node, t })? {
+        Some(style) => {
+            let fine = TOLERANCE * 0.25 / scale.max(1.0);
+            kurbo::stroke(local.iter(), &style, &kurbo::StrokeOpts::default(), fine)
+        }
+        None => local,
+    })
+}
+
+/// An outline cut into straight lines, closed, about its middle.
+#[derive(Debug, Clone, Default)]
+pub struct Lines {
+    /// The middle of its bounds, which the lines are measured from.
+    pub middle: [f64; 2],
+    /// Half its bounds' size.
+    pub half: [f64; 2],
+    /// Start and end of each line.
+    pub lines: Vec<[f32; 4]>,
+}
+
+/// Cuts `path` (a filled outline in its own space) into lines fine enough
+/// at `scale` device texels per unit.
+pub fn cut(path: &BezPath, scale: f64) -> Lines {
+    let mut pts: Vec<(Point, Point)> = Vec::new();
+    let (mut start, mut last, mut open) = (Point::ZERO, Point::ZERO, false);
+    let mut line = |a: Point, b: Point| {
+        if a != b {
+            pts.push((a, b));
+        }
+    };
+    kurbo::flatten(path.iter(), TOLERANCE / scale, |el| match el {
+        PathEl::MoveTo(p) => {
+            if open {
+                line(last, start);
+            }
+            (start, last, open) = (p, p, true);
+        }
+        PathEl::LineTo(p) => {
+            line(last, p);
+            last = p;
+        }
+        PathEl::ClosePath => {
+            line(last, start);
+            (last, open) = (start, false);
+        }
+        _ => {}
+    });
+    if open {
+        line(last, start);
+    }
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for p in pts.iter().flat_map(|(a, b)| [a, b]) {
+        b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+    }
+    if pts.is_empty() || !b.iter().all(|v| v.is_finite()) {
+        return Lines::default();
+    }
+    let middle = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+    let at = |p: &Point| [(p.x - middle[0]) as f32, (p.y - middle[1]) as f32];
+    Lines {
+        middle,
+        half: [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0],
+        lines: pts
+            .iter()
+            .map(|(a, b)| {
+                let (a, b) = (at(a), at(b));
+                [a[0], a[1], b[0], b[1]]
+            })
+            .collect(),
+    }
+}
+
 /// A path's outline in its own space: morphed, trimmed and roughened, not yet
 /// stroked or placed.
 pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath, GeomError> {
@@ -2992,6 +3069,52 @@ pub fn text_node(
 /// rotation), as text and path geometry apply it.
 pub fn placement_affine(node: &Node, t: f64) -> Affine {
     Placement::of_path(node).map_or(Affine::IDENTITY, |p| p.at(t))
+}
+
+/// Params that place a path: they move its outline, not change it.
+const PLACED_BY: &[&str] = &["position", "anchor", "scale", "rotation"];
+
+/// Whether a path's own placement changes over time.
+pub fn placement_changes(node: &Node) -> bool {
+    !node.params.contains_key(SHAPE)
+        && PLACED_BY
+            .iter()
+            .any(|k| node.params.get(*k).is_some_and(Param::is_animated))
+}
+
+/// The params of a path that change its outline over time.
+fn outlined_by(node: &Node) -> impl Iterator<Item = (&String, &Param)> {
+    // (A `shape` drawn as a path is placed by its outline.)
+    let shape = node.params.contains_key(SHAPE);
+    node.params.iter().filter(move |(k, p)| {
+        p.is_animated()
+            && !matches!(k.as_str(), "color" | "opacity" | "fill_rule")
+            && (shape || !PLACED_BY.contains(&k.as_str()))
+    })
+}
+
+/// Whether a path's outline changes over time, where it is placed aside.
+pub fn outline_changes(node: &Node) -> bool {
+    let boils = node.params.contains_key(ROUGH)
+        && node
+            .params
+            .get("boil")
+            .is_some_and(|p| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|b| *b > 0.0)));
+    boils || outlined_by(node).next().is_some()
+}
+
+/// Which of its outlines a path has at `t` (its own time); see
+/// [`outline_changes`].
+pub fn outline_key(node: &Node, t: f64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (k, p) in outlined_by(node) {
+        k.hash(&mut h);
+        for v in p.eval(t).unwrap_or_default() {
+            v.to_bits().hash(&mut h);
+        }
+    }
+    redrawn(node, t).hash(&mut h);
+    h.finish() | 1
 }
 
 /// Hash of what a geometry's shape depends on apart from where it is

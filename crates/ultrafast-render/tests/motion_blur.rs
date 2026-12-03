@@ -505,7 +505,10 @@ fn a_frame_is_the_same_whatever_was_drawn_before_it() {
             let mut going = Renderer::new(Device::new().unwrap()).unwrap();
             going.render_rgba8(d, t - 1.0 / 30.0).unwrap();
             let (b, rb) = going.render_rgba8(d, t).unwrap();
-            assert_eq!(ra.mb_samples, rb.mb_samples, "{what}, frame {frame}: blur steps, first and later");
+            assert_eq!(
+                ra.mb_samples, rb.mb_samples,
+                "{what}, frame {frame}: blur steps, first and later"
+            );
             assert!(ra.mb_samples > 4, "{what}, frame {frame}: {} blur steps", ra.mb_samples);
             let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
             assert!(worst <= 1, "{what}, frame {frame}: differs by {worst}");
