@@ -26,6 +26,8 @@ use ultrafast_graph::{Document, NodeId, Timing};
 const HEAVY_STATIC: usize = 4;
 /// Texture bindings available to one kernel (T0..T15).
 pub const MAX_TEXTURES: usize = 16;
+/// How deep the nodes of one kernel nest, at most.
+const DEEPEST: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct PlanNode {
@@ -423,6 +425,19 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             materialize[c] = true;
         }
         contrib[i] = own;
+    }
+
+    // Nor does one kernel nest without end: a chain longer than films have
+    // is cut into several.
+    let mut deep = vec![0usize; n];
+    for i in 0..n {
+        for &c in &nodes[i].inputs {
+            if !materialize[c] && deep[c] >= DEEPEST && !in_chain[c] && nodes[c].def.form != Form::Object {
+                materialize[c] = true;
+            }
+        }
+        let inner = nodes[i].inputs.iter().filter(|&&c| !materialize[c]).map(|&c| deep[c]);
+        deep[i] = 1 + inner.max().unwrap_or(0);
     }
 
     let mut group_of = vec![usize::MAX; n];

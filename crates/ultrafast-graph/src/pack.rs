@@ -41,7 +41,7 @@ pub const PATH_VAR: &str = "ULTRAFAST_PACKS";
 /// Hex digits of a fingerprint.
 const PRINT: usize = 32;
 const MANIFEST_BYTES: u64 = 16 << 20;
-const PART_BYTES: u64 = 64 << 20;
+const PART_BYTES: u64 = 8 << 20;
 
 /// Whether `s` can name a pack or a part: it is a file name everywhere, and
 /// nothing else.

@@ -5,7 +5,7 @@
 use crate::rpc::{json_text, text};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use ultrafast_graph::pack::Store;
 use ultrafast_graph::{Document, Edit};
 use ultrafast_ops::packs;
@@ -199,7 +199,7 @@ fn with_pictures(md: String, pictures: &[PathBuf]) -> Value {
     let mut content = vec![json!({ "type": "text", "text": md })];
     for path in pictures.iter().take(MAX_PICTURES) {
         if std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_PICTURE_BYTES)
-            && let Ok(img) = image::open(path)
+            && let Some(img) = picture(path)
         {
             let img = img.to_rgba8();
             let (w, h, px) = shrink(img.width(), img.height(), img.as_raw(), 1600);
@@ -210,6 +210,18 @@ fn with_pictures(md: String, pictures: &[PathBuf]) -> Value {
     }
     json!({ "content": content })
 }
+
+/// A picture from a pack, unless it is larger than pictures of parts are.
+fn picture(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PICTURE_SIDE);
+    limits.max_image_height = Some(MAX_PICTURE_SIDE);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+const MAX_PICTURE_SIDE: u32 = 4096;
 
 /// Pictures of a pack's parts that are sent at once, and how large each may
 /// be.

@@ -262,12 +262,38 @@ impl Ast {
     }
 }
 
+/// The most operations and calls an expression may hold, and how deep they
+/// may nest: far more than films need, and little enough for any stack.
+const MOST: usize = 4000;
+const DEEPEST: usize = 100;
+
 struct P<'a> {
     s: &'a [u8],
     i: usize,
+    made: usize,
+    depth: usize,
 }
 
 impl P<'_> {
+    /// Counts one more operation.
+    fn one_more(&mut self) -> Result<(), String> {
+        self.made += 1;
+        match self.made > MOST {
+            true => Err(format!("too long: more than {MOST} operations")),
+            false => Ok(()),
+        }
+    }
+    /// Reads something inside what is being read.
+    fn inside(&mut self, read: impl FnOnce(&mut Self) -> Result<Ast, String>) -> Result<Ast, String> {
+        self.one_more()?;
+        self.depth += 1;
+        if self.depth > DEEPEST {
+            return Err(format!("nested more than {DEEPEST} deep"));
+        }
+        let out = read(self);
+        self.depth -= 1;
+        out
+    }
     fn ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
             self.i += 1;
@@ -299,6 +325,7 @@ impl P<'_> {
                 _ => return Ok(a),
             };
             self.i += if op == 'l' || op == 'g' { 2 } else { 1 };
+            self.one_more()?;
             a = Ast::Bin(op, Box::new(a), Box::new(self.sum()?));
         }
     }
@@ -311,6 +338,7 @@ impl P<'_> {
                 _ => return Ok(a),
             };
             self.i += 1;
+            self.one_more()?;
             a = Ast::Bin(op, Box::new(a), Box::new(self.product()?));
         }
     }
@@ -324,15 +352,16 @@ impl P<'_> {
                 _ => return Ok(a),
             };
             self.i += 1;
+            self.one_more()?;
             a = Ast::Bin(op, Box::new(a), Box::new(self.unary()?));
         }
     }
     fn unary(&mut self) -> Result<Ast, String> {
         if self.eat(b'-') {
-            return Ok(Ast::Neg(Box::new(self.unary()?)));
+            return Ok(Ast::Neg(Box::new(self.inside(Self::unary)?)));
         }
         if self.eat(b'+') {
-            return self.unary();
+            return self.inside(Self::unary);
         }
         self.power()
     }
@@ -340,7 +369,7 @@ impl P<'_> {
         let base = self.atom()?;
         if self.eat(b'^') {
             // Right-associative, binds tighter than unary minus on the left.
-            return Ok(Ast::Bin('^', Box::new(base), Box::new(self.unary()?)));
+            return Ok(Ast::Bin('^', Box::new(base), Box::new(self.inside(Self::unary)?)));
         }
         Ok(base)
     }
@@ -348,7 +377,7 @@ impl P<'_> {
         match self.peek() {
             Some(b'(') => {
                 self.i += 1;
-                let e = self.expr()?;
+                let e = self.inside(Self::expr)?;
                 if !self.eat(b')') {
                     return Err(format!("expected `)` at {}", self.i));
                 }
@@ -413,10 +442,11 @@ impl P<'_> {
                 }
                 let name = std::str::from_utf8(&self.s[start..self.i]).unwrap().to_string();
                 if self.eat(b'(') {
+                    self.one_more()?;
                     let mut args = Vec::new();
                     if !self.eat(b')') {
                         loop {
-                            args.push(self.expr()?);
+                            args.push(self.inside(Self::expr)?);
                             if self.eat(b')') {
                                 break;
                             }
@@ -459,7 +489,12 @@ fn arity(name: &str) -> Option<(usize, usize)> {
 }
 
 fn parse(s: &str) -> Result<Ast, String> {
-    let mut p = P { s: s.as_bytes(), i: 0 };
+    let mut p = P {
+        s: s.as_bytes(),
+        i: 0,
+        made: 0,
+        depth: 0,
+    };
     let e = p.expr()?;
     if p.peek().is_some() {
         return Err(format!("unexpected `{}` at {}", p.s[p.i] as char, p.i));
@@ -588,6 +623,30 @@ mod tests {
         assert!(parse("foo(1)").is_err());
         assert!(parse("x + 1").is_err());
         assert!(parse("min(1)").is_err());
+    }
+
+    #[test]
+    fn expressions_without_end_are_refused() {
+        let error = |s: String| match parse(&s) {
+            Err(e) => e,
+            Ok(_) => panic!("{}", &s[..40]),
+        };
+        for s in [
+            format!("{}1{}", "(".repeat(200_000), ")".repeat(200_000)),
+            format!("{}1{}", "sin(".repeat(60_000), ")".repeat(60_000)),
+            format!("{}1", "-".repeat(400_000)),
+            format!("{}1", "+".repeat(400_000)),
+            "2^".repeat(100_000) + "1",
+        ] {
+            assert!(error(s).contains("nested more than 100 deep"));
+        }
+        assert!(error(vec!["1"; 400_000].join("+")).contains("more than 4000 operations"));
+        assert!(error(vec!["1"; 400_000].join("*")).contains("more than 4000 operations"));
+        // What films have (the longest has 188 operations, 12 deep) is fine,
+        // and so is what is ten times that.
+        let long = vec!["sin(t * 2 + 1)"; 600].join(" + ");
+        assert!(parse(&long).is_ok());
+        assert!(parse(&format!("{}t{}", "abs(".repeat(90), ")".repeat(90))).is_ok());
     }
 
     #[test]
