@@ -122,10 +122,10 @@ fn a_zoom_over_a_shader_that_reads_text_is_flagged() {
 
 #[test]
 fn a_layer_too_many_transforms_show_at_once_is_flagged() {
-    let stamps = |n: usize, in_turn: bool| {
+    let stamps = |n: usize, scale: f64, in_turn: bool| {
         let mut nodes = json!({"word": word(), "o0": {"op": "solid"}});
         for i in 0..n {
-            nodes[format!("c{i}")] = zoom("word", json!(2));
+            nodes[format!("c{i}")] = zoom("word", json!(scale));
             let mut o = json!({"op": "over", "inputs": {"fg": format!("c{i}"), "bg": format!("o{i}")}});
             if in_turn {
                 o["timing"] = json!({"in": 0.25 * i as f64, "out": 0.25 * (i + 1) as f64});
@@ -134,13 +134,15 @@ fn a_layer_too_many_transforms_show_at_once_is_flagged() {
         }
         nodes
     };
-    let w = warnings("share", stamps(12, false), "o12");
+    let w = warnings("share", stamps(12, 4.0, false), "o12");
     assert!(
-        w.len() == 1 && w[0].0 == "word" && w[0].1.contains("12 transforms"),
+        w.len() == 1 && w[0].0 == "word" && w[0].1.contains("12 transforms") && w[0].1.contains("4.0 times"),
         "{w:?}"
     );
-    assert_eq!(warnings("share-turn", stamps(12, true), "o12"), []);
-    assert_eq!(warnings("share-few", stamps(8, false), "o8"), []);
+    // (Its one drawing is as fine as a zoom this small needs.)
+    assert_eq!(warnings("share-sharp", stamps(12, 2.0, false), "o12"), []);
+    assert_eq!(warnings("share-turn", stamps(12, 4.0, true), "o12"), []);
+    assert_eq!(warnings("share-few", stamps(8, 4.0, false), "o8"), []);
 }
 
 /// A render nobody checked still says which params it could not use.

@@ -117,6 +117,13 @@ impl Affine {
         let [a, b, c, d, e, f] = self.0;
         (a * x + c * y + e, b * x + d * y + f)
     }
+    /// The most and the least it stretches anything.
+    pub fn stretch(self) -> (f64, f64) {
+        let [a, b, c, d, ..] = self.0;
+        let (p, q) = ((a * a + b * b + c * c + d * d) / 2.0, (a * d - b * c).abs());
+        let most = (p + (p * p - q * q).max(0.0).sqrt()).sqrt();
+        (most, if most > 0.0 { q / most } else { 0.0 })
+    }
 }
 
 /// IEEE half from f32 (round to nearest even).

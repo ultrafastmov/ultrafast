@@ -7,6 +7,7 @@ mod combine;
 mod draw;
 mod effects;
 mod film;
+mod keys;
 mod light;
 mod rig;
 mod simulate;
@@ -591,16 +592,18 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     for (name, c) in &doc.components {
         idle.extend(idle_clocks(doc, &c.nodes, &format!("{name}/")));
     }
-    // (A film that stamps a clock on everything would say it thousands of
-    // times.)
-    let more = idle.len().saturating_sub(IDLE_LISTED);
-    for (i, (id, message)) in idle.into_iter().take(IDLE_LISTED).enumerate() {
-        let and = if i + 1 == IDLE_LISTED && more > 0 {
-            format!(" (and {more} more like it)")
-        } else {
-            String::new()
-        };
-        issue(&id, "warning", message + &and);
+    // (A film that stamps a clock, or an ease, on everything would say it
+    // thousands of times.)
+    for idle in [idle, keys::of(doc)] {
+        let more = idle.len().saturating_sub(IDLE_LISTED);
+        for (i, (id, message)) in idle.into_iter().take(IDLE_LISTED).enumerate() {
+            let and = if i + 1 == IDLE_LISTED && more > 0 {
+                format!(" (and {more} more like it)")
+            } else {
+                String::new()
+            };
+            issue(&id, "warning", message + &and);
+        }
     }
     if let Ok(order) = doc.reachable_topo_order() {
         let reachable: std::collections::HashSet<&String> = order.iter().collect();
@@ -1338,7 +1341,7 @@ mod tests {
     fn check_reads_an_overs_layers() {
         let doc = Document::from_json(
             r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":1},"output":"o",
-            "nodes":{"a":{"op":"solid"},"b":{"op":"shape","params":{"opacity":{"keys":[[0,0],[0.5,1,"out_cubic"]]}}},
+            "nodes":{"a":{"op":"solid"},"b":{"op":"shape","params":{"opacity":{"keys":[[0,0,"out_cubic"],[0.5,1]]}}},
                      "o":{"op":"over","inputs":["a","b","one"],"params":{"space":"srgb"}},
                      "one":{"op":"over","inputs":["b"]},
                      "mixed":{"op":"over","inputs":{"fg":"a","bg":"b","in0":"a"}}}}"##,
