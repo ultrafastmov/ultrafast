@@ -5,6 +5,7 @@
 
 use crate::output::Target;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -19,10 +20,10 @@ pub fn simulated(doc: &Document) -> bool {
 
 /// The keys of a film's parts.
 pub struct Keys<'a> {
-    doc: &'a Document,
+    doc: Cow<'a, Document>,
     /// Each node's own content: its JSON, the files it names as they are
     /// now, and for an instance everything a component can hold.
-    nodes: HashMap<&'a str, [u8; 32]>,
+    nodes: HashMap<String, [u8; 32]>,
     /// What every part depends on: the engine, the GPU, the format, what is
     /// written.
     base: [u8; 32],
@@ -32,7 +33,7 @@ pub struct Keys<'a> {
 impl<'a> Keys<'a> {
     /// Keys for exporting `doc` (files relative to `dir`) as `target` with
     /// the GPU called `gpu`.
-    pub fn new(doc: &'a Document, dir: &Path, target: &Target, gpu: &str) -> Keys<'a> {
+    pub fn new(doc: Cow<'a, Document>, dir: &Path, target: &Target, gpu: &str) -> Keys<'a> {
         // Sound is mixed in at the end, whatever the parts are.
         let target = Target { audio: None, ..*target };
         let engine = std::env::current_exe().ok().map(|p| stamp(&p));
@@ -59,7 +60,7 @@ impl<'a> Keys<'a> {
         let base = *h.finalize().as_bytes();
         let mut components = HashMap::new();
         for name in doc.components.keys() {
-            component(doc, name, dir, &mut components);
+            component(&doc, name, dir, &mut components);
         }
         let nodes = doc
             .nodes
@@ -71,14 +72,14 @@ impl<'a> Keys<'a> {
                 if let Some(c) = components.get(n.op.as_str()) {
                     h.update(c);
                 }
-                (id.as_str(), *h.finalize().as_bytes())
+                (id.clone(), *h.finalize().as_bytes())
             })
             .collect();
         Keys {
-            doc,
             nodes,
             base,
-            simulated: simulated(doc),
+            simulated: simulated(&doc),
+            doc,
         }
     }
 
@@ -89,7 +90,7 @@ impl<'a> Keys<'a> {
         let mut stack = vec![self.doc.output.as_str()];
         // A simulation shows what came before: everything counts.
         if self.simulated {
-            stack.extend(self.nodes.keys());
+            stack.extend(self.nodes.keys().map(String::as_str));
         }
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
@@ -114,7 +115,7 @@ impl<'a> Keys<'a> {
     /// The inputs of a node that show in the frames from `first` to `last`:
     /// all of them, or where its window is shut throughout, the one it passes
     /// on. (Windows are judged at frames' own times, under motion blur too.)
-    fn shown(&self, id: &str, n: &'a Node, first: f64, last: f64) -> Vec<&'a str> {
+    fn shown<'n>(&self, id: &str, n: &'n Node, first: f64, last: f64) -> Vec<&'n str> {
         let all = || n.sources().map(String::as_str).collect();
         let shut = n
             .timing
@@ -235,6 +236,55 @@ struct Kept {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Manifest {
     parts: BTreeMap<String, Kept>,
+    /// Parts being made, by their stems.
+    #[serde(default)]
+    making: BTreeMap<String, Making>,
+    /// The parts of a finished export stay too (`--keep-parts`).
+    #[serde(default)]
+    stay: bool,
+}
+
+/// A part being made.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Making {
+    /// Its frames, if it gets to make them all.
+    frames: Range<u64>,
+    key: String,
+}
+
+/// What ends the name of a part that is being written (its first frame
+/// begins it: `part0000500.partial.ts`), whose frames so far can be read.
+pub const UNFINISHED: &str = ".partial.ts";
+
+/// The unfinished parts in `dir`: each file, and the frame it starts at.
+fn unfinished(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut found: Vec<(PathBuf, u64)> = files
+        .filter_map(|f| {
+            let name = f.file_name();
+            let start = name.to_str()?.strip_prefix("part")?.strip_suffix(UNFINISHED)?;
+            Some((f.path(), start.parse().ok()?))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Frames in the unfinished parts in `dir`.
+pub fn unfinished_frames(dir: &Path) -> u64 {
+    unfinished(dir).iter().map(|(file, _)| whole_frames(file)).sum()
+}
+
+/// The frames that are whole in an unfinished part.
+fn whole_frames(file: &Path) -> u64 {
+    std::fs::File::open(file)
+        .and_then(|f| crate::ts::whole_units(std::io::BufReader::with_capacity(1 << 20, f)))
+        .unwrap_or(0)
+}
+
+/// Whether an export that wrote to `dir` left something to go on from.
+pub fn left(dir: &Path) -> bool {
+    dir.is_dir() && (!Shelf::open(dir).manifest.parts.is_empty() || !unfinished(dir).is_empty())
 }
 
 /// The parts of earlier runs of an export that can be used again, in its
@@ -261,23 +311,73 @@ impl Shelf {
         }
     }
 
-    /// The parts of the output's frames `span` that show what rendering
-    /// them now would, in order, none overlapping. Their files keep their
-    /// names.
-    pub fn usable(&self, span: &Range<u64>, key: impl Fn(&Range<u64>) -> String) -> Vec<(Range<u64>, String)> {
-        let mut found: Vec<(&Range<u64>, &String)> = self
+    /// Starts an export. A part the last one was in the middle of is a part
+    /// of its own, up to its last whole frame, if its frames still hold, and
+    /// is taken away otherwise. `key` is a part's key now.
+    pub fn begin(&mut self, stay: bool, key: impl Fn(&Range<u64>) -> String) -> Result<(), String> {
+        let making = std::mem::take(&mut self.manifest.making);
+        for (file, start) in unfinished(&self.dir) {
+            let stem = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(UNFINISHED))
+                .unwrap_or_default();
+            let end = match making.get(stem) {
+                Some(m) if m.frames.start == start && key(&m.frames) == m.key => {
+                    m.frames.end.min(start + whole_frames(&file))
+                }
+                _ => start,
+            };
+            if end == start {
+                let _ = std::fs::remove_file(&file);
+                continue;
+            }
+            let name = format!("{stem}.ts");
+            let to = self.dir.join(&name);
+            std::fs::rename(&file, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+            let Some(file) = stamp(&to) else { continue };
+            let frames = start..end;
+            let key = key(&frames);
+            self.manifest.parts.insert(name, Kept { frames, key, file });
+        }
+        self.manifest.stay |= stay;
+        self.write()
+    }
+
+    /// The part `stem` is being made: `frames`, or the first of them. `key`
+    /// is theirs.
+    pub fn start(&mut self, stem: &str, frames: Range<u64>, key: String) -> Result<(), String> {
+        self.manifest.making.insert(stem.to_string(), Making { frames, key });
+        self.write()
+    }
+
+    /// Whether the parts of a finished export stay.
+    pub fn stays(&self) -> bool {
+        self.manifest.stay
+    }
+
+    /// The parts of the output's frames `span`, among those `of` picks by
+    /// their frames and names, that show what rendering them now would, in
+    /// order, none overlapping.
+    pub fn usable(
+        &self,
+        span: &Range<u64>,
+        of: impl Fn(&Range<u64>, &str) -> bool,
+        key: impl Fn(&Range<u64>) -> String,
+    ) -> Vec<Range<u64>> {
+        let mut found: Vec<&Range<u64>> = self
             .manifest
             .parts
             .iter()
             .filter(|(_, k)| !k.frames.is_empty() && k.frames.start >= span.start && k.frames.end <= span.end)
-            .filter(|(_, k)| key(&k.frames) == k.key)
-            .map(|(name, k)| (&k.frames, name))
+            .filter(|(name, k)| of(&k.frames, name) && key(&k.frames) == k.key)
+            .map(|(_, k)| &k.frames)
             .collect();
-        found.sort_by_key(|(f, _)| (f.start, f.end));
-        let mut out: Vec<(Range<u64>, String)> = Vec::new();
-        for (f, name) in found {
-            if out.last().is_none_or(|(l, _)| l.end <= f.start) {
-                out.push((f.clone(), name.clone()));
+        found.sort_by_key(|f| (f.start, f.end));
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for f in found {
+            if out.last().is_none_or(|l| l.end <= f.start) {
+                out.push(f.clone());
             }
         }
         out
@@ -287,7 +387,17 @@ impl Shelf {
     pub fn put(&mut self, name: &str, frames: Range<u64>, key: String) -> Result<(), String> {
         let file = stamp(&self.dir.join(name)).ok_or_else(|| format!("{name} is gone"))?;
         self.manifest.parts.insert(name.to_string(), Kept { frames, key, file });
+        if let Some((stem, _)) = name.split_once('.') {
+            self.manifest.making.remove(stem);
+        }
         self.write()
+    }
+
+    /// Takes the part `name` away: it isn't what it was recorded as.
+    pub fn forget(&mut self, name: &str) {
+        self.manifest.parts.remove(name);
+        let _ = std::fs::remove_file(self.dir.join(name));
+        let _ = self.write();
     }
 
     /// Takes away the parts that aren't among `names`, recorded or not (an
@@ -295,6 +405,7 @@ impl Shelf {
     pub fn keep_only(&mut self, names: &HashSet<String>) -> Result<(), String> {
         remove_parts(&self.dir, |n| !names.contains(n));
         self.manifest.parts.retain(|n, _| names.contains(n));
+        self.manifest.making.clear();
         self.write()
     }
 
@@ -310,7 +421,14 @@ impl Shelf {
     fn write(&self) -> Result<(), String> {
         let path = self.dir.join(Self::LIST);
         let new = self.dir.join("parts.json.new");
-        std::fs::write(&new, serde_json::to_vec_pretty(&self.manifest).unwrap_or_default())
+        let text = serde_json::to_vec_pretty(&self.manifest).unwrap_or_default();
+        // (On the disk before it takes the other's place: a machine that
+        // stops has one or the other.)
+        std::fs::File::create(&new)
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, &text)?;
+                f.sync_data()
+            })
             .and_then(|()| std::fs::rename(&new, &path))
             .map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -370,7 +488,7 @@ mod tests {
 
     fn key(d: &Document, from: f64, to: f64) -> String {
         let t = Settings::default().resolve(None, &d.format).unwrap();
-        Keys::new(d, Path::new("/nowhere"), &t, "gpu").part(from, to)
+        Keys::new(Cow::Borrowed(d), Path::new("/nowhere"), &t, "gpu").part(from, to)
     }
 
     #[test]
@@ -397,7 +515,7 @@ mod tests {
                 .unwrap()
                 .resolve(None, &a.format)
                 .unwrap();
-            Keys::new(&a, Path::new("/nowhere"), &t, "gpu").part(0.0, 5.0)
+            Keys::new(Cow::Borrowed(&a), Path::new("/nowhere"), &t, "gpu").part(0.0, 5.0)
         };
         assert_ne!(k("{}"), k(r#"{"bitrate": "9M"}"#));
         assert_eq!(
@@ -470,7 +588,7 @@ mod tests {
         let image: Node = serde_json::from_str(r#"{"op":"image","params":{"src":"a.png"}}"#).unwrap();
         d.nodes.insert("red".into(), image);
         let t = Settings::default().resolve(None, &d.format).unwrap();
-        let k = |from, to| Keys::new(&d, &dir, &t, "gpu").part(from, to);
+        let k = |from, to| Keys::new(Cow::Borrowed(&d), &dir, &t, "gpu").part(from, to);
         let (one, two) = (k(0.0, 5.0), k(12.0, 18.0));
         std::fs::write(dir.join("a.png"), "another").unwrap();
         assert_ne!(k(0.0, 5.0), one);
@@ -487,6 +605,55 @@ mod tests {
         let solid: Node = serde_json::from_str(r##"{"op":"solid","params":{"color":"#00ff00"}}"##).unwrap();
         d.nodes.insert("red".into(), solid);
         assert_ne!(key(&d, 25.0, 30.0), before);
+    }
+
+    /// What an export was in the middle of when it stopped is a part of its
+    /// own, if its frames still hold.
+    #[test]
+    fn an_unfinished_part_is_used_up_to_its_last_whole_frame() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-unfinished-{}", std::process::id()));
+        let left_by_one_that_stopped = || {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = Shelf::open(&dir);
+            s.begin(false, |_| String::new()).unwrap();
+            for (start, frames) in [(500u64, 40u64), (1000, 7)] {
+                let stem = format!("part{start:07}");
+                s.start(&stem, start..start + 500, "as it was".into()).unwrap();
+                let file = std::fs::File::create(dir.join(stem + UNFINISHED)).unwrap();
+                let mut w = crate::ts::TsWriter::new(file, crate::ts::Stream::H264);
+                for i in 0..frames {
+                    w.write(&[7; 500], 90_000 + i * 1500, 90_000 + i * 1500, i == 0)
+                        .unwrap();
+                }
+            }
+            // One that was never begun as a part of this film.
+            std::fs::write(dir.join(format!("part0002000{UNFINISHED}")), "what").unwrap();
+        };
+        left_by_one_that_stopped();
+        assert!(left(&dir));
+        assert_eq!(unfinished_frames(&dir), 39 + 6, "the last of each may be cut off");
+        let mut s = Shelf::open(&dir);
+        s.begin(false, |_| "as it was".into()).unwrap();
+        let all = |_: &Range<u64>, _: &str| true;
+        assert_eq!(
+            s.usable(&(0..3000), all, |_| "as it was".into()),
+            [500..539, 1000..1006]
+        );
+        assert_eq!(unfinished_frames(&dir), 0);
+        assert!(!dir.join(format!("part0002000{UNFINISHED}")).exists());
+        // One of them shows something else now.
+        left_by_one_that_stopped();
+        let mut s = Shelf::open(&dir);
+        let key = |f: &Range<u64>| match f.start {
+            1000 => "as it was".to_string(),
+            _ => "another".to_string(),
+        };
+        s.begin(false, key).unwrap();
+        assert_eq!(s.usable(&(0..3000), all, key), vec![1000..1006]);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 2, "its list and one part: {files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -506,15 +673,17 @@ mod tests {
         // One cut short since, one with another key.
         std::fs::write(dir.join("part0.mp4"), "fr").unwrap();
         let s = Shelf::open(&dir);
-        let usable = |key: &dyn Fn(&Range<u64>) -> String, span| -> Vec<Range<u64>> {
-            s.usable(&span, key).into_iter().map(|(f, _)| f).collect()
-        };
+        let usable = |key: &dyn Fn(&Range<u64>) -> String, span: Range<u64>| s.usable(&span, |_, _| true, key);
         assert_eq!(usable(&|_| "k".into(), 0..300), [100..160, 160..200]);
         assert_eq!(
             usable(&|f| if f.start == 100 { "other".into() } else { "k".into() }, 0..300),
             [160..200]
         );
         assert_eq!(usable(&|_| "k".into(), 120..300), [160..200]);
+        assert_eq!(
+            s.usable(&(0..300), |_, name| name == "part100.mp4", |_| "k".into()),
+            [100..160]
+        );
         assert_eq!(gaps(&(0..300), &[100..160, 160..200]), [0..100, 200..300]);
         assert_eq!(gaps(&(0..10), &[]), [0..10]);
         assert!(gaps(&(0..10), &[0..10]).is_empty());
@@ -525,7 +694,10 @@ mod tests {
             .open(dir.join("part100.mp4"))
             .unwrap();
         f.set_modified(again).unwrap();
-        assert_eq!(Shelf::open(&dir).usable(&(0..300), |_| "k".into()).len(), 1);
+        assert_eq!(
+            Shelf::open(&dir).usable(&(0..300), |_, _| true, |_| "k".into()).len(),
+            1
+        );
         let mut s = Shelf::open(&dir);
         for other in ["part300.partial.mp4", "party.mp4"] {
             std::fs::write(dir.join(other), "").unwrap();

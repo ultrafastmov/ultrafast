@@ -9,7 +9,7 @@
 //! muxers write them as given (composition offsets and an edit list in
 //! MP4).
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 const PACKET: usize = 188;
 const PID_PAT: u16 = 0x0000;
@@ -132,6 +132,10 @@ impl<W: Write> TsWriter<W> {
         self.out.flush()
     }
 
+    pub fn get_ref(&self) -> &W {
+        &self.out
+    }
+
     fn next_cc(&mut self, i: usize) -> u8 {
         let c = self.cc[i];
         self.cc[i] = (c + 1) & 0x0f;
@@ -176,6 +180,114 @@ impl<W: Write> TsWriter<W> {
     }
 }
 
+/// One access unit of a stream, as [`TsReader`] reads it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    /// Annex B, as it was written.
+    pub data: Vec<u8>,
+    pub pts: u64,
+    pub dts: u64,
+    pub key: bool,
+}
+
+/// Reads back what [`TsWriter`] wrote (no other transport streams). A file
+/// cut off anywhere reads to where it was cut.
+pub struct TsReader<R: Read> {
+    input: R,
+    /// The unit being read: its PES packet so far, and whether it is a key
+    /// frame.
+    unit: Option<(Vec<u8>, bool)>,
+    ended: bool,
+}
+
+impl<R: Read> TsReader<R> {
+    pub fn new(input: R) -> Self {
+        TsReader {
+            input,
+            unit: None,
+            ended: false,
+        }
+    }
+
+    /// The next unit, and whether it is whole for certain (another follows
+    /// it; a file that ends behind one may have been cut off in it).
+    pub fn next_unit(&mut self) -> io::Result<Option<(Unit, bool)>> {
+        let mut p = [0u8; PACKET];
+        while !self.ended {
+            match self.input.read_exact(&mut p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.ended = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+            if p[0] != 0x47 {
+                // Not what was written: nothing behind this is either.
+                self.ended = true;
+                self.unit = None;
+                break;
+            }
+            let pid = ((p[1] as u16 & 0x1f) << 8) | p[2] as u16;
+            if pid != PID_VIDEO {
+                continue;
+            }
+            let (start, adapted) = (p[1] & 0x40 != 0, p[3] & 0x20 != 0);
+            let at = if adapted { (5 + p[4] as usize).min(PACKET) } else { 4 };
+            let key = adapted && p[4] > 0 && p[5] & 0x40 != 0;
+            if start {
+                let done = self.unit.replace((p[at..].to_vec(), key));
+                if let Some(u) = done.and_then(|(pes, key)| unit(&pes, key)) {
+                    return Ok(Some((u, true)));
+                }
+            } else if let Some((pes, _)) = &mut self.unit {
+                pes.extend_from_slice(&p[at..]);
+            }
+        }
+        Ok(self
+            .unit
+            .take()
+            .and_then(|(pes, key)| unit(&pes, key))
+            .map(|u| (u, false)))
+    }
+}
+
+/// The access unit in a PES packet.
+fn unit(pes: &[u8], key: bool) -> Option<Unit> {
+    if pes.len() < 9 || pes[..3] != [0, 0, 1] {
+        return None;
+    }
+    let data = 9 + pes[8] as usize;
+    let time = |at: usize| pes.get(at..at + 5).map(time_stamp);
+    let pts = time(9)?;
+    let dts = if pes[7] & 0x40 != 0 { time(14)? } else { pts };
+    Some(Unit {
+        data: pes.get(data..)?.to_vec(),
+        pts,
+        dts,
+        key,
+    })
+}
+
+/// How many frames of what [`TsWriter`] wrote make a film of their own: the
+/// units that are whole (the last may have been cut off), up to where no
+/// frame shown among them is missing (with B-frames, some come later).
+pub fn whole_units(input: impl Read) -> io::Result<u64> {
+    let mut r = TsReader::new(input);
+    let (mut n, mut whole, mut shown) = (0, 0, 0);
+    let mut first = None;
+    while let Some((u, true)) = r.next_unit()? {
+        let (pts, dts) = *first.get_or_insert((u.pts, u.dts));
+        n += 1;
+        shown = shown.max(u.pts.saturating_sub(pts));
+        // Shown as far as decoded (the times are rounded to ticks).
+        if shown <= u.dts.saturating_sub(dts) + 1 {
+            whole = n;
+        }
+    }
+    Ok(whole)
+}
+
 /// A PSI section with the syntax header, version 0, one section, and its
 /// CRC.
 fn section(table_id: u8, id: u16, body: &[u8]) -> Vec<u8> {
@@ -207,6 +319,12 @@ fn timestamp(prefix: u8, t: u64) -> [u8; 5] {
         (t >> 7) as u8,
         ((t as u8 & 0x7f) << 1) | 1,
     ]
+}
+
+/// The time in a PES time stamp.
+fn time_stamp(b: &[u8]) -> u64 {
+    let bits = |v: u8, shift: u32| (v as u64) << shift;
+    bits((b[0] >> 1) & 0x07, 30) | bits(b[1], 22) | bits(b[2] >> 1, 15) | bits(b[3], 7) | bits(b[4] >> 1, 0)
 }
 
 /// A program clock reference on the 90 kHz base (no 27 MHz extension).
@@ -261,6 +379,90 @@ mod tests {
             | (b[3] as u64) << 7
             | (b[4] >> 1) as u64;
         assert_eq!(back, t);
+    }
+
+    /// What is written reads back, also from a file cut off anywhere.
+    #[test]
+    fn units_read_back() {
+        let data = |i: usize| -> Vec<u8> {
+            (0..[10, 180, 5000, 0, 183, 184, 999][i % 7])
+                .map(|b| (b * 7 + i) as u8)
+                .collect()
+        };
+        let mut out = Vec::new();
+        let mut w = TsWriter::new(&mut out, Stream::H264);
+        for i in 0..20 {
+            w.write(
+                &data(i),
+                9000 + i as u64 * 3000,
+                6000 + i as u64 * 3000 + (i as u64 % 2) * 3000,
+                i % 8 == 0,
+            )
+            .unwrap();
+        }
+        // Where each unit ends: where the next one starts.
+        let starts: Vec<usize> = out
+            .chunks(PACKET)
+            .enumerate()
+            .filter(|(_, p)| ((p[1] as u16 & 0x1f) << 8) | p[2] as u16 == PID_VIDEO && p[1] & 0x40 != 0)
+            .map(|(i, _)| i * PACKET)
+            .collect();
+        assert_eq!(starts.len(), 20);
+        for cut in (0..=out.len()).step_by(37).chain([out.len()]) {
+            let mut r = TsReader::new(&out[..cut]);
+            let mut got = Vec::new();
+            let mut whole = 0;
+            while let Some((u, w)) = r.next_unit().unwrap() {
+                whole += w as usize;
+                got.push(u);
+            }
+            // A unit is whole when the next one's first packet is there.
+            let want = starts.iter().skip(1).filter(|s| **s + PACKET <= cut).count();
+            assert_eq!(whole, want, "cut at {cut}");
+            assert_eq!(whole_units(&out[..cut]).unwrap(), want as u64);
+            for (i, u) in got.iter().take(whole).enumerate() {
+                assert_eq!(u.data, data(i), "unit {i}, cut at {cut}");
+                assert_eq!(u.pts, 9000 + i as u64 * 3000);
+                assert_eq!(u.dts, 6000 + i as u64 * 3000 + (i as u64 % 2) * 3000);
+                assert_eq!(u.key, i % 8 == 0);
+            }
+        }
+        // All of them in the whole file.
+        let mut r = TsReader::new(&out[..]);
+        let mut n = 0;
+        while let Some((u, _)) = r.next_unit().unwrap() {
+            assert_eq!(u.data, data(n));
+            n += 1;
+        }
+        assert_eq!(n, 20);
+        // Something else in the middle ends it.
+        let mut bad = out.clone();
+        bad[starts[9]] = 0;
+        assert!(whole_units(&bad[..]).unwrap() <= 9);
+    }
+
+    /// With B-frames, what is whole ends where every frame shown is there.
+    #[test]
+    fn frames_that_come_later_are_not_whole_yet() {
+        // Decoded: 0 4 2 1 3 8 6 5 7, then 9 (a short end) and 10.
+        let order = [0u64, 4, 2, 1, 3, 8, 6, 5, 7, 9, 10];
+        let mut out = Vec::new();
+        let mut w = TsWriter::new(&mut out, Stream::Hevc);
+        for (i, frame) in order.iter().enumerate() {
+            let time = |i: u64| 90_000 + (i as f64 * 90_000.0 / 59.94).round() as u64;
+            w.write(&[i as u8; 400], time(frame + 3), time(i as u64), i == 0)
+                .unwrap();
+        }
+        let starts: Vec<usize> = out
+            .chunks(PACKET)
+            .enumerate()
+            .filter(|(_, p)| ((p[1] as u16 & 0x1f) << 8) | p[2] as u16 == PID_VIDEO && p[1] & 0x40 != 0)
+            .map(|(i, _)| i * PACKET)
+            .collect();
+        // With `n` units whole and the start of the next.
+        let whole = |n: usize| whole_units(&out[..starts[n] + PACKET]).unwrap();
+        assert_eq!([whole(1), whole(2), whole(3), whole(4), whole(5)], [1, 1, 1, 1, 5]);
+        assert_eq!([whole(6), whole(8), whole(9), whole(10)], [5, 5, 9, 10]);
     }
 
     /// Every packet is 188 bytes and starts in sync; the video PID's

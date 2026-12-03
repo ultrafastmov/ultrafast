@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use ultrafast_gpu::{Device, human_bytes};
 use ultrafast_live::export::{
-    CANCELLED, ExportOptions, ExportReport, Keep, Workers, export_parallel, export_target, prewarm,
+    CANCELLED, ExportOptions, ExportReport, Keep, Workers, export_parallel, export_target, forget, prewarm,
 };
 use ultrafast_render::Renderer;
 
@@ -251,10 +251,10 @@ fn export(
         deadline: None,
         cancel: Some(&STOP),
         memory_wait: crate::memory_wait(),
-        keep: match (has("--keep-parts"), has("--resume")) {
-            (true, _) => Keep::Always,
-            (false, true) => Keep::Unfinished,
-            (false, false) => Keep::Nothing,
+        // (--resume once asked for what is now always so.)
+        keep: match has("--keep-parts") {
+            true => Keep::Always,
+            false => Keep::Unfinished,
         },
         tell: Some(tell),
     };
@@ -268,6 +268,9 @@ fn export(
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    if has("--fresh") {
+        forget(out).map_err(anyhow::Error::msg)?;
+    }
     let workers: Workers = flag("--workers")
         .map(|s| s.parse())
         .transpose()
@@ -280,7 +283,7 @@ fn export(
             voice.progress(format!("  {done}/{total} frames"));
         }
     };
-    if workers != Workers::Exactly(1) || opts.keep != Keep::Nothing {
+    if workers != Workers::Exactly(1) || opts.keep == Keep::Always {
         // A queue for each worker's fork, besides this handle's own.
         let device = Device::with_lanes(match workers {
             Workers::Exactly(n) => n + 1,

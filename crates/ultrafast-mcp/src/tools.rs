@@ -325,7 +325,7 @@ pub fn local() -> Value {
         tool(
             "ultrafast_export",
             "Export video",
-            "Encode the document to a file: MP4, MOV, MKV or WebM video (H.264, HEVC, AV1, VP9 or ProRes, transparent where the codec can be), a GIF, a PNG or EXR sequence (`out` a folder ending in `/` or a pattern like `frames/{frame:05}.png`), or sound alone (.wav, .mp3, .m4a, .flac, .opus). Any size from the same document, another frame rate, four quality levels. The format follows `out`'s extension. Replaces `out` if it exists.",
+            "Encode the document to a file: MP4, MOV, MKV or WebM video (H.264, HEVC, AV1, VP9 or ProRes, transparent where the codec can be), a GIF, a PNG or EXR sequence (`out` a folder ending in `/` or a pattern like `frames/{frame:05}.png`), or sound alone (.wav, .mp3, .m4a, .flac, .opus). Any size from the same document, another frame rate, four quality levels. The format follows `out`'s extension. Replaces `out` if it exists. Call it again after an export that stopped, and it goes on from there.",
             object(
                 with_export(json!({
                     "path": path,

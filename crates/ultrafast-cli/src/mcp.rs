@@ -252,7 +252,10 @@ impl Local {
             }
             "ultrafast_export" => {
                 let out = self.resolve(arg(a, "out")?)?;
-                let opts = core::export_options(a)?;
+                let opts = ultrafast_live::export::ExportOptions {
+                    keep: ultrafast_live::export::Keep::Unfinished,
+                    ..core::export_options(a)?
+                };
                 let p = self.path(a)?;
                 let s = self.session(&p)?;
                 let doc = s.doc.clone();

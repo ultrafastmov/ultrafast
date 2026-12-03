@@ -1,6 +1,7 @@
 //! However an export ends, the file asked for is whole or not there (or
-//! what it was before), and nothing is left lying about: interrupted, its
-//! reader gone, its output never read, out of memory.
+//! what it was before), and one that hadn't got far leaves nothing lying
+//! about: interrupted, its reader gone, its output never read, out of
+//! memory. (What others keep to go on from: export_resume.rs.)
 #![cfg(target_os = "linux")]
 
 use serde_json::json;

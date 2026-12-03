@@ -182,18 +182,22 @@ backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
 ## Long exports
 
     ultrafast estimate film.json --size 4k --memory
-    ultrafast export film.json film.mp4 --size 4k --workers auto --resume --log film.log
+    ultrafast export film.json film.mp4 --size 4k --workers auto --log film.log
 
-- `film.mp4` appears when it is whole. An export that fails or is stopped
-  (Ctrl-C, TERM) leaves the file that was there before, or none.
-- `--resume` keeps the finished parts of an export that stops, in
-  `film.parts`; the same command goes on from them. A part is used again only
-  if its frames would come out the same: editing one shot renders that shot's
-  parts again and keeps the rest. The sound is always mixed afresh.
-  `--keep-parts` keeps a finished export's parts too, so the next one renders
-  only what changed (it takes as much disk again as the film; delete
-  `film.parts` when you are done). An export with neither flag leaves those
-  parts alone.
+- `film.mp4` appears when it is whole. Until then the file that was there
+  before stays, or there is none.
+- An export that stops before it is done keeps its frames in `film.parts`,
+  however it stopped: a crash, `kill`, Ctrl-C, a full disk. Run the same
+  command again and it goes on from there. Hardware-encoded H.264 and HEVC
+  lose about the last second; other codecs lose the parts they were in the
+  middle of. (An export that ran for less than 10 seconds may keep nothing.)
+- Edit the film in between if you like. A frame is used again only if
+  rendering it would give the same picture: change one shot, and only that
+  shot's parts are rendered again. The sound is always mixed afresh.
+- `--fresh` throws away what was kept and renders everything.
+- `--keep-parts` keeps the frames of a finished export too, so after an edit
+  the next export renders only what changed. They take as much disk again as
+  the film; delete `film.parts` when you are done.
 - `--log FILE` keeps what the export says. Without it, an export whose output
   is closed (`| head -1`, a script that was killed) stops; one whose output
   nobody reads goes on and never waits for a reader.
