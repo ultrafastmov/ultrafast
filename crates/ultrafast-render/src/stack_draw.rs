@@ -229,6 +229,8 @@ struct Kept {
     shared: Vec<bool>,
     /// Chains of them (indices into `moves`), innermost first.
     chains: Vec<Vec<usize>>,
+    /// Per chain: one of them changes with time.
+    changing: Vec<bool>,
     /// Per step: the opacity of its node, when that never changes.
     fades: Vec<Option<f32>>,
 }
@@ -306,9 +308,15 @@ impl Kept {
             }
             _ => Some(1.0),
         };
+        let changes = |&m: &usize| {
+            let node = &doc.nodes[&plan.nodes[moves[m]].id];
+            node.params.values().any(|p| p.is_animated())
+        };
+        let changing = chains.iter().map(|c| c.iter().any(changes)).collect();
         Ok(Kept {
             shapes,
             lines: 0,
+            changing,
             cut_lines: 0,
             drawn: 0,
             full: Vec::new(),
@@ -606,8 +614,9 @@ struct Found {
     at: Vec<Affine>,
     paint: Vec<[f32; 5]>,
     /// Per chain, once asked for: whether it moves, and its map to device
-    /// texels at each sample, or at all of them.
-    chains: Vec<Option<(bool, Vec<Affine>)>>,
+    /// texels at each sample, or at all of them. First where it is judged by
+    /// itself, then where what it carries moves.
+    chains: Vec<[Option<(bool, Vec<Affine>)>; 2]>,
     /// Per move, once asked for: what it does at the frame's own time, and
     /// at each sample.
     moves: Vec<[Option<Vec<Does>>; 2]>,
@@ -665,7 +674,7 @@ impl Moment<'_> {
             wanted: Vec::new(),
             at: Vec::new(),
             paint: Vec::new(),
-            chains: vec![None; self.kept.chains.len()],
+            chains: vec![[None, None]; self.kept.chains.len()],
             moves: vec![[None, None]; self.kept.moves.len()],
             local: Vec::new(),
         };
@@ -784,8 +793,11 @@ impl Moment<'_> {
         let kept = &self.kept.shapes[index];
         let pn = &self.plan.nodes[rc.node];
         let Found { moves, local, .. } = f;
-        let chain = f.chains[kept.chain].get_or_insert_with(|| self.chain(moves, kept.chain));
         let own = self.moving.is_some_and(|m| m[rc.node]);
+        // (A shape that moves is carried along by what is above it at each
+        // sample, however little that moves by itself.)
+        let each = own && self.kept.changing[kept.chain];
+        let chain = f.chains[kept.chain][each as usize].get_or_insert_with(|| self.chain(moves, kept.chain, each));
         let moves = chain.0 || own;
         if self.movers && !moves {
             return Ok(());
@@ -881,13 +893,12 @@ impl Moment<'_> {
         Ok(())
     }
 
-    /// Whether chain `c` moves, and its map to device texels: at each sample,
-    /// or for all.
-    fn chain(&self, moves: &mut [[Option<Vec<Does>>; 2]], c: usize) -> (bool, Vec<Affine>) {
+    /// Whether chain `c` moves (it does for what moves by itself: `each`), and
+    /// its map to device texels: at each sample, or for all.
+    fn chain(&self, moves: &mut [[Option<Vec<Does>>; 2]], c: usize, each: bool) -> (bool, Vec<Affine>) {
         let chain = &self.kept.chains[c];
-        let moving = self
-            .moving
-            .is_some_and(|m| chain.iter().any(|&k| m[self.kept.moves[k]]));
+        let judged = |m: &[bool]| chain.iter().any(|&k| m[self.kept.moves[k]]);
+        let moving = each || self.moving.is_some_and(judged);
         for &k in chain {
             moves[k][moving as usize].get_or_insert_with(|| self.does(k, moving));
         }

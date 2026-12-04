@@ -280,6 +280,51 @@ fn a_camera_blurs_all_it_moves_whichever_shapes_show() {
     }
 }
 
+/// A camera that moves too little to be blurred by itself is in the blur of
+/// the shapes it carries that move, as it is where they are drawn one by one.
+#[test]
+fn a_slow_camera_is_in_the_blur_of_what_moves() {
+    for (what, cam) in [
+        (
+            "moves",
+            json!({"position": {"keys": [{"t": 0, "v": [0, 0], "ease": "linear"}, {"t": 1, "v": [70, 45]}]}}),
+        ),
+        (
+            "turns",
+            json!({"anchor": [160, 90], "position": [160, 90],
+            "rotation": {"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": 22}]}}),
+        ),
+        (
+            "zooms",
+            json!({"anchor": [160, 90], "position": [160, 90],
+            "scale": {"keys": [{"t": 0, "v": [1, 1], "ease": "linear"}, {"t": 1, "v": [1.4, 1.4]}]}}),
+        ),
+    ] {
+        let mut nodes = json!({});
+        let mut layers = Vec::new();
+        let mut dice = Dice(83);
+        for i in 0..14 {
+            let (x, y) = (dice.of(20.0, 300.0), dice.of(10.0, 170.0));
+            let to = dice.of(300.0, 420.0);
+            let id = format!("leaf{i}");
+            nodes[&id] = json!({"op": "path", "params": {"d": "M0 -3C30 -14 50 -10 70 0C50 10 30 14 0 3Z", "position": [x, y],
+                "color": color(&mut dice), "rotation": {"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": to}]}}});
+            layers.push(id);
+        }
+        let pile = pile(&mut nodes, &layers);
+        nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": cam});
+        nodes["sky"] = json!({"op": "solid", "params": {"color": "#204060"}});
+        nodes["all"] = json!({"op": "over", "inputs": {"fg": "cam", "bg": "sky"}});
+        let d = doc(&nodes, "all");
+        let (worst, off, report) = both(&d, 0.4, 3);
+        assert!(report.mb_samples > 1);
+        assert!(
+            worst <= 6 && off < 60,
+            "the camera {what}: worst {worst}, {off} off by more than 3"
+        );
+    }
+}
+
 /// Layers faded and masked together, pictures among the shapes, windows.
 #[test]
 fn fades_masks_pictures_and_windows_match() {
