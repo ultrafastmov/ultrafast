@@ -90,8 +90,14 @@ fn child() {
     }
 }
 
+/// One test's cases at a time: those of one test may hold all the sessions
+/// the card allows (eight on a GeForce), so two tests at once found none free
+/// when starting anew, and failed.
+static ONE_TEST_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Follows each of `cases` in a process of its own, all at the same time.
 fn all_hold(cases: &[&str]) {
+    let _turn = ONE_TEST_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::scope(|scope| {
         for steps in cases {
             scope.spawn(move || {
