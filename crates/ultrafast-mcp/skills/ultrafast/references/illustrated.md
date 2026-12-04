@@ -132,6 +132,12 @@ figure bends. Then draw a small closed fist on the tool at each grip, in the
 skin's color (a `path` in the tool's own component), or the handle covers half
 of each hand. A `motion_blur` `shutter` of 0.3 to 0.35 keeps a fast handle whole.
 
+The body follows the hands, so a tool that whips from the top to the blow in a
+few frames snaps the figure from upright to bent and smears its face. Give the
+downswing about half a second: ease it in (`in_sine`) while it bends the body,
+and whip only the last quarter. Then look at the frame of each blow: the tool
+lands on what it strikes, or move the figure.
+
 ## Again and again
 
 - `"repeat": "cycle"` on keys starts them over: one blow, one step, one turn.
