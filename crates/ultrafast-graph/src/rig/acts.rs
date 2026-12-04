@@ -1392,6 +1392,23 @@ mod tests {
         assert!(far(0.0, 2.0) > 10.0, "{:?} {:?}", lean(0.0), lean(2.0));
     }
 
+    /// A mouth that is told nothing opens from how it was drawn, and shuts to
+    /// that.
+    #[test]
+    fn a_startle_opens_a_mouth_without_a_step() {
+        for (told, rest, most) in [("", 1.0, 1.5), (r#""mouth":0"#, 0.14, 0.7), (r#""talk":0"#, 0.14, 0.7)] {
+            let mouth = r#"{"id":"mouth","parent":"head","pivot":[8,-165],"source":"a","mouth":true}"#;
+            let r = does(told, &format!(r#"{mouth},{{"do":"startle","at":2,"to":[200,0]}}"#));
+            let b = r.bone("mouth").unwrap();
+            let open = |t: f64| r.at(t)[ROOT + PER_BONE * b + 4];
+            let all: Vec<f64> = (0..2400).map(|k| open(k as f64 / 480.0)).collect();
+            assert!(all.windows(2).all(|w| (w[1] - w[0]).abs() < 0.04), "{told}: {all:?}");
+            let (least, big) = all.iter().fold((9.0_f64, 0.0_f64), |(a, b), x| (a.min(*x), b.max(*x)));
+            assert!((least - rest).abs() < 1e-9 && big > most, "{told}: {least} {big}");
+            assert!((all[0] - rest).abs() < 1e-9 && (all[2399] - rest).abs() < 1e-9, "{told}");
+        }
+    }
+
     #[test]
     fn it_sits_down_on_a_seat_and_gets_up() {
         for gait in ["none", "idle"] {

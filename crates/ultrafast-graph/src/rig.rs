@@ -1201,7 +1201,7 @@ impl Rig {
         let look = self.two("look", t).map(|p| self.inward(p, t));
         let much = self.num("look_amount", t, 1.0);
         let blink = self.num("blink", t, 0.0) * self.lids(t);
-        let mouth = self.open(t).or((body.mouth > 0.0).then_some(0.0));
+        let mouth = self.open(t);
         for &b in &self.order {
             if how.only.is_some_and(|o| !o[b]) {
                 continue;
@@ -1255,10 +1255,12 @@ impl Rig {
                 scale[0] *= wide;
                 scale[1] *= wide * (1.0 - 0.94 * blink.clamp(0.0, 1.0));
             }
-            if bone.mouth
-                && let Some(open) = mouth
-            {
-                scale[1] *= 0.14 + 0.86 * open.max(body.mouth);
+            if bone.mouth {
+                // (One that is told nothing is as it was drawn, and opens.)
+                scale[1] *= match mouth {
+                    Some(open) => 0.14 + 0.86 * open.max(body.mouth),
+                    None => 1.0 + 0.9 * body.mouth,
+                };
             }
             // What it does points an arm.
             if let Some(aim) = body.aims[b].filter(|a| how.ends && a.much > 0.0) {
