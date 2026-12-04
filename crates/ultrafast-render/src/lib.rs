@@ -2218,7 +2218,7 @@ impl Renderer {
                         / self.view.px as f64,
                 )
             }
-            _ => mb.samples,
+            _ => mb.samples_for(0.0),
         };
         let plan = &active.plan;
         let ng = plan.groups.len();

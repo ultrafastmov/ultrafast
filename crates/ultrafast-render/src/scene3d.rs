@@ -718,7 +718,7 @@ pub fn extrude(paths: &[kurbo::BezPath], units: f64, depth: f64, bevel: f64) -> 
                         let (a, q) = (c[i], c[(i + 1) % c.len()]);
                         (q[0] - a[0]).hypot(q[1] - a[1])
                     };
-                    len(x).partial_cmp(&len(y)).unwrap()
+                    len(x).total_cmp(&len(y))
                 })
                 .unwrap();
             let (a, q) = (c[i], c[(i + 1) % c.len()]);

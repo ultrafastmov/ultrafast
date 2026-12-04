@@ -2168,7 +2168,7 @@ pub fn morph(a: &BezPath, b: &BezPath, m: f64) -> BezPath {
     }
     let by_size = |p: &BezPath| {
         let mut v = polylines(p);
-        v.sort_by(|x, y| signed_area(y).abs().partial_cmp(&signed_area(x).abs()).unwrap());
+        v.sort_by(|x, y| signed_area(y).abs().total_cmp(&signed_area(x).abs()));
         v
     };
     let (ca, cb) = (by_size(a), by_size(b));
@@ -2205,7 +2205,7 @@ pub fn morph(a: &BezPath, b: &BezPath, m: f64) -> BezPath {
                         .map(|k| ra[k].distance_squared(rb[(k + o) % n]))
                         .sum::<f64>()
                 };
-                cost(x).partial_cmp(&cost(y)).unwrap()
+                cost(x).total_cmp(&cost(y))
             })
             .unwrap_or(0);
         for k in 0..n {
@@ -2796,6 +2796,10 @@ fn layout_text(
             continue;
         }
         let y = baseline - st.rise;
+        // (Its round ends become curves as they are, as many as they are large.)
+        if ![xa, xb, y, st.size, st.underline].iter().all(|v| v.abs() <= LARGEST) {
+            return Err(r.endless());
+        }
         if let Some(c) = st.highlight {
             let pad = st.size * 0.12;
             let (a, b) = (xa - pad, xb + pad);
@@ -3489,6 +3493,14 @@ mod tests {
                 text(format!(r#""size": 90, "stroke": 4, "scale": {n}"#)),
             ),
             ("text on a path", text(format!(r#""size": 40, "on_path": "{wave}""#))),
+            (
+                "underlined text",
+                text(format!(r##""size": {n}, "text": "a *b*", "markup": true, "em_underline": {n}"##)),
+            ),
+            (
+                "highlighted text",
+                text(format!(r##""size": {n}, "text": "a *b*", "markup": true, "em_highlight": "#ff0000""##)),
+            ),
         ]
     }
 
