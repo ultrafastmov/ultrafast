@@ -77,10 +77,14 @@ impl Dir {
         c
     }
 
-    /// Runs it. (It sees no GPU: what is asked here comes before any drawing.)
+    /// Runs it. (It sees no GPU: what is asked here comes before any drawing.
+    /// The loader takes VK_DRIVER_FILES before VK_ICD_FILENAMES, and adds
+    /// what VK_ADD_DRIVER_FILES names.)
     fn run(&self, args: &[&str], limit: &str) -> Output {
         self.command(args, limit)
             .env("VK_ICD_FILENAMES", "/none")
+            .env("VK_DRIVER_FILES", "/none")
+            .env_remove("VK_ADD_DRIVER_FILES")
             .env("CUDA_VISIBLE_DEVICES", "-1")
             .output()
             .unwrap()
@@ -284,8 +288,13 @@ fn an_agents_call_fails_alone() {
 #[test]
 fn a_film_without_packs_is_never_held() {
     let d = Dir::new("plain");
-    // What the program holds with both open.
+    // What the program holds with both open. (Their kernels compiled and kept
+    // on disk first: a program that compiles them holds far more while it
+    // does, and the one below finds them there.)
     let Some(mut a) = Agent::new(&d, "100000") else { return };
+    assert!(!is_held(&a.check(&d, "packed.json")));
+    drop(a);
+    let mut a = Agent::new(&d, "100000").unwrap();
     assert!(!is_held(&a.check(&d, "packed.json")));
     let limit = held(&a.child, "VmHWM:") + 60;
     drop(a);
@@ -501,7 +510,12 @@ fn a_servers_films_are_each_held_alone() {
     let d = Dir::new("servemany");
     let films = d.large_films(3);
     let at = serde_json::json!({"t": 0.5});
+    // (Its kernels compiled and kept on disk first, as for an agent's films:
+    // a server that compiles them would set the limit far too high.)
     let Some(s) = Server::new(&d, "100000") else { return };
+    assert_eq!(s.film(&d, "/v1/frame", &films[0], at.clone()).0, 200);
+    drop(s);
+    let s = Server::new(&d, "100000").unwrap();
     let before = held(&s.child, "VmRSS:");
     assert_eq!(s.film(&d, "/v1/frame", &films[0], at.clone()).0, 200);
     let most = held(&s.child, "VmHWM:");
