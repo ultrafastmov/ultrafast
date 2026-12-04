@@ -8,9 +8,10 @@
 pub mod server;
 
 use crate::unfinished;
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use ultrafast_gpu::HostMemory;
 use ultrafast_graph::pack;
@@ -50,6 +51,12 @@ const SHARE: u64 = 4;
 /// What the program may hold then, in megabytes, said by whoever runs it
 /// (more than the ceiling or less).
 const MOST_VAR: &str = "ULTRAFAST_PACK_MEMORY_MB";
+/// Of what work with packs may hold, so much (in eighths) leaves room for one
+/// more frame, while several workers draw (see [`room_for_a_frame`]).
+const CROWDED: u64 = 7;
+/// How long a worker that was asked to stop has, to let go of what it held
+/// (see [`make_room`]), in milliseconds.
+const ROOM_TIME: u64 = 1000;
 
 /// What the program may hold while it works with packs.
 static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -270,13 +277,22 @@ fn watching() {
     }
 }
 
+/// What the program may hold while it works with packs, now: what it was
+/// given, or less for a small picture.
+fn most_now(other: u64) -> u64 {
+    let most = MOST.load(Ordering::SeqCst);
+    match SAID.load(Ordering::SeqCst) {
+        true => most,
+        false => most.min(other + for_picture(ultrafast_gpu::largest_drawn(false))),
+    }
+}
+
 /// Ends what must end. How long until it looks again, in milliseconds.
 fn look(turn: u64, now: Now) -> u64 {
-    let mut most = MOST.load(Ordering::SeqCst);
-    if !SAID.load(Ordering::SeqCst) {
-        most = most.min(now.other + for_picture(ultrafast_gpu::largest_drawn(false)));
-    }
-    if let Some(why) = too_much(now, most) {
+    let most = most_now(now.other);
+    if let Some(why) = too_much(now, most)
+        && !make_room(now, most)
+    {
         // (Not what is worked on next.)
         pack::during(turn, || over(&why, now));
     }
@@ -316,6 +332,169 @@ fn too_much(now: Now, most: u64) -> Option<String> {
             gb(host.total)
         )
     })
+}
+
+/// When work with packs holds too much while several workers draw a film, one
+/// of them stops instead of the program, and lets go of what it holds (see
+/// [`ultrafast_gpu::stop_one`]). True while that may yet do: for a moment after
+/// it was asked, while the program holds no more than a quarter over its limit
+/// and the computer has room.
+fn make_room(now: Now, most: u64) -> bool {
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    if no_time(now) || now.own > most / 4 * 5 {
+        return false;
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.is_some_and(|at| at.elapsed() < Duration::from_millis(ROOM_TIME)) {
+        return true;
+    }
+    let stops = ultrafast_gpu::stop_one();
+    if stops {
+        *asked = Some(Instant::now());
+    }
+    stops
+}
+
+/// Workers that wait for room (see [`room_for_a_frame`]).
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// The most a worker's first frame took, once one was drawn (0: none yet).
+static FIRST: AtomicU64 = AtomicU64::new(0);
+/// Workers that draw their first frame now.
+static FIRSTS: AtomicUsize = AtomicUsize::new(0);
+/// (So that two don't begin one on the same room.)
+static BEGIN: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// This worker has drawn a frame.
+    static DREW: Cell<bool> = const { Cell::new(false) };
+    /// What the program held as this worker began its first frame, while it
+    /// draws it.
+    static FIRST_FROM: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// What the program holds, and may hold, while it works with packs now.
+fn limit() -> Option<(u64, u64)> {
+    if WATCH.get().is_none() || pack::turn().is_none() || MOST.load(Ordering::SeqCst) == u64::MAX {
+        return None;
+    }
+    let own = ultrafast_gpu::held_memory().unwrap_or(0);
+    Some((own, most_now(OTHER.load(Ordering::SeqCst))))
+}
+
+/// Whether work with packs holds so much that one more frame could take it
+/// over its limit.
+fn crowded() -> bool {
+    limit().is_some_and(|(own, most)| own > most / 8 * CROWDED)
+}
+
+/// Whether one more worker may begin its first frame: when what one took is
+/// known, if as much more (for each that draws its first now, too) still
+/// leaves room; before that, if no other draws its first, or there is room for
+/// every worker to take half of what packs may for a picture.
+fn room_for_a_first() -> bool {
+    let Some((own, most)) = limit() else { return true };
+    let firsts = FIRSTS.load(Ordering::SeqCst) as u64;
+    match FIRST.load(Ordering::SeqCst) {
+        0 => {
+            let each = for_picture(ultrafast_gpu::largest_drawn(false)) / 2;
+            firsts == 0 || most.saturating_sub(own) >= each.saturating_mul(ultrafast_gpu::several() as u64)
+        }
+        took => own + took.saturating_mul(firsts + 1) <= most / 8 * CROWDED,
+    }
+}
+
+/// This worker's first frame is drawn, if it drew one: what it took is known.
+fn first_drawn() {
+    if let Some(from) = FIRST_FROM.with(|f| f.take()) {
+        let own = ultrafast_gpu::held_memory().unwrap_or(from);
+        FIRST.fetch_max(own.saturating_sub(from).max(1), Ordering::SeqCst);
+        FIRSTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The workers of an export begin: what a first frame of another film took
+/// says nothing of this one's (unless another export's workers draw still).
+pub fn workers_begin() {
+    if ultrafast_gpu::several() == 0 {
+        FIRST.store(0, Ordering::SeqCst);
+    }
+}
+
+/// One of several workers ends (or begins anew).
+pub fn worker_ends() {
+    first_drawn();
+    DREW.with(|d| d.set(false));
+}
+
+/// Before one of several workers draws its next frame of a film with packs.
+/// Its first waits while another draws its first, so what one takes is known,
+/// and then while that much more would not fit (see [`room_for_a_first`]).
+/// Its others wait while work with packs holds nearly all it may and other
+/// workers draw: it lets go of what it keeps itself (`let_go`), and as the
+/// others' frames end they let go of some. One always draws. It waits no
+/// longer once `stop` says so. An error if it is the worker asked to stop
+/// meanwhile (see [`make_room`]): it holds memory and draws nothing.
+pub fn room_for_a_frame(let_go: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> {
+    first_drawn();
+    let first = !DREW.with(|d| d.replace(true));
+    if ultrafast_gpu::several() < 2 || limit().is_none() {
+        return Ok(());
+    }
+    let room = || match first {
+        true => room_for_a_first(),
+        false => !crowded(),
+    };
+    let begin = || {
+        if first {
+            FIRST_FROM.with(|f| f.set(ultrafast_gpu::held_memory()));
+            FIRSTS.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let mut begun = BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+    if room() {
+        begin();
+        return Ok(());
+    }
+    drop(begun);
+    if !first {
+        let_go();
+        give_back();
+    }
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    let left = |answer| {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        answer
+    };
+    for k in 1u64.. {
+        if ultrafast_gpu::stop_asked()
+            && let Err(e) = ultrafast_gpu::may_go_on()
+        {
+            return left(Err(e.to_string()));
+        }
+        if stop() {
+            return left(Ok(()));
+        }
+        begun = BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        if room() {
+            begin();
+            return left(Ok(()));
+        }
+        // Nobody else draws: one goes on, the first to say so.
+        let waiting = WAITING.load(Ordering::SeqCst);
+        if ultrafast_gpu::several() <= waiting
+            && WAITING.compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            begin();
+            return Ok(());
+        }
+        drop(begun);
+        std::thread::sleep(Duration::from_millis(20));
+        // (What others let go of shows only once it is given back.)
+        if k % 10 == 0 {
+            give_back();
+        }
+    }
+    unreachable!()
 }
 
 /// Whether a film that was told to stop is no longer waited for.

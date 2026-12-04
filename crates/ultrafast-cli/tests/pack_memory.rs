@@ -533,3 +533,66 @@ fn a_servers_films_are_each_held_alone() {
         }
     }
 }
+
+/// Runs it to its end: whether it succeeded, what it said, and the most
+/// megabytes it was seen to hold.
+fn watched(c: &mut Command, d: &Dir) -> (bool, String, u64) {
+    let log = d.0.join("said.txt");
+    let mut child = c
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut most = 0;
+    while child.try_wait().unwrap().is_none() {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
+        let kb = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).map(|l| l.trim().trim_end_matches(" kB").trim().parse::<u64>().unwrap_or(0));
+        most = most.max(kb.unwrap_or(0) / 1024);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let ok = child.wait().unwrap().success();
+    (ok, std::fs::read_to_string(&log).unwrap(), most)
+}
+
+/// The workers of an export that would hold more together than a film with
+/// packs may make room for each other (they begin one by one, wait, or one
+/// stops), and the film is drawn; only one that a worker alone can't draw in
+/// what it may hold is refused, leaving nothing behind.
+#[test]
+fn an_exports_workers_make_room_for_each_other() {
+    let d = Dir::new("workers");
+    let film = d.large_films(1).remove(0);
+    // (Into a folder of frames: a video is encoded in pieces that start at its
+    // key frames, and so few frames are one piece, which one worker draws.)
+    let export = |workers: &str, limit: &str, out: &str| {
+        let out = format!("{out}/");
+        let args = ["export", &film, "--out", &out, "--to", "0.4", "--workers", workers];
+        watched(&mut d.command(&args, limit), &d)
+    };
+    // (Its kernels first, compiled and kept on disk.)
+    let (ok, said, _) = export("1", "100000", "warm");
+    // (With a GPU, or a driver in its place.)
+    if !ok && (said.contains("no GPU") || said.contains("Vulkan")) {
+        return;
+    }
+    assert!(ok, "{said}");
+    let (ok, said, one) = export("1", "100000", "one");
+    assert!(ok, "{said}");
+    let (ok, said, four) = export("4", "100000", "four");
+    assert!(ok, "{said}");
+    // On a card, workers hold little of the computer's memory: nothing to show.
+    if four < one * 2 {
+        return;
+    }
+    for limit in [(one + four) / 2, one * 3 / 2, one * 5 / 4] {
+        let out = format!("near{limit}");
+        let (ok, said, most) = export("4", &limit.to_string(), &out);
+        assert!(ok && !said.contains("stopped before"), "{limit} MB (one {one}, four {four}): {said}");
+        assert!(most <= limit + 16, "held {most} MB of {limit}");
+        assert_eq!(std::fs::read_dir(d.0.join(&out)).map_or(0, |f| f.count()), 12);
+    }
+    let (ok, said, _) = export("4", &(one / 2).to_string(), "small");
+    assert!(!ok && said.contains("stopped before the computer runs out of memory"), "{said}");
+    // (No frame of it; the folder named for them may be left, empty.)
+    assert_eq!(std::fs::read_dir(d.0.join("small")).map_or(0, |f| f.count()), 0);
+}

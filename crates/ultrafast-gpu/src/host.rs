@@ -2,7 +2,8 @@
 //! up. (What a driver that runs on the CPU sets aside for pictures says little:
 //! it uses what it draws in, a small part of it.)
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Memory in bytes: all there is to this process, what is free of it, and how
@@ -254,9 +255,101 @@ pub fn halted() -> Option<String> {
 /// An error if nothing more is given (see [`halt`]). Asked by whatever makes a
 /// lot out of little, again and again while it does.
 pub fn may_go_on() -> Result<(), crate::GpuError> {
+    if ASKED.load(Ordering::Relaxed) && stops_here() {
+        return Err(crate::GpuError::Halted(LEFT_ROOM.into()));
+    }
+    if STOPPING.load(Ordering::Relaxed) {
+        wait_while_one_lets_go();
+    }
     match halted() {
         Some(why) => Err(crate::GpuError::Halted(why)),
         None => Ok(()),
+    }
+}
+
+thread_local! {
+    /// This thread draws for one of several workers (see [`one_of_several`]).
+    static ONE_OF_SEVERAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How many threads draw for one of several workers.
+static SEVERAL: AtomicUsize = AtomicUsize::new(0);
+/// One of them was asked to stop, and none has yet.
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// One of them stopped, and lets go of what it held (see [`let_go_of`]).
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Why one of several workers stopped (see [`stop_one`]).
+pub const LEFT_ROOM: &str = "one worker stopped to leave the others room: a film with packs had taken nearly all the memory it may";
+
+/// This thread draws, from here on, for one of several workers that share the
+/// work (or no longer): one of them may be told to stop alone while the others
+/// go on (see [`stop_one`]).
+pub fn one_of_several(on: bool) {
+    ONE_OF_SEVERAL.with(|c| match (c.replace(on), on) {
+        (false, true) => {
+            SEVERAL.fetch_add(1, Ordering::SeqCst);
+        }
+        (true, false) => {
+            SEVERAL.fetch_sub(1, Ordering::SeqCst);
+        }
+        _ => {}
+    });
+}
+
+/// How many threads draw for one of several workers.
+pub fn several() -> usize {
+    SEVERAL.load(Ordering::SeqCst)
+}
+
+/// One of the workers (whichever asks first for memory, or whether to go on)
+/// stops with [`LEFT_ROOM`] and lets go of what it holds, and the others go on.
+/// False when fewer than two draw, or one was asked already and has not stopped.
+pub fn stop_one() -> bool {
+    several() > 1 && ASKED.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+/// Whether one was asked to stop and has not yet.
+pub fn stop_asked() -> bool {
+    ASKED.load(Ordering::SeqCst)
+}
+
+/// Whether this thread is the one that stops. (Never the last that draws: then
+/// the asking is let go of.)
+fn stops_here() -> bool {
+    if !ONE_OF_SEVERAL.with(Cell::get) {
+        return false;
+    }
+    if several() < 2 {
+        ASKED.store(false, Ordering::SeqCst);
+        return false;
+    }
+    let taken = ASKED.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+    if taken {
+        STOPPING.store(true, Ordering::SeqCst);
+        one_of_several(false);
+    }
+    taken
+}
+
+/// The worker that stopped has let go of what it held: the others go on.
+pub fn let_go_of() {
+    STOPPING.store(false, Ordering::SeqCst);
+}
+
+/// The other workers take nothing more meanwhile, so what is let go of is
+/// room (two seconds at most: then they go on anyway).
+fn wait_while_one_lets_go() {
+    if !ONE_OF_SEVERAL.with(Cell::get) {
+        return;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while STOPPING.load(Ordering::SeqCst) {
+        if std::time::Instant::now() > until {
+            STOPPING.store(false, Ordering::SeqCst);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -267,6 +360,46 @@ fn halt_reason() -> MutexGuard<'static, Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_of_several_stops_and_the_others_go_on() {
+        let (go, gone) = (std::sync::Barrier::new(3), std::sync::Barrier::new(3));
+        let answers = std::thread::scope(|s| {
+            let worker = || {
+                one_of_several(true);
+                go.wait();
+                gone.wait();
+                // (Each asks again and again, as a worker does while it draws.)
+                let stopped = (0..1000).any(|_| may_go_on().is_err());
+                let still = ONE_OF_SEVERAL.with(Cell::get);
+                if stopped {
+                    // (The other waited for this meanwhile.)
+                    let_go_of();
+                }
+                one_of_several(false);
+                (stopped, still)
+            };
+            let all = [s.spawn(worker), s.spawn(worker)];
+            go.wait();
+            assert_eq!(several(), 2);
+            assert!(stop_one() && stop_asked());
+            assert!(!stop_one(), "one at a time");
+            gone.wait();
+            all.map(|t| t.join().unwrap())
+        });
+        // The one that stopped is no longer one of several; the other is till it ends.
+        let mut answers = answers.to_vec();
+        answers.sort();
+        assert_eq!(answers, [(false, true), (true, false)]);
+        assert!(!stop_asked() && several() == 0);
+        // Alone, or not a worker: nothing stops.
+        assert!(!stop_one());
+        one_of_several(true);
+        assert!(!stop_one() && may_go_on().is_ok());
+        one_of_several(false);
+        assert!(may_go_on().is_ok());
+        assert!(LEFT_ROOM.contains("stopped"));
+    }
 
     #[test]
     fn a_containers_limit_is_the_limit() {

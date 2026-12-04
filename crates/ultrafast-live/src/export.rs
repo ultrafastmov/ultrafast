@@ -131,7 +131,7 @@ pub const CANCELLED: &str = "export cancelled";
 /// Whether an export's error is the GPU running out of memory (the
 /// renderer's, CUDA's or the encoder's).
 pub fn is_out_of_memory(e: &str) -> bool {
-    e.contains("out of GPU memory")
+    e.contains("out of GPU memory") || e.contains(ultrafast_gpu::LEFT_ROOM)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -604,9 +604,14 @@ impl<'a> Run<'a> {
     }
 
     /// Whether to render the run's frame `i`, or it ends there. Asked before
-    /// every frame, and a look that is being drawn goes first.
-    fn go_on(&self, i: u64) -> Result<bool, String> {
+    /// every frame, of `renderer`'s, and a look that is being drawn goes first.
+    fn go_on(&self, i: u64, renderer: &mut Renderer) -> Result<bool, String> {
         crate::turns::give_way();
+        if self.board.is_some() {
+            // One of several workers: near what a film with packs may hold, it
+            // waits for the others to let go of some, keeping nothing itself.
+            crate::memory::room_for_a_frame(|| renderer.drop_kept(), || self.stopped())?;
+        }
         if self.stopped() {
             return Err(CANCELLED.into());
         }
@@ -1141,7 +1146,7 @@ fn export_ffmpeg(
     }
     let result = (|| -> Result<(), Stop> {
         for i in 0..clock.total {
-            if !run.go_on(i).map_err(Stop::Ours)? {
+            if !run.go_on(i, renderer).map_err(Stop::Ours)? {
                 break;
             }
             let c0 = Instant::now();
@@ -1322,7 +1327,7 @@ mod metal {
         };
         let result = (|| -> Result<(), String> {
             for i in 0..total {
-                if !run.go_on(i)? {
+                if !run.go_on(i, renderer)? {
                     break;
                 }
                 let frame = writer.frame().map_err(|e| e.to_string())?;
@@ -1753,7 +1758,7 @@ mod nvenc {
             };
             let rendered = (|| -> Result<(), String> {
                 for i in 0..total {
-                    if !run.go_on(i)? {
+                    if !run.go_on(i, renderer)? {
                         break;
                     }
                     if i.is_multiple_of(ROOM_EVERY) && !anew.is_empty() {
@@ -2193,6 +2198,17 @@ fn export_parts(
     };
     // One worker: parts one after another until none are left.
     let work = |current: &AtomicU64| -> ExportTiming {
+        // One of several: while a film with packs holds too much, one of them
+        // may stop alone, and the others go on (see `memory`).
+        struct Several;
+        impl Drop for Several {
+            fn drop(&mut self) {
+                ultrafast_gpu::one_of_several(false);
+                crate::memory::worker_ends();
+            }
+        }
+        ultrafast_gpu::one_of_several(true);
+        let _several = Several;
         let mut timing = ExportTiming::default();
         let (mut renderer, mut last) = (None, None);
         // (None: it has left the board.)
@@ -2253,20 +2269,28 @@ fn export_parts(
                     last = Some(frames.end);
                 }
                 // The renderer and what it held are gone by now.
-                Err(e) if is_short(&e) => match board.short_of_memory(&taken) {
-                    Short::Stop(left) => {
-                        note(
-                            &opts,
-                            &format!("{e}\n  going on with {left} worker{}", if left == 1 { "" } else { "s" }),
-                        );
-                        return timing;
+                Err(e) if is_short(&e) => {
+                    if e.contains(ultrafast_gpu::LEFT_ROOM) {
+                        // (What it held goes back to the computer, for the
+                        // others, who wait for it meanwhile.)
+                        crate::memory::give_back();
+                        ultrafast_gpu::let_go_of();
                     }
-                    Short::Again => last = None,
-                    Short::Fail => {
-                        board.fail(final_error(e));
-                        return timing;
+                    match board.short_of_memory(&taken) {
+                        Short::Stop(left) => {
+                            note(
+                                &opts,
+                                &format!("{e}\n  going on with {left} worker{}", if left == 1 { "" } else { "s" }),
+                            );
+                            return timing;
+                        }
+                        Short::Again => last = None,
+                        Short::Fail => {
+                            board.fail(final_error(e));
+                            return timing;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     board.fail(e);
                     board.leave();
@@ -2274,6 +2298,9 @@ fn export_parts(
                 }
             }
         }
+        // (What it held goes back to the computer, for the others.)
+        drop(renderer);
+        crate::memory::give_back();
         timing
     };
     let mut timing = ExportTiming::default();
@@ -2300,6 +2327,7 @@ fn export_parts(
                 done
             })
         };
+        crate::memory::workers_begin();
         let mut threads: Vec<_> = current.iter().take(workers_at_first).map(start_worker).collect();
         let mut ramp = Ramp::new(most as usize);
         while threads.iter().any(|t| !t.is_finished()) {
