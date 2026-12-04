@@ -31,7 +31,14 @@ pub struct Geometry {
     /// A text's glyph units laid out: what its `reveal` counts (0 for
     /// paths).
     pub units: usize,
+    /// The bounds of each [`BLOCK`] lines in turn (the last may have fewer),
+    /// as [`Geometry::bounds`]: where whole blocks can be passed over. Empty
+    /// unless the lines were put in place from a [`Cut`].
+    pub blocks: Vec<[f32; 4]>,
 }
+
+/// How many lines a block of [`Geometry::blocks`] has.
+pub const BLOCK: usize = 64;
 
 /// A color glyph's bitmap (an sbix or CBDT strike): linear premultiplied
 /// RGBA as half floats, row-major from the top.
@@ -95,6 +102,7 @@ impl Geometry {
             groups: Vec::new(),
             images: Vec::new(),
             units: 0,
+            blocks: Vec::new(),
         }
     }
 
@@ -246,22 +254,52 @@ impl Cut {
         self.lines.points.len() - self.lines.runs.len()
     }
 
-    /// The lines put where `m` maps them to, in output pixels.
+    /// The lines put where `m` maps them to, in output pixels, with the
+    /// bounds of each [`BLOCK`] of them.
     pub fn placed(&self, m: &Affine) -> Geometry {
         let mut g = Geometry::empty();
-        g.segments.reserve_exact(self.count() * 8);
+        let count = self.count();
+        g.segments.reserve_exact(count * 8);
+        g.blocks.reserve_exact(count.div_ceil(BLOCK));
         let [a, b, c, d, e, f] = m.0;
         let at = |p: &[f64; 2]| Point::new(a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f);
+        // (Each point is put in place once, and its numbers made f32 once: a
+        // line from a point to the same point is left out, as `push` does.)
+        // (The even lines of a block and the odd ones are bounded apart, so
+        // that a line waits on the bounds of the one two before it.)
+        let (mut block, mut odd) = (EMPTY_BOUNDS, EMPTY_BOUNDS);
+        let mut filled = 0;
         let mut rest = &self.lines.points[..];
         for &(n, weight, group) in &self.lines.runs {
             let (run, after) = rest.split_at(n as usize);
             rest = after;
             let mut last = at(&run[0]);
+            let mut from = [last.x as f32, last.y as f32];
             for p in &run[1..] {
                 let next = at(p);
-                g.push(last, next, weight, group);
+                let to = [next.x as f32, next.y as f32];
+                if next != last {
+                    g.segments
+                        .extend_from_slice(&[from[0], from[1], to[0], to[1], weight, group as f32, 0.0, 0.0]);
+                    match filled & 1 {
+                        0 => grow_by(&mut block, from, to),
+                        _ => grow_by(&mut odd, from, to),
+                    }
+                    filled += 1;
+                    if filled == BLOCK {
+                        g.blocks.push(joined(block, odd));
+                        (block, odd, filled) = (EMPTY_BOUNDS, EMPTY_BOUNDS, 0);
+                    }
+                }
                 last = next;
+                from = to;
             }
+        }
+        if filled > 0 {
+            g.blocks.push(joined(block, odd));
+        }
+        for b in &g.blocks {
+            g.bounds = joined(g.bounds, *b);
         }
         g.groups = self.outline.groups.clone();
         g.units = self.outline.units;
@@ -272,6 +310,34 @@ impl Cut {
         }
         g
     }
+}
+
+/// Bounds with nothing in them (see [`Geometry::bounds`]).
+const EMPTY_BOUNDS: [f32; 4] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+
+/// Bounds grown to take in both ends of a line: the ends are compared first,
+/// so a line waits on the bounds the one before it left only once. (Its
+/// numbers are never NaN: what is too large to draw is refused before it is
+/// put in place.)
+#[inline(always)]
+fn grow_by(b: &mut [f32; 4], p: [f32; 2], q: [f32; 2]) {
+    let lo = [if p[0] < q[0] { p[0] } else { q[0] }, if p[1] < q[1] { p[1] } else { q[1] }];
+    let hi = [if p[0] > q[0] { p[0] } else { q[0] }, if p[1] > q[1] { p[1] } else { q[1] }];
+    b[0] = if lo[0] < b[0] { lo[0] } else { b[0] };
+    b[1] = if lo[1] < b[1] { lo[1] } else { b[1] };
+    b[2] = if hi[0] > b[2] { hi[0] } else { b[2] };
+    b[3] = if hi[1] > b[3] { hi[1] } else { b[3] };
+}
+
+/// Bounds that take in two bounds (either may have nothing in it).
+#[inline(always)]
+fn joined(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        if b[0] < a[0] { b[0] } else { a[0] },
+        if b[1] < a[1] { b[1] } else { a[1] },
+        if b[2] > a[2] { b[2] } else { a[2] },
+        if b[3] > a[3] { b[3] } else { a[3] },
+    ]
 }
 
 /// Whether a path has no curves.
@@ -303,16 +369,34 @@ pub fn size_of(step: i32) -> f64 {
 
 /// The largest of a path's numbers (infinite if one isn't a number).
 pub fn reach(path: &BezPath) -> f64 {
-    let far = |m: f64, p: Point| match p.x.is_finite() && p.y.is_finite() {
-        true => m.max(p.x.abs()).max(p.y.abs()),
-        false => f64::INFINITY,
+    // (Without a branch for each number: one that is infinite or not a number
+    // is noted, and the largest of the others kept.)
+    let (mut most, mut finite) = (0.0f64, true);
+    let mut far = |p: Point| {
+        let (x, y) = (p.x.abs(), p.y.abs());
+        finite &= x <= f64::MAX && y <= f64::MAX;
+        most = if x > most { x } else { most };
+        most = if y > most { y } else { most };
     };
-    path.elements().iter().fold(0.0, |m, el| match *el {
-        PathEl::MoveTo(a) | PathEl::LineTo(a) => far(m, a),
-        PathEl::QuadTo(a, b) => far(far(m, a), b),
-        PathEl::CurveTo(a, b, c) => far(far(far(m, a), b), c),
-        PathEl::ClosePath => m,
-    })
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(a) | PathEl::LineTo(a) => far(a),
+            PathEl::QuadTo(a, b) => {
+                far(a);
+                far(b);
+            }
+            PathEl::CurveTo(a, b, c) => {
+                far(a);
+                far(b);
+                far(c);
+            }
+            PathEl::ClosePath => {}
+        }
+    }
+    match finite {
+        true => most,
+        false => f64::INFINITY,
+    }
 }
 
 /// The [`size_step`] above which an outline whose largest number is `reach`
@@ -3767,6 +3851,118 @@ mod tests {
         // short data is looked at each time
         assert!(matches!(read_path("M0 0L1e10 0"), Err(PathTrouble::Endless)));
         assert!(read_path("M0 0L1e9 0").is_ok());
+    }
+
+    /// [`Cut::placed`] as it was: each line put in place and pushed on its own.
+    fn placed_one_by_one(cut: &Cut, m: &Affine) -> Geometry {
+        let mut g = Geometry::empty();
+        let [a, b, c, d, e, f] = m.0;
+        let at = |p: &[f64; 2]| Point::new(a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f);
+        let mut rest = &cut.lines.points[..];
+        for &(n, weight, group) in &cut.lines.runs {
+            let (run, after) = rest.split_at(n as usize);
+            rest = after;
+            let mut last = at(&run[0]);
+            for p in &run[1..] {
+                let next = at(p);
+                g.push(last, next, weight, group);
+                last = next;
+            }
+        }
+        g
+    }
+
+    /// Numbers that look random, the same each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn point(&mut self) -> Point {
+            Point::new((self.next() - 0.5) * 200.0, (self.next() - 0.5) * 200.0)
+        }
+    }
+
+    #[test]
+    fn lines_put_in_place_at_once_are_those_put_one_by_one() {
+        let mut dice = Dice(0x2545_f491_4f6c_dd1d);
+        for case in 0..300 {
+            // Paths of lines and curves, with points said twice, several
+            // subpaths, and some without any curve.
+            let mut paths = Vec::new();
+            for k in 0..1 + case % 3 {
+                let mut p = BezPath::new();
+                p.move_to(dice.point());
+                for _ in 0..1 + (case * 7) % 40 {
+                    match (case % 4 == 0, (dice.next() * 4.0) as u32) {
+                        (true, _) | (_, 0) => p.line_to(dice.point()),
+                        (_, 1) => p.quad_to(dice.point(), dice.point()),
+                        (_, 2) => p.curve_to(dice.point(), dice.point(), dice.point()),
+                        _ => {
+                            let at = p.elements().last().and_then(|e| e.end_point()).unwrap_or_default();
+                            p.line_to(at);
+                        }
+                    }
+                    if dice.next() < 0.1 {
+                        p.close_path();
+                        p.move_to(dice.point());
+                    }
+                }
+                paths.push((p, 0.5 + k as f32, k as u32));
+            }
+            let outline = Arc::new(Outline::new(paths));
+            let r = dice.next() * std::f64::consts::TAU;
+            let z = [1e-3, 0.37, 1.0, 9.5, 400.0][case % 5];
+            let m = match case % 11 {
+                // Nothing but one place, and everything on one line.
+                0 => Affine([0.0, 0.0, 0.0, 0.0, 3.0, 4.0]),
+                1 => Affine([z, 0.0, z * 0.5, 0.0, -7.0, 0.25]),
+                _ => Affine([z * r.cos(), z * r.sin(), -z * r.sin(), z * r.cos(), dice.next() * 1e3, -dice.next() * 1e3]),
+            };
+            let cut = outline.cut(z * (0.5 + dice.next()), usize::MAX);
+            let (at_once, one) = (cut.placed(&m), placed_one_by_one(&cut, &m));
+            assert!(
+                at_once.segments.len() == one.segments.len()
+                    && at_once.segments.iter().zip(&one.segments).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "case {case}: the lines differ"
+            );
+            assert_eq!(at_once.bounds, one.bounds, "case {case}");
+            assert_eq!(at_once.blocks.len(), at_once.count().div_ceil(BLOCK), "case {case}");
+            for (b, lines) in at_once.blocks.iter().zip(at_once.segments.chunks(BLOCK * 8)) {
+                let mut own = EMPTY_BOUNDS;
+                for s in lines.chunks_exact(8) {
+                    grow_by(&mut own, [s[0], s[1]], [s[2], s[3]]);
+                }
+                assert_eq!(*b, own, "case {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_number_of_a_path() {
+        let p = |d: &str| BezPath::from_svg(d).unwrap();
+        assert_eq!(reach(&p("M1 -2 L 3 4 Q -5 6 7 -8 C 9 10 -11 12 0.5 0.25 Z")), 12.0);
+        assert_eq!(reach(&BezPath::new()), 0.0);
+        assert_eq!(reach(&p("M-0 -0 L 0 0")), 0.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in 0..6 {
+                let mut q = [Point::new(1.0, 2.0); 3];
+                let mut v = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+                v[at] = bad;
+                for (k, pt) in q.iter_mut().enumerate() {
+                    *pt = Point::new(v[2 * k], v[2 * k + 1]);
+                }
+                let mut path = BezPath::new();
+                path.move_to((0.5, 0.5));
+                path.curve_to(q[0], q[1], q[2]);
+                assert_eq!(reach(&path), f64::INFINITY, "{bad} at {at}");
+            }
+        }
     }
 
     #[test]

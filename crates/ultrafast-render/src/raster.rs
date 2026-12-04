@@ -524,10 +524,102 @@ fn lines_in(geo: &geom::Geometry, region: [i64; 4]) -> std::borrow::Cow<'_, [f32
         s[1] == s[3] || ay.max(by) < -1.0 || ay.min(by) > h + 1.0 || (s[0] - ox).min(s[2] - ox) > w + 1.0
     };
     let mut kept = Vec::new();
-    for s in geo.segments.chunks_exact(8) {
-        if !away(s) {
-            kept.extend_from_slice(s);
+    let mut keep = |lines: &[f32]| {
+        for s in lines.chunks_exact(8) {
+            if !away(s) {
+                kept.extend_from_slice(s);
+            }
         }
+    };
+    match geo.blocks.len() == geo.count().div_ceil(geom::BLOCK) {
+        // A block whose lines are all above, below or right of the region is
+        // passed over whole: its bounds say so of each of them, as the same
+        // sums in f32 would. The others are looked at line by line.
+        true => {
+            for (b, lines) in geo.blocks.iter().zip(geo.segments.chunks(geom::BLOCK * 8)) {
+                if !(b[3] - oy < -1.0 || b[1] - oy > h + 1.0 || b[0] - ox > w + 1.0) {
+                    keep(lines);
+                }
+            }
+        }
+        false => keep(&geo.segments),
     }
     std::borrow::Cow::Owned(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines with the bounds of each block, as [`geom::Cut::placed`] makes them.
+    fn blocked(segments: Vec<f32>) -> geom::Geometry {
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let blocks: Vec<[f32; 4]> = segments
+            .chunks(geom::BLOCK * 8)
+            .map(|lines| {
+                let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for s in lines.chunks_exact(8) {
+                    b = [b[0].min(s[0]).min(s[2]), b[1].min(s[1]).min(s[3]), b[2].max(s[0]).max(s[2]), b[3].max(s[1]).max(s[3])];
+                }
+                bounds = [bounds[0].min(b[0]), bounds[1].min(b[1]), bounds[2].max(b[2]), bounds[3].max(b[3])];
+                b
+            })
+            .collect();
+        geom::Geometry {
+            segments,
+            bounds,
+            blocks,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn whole_blocks_left_out_keep_the_same_lines() {
+        // Outlines that wander far off the region and back, in every
+        // direction, with flat lines and lines on its edges; regions of
+        // several sizes and places, some of them past the lines.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..200 {
+            let n = [1, 63, 64, 65, 500, 3000][case % 6];
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let wide = [10.0, 300.0, 5000.0][case % 3];
+            let mut segments = Vec::new();
+            for _ in 0..n {
+                let (nx, ny) = match next() < 0.1 {
+                    true => (x + (next() as f32 - 0.5) * wide, y),
+                    false => (x + (next() as f32 - 0.5) * wide, y + (next() as f32 - 0.5) * wide),
+                };
+                let (nx, ny) = match next() < 0.05 {
+                    true => (nx.round(), ny.round()),
+                    false => (nx, ny),
+                };
+                segments.extend([x, y, nx, ny, 1.0, 0.0, 0.0, 0.0]);
+                (x, y) = (nx, ny);
+            }
+            let all = blocked(segments);
+            let one_by_one = geom::Geometry {
+                blocks: Vec::new(),
+                ..all.clone()
+            };
+            for _ in 0..8 {
+                let (x0, y0) = ((next() * 2.0 - 1.0) * wide as f64 * 3.0, (next() * 2.0 - 1.0) * wide as f64 * 3.0);
+                let (w, h) = (1.0 + next() * wide as f64, 1.0 + next() * wide as f64);
+                let region = [x0 as i64, y0 as i64, (x0 + w) as i64 + 1, (y0 + h) as i64 + 1];
+                let (a, b) = (lines_in(&all, region), lines_in(&one_by_one, region));
+                assert_eq!(a.len() % 8, 0);
+                assert!(
+                    a.iter().zip(b.iter()).all(|(p, q)| p.to_bits() == q.to_bits()) && a.len() == b.len(),
+                    "case {case}, region {region:?}: {} lines against {}",
+                    a.len() / 8,
+                    b.len() / 8
+                );
+            }
+        }
+    }
 }
