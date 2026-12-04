@@ -2248,13 +2248,25 @@ impl<'a> Frame<'a> {
             }
             data.extend(w);
         }
-        data.extend(floats);
+        // (In pieces, asking between them: a band's blocks may come to
+        // hundreds of megabytes, and what is told to stop stops soon.)
+        let put = |data: &mut Vec<u32>, words: &[u32]| {
+            for part in words.chunks(1 << 16) {
+                if ultrafast_gpu::halted().is_some() {
+                    return None;
+                }
+                data.extend_from_slice(part);
+            }
+            Some(())
+        };
+        put(data, &floats)?;
+        drop(floats);
         let counts = [blocks[0].len(), blocks[1].len()];
-        for b in blocks.into_iter().flatten() {
-            data.extend(b);
+        for b in blocks {
+            put(data, b.as_flattened())?;
         }
         let row_count = rows.len();
-        data.extend(rows);
+        put(data, &rows)?;
         data.extend(fades);
         Some(Band {
             at: base * 4,
