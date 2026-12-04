@@ -39,7 +39,7 @@ const LONGEST: usize = 256;
 /// compile, 1,000 tints some 19 GB, and a tree of 600 plain fills overflowed
 /// the compiling thread's stack. At this size the worst take some 300 MB. The
 /// largest kernel of the films we have holds 150 (a shot of a long film); the
-/// stress example of many layers, 391, is cut once.
+/// stress example of many layers, 270, is cut once.
 const BIGGEST: usize = 256;
 
 /// What a node that is drawn point by point adds to its kernel: a plain fill
@@ -464,10 +464,47 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         code[i] = sum;
     }
 
+    // Kernels bind at most 16 textures. Walking in dependency order, count
+    // the textures each inlined subtree would bring into its group; when a
+    // node would exceed the budget, materialize its heaviest inlined child
+    // (which then becomes its own group, already within budget).
+    let budget = MAX_TEXTURES - 1;
+    let fit_textures = |materialize: &mut [bool]| {
+        let mut contrib = vec![0usize; n];
+        for i in 0..n {
+            if nodes[i].def.form == Form::Object {
+                continue;
+            }
+            let resource = ops::uses_resource(nodes[i].def) as usize;
+            let child = |c: usize, m: &[bool], contrib: &[usize]| if m[c] { 1 } else { contrib[c] };
+            let mut own: usize = resource
+                + nodes[i]
+                    .inputs
+                    .iter()
+                    .map(|&c| child(c, materialize, &contrib))
+                    .sum::<usize>();
+            while own > budget {
+                let heaviest = nodes[i]
+                    .inputs
+                    .iter()
+                    .copied()
+                    .filter(|&c| !materialize[c] && nodes[c].def.form != Form::Object)
+                    .max_by_key(|&c| contrib[c]);
+                let Some(c) = heaviest else { break };
+                own = own - contrib[c] + 1;
+                materialize[c] = true;
+            }
+            contrib[i] = own;
+        }
+    };
+    fit_textures(&mut materialize);
+
     // Nor does any kernel grow without end, in any film: the largest of what
     // one would take in is drawn apart. What a warp moves only when nothing
-    // else is left: it may turn soft, but no film we know comes near.
-    // (Before the textures are counted: each piece drawn apart is one more.)
+    // else is left: it may turn soft, but no film we know comes near. (After
+    // the textures, so a film whose kernels they leave within this is planned
+    // as before; the pieces drawn apart here, each one more texture for what
+    // reads it, are counted again after.)
     let mut size = vec![0usize; n];
     for i in 0..n {
         let inlined = |c: usize, m: &[bool]| !m[c] && !in_chain[c] && nodes[c].def.form != Form::Object;
@@ -495,38 +532,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         }
         size[i] = sum;
     }
-
-    // Kernels bind at most 16 textures. Walking in dependency order, count
-    // the textures each inlined subtree would bring into its group; when a
-    // node would exceed the budget, materialize its heaviest inlined child
-    // (which then becomes its own group, already within budget).
-    let budget = MAX_TEXTURES - 1;
-    let mut contrib = vec![0usize; n];
-    for i in 0..n {
-        if nodes[i].def.form == Form::Object {
-            continue;
-        }
-        let resource = ops::uses_resource(nodes[i].def) as usize;
-        let child = |c: usize, m: &[bool], contrib: &[usize]| if m[c] { 1 } else { contrib[c] };
-        let mut own: usize = resource
-            + nodes[i]
-                .inputs
-                .iter()
-                .map(|&c| child(c, &materialize, &contrib))
-                .sum::<usize>();
-        while own > budget {
-            let heaviest = nodes[i]
-                .inputs
-                .iter()
-                .copied()
-                .filter(|&c| !materialize[c] && nodes[c].def.form != Form::Object)
-                .max_by_key(|&c| contrib[c]);
-            let Some(c) = heaviest else { break };
-            own = own - contrib[c] + 1;
-            materialize[c] = true;
-        }
-        contrib[i] = own;
-    }
+    fit_textures(&mut materialize);
 
     // Nor does one kernel nest without end: a chain longer than films have
     // is cut into several.
@@ -1322,6 +1328,32 @@ mod tests {
             assert!(plan.groups.len() >= kernels, "{}", plan.groups.len());
             within(&plan, usize::MAX, read);
         }
+    }
+
+    #[test]
+    fn kernels_the_textures_keep_small_are_planned_as_before() {
+        // 300 pictures, each over the ones before: a kernel binds 16
+        // textures, so the stack is cut every 14 layers, into pieces well
+        // within BIGGEST, which then cuts nothing (cutting first, by size, it
+        // made three kernels more).
+        let mut nodes = r#""p0": {"op":"image","params":{"src":"p0.png"}}"#.to_string();
+        for i in 1..300 {
+            let under = if i == 1 {
+                "p0".to_string()
+            } else {
+                format!("o{}", i - 1)
+            };
+            nodes += &format!(
+                r#","p{i}": {{"op":"image","params":{{"src":"p{i}.png"}}}},"o{i}": {{"op":"over","inputs":{{"fg":"p{i}","bg":"{under}"}}}}"#
+            );
+        }
+        let doc = Document::from_json(&format!(
+            r#"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":1}},"output":"o299","nodes":{{{nodes}}}}}"#
+        ))
+        .unwrap();
+        let plan = compile(&doc, None).unwrap();
+        assert_eq!(plan.groups.len(), 22, "{}", plan.describe());
+        within(&plan, usize::MAX, MAX_TEXTURES);
     }
 
     #[test]

@@ -154,15 +154,58 @@ fn generates(n: &Node) -> bool {
 }
 
 fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
-    if let Some(&b) = known.get(id) {
-        return b;
+    // Inputs before the node that reads them, in a loop of its own rather
+    // than by recursion: an over list may be as long as a film likes.
+    struct Visit<'a> {
+        id: &'a str,
+        node: &'a Node,
+        inputs: std::collections::btree_map::Values<'a, String, NodeId>,
+        ins: Vec<Below>,
     }
-    // (Documents may hold loops, which are reported later.)
-    known.insert(id.to_string(), Below::default());
-    let Some(n) = nodes.get(id) else {
-        return Below::default();
-    };
-    let ins: Vec<Below> = n.inputs.values().map(|s| below(nodes, s, known)).collect();
+    let mut stack: Vec<Visit<'_>> = Vec::new();
+    let mut next = id;
+    loop {
+        // (Documents may hold loops, which are reported later: a node met
+        // again while what is under it is looked at counts as nothing.)
+        let mut got = match known.get(next) {
+            Some(&b) => Some(b),
+            None => {
+                known.insert(next.to_string(), Below::default());
+                match nodes.get(next) {
+                    Some(node) => {
+                        stack.push(Visit {
+                            id: next,
+                            node,
+                            inputs: node.inputs.values(),
+                            ins: Vec::new(),
+                        });
+                        None
+                    }
+                    None => Some(Below::default()),
+                }
+            }
+        };
+        loop {
+            let Some(top) = stack.last_mut() else {
+                return got.unwrap_or_default();
+            };
+            if let Some(b) = got.take() {
+                top.ins.push(b);
+            }
+            if let Some(s) = top.inputs.next() {
+                next = s.as_str();
+                break;
+            }
+            let done = stack.pop().expect("a visit");
+            let b = summary(done.node, &done.ins);
+            known.insert(done.id.to_string(), b);
+            got = Some(b);
+        }
+    }
+}
+
+/// What is known of `n`'s picture, from what is known of its inputs'.
+fn summary(n: &Node, ins: &[Below]) -> Below {
     let move_or_mix = distributes(&n.op) || n.op == "transform";
     let raster = sharp(&n.op);
     let reads_texture = matches!(n.op.as_str(), "image" | "lut");
@@ -171,7 +214,7 @@ fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
             n.op.as_str(),
             "crop" | "wave" | "displace" | "twirl" | "tile" | "corner_pin"
         );
-    let b = Below {
+    Below {
         vector: raster || n.op == "shape" || (move_or_mix && ins.iter().any(|b| b.vector)),
         raster: raster || ((move_or_mix || passes(n)) && ins.iter().any(|b| b.raster)),
         textures: if in_kernel {
@@ -182,9 +225,7 @@ fn below(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Below {
         inline: generates(n) || (in_kernel && ins.iter().all(|b| b.inline)),
         heavy: matches!(n.op.as_str(), "shader" | "noise") || ins.iter().any(|b| b.heavy),
         size: 1 + ins.iter().map(|b| b.size).sum::<usize>(),
-    };
-    known.insert(id.to_string(), b);
-    b
+    }
 }
 
 /// Whether a transform over `id` should move what is under it: anything it
@@ -399,14 +440,54 @@ fn shared(flat: &Flat, known: &mut Known) -> Vec<(NodeId, NodeId)> {
 /// A copy of the node `id` for the transform `t`, with everything under it
 /// when it is evaluated whole inside a kernel. Returns its id.
 fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known, most: usize) -> NodeId {
-    let deep = flat.doc.nodes.len() <= most && !stopped() && below(&flat.doc.nodes, id, known).inline;
-    let name = format!("{id}/{t}");
-    let mut copy = flat.doc.nodes[id].clone();
-    if deep {
-        for s in copy.inputs.values_mut() {
-            *s = copy_for(flat, t, s, known, most);
+    // Inputs before the node that reads them, in a loop of its own rather
+    // than by recursion.
+    struct Visit {
+        id: NodeId,
+        copy: Node,
+        ports: Vec<String>,
+        next: usize,
+    }
+    let mut stack: Vec<Visit> = Vec::new();
+    let mut next = id.to_string();
+    loop {
+        let deep = flat.doc.nodes.len() <= most && !stopped() && below(&flat.doc.nodes, &next, known).inline;
+        let copy = flat.doc.nodes[&next].clone();
+        let mut got = None;
+        if deep && !copy.inputs.is_empty() {
+            let ports = copy.inputs.keys().cloned().collect();
+            stack.push(Visit {
+                id: next,
+                copy,
+                ports,
+                next: 0,
+            });
+        } else {
+            got = Some(place_copy(flat, t, &next, copy));
+        }
+        loop {
+            let Some(top) = stack.last_mut() else {
+                return got.expect("a copy");
+            };
+            if let Some(name) = got.take() {
+                let port = top.ports[top.next - 1].clone();
+                top.copy.inputs.insert(port, name);
+            }
+            if let Some(port) = top.ports.get(top.next) {
+                next = top.copy.inputs[port].clone();
+                top.next += 1;
+                break;
+            }
+            let done = stack.pop().expect("a visit");
+            got = Some(place_copy(flat, t, &done.id, done.copy));
         }
     }
+}
+
+/// `copy`, a copy of the node `id` for the transform `t`, added on the clock
+/// of `id`. Returns its id.
+fn place_copy(flat: &mut Flat, t: &str, id: &str, copy: Node) -> NodeId {
+    let name = format!("{id}/{t}");
     if let Some(c) = flat.chains.get(id).cloned() {
         flat.chains.insert(name.clone(), c);
     }
@@ -503,44 +584,85 @@ impl Push<'_> {
     /// The id of a node that shows `n` moved by the transform `t`: a copy of
     /// `n` over moved inputs, or a copy of `t` over `n`.
     fn push(&mut self, t: &str, tnode: &Node, n: &str, memo: &mut HashMap<String, String>) -> String {
-        if let Some(id) = memo.get(n) {
-            return id.clone();
+        // Inputs before the node that reads them, in a loop of its own rather
+        // than by recursion: an over list may be as long as a film likes.
+        struct Visit {
+            n: String,
+            id: String,
+            copy: Node,
+            inputs: Vec<(String, String)>,
+            next: usize,
         }
-        let id = format!("{t}~{n}");
-        if self.nodes.len() <= self.most && !stopped() && worth_moving(self.nodes, n, &mut self.known) {
-            let mut copy = self.nodes[n].clone();
-            let inputs: Vec<(String, String)> = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
-            for (port, src) in inputs {
-                let moved = self.push(t, tnode, &src, memo);
-                copy.inputs.insert(port, moved);
-            }
-            match copy.op.as_str() {
-                "crop" => self.crop(t, tnode, n, copy, id.clone()),
-                "wave" | "displace" => {
-                    for (port, src) in copy.inputs.iter_mut() {
-                        *src = self.unmoved(t, tnode, format!("{id}#{port}"), src.clone());
+        let mut stack: Vec<Visit> = Vec::new();
+        let mut next = n.to_string();
+        loop {
+            let mut got = match memo.get(&next) {
+                Some(id) => Some(id.clone()),
+                None => {
+                    let id = format!("{t}~{next}");
+                    // (Known before what is under it is moved: a document
+                    // may hold a loop, which is reported later.)
+                    memo.insert(next.clone(), id.clone());
+                    if self.nodes.len() <= self.most && !stopped() && worth_moving(self.nodes, &next, &mut self.known) {
+                        let copy = self.nodes[&next].clone();
+                        let inputs = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
+                        stack.push(Visit {
+                            n: next,
+                            id,
+                            copy,
+                            inputs,
+                            next: 0,
+                        });
+                        None
+                    } else {
+                        Some(self.moved(t, tnode, id, next))
                     }
-                    let warp = self.add(format!("{id}#warp"), copy, n);
-                    self.moved(t, tnode, id.clone(), warp)
                 }
-                "blur" => {
-                    // (The transform itself gives way to what it moves, so
-                    // the blur names a copy kept for its params.)
-                    let kept = format!("{t}~");
-                    if !self.nodes.contains_key(&kept) {
-                        self.add(kept.clone(), tnode.clone(), t);
-                    }
-                    let ids = under(&copy).chain([kept.as_str()]).collect::<Vec<_>>().join("\n");
-                    copy.params.insert(UNDER.into(), Param::Text(ids));
-                    self.add(id.clone(), copy, n)
-                }
-                _ => self.add(id.clone(), copy, n),
             };
-        } else {
-            self.moved(t, tnode, id.clone(), n.to_string());
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return got.expect("a moved node");
+                };
+                if let Some(moved) = got.take() {
+                    let port = top.inputs[top.next - 1].0.clone();
+                    top.copy.inputs.insert(port, moved);
+                }
+                if let Some((_, src)) = top.inputs.get(top.next) {
+                    next = src.clone();
+                    top.next += 1;
+                    break;
+                }
+                let done = stack.pop().expect("a visit");
+                got = Some(self.place(t, tnode, &done.n, done.copy, done.id));
+            }
         }
-        memo.insert(n.to_string(), id.clone());
-        id
+    }
+
+    /// `copy`, a copy of `n` over moved inputs, made to show `n` moved by the
+    /// transform `t`, as `id`.
+    fn place(&mut self, t: &str, tnode: &Node, n: &str, mut copy: Node, id: String) -> String {
+        match copy.op.as_str() {
+            "crop" => self.crop(t, tnode, n, copy, id),
+            "wave" | "displace" => {
+                for (port, src) in copy.inputs.iter_mut() {
+                    *src = self.unmoved(t, tnode, format!("{id}#{port}"), src.clone());
+                }
+                let warp = self.add(format!("{id}#warp"), copy, n);
+                self.moved(t, tnode, id, warp)
+            }
+            "blur" => {
+                // (The transform itself gives way to what it moves, so the
+                // blur names a copy kept for its params.)
+                let kept = format!("{t}~");
+                if !self.nodes.contains_key(&kept) {
+                    self.add(kept.clone(), tnode.clone(), t);
+                }
+                let ids = under(&copy).chain([kept.as_str()]).collect::<Vec<_>>().join("\n");
+                copy.params.insert(UNDER.into(), Param::Text(ids));
+                self.add(id, copy, n)
+            }
+            _ => self.add(id, copy, n),
+        }
     }
 
     /// A crop (`copy`, of moved layers) as a mask by its moved window.
@@ -729,4 +851,53 @@ fn zoom(n: &Node, doc: &Document, chain: Option<&Vec<Timing>>) -> f64 {
                 .sqrt()
         })
         .fold(0.0, f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` shapes in one over list, under a camera that moves them.
+    fn under_a_camera(n: usize) -> Flat {
+        let layers: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+        let mut nodes = serde_json::Map::new();
+        for id in &layers {
+            nodes.insert(id.clone(), serde_json::json!({"op": "shape"}));
+        }
+        nodes.insert("all".into(), serde_json::json!({"op": "over", "inputs": layers}));
+        let camera = serde_json::json!({"op": "transform", "inputs": {"source": "all"},
+            "params": {"anchor": [32, 18], "position": [40, 20], "scale": 2}});
+        nodes.insert("camera".into(), camera);
+        let doc = serde_json::json!({"version": 1, "output": "camera", "nodes": nodes,
+            "format": {"width": 64, "height": 36, "fps": 30, "duration": 1}});
+        Document::from_json(&doc.to_string()).unwrap().flatten().unwrap()
+    }
+
+    /// However many layers a camera moves, each is moved on its own: in
+    /// loops, not by recursion, so no stack runs out. (A test runs in 2 MB;
+    /// 8,000 layers took the 8 MB of a program's main thread.)
+    #[test]
+    fn a_camera_moves_any_number_of_layers() {
+        let n = 50_000;
+        let mut flat = under_a_camera(n);
+        assert!(wanted(&flat.doc));
+        assert!(distribute(&mut flat, usize::MAX));
+        let nodes = &flat.doc.nodes;
+        // The camera's id now holds the moved composite, and each shape is
+        // under a copy of the camera.
+        assert_eq!(nodes["camera"].op, "over");
+        for i in 0..n {
+            let moved = &nodes[&format!("camera~s{i}")];
+            assert_eq!(moved.op, "transform", "{i}");
+            assert_eq!(moved.inputs["source"], format!("s{i}"));
+        }
+        // What is drawn reaches every shape through its copy, and nothing
+        // else unmoved.
+        let order = flat.doc.reachable_topo_order().unwrap();
+        let shapes = order.iter().filter(|id| nodes[*id].op == "shape").count();
+        let cameras = order.iter().filter(|id| nodes[*id].op == "transform").count();
+        assert_eq!((shapes, cameras), (n, n));
+        // (The notes go over it all the same way.)
+        assert!(notes(&flat).is_empty());
+    }
 }
