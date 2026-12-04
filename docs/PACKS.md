@@ -124,7 +124,7 @@ films, only that call or request fails (on the server with 413 `over_limit`, lim
 on. Each film has the whole limit: what earlier films with packs left is given back when it is more than 1 GB (2 GB in `uf mcp`; never more than a
 quarter of the limit). In `uf mcp` the films that were longest not worked on are let go for it and read again when they are asked for, and a call
 that goes over although earlier films kept some is tried once more, with all of it given back. Only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched
-nowhere, and run as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (On Linux, and on macOS,
+on a server alone, where one may take all memory but the last of it ([SELF_HOST.md](service/SELF_HOST.md), Memory), and run elsewhere as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (On Linux, and on macOS,
 where that part has been compiled but not run yet.)
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left

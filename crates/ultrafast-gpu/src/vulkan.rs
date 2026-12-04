@@ -250,6 +250,22 @@ struct RawBuffer {
     own_bytes: u64,
     ptr: *mut u8,
     len: usize,
+    untouched: Untouched,
+}
+
+/// Memory a driver that runs on the CPU set aside for something: it takes it
+/// only when that is drawn in for the first time.
+struct Untouched(std::sync::atomic::AtomicBool);
+
+impl Untouched {
+    fn new(so: bool) -> Untouched {
+        Untouched(std::sync::atomic::AtomicBool::new(so))
+    }
+
+    /// Whether it still is, and from now on no longer.
+    fn touch(&self) -> bool {
+        self.0.load(Ordering::Relaxed) && self.0.swap(false, Ordering::Relaxed)
+    }
 }
 
 struct Slot {
@@ -510,6 +526,14 @@ struct TexInner {
     device: Arc<Inner>,
     /// A window image: the swapchain owns it (only the view is ours).
     swapchain: bool,
+    untouched: Untouched,
+}
+
+impl TexInner {
+    /// The memory behind it.
+    fn bytes(&self) -> u64 {
+        self.alloc.as_ref().map_or(0, |a| a.size())
+    }
 }
 
 impl Drop for TexInner {
@@ -540,6 +564,13 @@ impl Texture {
     /// Identity for caching: two handles to the same GPU texture compare equal.
     pub fn id(&self) -> usize {
         Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// It is filled with what it shows, at once.
+    fn filled(&self) {
+        if self.inner.untouched.touch() && self.inner.device.cpu {
+            crate::host::taking(self.inner.bytes());
+        }
     }
 }
 
@@ -760,6 +791,8 @@ impl Inner {
                 own_bytes: 0,
                 ptr,
                 len,
+                // (What the CPU writes was looked at when it was made.)
+                untouched: Untouched::new(loc == MemoryLocation::GpuOnly),
             })
         }
     }
@@ -774,6 +807,11 @@ impl Inner {
         location: MemoryLocation,
         dedicated: Dedicated,
     ) -> Result<Allocation, GpuError> {
+        // (What only a GPU draws in is no memory of the computer's, or is
+        // taken as it is drawn in: see `CommandList::draws_in`.)
+        if location != MemoryLocation::GpuOnly {
+            crate::host::taking(requirements.size);
+        }
         crate::host::may_go_on()?;
         let big = requirements.size >= DEDICATED_BYTES;
         let (linear, allocation_scheme) = match dedicated {
@@ -1539,6 +1577,7 @@ impl Device {
                 desc,
                 device: self.inner.clone(),
                 swapchain: false,
+                untouched: Untouched::new(true),
             });
             // Images stay in GENERAL for their whole life; the transition is
             // recorded ahead of this lane's next command.
@@ -1557,6 +1596,7 @@ impl Device {
     /// buffer must hold the texture's rows tightly packed.
     pub fn upload_texture_from(&self, desc: TextureDesc, buffer: &Buffer) -> Result<Texture, GpuError> {
         let tex = self.create_texture(desc)?;
+        tex.filled();
         self.lane
             .pending
             .lock()
@@ -1570,6 +1610,7 @@ impl Device {
 
     pub fn upload_texture(&self, desc: TextureDesc, bytes: &[u8]) -> Result<Texture, GpuError> {
         let tex = self.create_texture(desc)?;
+        tex.filled();
         let staging = self.or_reclaim(|| self.inner.host_buffer(bytes.len(), vk::BufferUsageFlags::TRANSFER_SRC))?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len()) };
         let staging = Arc::new(BufInner {
@@ -1710,6 +1751,7 @@ impl Device {
                         own_bytes: req.size,
                         ptr: std::ptr::null_mut(),
                         len,
+                        untouched: Untouched::new(true),
                     },
                     device: self.inner.clone(),
                 }),
@@ -1802,6 +1844,7 @@ impl Device {
             failed: None,
             setup: Vec::new(),
             cb,
+            fresh: 0,
             arena_ptr,
             arena_buf,
             arena_used: 0,
@@ -2155,6 +2198,7 @@ impl Device {
                     desc,
                     device: self.inner.clone(),
                     swapchain: false,
+                    untouched: Untouched::new(true),
                 }),
             })
         }
@@ -2283,6 +2327,9 @@ pub struct CommandList {
     device: Device,
     slot: usize,
     cb: vk::CommandBuffer,
+    /// What the commands the driver hasn't worked off draw in for the first
+    /// time, in bytes.
+    fresh: u64,
     arena_ptr: *mut u8,
     arena_buf: vk::Buffer,
     arena_used: usize,
@@ -2315,6 +2362,32 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    /// Looks whether there is room for what the next command draws in for the
+    /// first time, and whether to go on.
+    fn look(&mut self, fresh: u64) {
+        crate::host::look(fresh);
+        if let Err(e) = crate::host::may_go_on() {
+            self.failed.get_or_insert(e);
+        }
+    }
+
+    /// How much of it nothing was drawn in so far, on a driver that runs on
+    /// the CPU and takes the memory only now.
+    fn first_drawn_in(&self, bytes: u64, untouched: &Untouched) -> u64 {
+        match self.device.inner.cpu && untouched.touch() {
+            true => bytes,
+            false => 0,
+        }
+    }
+
+    fn fresh_texture(&self, t: &Texture) -> u64 {
+        self.first_drawn_in(t.inner.bytes(), &t.inner.untouched)
+    }
+
+    fn fresh_buffer(&self, b: &Buffer) -> u64 {
+        self.first_drawn_in(b.inner.raw.len as u64, &b.inner.raw.untouched)
+    }
+
     /// Puts a barrier before the next command if it reads or overwrites
     /// something written since the last barrier, or writes something read
     /// since then; then records its accesses.
@@ -2331,12 +2404,14 @@ impl CommandList {
         self.written.extend(writes);
     }
 
-    /// Counts a command about to be recorded, and hands the GPU those
-    /// before it when they are many. (What comes after waits for them where
-    /// it needs to: a barrier reaches back over all that was submitted.) A
-    /// driver on the CPU that draws what may be told to stop works them off
-    /// first, and is asked whether to go on.
-    fn count(&mut self) {
+    /// Counts a command about to be recorded, which draws in `fresh` bytes
+    /// for the first time, and hands the GPU those before it when they are
+    /// many. (What comes after waits for them where it needs to: a barrier
+    /// reaches back over all that was submitted.) A driver on the CPU works
+    /// them off first, and is asked whether to go on, when what is drawn may
+    /// be told to stop, or when what they draw in comes to so much that the
+    /// memory must be looked at first ([`crate::host::look_every`]).
+    fn count(&mut self, fresh: u64) {
         self.commands += 1;
         let cpu = self.device.inner.cpu;
         let minded = cpu && crate::host::minded();
@@ -2346,10 +2421,19 @@ impl CommandList {
             (false, false) => PIECE,
         };
         let timed = self.pieces + 1 < MAX_PIECES;
-        if self.commands <= most || !(timed || minded) || self.failed.is_some() {
+        let much = self.fresh.saturating_add(fresh) > crate::host::piece();
+        // (Only what is before it can be worked off first.)
+        let heavy = much && self.fresh > 0;
+        let long = self.commands > most && (timed || minded);
+        if !(long || heavy) || self.failed.is_some() {
+            self.fresh += fresh;
+            if much {
+                self.look(fresh);
+            }
             return;
         }
         self.commands = 0;
+        let wait = minded || heavy;
         let inner = self.device.inner.clone();
         let lane = self.device.lane.clone();
         let d = &inner.device;
@@ -2360,13 +2444,17 @@ impl CommandList {
             if s.more.len() <= self.handed {
                 match new_command_buffer(d, s.pool) {
                     Ok(cb) => s.more.push(cb),
-                    Err(_) => return,
+                    Err(_) => {
+                        self.fresh += fresh;
+                        return;
+                    }
                 }
             }
             (s.more[self.handed], s.fence)
         };
         let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         if unsafe { d.begin_command_buffer(next, &once) }.is_err() {
+            self.fresh += fresh;
             return;
         }
         let handed = unsafe {
@@ -2382,7 +2470,7 @@ impl CommandList {
                 let q = inner.queues[lane.queue].lock().unwrap();
                 d.queue_submit(*q, &submit, fence)
             };
-            d.end_command_buffer(self.cb).and_then(|()| match minded {
+            d.end_command_buffer(self.cb).and_then(|()| match wait {
                 false => hand(vk::Fence::null()),
                 true => d
                     .reset_fences(&[fence])
@@ -2397,12 +2485,17 @@ impl CommandList {
                 self.pieces += timed as u32;
                 let setup = std::mem::take(&mut self.setup);
                 self.retained.extend(setup.into_iter().map(Retained::Setup));
-                if minded {
-                    self.failed = crate::host::may_go_on().err();
+                if wait {
+                    // (What they drew in is taken now.)
+                    self.fresh = 0;
+                }
+                if wait || much {
+                    self.look(fresh);
                 }
             }
             Err(e) => self.failed = Some(vk_err(&inner, "submitting part of a frame", e)),
         }
+        self.fresh += fresh;
     }
 
     /// Records setup and uploads of textures created since the last
@@ -2463,7 +2556,12 @@ impl CommandList {
     }
 
     pub fn dispatch_ex(&mut self, kernel: &Kernel, out: &Texture, inputs: &[&Texture], params: &[f32], b: Bindings) {
-        self.count();
+        let buffers = b.buffers.iter().map(|b| match b {
+            BufferBinding::Buffer(b) | BufferBinding::From(b, _) => self.fresh_buffer(b),
+            BufferBinding::Data(_) => 0,
+        });
+        let fresh = self.fresh_texture(out) + buffers.sum::<u64>();
+        self.count(fresh);
         self.flush_pending();
         #[cfg(windows)]
         self.prepare_drawable(out);
@@ -2584,7 +2682,9 @@ impl CommandList {
 
     /// Runs a 3D pass: clears, draws, and resolves into `target.resolve`.
     pub fn draw_pass(&mut self, target: DrawTarget, draws: &[Draw]) {
-        self.count();
+        let drawn = [Some(target.resolve), target.color, target.depth];
+        let fresh = drawn.into_iter().flatten().map(|t| self.fresh_texture(t)).sum();
+        self.count(fresh);
         self.commands += draws.len();
         self.flush_pending();
         self.barrier_all();
@@ -2752,7 +2852,7 @@ impl CommandList {
         if len == 0 {
             return;
         }
-        self.count();
+        self.count(self.fresh_buffer(buf));
         self.flush_pending();
         self.retained.push(Retained::Buffer(buf.inner.clone()));
         self.hazard(&[], &[buf.inner.raw.buffer.as_raw()]);
@@ -2781,7 +2881,7 @@ impl CommandList {
                 height: d.height,
                 depth: 1,
             })];
-        self.count();
+        self.count(self.fresh_texture(dst));
         self.flush_pending();
         self.retained.push(Retained::Texture(src.inner.clone()));
         self.retained.push(Retained::Texture(dst.inner.clone()));
@@ -2845,6 +2945,7 @@ impl CommandList {
             self.failed = Some(vk_err(&inner, "submitting a frame", e));
             return self.abandon();
         }
+        crate::host::taking(self.fresh);
         s.pending = true;
         s.recording = false;
         s.retained = std::mem::take(&mut self.retained);

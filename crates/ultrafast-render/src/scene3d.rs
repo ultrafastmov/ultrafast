@@ -608,8 +608,10 @@ mod tests {
 /// The most lines an outline that is extruded comes to.
 const MOST_EDGES: usize = 200_000;
 
-/// The most rings of a round solid.
-pub(crate) const MOST_SEGMENTS: usize = 1024;
+/// The most rings of a round solid. (One that fills a 4K picture is less than
+/// a tenth of a pixel from round with them. Films ask for 64; with 1,024 it is
+/// two million triangles, over which a driver takes seconds and GBs.)
+pub(crate) const MOST_SEGMENTS: usize = 256;
 
 /// Extrudes 2D outlines (output-space px, y down) into a mesh: front and
 /// back caps tessellated with the nonzero rule, side walls from the

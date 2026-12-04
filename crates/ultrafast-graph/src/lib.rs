@@ -22,6 +22,7 @@ pub mod rig;
 pub mod sequence;
 pub mod settings;
 pub mod snap;
+mod stop;
 mod timing;
 mod vals;
 
@@ -34,6 +35,7 @@ pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef};
 pub use mix::Mix;
 pub use points::Point;
+pub use stop::{stop, stopped};
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 

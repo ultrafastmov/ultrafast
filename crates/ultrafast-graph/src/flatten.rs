@@ -228,6 +228,9 @@ impl Document {
         for id in graph.keys() {
             ids.insert(id.clone(), self.output_id(graph, id, prefix, stack.len())?);
         }
+        if crate::stopped() {
+            return Err(DocumentError::Component(format!("stopped at `{prefix}`")));
+        }
         let resolve_input = |src: &str| -> Result<NodeId, DocumentError> {
             if let Some(port) = src.strip_prefix('$') {
                 ports.get(port).cloned().ok_or_else(|| {

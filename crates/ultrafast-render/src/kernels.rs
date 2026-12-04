@@ -9,6 +9,7 @@
 use crate::codegen;
 use crate::ops::OPS;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -36,6 +37,8 @@ struct Shared {
     map: Mutex<HashMap<String, KernelState>>,
     cv: Condvar,
     stats: Mutex<CompileStats>,
+    /// Whoever asked for kernels is gone.
+    over: AtomicBool,
 }
 
 struct Job {
@@ -66,6 +69,7 @@ impl Drop for Kernels {
     /// which must be let go here, not on a thread still running while the
     /// process exits (the GPU driver tears down under it).
     fn drop(&mut self) {
+        self.shared.over.store(true, Ordering::SeqCst);
         self.tx.take();
         for w in self.workers.drain(..) {
             let _ = w.join();
@@ -124,6 +128,7 @@ impl Kernels {
             map: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
             stats: Mutex::new(CompileStats::default()),
+            over: AtomicBool::new(false),
         });
         let (tx, rx) = channel::<Job>();
         let target = match device.backend() {
@@ -139,7 +144,12 @@ impl Kernels {
         let threads = std::env::var("ULTRAFAST_COMPILE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8))
+            .unwrap_or_else(|| {
+                let cores = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+                // (Each holds some 200 MB once it has compiled something.)
+                let fit = ultrafast_gpu::host_memory().map_or(cores, |m| (m.total >> 29) as usize);
+                cores.min(fit)
+            })
             .max(1);
         let mut workers = Vec::with_capacity(threads);
         for i in 0..threads {
@@ -324,6 +334,10 @@ impl Kernels {
 }
 
 fn run_job(compiler: &mut Compiler, device: &Device, target: Target, shared: &Shared, job: Job) {
+    // Nobody waits for it any more.
+    if shared.over.load(Ordering::SeqCst) {
+        return;
+    }
     let utility = job.kernels.len() == 1 && job.kernels[0].0.is_empty();
     let pairs: Vec<(&str, &str)> = if utility {
         Vec::new()

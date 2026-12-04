@@ -48,6 +48,39 @@ fn layers(n: usize, width: u32, radius: u32, changes: bool) -> Document {
     .unwrap()
 }
 
+/// A film whose every level is the one below it, moved, over itself: what it
+/// comes to doubles with each, long before anything is drawn.
+fn doubled(levels: usize) -> Document {
+    let mut nodes = r##""x0": {"op": "path", "params": {"d": "M0 0H9V9Z"}}"##.to_string();
+    for i in 1..=levels {
+        let below = i - 1;
+        nodes += &format!(
+            r##","t{i}": {{"op": "transform", "params": {{"position": [1, {i}]}}, "inputs": {{"source": "x{below}"}}}},
+                "x{i}": {{"op": "over", "inputs": ["t{i}", "x{below}"]}}"##
+        );
+    }
+    Document::from_json(&format!(
+        r##"{{"version": 1, "format": {{"width": 64, "height": 36, "fps": 30, "duration": 1}}, "output": "x{levels}", "nodes": {{{nodes}}}}}"##
+    ))
+    .unwrap()
+}
+
+/// The same with parts that hold one another.
+fn nested(levels: usize) -> Document {
+    let mut parts = r##""c0": {"nodes": {"y": {"op": "path", "params": {"d": "M0 0H9V9Z"}}}, "output": "y"}"##.to_string();
+    for i in 1..=levels {
+        let below = i - 1;
+        parts += &format!(
+            r##","c{i}": {{"nodes": {{"a": {{"op": "c{below}"}}, "b": {{"op": "c{below}"}}, "o": {{"op": "over", "inputs": ["a", "b"]}}}}, "output": "o"}}"##
+        );
+    }
+    Document::from_json(&format!(
+        r##"{{"version": 1, "format": {{"width": 64, "height": 36, "fps": 30, "duration": 1}}, "output": "u",
+            "components": {{{parts}}}, "nodes": {{"u": {{"op": "c{levels}"}}}}}}"##
+    ))
+    .unwrap()
+}
+
 #[test]
 fn what_is_told_to_stop_gets_nothing_more() {
     let renderer = || {
@@ -135,4 +168,28 @@ fn what_is_told_to_stop_gets_nothing_more() {
         assert!(r.render_rgba8(&few, 0.0).unwrap().0 == before);
     }
     ultrafast_gpu::mind(false);
+
+    // So does what is made of it before it is drawn, however much that comes to.
+    for film in [doubled(60), nested(18)] {
+        let mut r = renderer().unwrap();
+        let stopper = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(250));
+            ultrafast_graph::stop(true);
+            ultrafast_gpu::halt("enough of it");
+            Instant::now()
+        });
+        let drawn = r.render_rgba8(&film, 0.0).map(|_| ());
+        let ended = Instant::now();
+        let told = stopper.join().unwrap();
+        assert!(drawn.is_err());
+        assert!(
+            ended.saturating_duration_since(told) < Duration::from_secs(5),
+            "{:?} after it was told",
+            ended.saturating_duration_since(told)
+        );
+        ultrafast_graph::stop(false);
+        ultrafast_gpu::go_on();
+        let mut r = renderer().unwrap();
+        assert!(r.render_rgba8(&few, 0.0).unwrap().0 == r.render_rgba8(&few, 0.0).unwrap().0);
+    }
 }

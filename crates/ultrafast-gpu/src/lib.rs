@@ -13,7 +13,10 @@
 
 mod host;
 mod stats;
-pub use host::{HostMemory, drawing, go_on, halt, halted, held_memory, host_memory, largest_drawn, mind};
+pub use host::{
+    HostMemory, allow_memory, drawing, go_on, halt, halted, held_memory, host_memory, largest_drawn, look_every,
+    may_go_on, mind, when_taken,
+};
 pub use stats::TransferStats;
 
 #[cfg(backend_metal)]

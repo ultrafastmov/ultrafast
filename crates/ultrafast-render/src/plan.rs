@@ -302,6 +302,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
 
     let mut nodes: Vec<PlanNode> = Vec::with_capacity(order.len());
     for id in &order {
+        ultrafast_gpu::may_go_on()?;
         let node = &doc.nodes[id];
         let def = ops::resolve(id, node)?;
         let ports = ops::connected_ports(def, id, node)?;
@@ -561,6 +562,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
         if !materialize[root] {
             continue;
         }
+        ultrafast_gpu::may_go_on()?;
         let g = groups.len();
         // What a chain ends in, and the transforms from it to this root.
         let chain = (chain_head[root] != usize::MAX).then(|| {
@@ -773,19 +775,25 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
     // Per group: the nodes its root depends on, and whether those span
     // exactly the groups before it (so the groups up to it can be sampled
     // for motion blur and the rest run once).
+    // (For very many nodes this is a lot of memory.)
     let words = n.div_ceil(64);
-    let mut up_nodes = vec![vec![0u64; words]; n];
-    for i in 0..n {
-        up_nodes[i][i / 64] |= 1 << (i % 64);
-        for k in 0..nodes[i].inputs.len() {
-            let s = nodes[i].inputs[k];
-            let (a, b) = up_nodes.split_at_mut(i);
-            for (w, v) in b[0].iter_mut().zip(&a[s]) {
+    let mut up_nodes: Vec<Vec<u64>> = Vec::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        ultrafast_gpu::may_go_on()?;
+        let mut up = vec![0u64; words];
+        up[i / 64] |= 1 << (i % 64);
+        for &s in &node.inputs {
+            for (w, v) in up.iter_mut().zip(&up_nodes[s]) {
                 *w |= *v;
             }
         }
+        up_nodes.push(up);
     }
-    let group_up: Vec<Vec<u64>> = groups.iter().map(|g| up_nodes[g.root].clone()).collect();
+    let mut group_up: Vec<Vec<u64>> = Vec::with_capacity(groups.len());
+    for g in &groups {
+        ultrafast_gpu::may_go_on()?;
+        group_up.push(up_nodes[g.root].clone());
+    }
     let prefix: Vec<bool> = (0..groups.len())
         .map(|k| (0..groups.len()).all(|j| (j <= k) == bit(&group_up[k], groups[j].root)))
         .collect();
