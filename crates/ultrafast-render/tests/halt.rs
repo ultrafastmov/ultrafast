@@ -82,16 +82,16 @@ fn nested(levels: usize) -> Document {
     .unwrap()
 }
 
-/// A film of `n` rough outlines that boil, each moving: what stacks make of it
-/// before anything is drawn (each outline cut at each moment of the shutter,
-/// and the frame's data) is most of its work.
-fn boiling(n: usize) -> Document {
+/// A film of `n` rough outlines that boil, each moving, `r` px across: what
+/// stacks make of it before anything is drawn (each outline cut at each moment
+/// of the shutter, and the frame's data) grows with how long the outlines are.
+fn boiling(n: usize, r: u32) -> Document {
     let mut nodes = String::new();
     let mut names = Vec::new();
     for i in 0..n {
         let (x, y) = ((i * 37 % 64) as i64 - 32, (i * 91 % 36) as i64 - 18);
         nodes += &format!(
-            r##""k{i}": {{"op": "path", "params": {{"d": "M0 0C300 0 300 300 0 300C-300 300 -300 0 0 0Z", "rough": [3, 0.5],
+            r##""k{i}": {{"op": "path", "params": {{"d": "M0 0C{r} 0 {r} {r} 0 {r}C-{r} {r} -{r} 0 0 0Z", "rough": [1, 0.5],
                 "boil": 24, "color": "#{:06x}", "position": {{"keys": [[0, [{x}, {y}]], [1, [{}, {}]]]}}}}}},"##,
             i * 7919 % 0xffffff,
             x + 30,
@@ -223,7 +223,14 @@ fn what_is_told_to_stop_gets_nothing_more() {
     // outlines, cut at each moment of the shutter, and the frame's data may
     // come to much more than its pictures. And what was stopped leaves nothing
     // that the next frame trusts: it is drawn as by a renderer of its own.
-    let film = boiling(32);
+    // (What the GPU was given is drawn to its end, as anything is. On a card
+    // the making is nearly all of a draw; on a driver on the CPU it is a fifth
+    // or less. So the stop is aimed at the making, as long as the renderer says
+    // it took, and these outlines are long enough that it takes milliseconds
+    // in a release build: about 5 on a card and 8 on a driver on the CPU,
+    // where 32 short ones took half of one, less than a sleeping thread can be
+    // sure to land in.)
+    let film = boiling(64, 10_000);
     let stacked = || {
         let mut r = renderer().unwrap();
         r.set_stacks(true);
@@ -234,20 +241,23 @@ fn what_is_told_to_stop_gets_nothing_more() {
     let mut draw = |r: &mut Renderer| {
         t += 0.01;
         let begun = Instant::now();
-        (r.render_rgba8(&film, t).map(|_| ()).map_err(|e| e.to_string()), begun)
+        let drawn = r.render_rgba8(&film, t).map_err(|e| e.to_string());
+        (
+            drawn.map(|(_, report)| Duration::from_secs_f64(report.cpu_encode_ms / 1000.0)),
+            begun,
+        )
     };
     draw(&mut r).0.unwrap();
     let groups = &r.plan().unwrap().groups;
     assert!(groups.iter().any(|g| g.kind == GroupKind::Stack));
-    let mut whole = None;
+    // (The shortest of three, of the whole draw and of the making.)
+    let (mut whole, mut making) = (Duration::MAX, Duration::MAX);
     for _ in 0..3 {
         let (drawn, begun) = draw(&mut r);
-        drawn.unwrap();
-        let took = begun.elapsed();
-        whole = Some(whole.map_or(took, |w: Duration| w.min(took)));
+        making = making.min(drawn.unwrap());
+        whole = whole.min(begun.elapsed());
     }
-    let whole = whole.unwrap();
-    let wait = whole / 4;
+    let wait = making / 4;
     let mut stopped = None;
     for _ in 0..20 {
         let stopper = std::thread::spawn(move || {
@@ -259,16 +269,24 @@ fn what_is_told_to_stop_gets_nothing_more() {
         let took = begun.elapsed();
         let told = stopper.join().unwrap();
         ultrafast_gpu::go_on();
+        // (In its middle: told after it began, and ended before three
+        // quarters of the making would have been done.)
         if let Err(e) = drawn {
             assert!(e.contains("enough"), "{e}");
-            if told > begun && took < whole * 6 / 10 {
+            if told > begun && took < making * 3 / 4 {
                 stopped = Some(took);
                 break;
             }
         }
     }
-    assert!(stopped.is_some(), "a draw takes {whole:?} and was never stopped in its middle");
-    eprintln!("stacks: a draw takes {whole:?}, one told to stop after {wait:?} ended after {:?}", stopped.unwrap());
+    assert!(
+        stopped.is_some(),
+        "a draw takes {whole:?}, {making:?} of it making what it draws, and was never stopped while it made it"
+    );
+    eprintln!(
+        "stacks: a draw takes {whole:?}, {making:?} of it making what it draws; one told to stop after {wait:?} ended after {:?}",
+        stopped.unwrap()
+    );
     let again = r.render_rgba8(&film, 0.5).unwrap().0;
     assert!(again == stacked().render_rgba8(&film, 0.5).unwrap().0);
 }
