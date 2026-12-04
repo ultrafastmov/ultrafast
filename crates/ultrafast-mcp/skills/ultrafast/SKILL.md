@@ -144,7 +144,7 @@ The format follows the output's extension; the settings are the same in
 - Composite with `over`: its `inputs` are the layers, bottom first, each
   over the ones before it (`["bg", "title", "logo"]`: one node for the
   whole stack). The templates chain two-layer overs,
-  `{"fg": "title", "bg": "bg"}`, the only form before ultrafast 0.3.1.
+  `{"fg": "title", "bg": "bg"}`, the only form before ultrafast 0.3.0.
   Effects take a `source`; cut between shots with `transition` (`a`, `b`,
   `at`, `duration`, `kind`).
 - Any param can be animated. A key is `[t, v]` or `[t, v, ease]`
