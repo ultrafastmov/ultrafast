@@ -22,9 +22,9 @@ use objc2_metal::{
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthStencilDescriptor,
     MTLDepthStencilState, MTLDevice, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLViewport,
+    MTLRenderPipelineState, MTLResource, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,8 +73,37 @@ struct Inner {
     limit: AtomicU64,
     /// Memory to count as other programs' ([`Device::pretend_others`]).
     others: AtomicU64,
+    /// What the textures and buffers this device made hold now (see
+    /// [`Held`]).
+    live: Arc<AtomicU64>,
     peak_bytes: AtomicU64,
     frame_peak: AtomicU64,
+}
+
+/// What one texture or buffer a device made holds, counted against the device
+/// (a fork is the same device) until its last handle goes. Metal's own count,
+/// `currentAllocatedSize`, is the whole process's: every device in a process
+/// is the one system device, so two films in a server, or two tests, counted
+/// each other's memory, and a limit set for one stopped the other.
+struct Held {
+    live: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Held {
+    fn new(live: &Arc<AtomicU64>, bytes: u64) -> Arc<Held> {
+        live.fetch_add(bytes, Ordering::Relaxed);
+        Arc::new(Held {
+            live: live.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Handle to the GPU. Cheap to clone and safe to share across threads.
@@ -108,6 +137,9 @@ impl Kernel {
 pub struct Texture {
     raw: Arc<Shared<P<dyn MTLTexture>>>,
     desc: TextureDesc,
+    /// (None: memory the device doesn't count, an attachment that keeps
+    /// nothing or a texture made elsewhere.)
+    _held: Option<Arc<Held>>,
 }
 
 impl Texture {
@@ -130,6 +162,7 @@ impl Texture {
 pub struct Buffer {
     raw: Arc<Shared<P<dyn MTLBuffer>>>,
     len: usize,
+    _held: Arc<Held>,
 }
 
 impl Buffer {
@@ -206,6 +239,7 @@ impl Device {
                         .map_or(0, |mb| mb << 20),
                 ),
                 others: AtomicU64::new(0),
+                live: Arc::new(AtomicU64::new(0)),
                 peak_bytes: AtomicU64::new(0),
                 frame_peak: AtomicU64::new(0),
             }),
@@ -277,17 +311,21 @@ impl Device {
     }
 
     /// The GPU's memory as this process sees it (Metal doesn't say what
-    /// other programs hold).
+    /// other programs hold); under a limit, what this device holds of it.
     pub fn memory_state(&self) -> MemoryState {
         let total = self.memory_bytes();
+        let used = match self.inner.limit.load(Ordering::Relaxed) {
+            0 => self.memory_in_use(),
+            _ => self.memory_live(),
+        };
         MemoryState {
             total,
-            used: self.memory_in_use(),
+            used,
             budget: total.saturating_sub(self.inner.others.load(Ordering::Relaxed)),
         }
     }
 
-    /// Limits the memory this process allocates to `bytes` (0: no limit of
+    /// Limits the memory this device allocates to `bytes` (0: no limit of
     /// its own); past it texture allocations fail as they do on a full GPU.
     /// ULTRAFAST_GPU_MEMORY_MB sets it from the start.
     pub fn set_memory_limit(&self, bytes: u64) {
@@ -300,23 +338,25 @@ impl Device {
         self.inner.others.store(bytes, Ordering::Relaxed);
     }
 
-    /// The most memory allocated at once since [`Device::reset_peak`].
+    /// The most memory this device's textures and buffers held at once
+    /// since [`Device::reset_peak`].
     pub fn memory_peak(&self) -> u64 {
-        self.inner.peak_bytes.load(Ordering::Relaxed).max(self.memory_in_use())
+        self.inner.peak_bytes.load(Ordering::Relaxed).max(self.memory_live())
     }
 
-    /// Memory allocated now, counted as [`Device::memory_peak`] counts it.
+    /// What this device's textures and buffers hold now, counted as
+    /// [`Device::memory_peak`] counts it.
     pub fn memory_live(&self) -> u64 {
-        self.memory_in_use()
+        self.inner.live.load(Ordering::Relaxed)
     }
 
     pub fn reset_peak(&self) {
-        self.inner.peak_bytes.store(self.memory_in_use(), Ordering::Relaxed);
+        self.inner.peak_bytes.store(self.memory_live(), Ordering::Relaxed);
     }
 
     /// The most memory allocated at once since the last call.
     pub fn take_frame_peak(&self) -> u64 {
-        let held = self.memory_in_use();
+        let held = self.memory_live();
         self.inner.frame_peak.swap(held, Ordering::Relaxed).max(held)
     }
 
@@ -365,7 +405,7 @@ impl Device {
         };
         let limit = self.inner.limit.load(Ordering::Relaxed);
         let others = self.inner.others.load(Ordering::Relaxed);
-        if limit > 0 && self.memory_in_use() + bytes + others > limit {
+        if limit > 0 && self.memory_live() + bytes + others > limit {
             return Err(shortage());
         }
         let raw = unsafe {
@@ -387,13 +427,15 @@ impl Device {
             self.inner.device.newTextureWithDescriptor(&d)
         };
         let raw = raw.ok_or_else(shortage)?;
-        let held = self.memory_in_use();
+        let _held = Some(Held::new(&self.inner.live, raw.allocatedSize() as u64));
+        let held = self.memory_live();
         self.inner.peak_bytes.fetch_max(held, Ordering::Relaxed);
         self.inner.frame_peak.fetch_max(held, Ordering::Relaxed);
         Counters::add(&self.inner.counters.textures_created, 1);
         Ok(Texture {
             raw: Arc::new(Shared(raw)),
             desc,
+            _held,
         })
     }
 
@@ -448,6 +490,7 @@ impl Device {
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| self.shortage("buffer", len as u64))?;
+        let _held = self.holds(raw.allocatedSize() as u64);
         if let Some(data) = init {
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), raw.contents().as_ptr().cast(), data.len().min(len));
@@ -458,7 +501,17 @@ impl Device {
         Ok(Buffer {
             raw: Arc::new(Shared(raw)),
             len,
+            _held,
         })
+    }
+
+    /// Counts `bytes` a new buffer holds against this device.
+    fn holds(&self, bytes: u64) -> Arc<Held> {
+        let held = Held::new(&self.inner.live, bytes);
+        let live = self.memory_live();
+        self.inner.peak_bytes.fetch_max(live, Ordering::Relaxed);
+        self.inner.frame_peak.fetch_max(live, Ordering::Relaxed);
+        held
     }
 
     /// A buffer only the GPU reads and writes (accumulators, simulation
@@ -472,9 +525,11 @@ impl Device {
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModePrivate)
             .ok_or_else(|| self.shortage("private buffer", len as u64))?;
+        let _held = self.holds(raw.allocatedSize() as u64);
         Ok(Buffer {
             raw: Arc::new(Shared(raw)),
             len,
+            _held,
         })
     }
 
@@ -584,6 +639,7 @@ impl Device {
         Texture {
             raw: Arc::new(Shared(raw)),
             desc,
+            _held: None,
         }
     }
 }
@@ -745,6 +801,7 @@ impl Device {
         Counters::add(&self.inner.counters.textures_created, 1);
         Ok(Texture {
             raw: Arc::new(Shared(raw)),
+            _held: None,
             desc: TextureDesc {
                 width,
                 height,
