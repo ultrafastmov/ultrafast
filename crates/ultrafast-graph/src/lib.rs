@@ -16,6 +16,7 @@ mod flatten;
 mod items;
 pub mod mix;
 pub mod pack;
+pub mod path_text;
 pub mod points;
 pub mod rig;
 pub mod sequence;

@@ -44,7 +44,7 @@ pub const FILE_PARAMS: &[(&str, &str)] = &[
 pub const DEEPEST: usize = 24;
 
 /// What drawings need, with room to spare.
-const MOST_NUMBER: f64 = 1e6;
+pub(super) const MOST_NUMBER: f64 = 1e6;
 const MOST_KEYS: usize = 5_000;
 const MOST_ITEMS: usize = 2_000;
 const MOST_TEXT: usize = 10_000;

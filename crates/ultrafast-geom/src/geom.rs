@@ -424,6 +424,99 @@ impl<F: FnMut([f64; 2], Point, Point)> Halves<'_, F> {
     }
 }
 
+/// The largest number a drawing may hold, in px. (A picture has some ten
+/// thousand: nothing beyond it is seen, and cutting a curve that is so long
+/// comes to no end.)
+pub const LARGEST: f64 = 1e9;
+
+/// The most lines that any one drawing comes to, in any film.
+pub const MOST_EVER: usize = 32_000_000;
+
+/// The most lines that an outline is cut to where its lines are worked with
+/// one by one (letters along it, rough edges, cloth, particles).
+pub const MOST_EDGE: usize = 1_000_000;
+
+/// An outline that isn't drawn: it would come to more lines than it may, or
+/// one of its numbers is too large (or isn't one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Endless;
+
+/// How many lines `path` comes to when it is cut to `tolerance`, or somewhat
+/// more: worked out from its control points, without cutting it. Infinite if one
+/// of its numbers is too large to draw, or isn't one.
+pub fn lines_of(path: &BezPath, tolerance: f64) -> f64 {
+    let drawn = |p: Point| p.x.abs() <= LARGEST && p.y.abs() <= LARGEST;
+    // (How far a curve is from a line goes with its second differences. What
+    // cuts it keeps a tenth of the tolerance for making it of simpler curves.)
+    let bends = |a: Point, b: Point, c: Point| (a.to_vec2() - 2.0 * b.to_vec2() + c.to_vec2()).hypot();
+    let lines_for = |far: f64| (far / (0.9 * tolerance)).sqrt().ceil().max(1.0);
+    let mut lines = 0.0;
+    let (mut at, mut start) = (Point::ZERO, Point::ZERO);
+    for el in path.elements() {
+        let (end, cut) = match *el {
+            PathEl::MoveTo(p) => {
+                start = p;
+                (p, 0.0)
+            }
+            PathEl::LineTo(p) => (p, 1.0),
+            PathEl::QuadTo(a, b) => {
+                if !drawn(a) {
+                    return f64::INFINITY;
+                }
+                (b, lines_for(0.25 * bends(at, a, b)))
+            }
+            PathEl::CurveTo(a, b, c) => {
+                if !drawn(a) || !drawn(b) {
+                    return f64::INFINITY;
+                }
+                let far = bends(at, a, b).max(bends(a, b, c));
+                (c, lines_for(0.75 * far))
+            }
+            PathEl::ClosePath => (start, 1.0),
+        };
+        if !drawn(end) {
+            return f64::INFINITY;
+        }
+        lines += cut;
+        at = end;
+    }
+    lines
+}
+
+/// Whether `path`, cut to `tolerance`, comes to no more than `room` lines:
+/// looked at before it is cut, as cutting it is what would take the memory and
+/// the time.
+pub fn fits(path: &BezPath, tolerance: f64, room: usize) -> Result<(), Endless> {
+    match lines_of(path, tolerance) <= room as f64 {
+        true => Ok(()),
+        false => Err(Endless),
+    }
+}
+
+/// Why path data is no path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathTrouble {
+    /// One of its numbers is too large to draw.
+    Endless,
+    /// It isn't path data.
+    Invalid(String),
+}
+
+/// Path data as a path. (Its numbers are looked at before it is read: an arc
+/// becomes curves as it is, as many as its radius asks for, and one of 1e48 is
+/// a hundred million of them.)
+pub fn read_path(d: &str) -> Result<BezPath, PathTrouble> {
+    if !(ultrafast_graph::path_text::largest_number(d) <= LARGEST) {
+        return Err(PathTrouble::Endless);
+    }
+    BezPath::from_svg(d).map_err(|e| PathTrouble::Invalid(e.to_string()))
+}
+
+/// How many lines a drawing made on this thread may come to.
+fn may_come_to() -> usize {
+    MOST_LINES.get().min(MOST_EVER)
+}
+
 thread_local! {
     static MOST_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
@@ -437,7 +530,8 @@ pub fn most_lines(most: usize) {
 
 /// Appends `path` (already in output space) as closed contours: fills need
 /// every subpath closed, whether or not the data closes it.
-fn flatten_closed(path: &BezPath, weight: f32, group: u32, out: &mut Geometry) {
+fn flatten_closed(path: &BezPath, weight: f32, group: u32, out: &mut Geometry) -> Result<(), Endless> {
+    fits(path, TOLERANCE, may_come_to().saturating_sub(out.count()))?;
     let mut start = Point::ZERO;
     let mut last = Point::ZERO;
     let mut open = false;
@@ -466,6 +560,7 @@ fn flatten_closed(path: &BezPath, weight: f32, group: u32, out: &mut Geometry) {
     if open {
         out.push(last, start, weight, group);
     }
+    Ok(())
 }
 
 pub struct Fonts {
@@ -1875,6 +1970,27 @@ impl Reader<'_> {
     fn text(&self, name: &str) -> Option<&str> {
         text(self.node, name)
     }
+    /// Its outline is too large to draw.
+    fn endless(&self) -> GeomError {
+        GeomError::Endless(self.id.to_string())
+    }
+
+    /// The path that the param `name` holds as path data.
+    fn svg(&self, name: &str, d: &str) -> Result<BezPath, GeomError> {
+        read_path(d).map_err(|e| match e {
+            PathTrouble::Endless => self.endless(),
+            PathTrouble::Invalid(e) => self.bad(name, format!("invalid SVG path data: {e}")),
+        })
+    }
+
+    /// `path`, if it is not too large to be drawn as it is.
+    fn drawn(&self, path: BezPath) -> Result<BezPath, GeomError> {
+        match fits(&path, TOLERANCE, may_come_to()) {
+            Ok(()) => Ok(path),
+            Err(Endless) => Err(self.endless()),
+        }
+    }
+
     fn bad(&self, param: &str, reason: impl Into<String>) -> GeomError {
         GeomError::BadParam {
             node: self.id.to_string(),
@@ -1994,29 +2110,36 @@ fn stroke_style(r: &Reader) -> Result<Option<kurbo::Stroke>, GeomError> {
 const MOST_DASHES: f64 = 100_000.0;
 
 /// What a path outlined in `style` fills, no further off than `fine`.
-fn outlined(path: &BezPath, style: &kurbo::Stroke, fine: f64) -> BezPath {
+fn outlined(path: &BezPath, style: &kurbo::Stroke, fine: f64) -> Result<BezPath, Endless> {
+    // (Its two sides, its joins and its ends come to several times its lines.)
+    fits(path, fine * 4.0, may_come_to() / 4)?;
+    if !(style.width.abs() <= LARGEST) {
+        return Err(Endless);
+    }
     let opts = kurbo::StrokeOpts::default();
     let draw = |style: &kurbo::Stroke| kurbo::stroke(path.iter(), style, &opts, fine);
     let dash = &style.dash_pattern;
     if dash.is_empty() {
-        return draw(style);
+        return Ok(draw(style));
     }
     let long: f64 = path.segments().map(|s| s.arclen(1.0)).sum();
     let count = long / dash.iter().sum::<f64>() * dash.len() as f64;
     if dash.iter().all(|d| d.is_finite() && *d >= 0.0) && count < MOST_DASHES {
-        return draw(style);
+        return Ok(draw(style));
     }
     let mut plain = style.clone();
     plain.dash_pattern.clear();
-    draw(&plain)
+    Ok(draw(&plain))
 }
 
 /// Keeps the part of `path` between fractions `a` and `b` of its length.
-fn trim(path: &BezPath, a: f64, b: f64) -> BezPath {
+fn trim(path: &BezPath, a: f64, b: f64) -> Result<BezPath, Endless> {
     let (a, b) = (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
     if a <= 0.0 && b >= 1.0 {
-        return path.clone();
+        return Ok(path.clone());
     }
+    // (Its length is worked out before it is cut.)
+    fits(path, TOLERANCE, may_come_to())?;
     let segs: Vec<kurbo::PathSeg> = path.segments().collect();
     let lens: Vec<f64> = segs.iter().map(|s| s.arclen(1e-3)).collect();
     let total: f64 = lens.iter().sum();
@@ -2047,16 +2170,24 @@ fn trim(path: &BezPath, a: f64, b: f64) -> BezPath {
         }
         last_end = Some(sub.end());
     }
-    out
+    Ok(out)
 }
 
 fn preset_path(r: &Reader, kind: &str, fmt: &Format) -> Result<BezPath, GeomError> {
     let c = r.vecn("center", &[fmt.width as f64 / 2.0, fmt.height as f64 / 2.0]);
     let radius = r.num("radius", fmt.height as f64 / 4.0);
+    if ![c[0], c[1], radius].iter().all(|v| v.abs() <= LARGEST) {
+        return Err(r.endless());
+    }
     let mut p = BezPath::new();
     match kind {
         "polygon" | "star" => {
-            let sides = r.num("sides", if kind == "star" { 5.0 } else { 6.0 }).round().max(3.0) as usize;
+            let sides = r.num("sides", if kind == "star" { 5.0 } else { 6.0 }).round().max(3.0);
+            // (Before as many corners are made.)
+            if !(sides <= may_come_to() as f64 / 2.0) {
+                return Err(r.endless());
+            }
+            let sides = sides as usize;
             let inner = r.num("inner_radius", radius * 0.45);
             let n = if kind == "star" { sides * 2 } else { sides };
             for i in 0..n {
@@ -2105,7 +2236,7 @@ pub const SHAPE: &str = "_shape";
 
 /// A `shape`'s outline (its stroke's center line, when it has one), where
 /// its own params put it.
-fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> BezPath {
+fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> Result<BezPath, GeomError> {
     let (w, h) = (fmt.width as f64, fmt.height as f64);
     let c = r.vecn("center", &[w / 2.0, h / 2.0]);
     let sc = r.vecn("scale", &[1.0, 1.0]);
@@ -2114,6 +2245,9 @@ fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> BezPath {
     // A stroke is inside the outline.
     let inset = r.num("stroke", 0.0).max(0.0) * k / 2.0;
     let half = [size[0] * sc[0].abs() / 2.0, size[1] * sc[1].abs() / 2.0].map(|v| (v - inset).max(0.0));
+    if ![half[0], half[1], c[0], c[1]].iter().all(|v| v.abs() <= LARGEST) {
+        return Err(r.endless());
+    }
     let path = if kind == "rect" {
         let most = half[0].min(half[1]);
         let radius = (r.num("radius", 0.0) * k - inset).clamp(0.0, most);
@@ -2122,14 +2256,15 @@ fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> BezPath {
         kurbo::Ellipse::new((0.0, 0.0), (half[0], half[1]), 0.0).to_path(0.01)
     };
     let turn = Affine::translate(c[0], c[1]).mul(Affine::rotate(r.num("rotation", 0.0).to_radians()));
-    to_kurbo(turn) * path
+    Ok(to_kurbo(turn) * path)
 }
 
 /// Builds the geometry of a `path` node under `outer` (absorbed transforms).
 pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Result<Geometry, GeomError> {
     let xf = outer.mul(placement_affine(node, t));
     let mut g = Geometry::empty();
-    flatten_closed(&path_outline(id, node, fmt, t, xf)?, 1.0, 0, &mut g);
+    flatten_closed(&path_outline(id, node, fmt, t, xf)?, 1.0, 0, &mut g)
+        .map_err(|_| GeomError::Endless(id.to_string()))?;
     Ok(g)
 }
 
@@ -2140,7 +2275,7 @@ fn path_outline(id: &str, node: &Node, fmt: &Format, t: f64, xf: Affine) -> Resu
     Ok(match stroke_style(&r)? {
         Some(style) => {
             // Stroke in local space so width scales with the transform.
-            to_kurbo(xf) * outlined(&local, &style, TOLERANCE * 0.25)
+            to_kurbo(xf) * outlined(&local, &style, TOLERANCE * 0.25).map_err(|_| r.endless())?
         }
         None => to_kurbo(xf) * local,
     })
@@ -2156,7 +2291,7 @@ pub fn filled_outline(id: &str, node: &Node, fmt: &Format, t: f64, scale: f64) -
             // (A hundredth of a pixel: what it is made of changes between two
             // half octaves of sizes, and shows no more than that.)
             let fine = TOLERANCE * 0.025 / scale.max(1.0);
-            outlined(&local, &style, fine)
+            outlined(&local, &style, fine).map_err(|_| GeomError::Endless(id.to_string()))?
         }
         None => local,
     })
@@ -2222,11 +2357,13 @@ pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
 pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath, GeomError> {
     let r = Reader { id, node, t };
     let local = match (r.text("d"), r.text("kind")) {
-        _ if r.text(SHAPE).is_some() => shape_path(&r, r.text(SHAPE).unwrap_or_default(), fmt),
-        (Some(d), _) => BezPath::from_svg(d).map_err(|e| r.bad("d", format!("invalid SVG path data: {e}")))?,
+        _ if r.text(SHAPE).is_some() => shape_path(&r, r.text(SHAPE).unwrap_or_default(), fmt)?,
+        (Some(d), _) => r.svg("d", d)?,
         (None, Some(kind)) => preset_path(&r, kind, fmt)?,
         (None, None) => return Err(r.bad("d", "path needs `d` (SVG path data) or `kind`")),
     };
+    // (Before its length is measured, or its edge is worked on.)
+    let local = r.drawn(local)?;
     // Shape morphing toward `to` (another path's data).
     let local = match r.text("to") {
         // Several targets (`|`-separated): `morph` runs 0..n through them.
@@ -2241,7 +2378,7 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
                     return Ok(local.clone());
                 }
                 let part = to.split('|').nth(i - 1).unwrap_or("");
-                BezPath::from_svg(part.trim()).map_err(|e| r.bad("to", format!("invalid SVG path data: {e}")))
+                r.drawn(r.svg("to", part.trim())?)
             };
             if f <= 0.0 {
                 shape(k)?
@@ -2251,7 +2388,7 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
         }
         None => local,
     };
-    let local = trim(&local, r.num("trim_start", 0.0), r.num("trim_end", 1.0));
+    let local = trim(&local, r.num("trim_start", 0.0), r.num("trim_end", 1.0)).map_err(|_| r.endless())?;
     let local = match node.params.contains_key(ROUGH) {
         true => {
             let v = r.vecn(ROUGH, &[0.0, 14.0]);
@@ -2333,9 +2470,12 @@ fn font_variations(
 /// Text params evaluated per glyph at its staggered time.
 const GLYPH_ANIMATORS: [&str; 4] = ["glyph_offset", "glyph_scale", "glyph_rotation", "glyph_opacity"];
 
-/// Closed polylines of a path's subpaths.
+/// Closed polylines of a path's subpaths (none if it is too large to draw).
 fn polylines(p: &BezPath) -> Vec<Vec<Point>> {
     let mut out: Vec<Vec<Point>> = Vec::new();
+    if fits(p, 0.2, may_come_to()).is_err() {
+        return out;
+    }
     let mut cur: Vec<Point> = Vec::new();
     kurbo::flatten(p.iter(), 0.2, |el| match el {
         PathEl::MoveTo(q) => {
@@ -2362,7 +2502,14 @@ fn polylines(p: &BezPath) -> Vec<Vec<Point>> {
 /// The lines of SVG path data `d`, one per subpath; a closed one ends where
 /// it began.
 pub fn outline(d: &str) -> Result<Vec<Vec<[f64; 2]>>, String> {
-    let path = BezPath::from_svg(d).map_err(|e| e.to_string())?;
+    let large = || format!("it is too large to draw (a number beyond {LARGEST}, or more than {MOST_EDGE} lines)");
+    let path = read_path(d).map_err(|e| match e {
+        PathTrouble::Endless => large(),
+        PathTrouble::Invalid(e) => e,
+    })?;
+    if fits(&path, 0.2, MOST_EDGE).is_err() {
+        return Err(large());
+    }
     let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
     kurbo::flatten(path.iter(), 0.2, |el| match (el, out.last_mut()) {
         (PathEl::MoveTo(q), _) => out.push(vec![[q.x, q.y]]),
@@ -3015,9 +3162,7 @@ fn layout_text(
     // Text on a path: each glyph's center rides the path (its baseline on
     // the path for valign baseline), turned to the path's direction.
     let on_path = match r.text("on_path") {
-        Some(d) => Some(ArcPath::new(
-            &BezPath::from_svg(d).map_err(|e| r.bad("on_path", format!("invalid SVG path data: {e}")))?,
-        )),
+        Some(d) => Some(ArcPath::new(&r.svg("on_path", d)?).map_err(|_| r.endless())?),
         None => None,
     };
     let path_offset = r.num("path_offset", 0.0);
@@ -3197,7 +3342,8 @@ fn layout_text(
             }
             match &style {
                 Some(s) => {
-                    let unit = outlined(&(to_kurbo(local) * (*outline).clone()), s, TOLERANCE * 0.25);
+                    let unit = outlined(&(to_kurbo(local) * (*outline).clone()), s, TOLERANCE * 0.25)
+                        .map_err(|_| r.endless())?;
                     let place = xf.mul(Affine::translate(ox, oy));
                     front.push((to_kurbo(place) * unit, w as f32, st.color));
                 }
@@ -3340,7 +3486,8 @@ struct ArcPath {
 }
 
 impl ArcPath {
-    fn new(p: &BezPath) -> Self {
+    fn new(p: &BezPath) -> Result<Self, Endless> {
+        fits(p, 0.05, MOST_EDGE)?;
         let mut pts: Vec<(f64, f64)> = Vec::new();
         let mut closed = false;
         // Text follows the first subpath only.
@@ -3373,12 +3520,12 @@ impl ArcPath {
             cum.push(cum.last().unwrap() + d);
         }
         let length = cum.last().copied().unwrap_or(0.0).max(1e-9);
-        ArcPath {
+        Ok(ArcPath {
             pts,
             cum,
             length,
             closed,
-        }
+        })
     }
 
     /// Point and direction (radians) at arc length `s`. Closed paths wrap;
@@ -3475,7 +3622,7 @@ pub fn text_node(
     let xf = text_place(id, node, t, outer);
     let ((paths, groups), images, units) = layout_text(id, node, fmt, t, xf, 1.0, fonts, base)?;
     for (path, w, group) in paths {
-        flatten_closed(&path, w, group, &mut g);
+        flatten_closed(&path, w, group, &mut g).map_err(|_| GeomError::Endless(id.to_string()))?;
     }
     g.groups = groups;
     g.units = units;
@@ -3822,10 +3969,207 @@ mod tests {
     #[test]
     fn trim_halves_length() {
         let p = BezPath::from_svg("M0 0 L100 0").unwrap();
-        let t = trim(&p, 0.25, 0.75);
+        let t = trim(&p, 0.25, 0.75).unwrap();
         let segs: Vec<_> = t.segments().collect();
         assert_eq!(segs.len(), 1);
         assert!((segs[0].start().x - 25.0).abs() < 1e-6 && (segs[0].end().x - 75.0).abs() < 1e-6);
+    }
+
+    /// How many lines a path really comes to when it is cut.
+    fn cut(path: &BezPath, tolerance: f64) -> usize {
+        let mut lines = 0;
+        kurbo::flatten(path.iter(), tolerance, |el| {
+            lines += matches!(el, PathEl::LineTo(_) | PathEl::ClosePath) as usize
+        });
+        lines
+    }
+
+    fn picture() -> Format {
+        Format {
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            duration: 1.0,
+            motion_blur: None,
+        }
+    }
+
+    #[test]
+    fn lines_are_counted_before_they_are_cut() {
+        // (Whether it bends all along, so that the count is close.)
+        let shapes = [
+            ("M0 0L100 0 100 100Z", true),
+            ("M0 0Q50 100 100 0T200 0", true),
+            ("M0 0C0 100 100 100 100 0S200 -100 200 0Z", true),
+            ("M50 0A50 50 0 1 1 -50 0A50 50 0 1 1 50 0Z", true),
+            ("M0 0C300 10 -200 10 100 0", false),
+            ("M0 0C0 0 100 0 100 0", false),
+            ("M0 0C100 0 100 0 0 0Q-40 90 10 10L5 5", false),
+        ];
+        for (d, bends) in shapes {
+            let shape = BezPath::from_svg(d).unwrap();
+            for size in [0.01, 0.3, 1.0, 30.0, 1e3, 1e5, 1e6] {
+                let path = kurbo::Affine::scale(size) * &shape;
+                for tolerance in [0.1, 0.02, 0.5] {
+                    let (said, is) = (lines_of(&path, tolerance), cut(&path, tolerance) as f64);
+                    assert!(said >= is, "{d} at {size}, cut to {tolerance}: {said} said, {is} made");
+                    assert!(
+                        !bends || said <= 3.0 * is + 12.0,
+                        "{d} at {size}, cut to {tolerance}: {said} said, {is} made"
+                    );
+                }
+            }
+        }
+        // What can't be drawn is no number of lines.
+        for d in ["M0 0L2e9 0", "M0 0C0 0 -3e9 1 1 1", "M0 0Q1 1e30 2 2", "M0 1e100L1 1"] {
+            assert_eq!(lines_of(&BezPath::from_svg(d).unwrap(), 0.1), f64::INFINITY, "{d}");
+        }
+        let nothing = BezPath::from_vec(vec![
+            PathEl::MoveTo(Point::new(f64::NAN, 0.0)),
+            PathEl::LineTo(Point::ZERO),
+        ]);
+        assert_eq!(lines_of(&nothing, 0.1), f64::INFINITY);
+        assert_eq!(lines_of(&BezPath::new(), 0.1), 0.0);
+    }
+
+    /// Nodes that work on a curve in every way there is, each with the number
+    /// `n` in it.
+    fn with_a_number(n: &str) -> Vec<(&'static str, String)> {
+        let blob = format!("M0 0C{n} 0 {n} {n} 0 {n}C-{n} {n} -{n} 0 0 0Z");
+        let wave = format!("M0 0C{n} -{n} {n} {n} {n} 0");
+        let path = |more: String| format!(r#"{{"op": "path", "params": {{{more}}}}}"#);
+        let text = |more: String| format!(r#"{{"op": "text", "params": {{"text": "hello", {more}}}}}"#);
+        vec![
+            ("fill", path(format!(r#""d": "{blob}""#))),
+            (
+                "stroke",
+                path(format!(
+                    r#""d": "{wave}", "stroke": 9, "join": "round", "cap": "round""#
+                )),
+            ),
+            ("dashes", path(format!(r#""d": "{wave}", "stroke": 9, "dash": [9, 4]"#))),
+            ("wide stroke", path(format!(r#""d": "M0 0h9v9", "stroke": {n}"#))),
+            (
+                "trim",
+                path(format!(r#""d": "{wave}", "trim_start": 0.2, "trim_end": 0.7"#)),
+            ),
+            ("rough edge", path(format!(r#""d": "{blob}", "rough": [4, 9]"#))),
+            (
+                "rough edge, scaled",
+                path(format!(r#""d": "M0 0h900v900Z", "rough": [4, 9], "scale": {n}"#)),
+            ),
+            (
+                "morph of unlike shapes",
+                path(format!(r#""d": "{blob}", "to": "M0 0L{n} 9 9 9Z", "morph": 0.5"#)),
+            ),
+            (
+                "morph of like shapes",
+                path(format!(
+                    r#""d": "{wave}", "to": "M0 0C{n} -{n} {n} {n} {n} 1", "morph": 0.5"#
+                )),
+            ),
+            ("scaled up", path(format!(r#""d": "M0 0C9 -9 9 9 9 0Z", "scale": {n}"#))),
+            ("circle", path(format!(r#""kind": "circle", "radius": {n}"#))),
+            ("star", path(format!(r#""kind": "star", "sides": {n}, "radius": 9"#))),
+            (
+                "polygon",
+                path(format!(r#""kind": "polygon", "sides": {n}, "radius": 9"#)),
+            ),
+            ("placed", path(format!(r#""d": "M0 0h9v9Z", "position": [{n}, 0]"#))),
+            ("arc", path(format!(r#""d": "M0 0A{n} {n} 0 1 1 {n} {n}Z""#))),
+            (
+                "morph into an arc",
+                path(format!(
+                    r#""d": "M0 0h9v9Z", "to": "M0 0A{n} {n} 0 1 1 9 9Z", "morph": 0.5"#
+                )),
+            ),
+            (
+                "dashes, scaled",
+                path(format!(
+                    r#""d": "M0 0h9v9Z", "stroke": 4, "dash": [1e-3, 1e-3], "scale": {n}"#
+                )),
+            ),
+            ("large text", text(format!(r#""size": {n}"#))),
+            (
+                "outlined text, scaled",
+                text(format!(r#""size": 90, "stroke": 4, "scale": {n}"#)),
+            ),
+            ("text on a path", text(format!(r#""size": 40, "on_path": "{wave}""#))),
+        ]
+    }
+
+    #[test]
+    fn what_is_too_large_is_refused_before_it_is_begun() {
+        let mut fonts = Fonts::new();
+        let mut draw = |json: &str| {
+            let n = node(json);
+            match n.op.as_str() {
+                "text" => text_node("n", &n, &picture(), 0.0, Affine::IDENTITY, &mut fonts, Path::new(".")),
+                _ => path("n", &n, &picture(), 0.0, Affine::IDENTITY),
+            }
+            .map(|g| g.count())
+        };
+        let begun = std::time::Instant::now();
+        for n in [
+            "1e10", "1e13", "1e15", "1e16", "1e18", "1e24", "1e30", "1e38", "1e48", "1e60", "1e100", "1e300",
+        ] {
+            for (kind, json) in with_a_number(n) {
+                let drawn = draw(&json);
+                assert!(
+                    matches!(&drawn, Err(GeomError::Endless(id)) if id == "n"),
+                    "{kind} with {n}: {drawn:?}"
+                );
+            }
+        }
+        // (None of it is worked on.)
+        assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+        // What is large and can be drawn still is.
+        for (kind, json) in with_a_number("1e4") {
+            let drawn = draw(&json);
+            assert!(drawn.is_ok(), "{kind}: {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_comes_to_no_more_lines_than_its_thread_may() {
+        let many = |n: usize| {
+            let d = format!("M0 0{}", "L9 0L9 9L0 9L0 0".repeat(n / 4));
+            path(
+                "n",
+                &node(&format!(r#"{{"op": "path", "params": {{"d": "{d}"}}}}"#)),
+                &picture(),
+                0.0,
+                Affine::IDENTITY,
+            )
+        };
+        most_lines(1000);
+        let (few, lots) = (many(400), many(1600));
+        most_lines(usize::MAX);
+        assert!(few.is_ok_and(|g| g.count() >= 400));
+        assert!(matches!(lots, Err(GeomError::Endless(_))));
+        assert!(many(1600).is_ok());
+    }
+
+    #[test]
+    fn edges_that_are_worked_on_are_not_endless() {
+        let large = |n: &str| BezPath::from_svg(&format!("M0 0C{n} 0 {n} {n} 0 {n}Z")).unwrap();
+        // (As it was: what draws it says that it is too large.)
+        assert_eq!(crate::rough::rough(&large("1e16"), 5.0, 1.0, 1).elements().len(), 3);
+        assert!(crate::rough::rough(&large("100"), 5.0, 1.0, 1).elements().len() > 100);
+        for d in [
+            "M0 0C1e16 0 1e16 1e16 0 1e16Z",
+            "M0 0C1e30 0 1e30 1e30 0 1e30Z",
+            "M0 0h1e300Z",
+            "M0 0A1e48 1e48 0 1 1 1e48 1e48Z",
+            "M0 0A1e60 1e60 0 1 1 9 9Z",
+        ] {
+            let why = outline(d).unwrap_err();
+            assert!(why.contains("too large to draw"), "{d}: {why}");
+        }
+        assert_eq!(outline("M0 0h9v9Z").unwrap().len(), 1);
+        assert!(ArcPath::new(&large("1e16")).is_err());
+        assert!(ArcPath::new(&large("300")).is_ok());
+        assert!(trim(&large("1e16"), 0.1, 0.9).is_err());
     }
 
     #[test]

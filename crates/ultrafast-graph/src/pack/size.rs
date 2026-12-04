@@ -3,6 +3,7 @@
 //! largest parts of real packs stay far under them.
 
 use super::rules::DEEPEST;
+use crate::path_text::number_end;
 use crate::{Component, Node, NodeId, Param};
 use std::collections::{BTreeMap, HashMap};
 
@@ -155,6 +156,8 @@ impl Size {
                 s.letters = said.saturating_mul(times.min(50));
             }
             "repeater" => s.effects = (most(n, "count").unwrap_or(1e6).max(1.0) as u64).min(1 << 20),
+            // (A bone is a layer over the one it hangs from.)
+            "rig" => s.layers = 1 + hanging(n),
             _ if LIGHT_WORDS.contains(&n.op.as_str()) => {
                 let words = n.params.iter().filter(|(k, _)| !is_style(k)).map(|(_, v)| written(v));
                 s.letters = words.sum();
@@ -301,6 +304,44 @@ fn given(n: &Node) -> Size {
         spoken: letters,
         ..Size::default()
     }
+}
+
+/// The longest line of bones of a figure, each hanging from the one before.
+fn hanging(figure: &Node) -> u64 {
+    let names: Vec<String> = figure.items.iter().enumerate().map(|(k, i)| i.name(k)).collect();
+    let mut place: HashMap<&str, usize> = HashMap::new();
+    for (k, name) in names.iter().enumerate() {
+        place.entry(name).or_insert(k);
+    }
+    let parent = |i: &crate::Item| match i.params.get("parent") {
+        Some(Param::Text(p)) => place.get(p.as_str()).copied(),
+        _ => None,
+    };
+    let parents: Vec<Option<usize>> = figure.items.iter().map(parent).collect();
+    // (0: not known yet. Bones in a ring are no line: checks say what is
+    // wrong with them.)
+    const ON_THE_WAY: u64 = u64::MAX;
+    let mut deep = vec![0u64; parents.len()];
+    for first in 0..parents.len() {
+        let mut way = Vec::new();
+        let mut at = Some(first);
+        while let Some(b) = at
+            && deep[b] == 0
+        {
+            deep[b] = ON_THE_WAY;
+            way.push(b);
+            at = parents[b];
+        }
+        let mut d = match at {
+            Some(b) if deep[b] != ON_THE_WAY => deep[b],
+            _ => 0,
+        };
+        for b in way.into_iter().rev() {
+            d += 1;
+            deep[b] = d;
+        }
+    }
+    deep.into_iter().max().unwrap_or(0)
 }
 
 /// How long the lists are that a node is given (the values and labels of a
@@ -497,32 +538,6 @@ fn measure(d: &str) -> (u64, f64) {
     (segments, if length.is_finite() { length } else { 1e12 })
 }
 
-/// Where the number at the start of `s` ends (0: there is none).
-fn number_end(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
-    let digits = i;
-    let mut dot = false;
-    while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && !dot)) {
-        dot |= b[i] == b'.';
-        i += 1;
-    }
-    if i == digits {
-        return 0;
-    }
-    if i < b.len() && matches!(b[i], b'e' | b'E') {
-        let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
-        let mut j = i + 1 + sign;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > i + 1 + sign {
-            i = j;
-        }
-    }
-    i
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +559,35 @@ mod tests {
         assert_eq!(measure("").0, 0);
         measure("M1e999 -1e999 L ;;; é ..");
         assert!(measure(&format!("M0 0{}", "L1 1 ".repeat(50_000))).0 > 50_000);
+    }
+
+    #[test]
+    fn bones_that_hang_from_one_another_are_layers() {
+        let figure = |parents: &[Option<usize>]| {
+            let item = |k: usize, p: &Option<usize>| match p {
+                Some(p) => format!(r#"{{"id": "b{k}", "parent": "b{p}"}}"#),
+                None => format!(r#"{{"id": "b{k}"}}"#),
+            };
+            let items: Vec<String> = parents.iter().enumerate().map(|(k, p)| item(k, p)).collect();
+            Size::of_node(&node(&format!(r#"{{"op": "rig", "items": [{}]}}"#, items.join(","))), 0, 0)
+        };
+        // All from the first, or one from the other, in whatever order.
+        assert_eq!(figure(&[None, Some(0), Some(0), Some(0)]).layers, 3);
+        let line = |n: usize| (0..n).map(|k| k.checked_sub(1)).collect::<Vec<_>>();
+        assert_eq!(figure(&line(99)).layers, 100);
+        let back: Vec<Option<usize>> = (0..40).map(|k| (k < 39).then_some(k + 1)).collect();
+        assert_eq!(figure(&back).layers, 41);
+        // Two lines: the longer one counts.
+        assert_eq!(figure(&[None, Some(0), Some(1), None, Some(3), Some(4), Some(5)]).layers, 5);
+        // A ring of bones, and a parent that isn't there, are no line (checks
+        // say so).
+        assert!(figure(&[Some(1), Some(2), Some(0)]).layers <= 4);
+        assert_eq!(figure(&[Some(9)]).layers, 2);
+        // The largest figure of a real pack has 10 in a line.
+        assert!(figure(&line(10)).too_much().is_none());
+        let why = figure(&line(1_950)).too_much().unwrap();
+        assert!(why.contains("1951 of its nodes are on top of one another (at most 100)"), "{why}");
+        assert!(figure(&line(2_400)).too_much().is_some());
     }
 
     #[test]

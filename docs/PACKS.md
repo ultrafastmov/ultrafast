@@ -102,9 +102,10 @@ list is refused, so a setting that is added to ultrafast later is refused too, u
 - names a file, an address, or a font that doesn't come with ultrafast, so that a pack never has anything opened or downloaded (a film may
   give a picture or a font to a setting that has no default);
 - gives words where none belong, or words in another shape than that place takes (a color, a plain word, a path, letters);
-- gives a path to a setting (a part's paths are its own), emoji, or letters the fonts that come with ultrafast don't have;
+- gives a path to a setting (a part's paths are its own), a path with a number beyond 1,000,000, emoji, or letters the fonts that come with
+  ultrafast don't have;
 - uses a part of another pack;
-- is far larger than a drawing needs: more than 5,000 nodes (a bone counts two), 100 on top of one another, 20,000 copies, 2 million lines and curves (with all copies, dashes and
+- is far larger than a drawing needs: more than 5,000 nodes (a bone counts two), 100 on top of one another (bones that hang from one another too), 20,000 copies, 2 million lines and curves (with all copies, dashes and
   rough edges), 64 effects (weather, smoke, blurs), 400 fills and shapes (a gradient counts 3, an effect 6), 50,000 letters, or 200,000 keys and
   steps of formulas;
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).

@@ -117,6 +117,12 @@ pub enum RenderError {
          is drawn)"
     )]
     TooManyLines(NodeId, usize),
+    /// Curves that can't be drawn, in any film.
+    #[error(
+        "node `{0}`: its outline is too large to draw (a number beyond 1,000,000,000 px, or more than 32,000,000 lines): draw it smaller, or \
+         with a smaller scale"
+    )]
+    Endless(NodeId),
     /// A frame that doesn't fit in GPU memory, with everything kept from
     /// earlier frames already let go.
     #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]
@@ -155,6 +161,7 @@ impl From<ultrafast_geom::GeomError> for RenderError {
             ultrafast_geom::GeomError::BadParam { node, param, reason } => {
                 RenderError::BadParam { node, param, reason }
             }
+            ultrafast_geom::GeomError::Endless(node) => RenderError::Endless(node),
         }
     }
 }

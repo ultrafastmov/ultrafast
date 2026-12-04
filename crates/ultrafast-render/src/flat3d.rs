@@ -275,7 +275,7 @@ pub(crate) fn blocks_key(n: &Node, t: f64) -> u64 {
 pub(crate) fn blocks(n: &Node, t: f64) -> Result<Blocks, (String, String)> {
     let of = Params { node: n, t };
     let kind = of.text("primitive").unwrap_or("cube").to_string();
-    let segments = of.num("segments", 32.0) as usize;
+    let segments = (of.num("segments", 32.0) as usize).min(crate::scene3d::MOST_SEGMENTS);
     let mut out = Blocks {
         mesh: MeshData::default(),
         inks: Vec::new(),

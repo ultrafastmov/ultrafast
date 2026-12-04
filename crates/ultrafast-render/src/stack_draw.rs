@@ -366,10 +366,7 @@ impl Kept {
             .filter(|w| self.cut(w.shape, w.key, w.level).is_none() && seen.insert((w.shape, w.key, w.level)))
             .collect();
         let left = AtomicUsize::new(most.saturating_sub(had));
-        let too_many = |shape: usize| {
-            let id = plan.nodes[tree.shapes[shape].node].id.clone();
-            RenderError::TooManyLines(id, crate::raster::MOST_LINES)
-        };
+        let too_many = |shape: usize| crate::raster::too_many(doc, &plan.nodes[tree.shapes[shape].node].id);
         let top = shown.iter().rev().find_map(|s| match s.what {
             What::Shape { index, .. } => Some(index),
             _ => None,
@@ -386,7 +383,8 @@ impl Kept {
         type Made = Result<(Option<Arc<BezPath>>, Arc<Cut>), RenderError>;
         let shapes = &self.shapes;
         let one = |(i, w): &(usize, &Wanted)| -> Made {
-            let room = left.load(Ordering::Relaxed);
+            // (Of any film, one drawing comes to no more than that.)
+            let room = left.load(Ordering::Relaxed).min(geom::MOST_EVER);
             if room == 0 {
                 return Err(too_many(w.shape));
             }
@@ -396,13 +394,21 @@ impl Kept {
                 _ => {
                     let pn = &plan.nodes[tree.shapes[w.shape].node];
                     let node = &doc.nodes[&pn.id];
-                    Arc::new(geom::filled_outline(
+                    geom::most_lines(room);
+                    let made = geom::filled_outline(
                         &pn.id,
                         node,
                         &doc.format,
                         w.time,
                         geom::strike_size(geom::strike_step(w.level)),
-                    )?)
+                    );
+                    geom::most_lines(usize::MAX);
+                    // (Too many lines before any of them is made: the same
+                    // answer.)
+                    Arc::new(match made {
+                        Err(ultrafast_geom::GeomError::Endless(_)) => return Err(too_many(w.shape)),
+                        made => made?,
+                    })
                 }
             };
             let lines = geom::cut(&outline, level_scale(w.level), room, EXACT);
