@@ -12,6 +12,7 @@
 
 use crate::cues::CueProblem;
 use crate::flatten::{Component, Reader};
+use crate::items::names_apart;
 use crate::snap::{self, Name};
 use crate::{Document, Item, Node, NodeId, Param, Timing};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,6 +152,12 @@ fn node<const P: usize, const I: usize>(op: &str, params: [(&str, Param); P], in
 
 fn clear() -> Node {
     node("solid", [("color", Param::Text("#00000000".into()))], [])
+}
+
+/// The empty layer under the shots of a sequence, or under a group: every node
+/// with one is what a sequence or a group stands for.
+pub fn empty_of(id: &str) -> NodeId {
+    format!("{id}/__empty")
 }
 
 /// `top` over `under`, shown only from `start` up to `end`.
@@ -375,7 +382,7 @@ impl Expander<'_> {
         };
         let inner = format!("{id}/in");
         self.instance(&inner, source, &[], clock, written, nodes, prefix, chain, depth);
-        let empty = format!("{id}/empty");
+        let empty = empty_of(id);
         nodes.insert(empty.clone(), clear());
         let mut top = node("over", [], [("fg", inner), ("bg", empty)]);
         top.timing = t.has_window().then_some(Timing {
@@ -502,15 +509,17 @@ impl Expander<'_> {
                 i
             })
             .collect();
+        // What each is called here, whatever the others are.
+        let names = names_apart(shots.iter().map(|i| i.id.clone().unwrap_or_default()));
         let placed = self.place(id, &shots, prefix);
         let film = prefix.is_empty() && depth == 0 && *id == self.main;
         if film {
             let frame = |t: f64| (t.min(self.duration) * self.fps).round().max(0.0) as u64;
-            self.shots = shots
+            self.shots = names
                 .iter()
                 .zip(&placed)
-                .map(|(i, p)| Shot {
-                    id: i.id.clone().unwrap_or_default(),
+                .map(|(name, p)| Shot {
+                    id: name.clone(),
                     first: frame(p.start),
                     end: frame(p.end),
                     over: p.over,
@@ -527,7 +536,7 @@ impl Expander<'_> {
                 }
             }
         }
-        for (i, p) in shots.iter().zip(&placed) {
+        for ((i, p), name) in shots.iter().zip(&placed).zip(&names) {
             let speed = num(i, "speed").unwrap_or(1.0);
             // Its clock reads `from` when it starts.
             let from = num(i, "from").unwrap_or(0.0);
@@ -537,18 +546,18 @@ impl Expander<'_> {
                 speed,
                 ..Default::default()
             };
-            let at = format!("{id}/{}", i.id.clone().unwrap_or_default());
+            let at = format!("{id}/{name}");
             let source = i.source.as_ref().expect("a shot's source");
             self.instance(&at, source, &i.sounds, clock, written, nodes, prefix, chain, depth);
         }
         // Shots, one after another; then what is laid over them.
-        let mut top = format!("{id}/empty");
+        let mut top = empty_of(id);
         nodes.insert(top.clone(), clear());
         let base: Vec<usize> = (0..shots.len()).filter(|k| !placed[*k].over).collect();
         let mut covers: Vec<(usize, f64)> = Vec::new();
         for (b, k) in base.iter().copied().enumerate() {
             let (i, p) = (&shots[k], &placed[k]);
-            let it = format!("{id}/{}", i.id.clone().unwrap_or_default());
+            let it = format!("{id}/{}", names[k]);
             let into = |j: usize| -> f64 {
                 let kind = text(&shots[j], "transition").unwrap_or("cut");
                 let long = num(&shots[j], "transition_time").unwrap_or(0.5).max(0.0);
@@ -584,8 +593,7 @@ impl Expander<'_> {
                 }
                 let mix = format!("{it}/__mix");
                 nodes.insert(mix.clone(), t);
-                let empty = format!("{id}/empty");
-                nodes.insert(top.clone(), shown(&mix, &empty, f64::MIN / 2.0, end));
+                nodes.insert(top.clone(), shown(&mix, &empty_of(id), f64::MIN / 2.0, end));
             } else {
                 if long > 0.0 {
                     let why = "nothing comes before the first shot to go from: it starts with a cut";
@@ -598,7 +606,7 @@ impl Expander<'_> {
             }
         }
         for k in (0..shots.len()).filter(|k| placed[*k].over) {
-            let it = format!("{id}/{}", shots[k].id.clone().unwrap_or_default());
+            let it = format!("{id}/{}", names[k]);
             let below = top.clone();
             top = format!("{it}/__cut");
             nodes.insert(top.clone(), shown(&it, &below, placed[k].start, placed[k].end));
@@ -620,10 +628,11 @@ impl Expander<'_> {
                 offset: start,
                 ..Default::default()
             };
-            let at = format!("{id}/{name}/__with");
+            let it = format!("{id}/{}", names[k]);
+            let at = format!("{it}/__with");
             self.instance(&at, with, &[], clock, written, nodes, prefix, chain, depth);
             let below = top.clone();
-            top = format!("{id}/{name}/__cover");
+            top = format!("{it}/__cover");
             nodes.insert(top.clone(), shown(&at, &below, start, end));
         }
         // The sequence itself is the top of them.
@@ -842,10 +851,41 @@ mod tests {
             "dot": {"op": "shape", "params": {"radius": {"keys": [[0, 0], [10, 10]]}}},
             "soft": {"op": "blur", "inputs": {"source": "dot"}},
             "film": {"op": "group", "inputs": {"source": "soft"}, "timing": {"in": 2, "out": 9, "offset": 2}}}));
-        assert_eq!(on_top(&d, 59), "film/empty");
+        assert_eq!(on_top(&d, 59), "film/__empty");
         assert_eq!(on_top(&d, 60), "film/in/soft");
-        assert_eq!(on_top(&d, 270), "film/empty");
+        assert_eq!(on_top(&d, 270), "film/__empty");
         assert!((clock(&d, "film/in/dot", 90) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_shot_may_have_any_name() {
+        // (`empty` was the name of the layer under them all.)
+        for name in ["empty", "in", "film", "0", "__empty", "__cut"] {
+            let d = film(json!([{"id": name, "source": "a", "start": 1}, {"id": "next", "source": "b", "start": 2},
+                {"id": "last", "source": "c", "start": 3, "duration": 1}]));
+            assert_eq!(problems(&d), Vec::<String>::new(), "{name}");
+            let at = match name.starts_with("__") {
+                true => format!("film/~{name}/a"),
+                false => format!("film/{name}/a"),
+            };
+            assert_eq!(on_top(&d, 30), at);
+            assert_eq!(on_top(&d, 60), "film/next/b", "{name}");
+            // Before the first shot and after the last there is nothing.
+            assert_eq!(on_top(&d, 0), "film/__empty", "{name}");
+            assert_eq!(on_top(&d, 200), "film/__empty", "{name}");
+        }
+    }
+
+    #[test]
+    fn shots_of_one_name_are_shots_of_their_own() {
+        // (The third is called by its place, as the fourth is by its id.)
+        let d = film(json!([{"id": "x", "source": "a"}, {"id": "x", "source": "b", "start": 1},
+            {"source": "c", "start": 2}, {"id": "2", "source": "a", "start": 3}]));
+        let seen: Vec<String> = [0, 30, 60, 90].iter().map(|f| on_top(&d, *f)).collect();
+        assert_eq!(seen, ["film/x/a", "film/x~2/b", "film/2/c", "film/2~2/a"]);
+        let ids: Vec<String> = d.shots().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["x", "x~2", "2", "2~2"]);
+        assert!((clock(&d, "film/x~2/dot", 45) - 0.5).abs() < 1e-9);
     }
 
     #[test]

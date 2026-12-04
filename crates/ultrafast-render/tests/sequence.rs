@@ -124,3 +124,24 @@ fn a_group_is_empty_outside_its_window() {
     assert_eq!(at(&draw(&mut r, &d, 45), 32, 32), [0, 255, 0, 255]);
     assert!(draw(&mut r, &d, 60).iter().all(|v| *v == 0));
 }
+
+#[test]
+fn a_shot_of_any_name_shows() {
+    let mut r = renderer();
+    for (a, b) in [("empty", "next"), ("first", "empty"), ("__empty", "in"), ("same", "same")] {
+        let d = doc(
+            shots(json!([{"id": a, "source": "red"}, {"id": b, "source": "blue", "start": 1}])),
+            false,
+        );
+        assert_eq!(at(&draw(&mut r, &d, 10), 32, 32), [255, 0, 0, 255], "{a}, {b}");
+        assert_eq!(at(&draw(&mut r, &d, 40), 32, 32), [0, 0, 255, 255], "{a}, {b}");
+    }
+    // Halfway through a transition from it, both show.
+    let d = doc(
+        shots(json!([{"id": "empty", "source": "red"},
+            {"source": "blue", "start": 1, "transition": "crossfade", "transition_time": 1}])),
+        false,
+    );
+    let mid = at(&draw(&mut r, &d, 45), 32, 32);
+    assert!(mid[0] > 60 && mid[2] > 60, "{mid:?}");
+}

@@ -270,9 +270,8 @@ impl Scene {
             None
         };
         let items = world().map_or(&[][..], |n| &n.items);
-        let shown = items.iter().filter(|i| i.source.is_some()).enumerate();
-        shown
-            .map(|(k, i)| (format!("{prefix}{camera}/{}", i.name(k)), i))
+        (crate::camera2d::named_layers(items).into_iter())
+            .map(|(name, i)| (format!("{prefix}{camera}/{name}"), i))
             .collect()
     }
 

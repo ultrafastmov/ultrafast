@@ -461,6 +461,9 @@ clock of its own (`ultrafast-graph/src/sequence.rs`). What a shot shows, with
 everything under it, becomes a component, and the shot an instance of it that
 starts at 0: moving a shot moves all of it, its `sounds` too. The instances
 are laid over one another in windows on whole frames.
+What is made for an item (a shot, a camera's layer, a bone) is called `node/item`,
+and what is made for the node itself `node/__name`, so an item may have any name
+(`names_apart`).
 
 - This comes before every other expansion and uses no GPU. The renderer, the
   sound mixer, `check` and resumed exports see the same shots.

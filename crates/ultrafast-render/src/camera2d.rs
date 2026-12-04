@@ -6,7 +6,7 @@
 use crate::expand::Expansion;
 use crate::looks::{Nodes, Value, clear, node, worked_all};
 use std::collections::BTreeMap;
-use ultrafast_graph::{Document, Format, KeySpace, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Document, Format, Item, KeySpace, Node, NodeId, Param, Timing, names_apart};
 
 /// Ops this expands.
 pub const OPS: &[&str] = &["scene2d", "camera2d"];
@@ -36,7 +36,7 @@ pub fn expand(doc: &Document) -> Expansion {
 }
 
 /// How a layer is laid over those under it.
-fn mode(item: &ultrafast_graph::Item) -> &str {
+fn mode(item: &Item) -> &str {
     match item.params.get("mode") {
         Some(Param::Text(m)) => m,
         _ => "normal",
@@ -71,7 +71,7 @@ fn stacked(id: &str, layers: &[(NodeId, String)]) -> Nodes {
         let at = if k + 1 == layers.len() {
             id.to_string()
         } else {
-            format!("{id}/on{k}")
+            format!("{id}/__on{k}")
         };
         let n = match m.as_str() {
             "normal" => node("over", [], [("fg", s.clone()), ("bg", under)]),
@@ -85,6 +85,14 @@ fn stacked(id: &str, layers: &[(NodeId, String)]) -> Nodes {
         under = at;
     }
     out
+}
+
+/// The layers of a scene a camera moves, each with what it is called under
+/// the camera.
+pub(crate) fn named_layers(items: &[Item]) -> Vec<(String, &Item)> {
+    let shown: Vec<&Item> = items.iter().filter(|i| i.source.is_some()).collect();
+    let names = names_apart(shown.iter().enumerate().map(|(k, i)| i.name(k)));
+    names.into_iter().zip(shown).collect()
 }
 
 /// A scene nothing looks at through a camera: its layers as they are.
@@ -153,14 +161,13 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
     let drift = Value::of(n, "drift", &[0.0]);
     let shake = Value::of(n, "shake", &[0.0]);
     let seed = Value::of(n, "seed", &[1.0]);
-    let layers: Vec<(&NodeId, &ultrafast_graph::Item)> = scene
-        .items
-        .iter()
-        .filter_map(|i| Some((i.source.as_ref()?, i)))
+    let layers: Vec<(String, &NodeId, &Item)> = named_layers(&scene.items)
+        .into_iter()
+        .filter_map(|(name, i)| Some((name, i.source.as_ref()?, i)))
         .collect();
     let depths: Vec<Value> = layers
         .iter()
-        .map(|(_, i)| Value::of_param(i.params.get("parallax").cloned(), &[1.0]))
+        .map(|(_, _, i)| Value::of_param(i.params.get("parallax").cloned(), &[1.0]))
         .collect();
     let moved = |v: &Value| v.animated() || v.num(0.0) != 0.0;
     let alive = moved(&drift) || moved(&shake);
@@ -211,8 +218,8 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
     let aperture = Value::of(n, "aperture", &[0.0]);
     let mut out = Nodes::new();
     let mut shown: Vec<(NodeId, String)> = Vec::new();
-    for (k, ((source, item), p)) in layers.iter().zip(&depths).enumerate() {
-        let named = format!("{id}/{}", item.name(k));
+    for (k, ((name, source, item), p)) in layers.iter().zip(&depths).enumerate() {
+        let named = format!("{id}/{name}");
         let mut top: NodeId = (*source).clone();
         for (wid, wn) in through.iter().rev() {
             let mut copy = (*wn).clone();
@@ -252,7 +259,7 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
                     [("source", top)],
                 );
                 r.timing = clock;
-                top = format!("{named}/haze");
+                top = format!("{named}/__haze");
                 out.insert(top.clone(), r);
             }
         }
@@ -264,7 +271,7 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
         if radius[0] != Param::Number(0.0) && !fixed {
             let mut b = node("blur", [("radius", radius[0].clone())], [("source", top)]);
             b.timing = clock;
-            top = format!("{named}/soft");
+            top = format!("{named}/__soft");
             out.insert(top.clone(), b);
         }
         shown.push((top, mode(item).to_string()));
@@ -274,9 +281,9 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
         return Ok(out);
     };
     // Outside its window a camera shows nothing.
-    let all = format!("{id}/all");
+    let all = format!("{id}/__all");
     out.extend(stacked(&all, &shown));
-    let empty = format!("{id}/empty");
+    let empty = format!("{id}/__empty");
     out.insert(empty.clone(), clear());
     let mut gate = node("mix", [("t", Param::Number(1.0))], [("a", empty), ("b", all)]);
     gate.timing = Some(window);
@@ -381,9 +388,56 @@ mod tests {
         let n = expanded(json!({"a": {"op": "solid"}, "b": {"op": "solid"},
             "world": scene(json!([{"id": "far", "source": "a", "parallax": 0.2}, {"id": "near", "source": "b"}])),
             "cam": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"haze": "#9fb8c8", "haze_amount": 0.5, "aperture": 10}}}));
-        assert!((at(&n["cam/far/haze"], "amount", 0.0)[0] - 0.4).abs() < 1e-9);
-        assert!((at(&n["cam/far/soft"], "radius", 0.0)[0] - 8.0).abs() < 1e-9);
-        assert!(!n.contains_key("cam/near/haze") && !n.contains_key("cam/near/soft"));
+        assert!((at(&n["cam/far/__haze"], "amount", 0.0)[0] - 0.4).abs() < 1e-9);
+        assert!((at(&n["cam/far/__soft"], "radius", 0.0)[0] - 8.0).abs() < 1e-9);
+        assert!(!n.contains_key("cam/near/__haze") && !n.contains_key("cam/near/__soft"));
+    }
+
+    /// What the camera draws, in order (nothing reads itself).
+    fn drawn(nodes: Json) -> Vec<NodeId> {
+        let (d, problems) = expand(&doc(nodes));
+        assert!(problems.is_empty(), "{problems:?}");
+        d.reachable_topo_order().unwrap()
+    }
+
+    #[test]
+    fn a_layer_may_have_any_name() {
+        // (The first four were names of the camera's own nodes.)
+        for name in ["all", "empty", "on1", "on2", "__all", "__empty", "__on1", "0"] {
+            let order = drawn(json!({"a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"},
+                "world": scene(json!([{"id": "back", "source": "a"}, {"id": name, "source": "b", "mode": "multiply"},
+                    {"id": "front", "source": "c"}])),
+                "cam": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 2}, "timing": {"in": 1, "out": 3}}}));
+            for art in ["a", "b", "c", "cam/back", "cam/front", "cam/__empty"] {
+                assert!(order.iter().any(|n| n == art), "{name}: {art} is not in {order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn layers_of_one_name_are_all_drawn() {
+        let order = drawn(json!({"a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"}, "d": {"op": "solid"},
+            "world": scene(json!([{"id": "x", "source": "a"}, {"id": "x", "source": "b"}, {"source": "c"},
+                {"id": "2", "source": "d"}])),
+            "cam": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 2}}}));
+        for art in ["a", "b", "c", "d", "cam/x", "cam/x~2", "cam/2", "cam/2~2"] {
+            assert!(order.iter().any(|n| n == art), "{art} is not in {order:?}");
+        }
+    }
+
+    #[test]
+    fn what_lights_a_scene_may_have_any_name() {
+        // (The camera's air and its blur had these names.)
+        for name in ["haze", "soft"] {
+            let order = drawn(json!({"a": {"op": "solid"},
+                "world": scene(json!([{"id": "far", "source": "a", "parallax": 0.2}])),
+                name: {"op": "relight", "inputs": {"source": "world"}, "params": {"color": "#402000", "amount": 0.5}},
+                "cam": {"op": "camera2d", "inputs": {"scene": name},
+                    "params": {"haze": "#9fb8c8", "aperture": 10}}}));
+            for art in ["a", &format!("cam/far/{name}"), "cam/far/__haze", "cam/far/__soft"] {
+                assert!(order.iter().any(|n| n == art), "{name}: {art} is not in {order:?}");
+            }
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::{Edit, EditError, NodeId, Param};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One entry of a node's `items`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -41,6 +41,28 @@ impl Item {
     pub fn name(&self, place: usize) -> String {
         self.id.clone().unwrap_or_else(|| place.to_string())
     }
+}
+
+/// `names`, so that no two are the same: one an earlier one has gets a number
+/// after it (`door~2`). Nodes made for items are called by these, under the
+/// node that has them, and nodes made for that node itself by names that begin
+/// with `__`, which no item's does (`~__x`).
+pub fn names_apart<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Vec<String> {
+    let mut taken = BTreeSet::new();
+    let each = names.into_iter().map(|name| {
+        let mut name: String = name.into();
+        if name.starts_with("__") {
+            name.insert(0, '~');
+        }
+        let mut it = name.clone();
+        let mut k = 2;
+        while !taken.insert(it.clone()) {
+            it = format!("{name}~{k}");
+            k += 1;
+        }
+        it
+    });
+    each.collect()
 }
 
 /// Which item an edit means: its id, or its place (from 0).
@@ -106,4 +128,17 @@ pub(crate) fn apply(node: &str, items: &mut Vec<Item>, e: &Edit) -> Result<bool,
         _ => {}
     }
     Ok(*items != before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_two_names_are_the_same() {
+        assert_eq!(
+            names_apart(["door", "door", "1", "door~2", "door", "__cut"]),
+            ["door", "door~2", "1", "door~2~2", "door~3", "~__cut"]
+        );
+    }
 }

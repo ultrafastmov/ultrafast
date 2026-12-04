@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
 use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, ROOT, Rig};
-use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing, names_apart};
 
 pub fn used_by(doc: &Document) -> bool {
     doc.nodes.values().any(|n| n.op == "rig")
@@ -83,9 +83,11 @@ fn cloth(
 }
 
 fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
-    let bones: Vec<(String, Option<NodeId>, [f64; 2])> = rig
-        .bones()
-        .map(|(name, source, pivot)| (name.to_string(), source.cloned(), pivot))
+    let names = names_apart(rig.bones().map(|(name, ..)| name));
+    let bones: Vec<(String, Option<NodeId>, [f64; 2])> = names
+        .into_iter()
+        .zip(rig.bones())
+        .map(|(name, (_, source, pivot))| (name, source.cloned(), pivot))
         .collect();
     let draped: Vec<usize> = rig.draped().collect();
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
@@ -136,7 +138,7 @@ fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
         if let Some(k) = grips.iter().position(|g| g.0 == b) {
             let of = gripping + PER_GRIP * k;
             arts[0].2 = of;
-            arts.push((format!("{id}/{name}/with"), grips[k].1.clone(), of + 2));
+            arts.push((format!("{id}/{name}/__with"), grips[k].1.clone(), of + 2));
         }
         for (name, source, scale) in arts {
             let mut t = node(
@@ -154,7 +156,7 @@ fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
             shown.push(name);
         }
     }
-    let all = format!("{id}/figure");
+    let all = format!("{id}/__figure");
     let mut over = node("over", [], []);
     match shown.len() {
         0 => over = clear(),
@@ -181,11 +183,49 @@ fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
         return out;
     };
     // Outside its window a figure shows nothing.
-    let (stood, empty) = (format!("{id}/stood"), format!("{id}/empty"));
+    let (stood, empty) = (format!("{id}/__stood"), format!("{id}/__empty"));
     out.insert(stood.clone(), whole);
     out.insert(empty.clone(), clear());
     let mut gate = node("mix", [("t", Param::Number(1.0))], [("a", empty), ("b", stood)]);
     gate.timing = Some(window);
     out.insert(id.to_string(), gate);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value as Json, json};
+
+    /// What a rig of these bones draws, in order (nothing reads itself).
+    fn drawn(bones: Json) -> Vec<NodeId> {
+        let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
+            "output": "o", "nodes": {"a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"},
+                "o": {"op": "rig", "items": bones, "timing": {"in": 1, "out": 2}}}});
+        let (d, problems) = expand(&Document::from_json(&text.to_string()).unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        d.reachable_topo_order().unwrap()
+    }
+
+    #[test]
+    fn a_bone_may_have_any_name() {
+        // (The first three were names of the figure's own nodes.)
+        for name in ["figure", "stood", "empty", "with", "__figure", "__stood", "__empty"] {
+            let order = drawn(json!([{"id": "body", "pivot": [0, 0], "source": "a"},
+                {"id": name, "parent": "body", "pivot": [0, -10], "source": "b", "with": "c"}]));
+            for art in ["a", "b", "c", "o/body", "o/__figure", "o/__stood", "o/__empty"] {
+                assert!(order.iter().any(|n| n == art), "{name}: {art} is not in {order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bones_of_one_name_are_all_drawn() {
+        let order = drawn(json!([{"id": "body", "pivot": [0, 0], "source": "a"},
+            {"id": "arm", "parent": "body", "pivot": [0, -10], "source": "b"},
+            {"id": "arm", "parent": "body", "pivot": [4, -10], "source": "c"}]));
+        for art in ["a", "b", "c", "o/arm", "o/arm~2"] {
+            assert!(order.iter().any(|n| n == art), "{art} is not in {order:?}");
+        }
+    }
 }

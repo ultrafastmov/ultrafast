@@ -30,7 +30,7 @@ pub use cues::{Cues, Time};
 pub use curve::{Ease, Interp, Key, KeySpace};
 pub use edit::{Change, Edit, EditError, parse_edits};
 pub use flatten::{Component, Flat};
-pub use items::{Item, ItemRef};
+pub use items::{Item, ItemRef, names_apart};
 pub use mix::Mix;
 pub use points::Point;
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
