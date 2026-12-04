@@ -223,7 +223,30 @@ impl<'a> Pieces<'a> {
         }
         std::fs::rename(self.dir.join(stem + crate::resume::UNFINISHED), self.dir.join(&name))?;
         self.done.lock().unwrap_or_else(|e| e.into_inner()).push(frames);
+        give_back();
         Ok(())
+    }
+}
+
+/// Gives the computer what was freed, now and then: every piece opens and
+/// closes an encoder, and of what the driver takes for one and lets go of
+/// again, the allocator keeps more and more the longer a film is.
+#[cfg(any(target_os = "linux", windows))]
+fn give_back() {
+    use std::time::{Duration, Instant};
+    /// It takes some milliseconds, which allocations may wait for.
+    const EVERY: Duration = Duration::from_secs(1);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < EVERY) {
+        return;
+    }
+    *last = Some(Instant::now());
+    drop(last);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it gives up only what nobody uses.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

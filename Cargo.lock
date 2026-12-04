@@ -2883,6 +2883,7 @@ dependencies = [
  "blake3",
  "cpal",
  "image",
+ "libc",
  "png",
  "serde",
  "serde_json",

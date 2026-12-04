@@ -28,6 +28,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 blake3 = "1"
 winit = { version = "0.30", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Preview audio needs a window, which macOS and Windows have; keeping cpal
 # (and ALSA on Linux) out of headless builds.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
