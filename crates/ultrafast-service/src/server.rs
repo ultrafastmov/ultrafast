@@ -106,29 +106,85 @@ struct Shared {
     /// Microseconds a request has been taking on the GPU (a moving
     /// average; 0 before the first), for how long the queue needs.
     work_us: AtomicU64,
-    /// What the bodies of open requests may take in memory, all together, in
-    /// bytes, and what they do.
-    bodies: u64,
+    /// The memory there was for this server when it began, in bytes, and what
+    /// the bodies of open requests take of it.
+    memory: u64,
     taken: AtomicU64,
 }
 
-/// What a request's body takes in memory once it is read, for each of its
-/// bytes: `0,` becomes a value of 32.
-const A_BYTE: u64 = 16;
+/// The bodies of open requests may take so much of the memory, all together
+/// (one part of so many), and one that is alone so much.
+const BODIES: u64 = 8;
+const BODY: u64 = 4;
+/// A body is read in parts of so many bytes.
+const A_PART: u64 = 64 << 10;
 
-/// What the bodies of open requests may take: an eighth of the memory, or one
-/// as large as they come.
-fn for_bodies(limit: usize) -> u64 {
-    let total = ultrafast_gpu::host_memory().map_or(8 << 30, |m| m.total);
-    (total / 8).max(A_BYTE * limit as u64)
+/// What a part of a body takes in memory once it is read, in bytes, at most. (A
+/// value takes 32. A list sets aside room for four as soon as it holds one and
+/// doubles it as it grows, an object for eleven with their names: `{"":0},`
+/// takes 680.)
+fn takes(part: &[u8]) -> u64 {
+    const EACH: [u16; 256] = {
+        let mut each = [1; 256];
+        each[b'{' as usize] = 700;
+        each[b'[' as usize] = 180;
+        each[b':' as usize] = 100;
+        each[b',' as usize] = 72;
+        each[b'"' as usize] = 16;
+        each
+    };
+    part.iter().map(|b| EACH[*b as usize] as u64).sum()
 }
 
-/// A request's body has room for as long as this is held.
-struct Room(Arc<Shared>, u64);
+/// What the body of an open request takes, for as long as this is held.
+struct Room {
+    of: Arc<Shared>,
+    bytes: u64,
+}
+
+impl Room {
+    fn none(of: &Arc<Shared>) -> Room {
+        Room {
+            of: of.clone(),
+            bytes: 0,
+        }
+    }
+
+    /// Takes so many bytes more, or says why there is no room for them.
+    fn more(&mut self, bytes: u64) -> Result<(), ApiError> {
+        let (all, one) = (self.of.memory / BODIES, self.of.memory / BODY);
+        let others = self.of.taken.fetch_add(bytes, Ordering::SeqCst) - self.bytes;
+        self.bytes += bytes;
+        let mb = |b: u64| b.div_ceil(1 << 20);
+        if self.bytes > one {
+            let message = format!(
+                "the request takes more than {} MB of memory once it is read, a quarter of what there is. Make its document smaller, or \
+                 give the server more memory",
+                mb(one)
+            );
+            return Err(ApiError::new(413, "over_limit", message)
+                .with("limit", "memory")
+                .with("max", one));
+        }
+        if others > 0 && others + self.bytes > all {
+            let message = format!(
+                "the requests that wait take {} MB of memory, and this one takes {} MB more, of {} MB there are for them. Retry in a few \
+                 seconds, or send fewer or smaller ones at once",
+                mb(others),
+                mb(self.bytes),
+                mb(all)
+            );
+            return Err(ApiError::new(429, "busy", message)
+                .with("limit", "memory")
+                .with("retry_after_s", 2));
+        }
+        Ok(())
+    }
+}
 
 impl Drop for Room {
     fn drop(&mut self) {
-        self.0.taken.fetch_sub(self.1, Ordering::SeqCst);
+        self.of.taken.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -273,27 +329,6 @@ impl Shared {
             .with("limit", "queue")
             .with("max", self.cfg.queue)
             .with("retry_after_s", after)
-    }
-
-    /// Room for a body of so many bytes, or the 429 if others take it.
-    fn room_for(self: &Arc<Shared>, bytes: usize) -> Result<Room, ApiError> {
-        let takes = A_BYTE * bytes as u64;
-        let before = self.taken.fetch_add(takes, Ordering::SeqCst);
-        let room = Room(self.clone(), takes);
-        if before == 0 || before.saturating_add(takes) <= self.bodies {
-            return Ok(room);
-        }
-        let mb = |b: u64| b.div_ceil(1 << 20);
-        let message = format!(
-            "the requests that wait take {} MB of memory, and this one would take {} MB more, of {} MB there are for them. Retry in a few \
-             seconds, or send fewer or smaller ones at once",
-            mb(before),
-            mb(takes),
-            mb(self.bodies)
-        );
-        Err(ApiError::new(429, "busy", message)
-            .with("limit", "memory")
-            .with("retry_after_s", 2))
     }
 
     /// Runs `f` on the GPU thread and waits for it.
@@ -718,18 +753,21 @@ fn req_headers(req: &Request) -> Vec<(String, String)> {
 /// The body of a request, and its room: held until it is answered.
 fn read_body(s: &Arc<Shared>, req: &mut Request) -> Result<(Vec<u8>, Room), ApiError> {
     let limit = s.cfg.limits.body_bytes;
-    let room = s.room_for(req.body_length().unwrap_or(limit).min(limit))?;
-    let mut body = Vec::new();
-    req.as_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| bad(format!("reading the body: {e}")))?;
-    if body.len() > limit {
-        return Err(ApiError::new(413, "over_limit", "the request body is too large")
-            .with("limit", "body_bytes")
-            .with("max", limit));
+    let (mut room, mut body) = (Room::none(s), Vec::new());
+    let mut from = req.as_reader().take(limit as u64 + 1);
+    loop {
+        let read = from.by_ref().take(A_PART).read_to_end(&mut body);
+        let n = read.map_err(|e| bad(format!("reading the body: {e}")))?;
+        if body.len() > limit {
+            return Err(ApiError::new(413, "over_limit", "the request body is too large")
+                .with("limit", "body_bytes")
+                .with("max", limit));
+        }
+        if n == 0 {
+            return Ok((body, room));
+        }
+        room.more(takes(&body[body.len() - n..]))?;
     }
-    Ok((body, room))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
@@ -1132,6 +1170,9 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
     let local = addrs.first().copied();
     let stores = Stores::new(&cfg.storage)?;
+    // (First: it says how much memory there is, ULTRAFAST_MEMORY_MB.)
+    ultrafast_live::memory::end_film(end_all);
+    ultrafast_live::memory::server::mind_every_film();
     let shared = Arc::new(Shared {
         auth: Authenticator::new(&cfg),
         stores,
@@ -1145,13 +1186,11 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
         mounts: opts.mounts,
         open: AtomicUsize::new(0),
         work_us: AtomicU64::new(0),
-        bodies: for_bodies(cfg.limits.body_bytes),
+        memory: ultrafast_gpu::host_memory().map_or(8 << 30, |m| m.total),
         taken: AtomicU64::new(0),
         cfg,
     });
     SERVERS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shared));
-    ultrafast_live::memory::end_film(end_all);
-    ultrafast_live::memory::server::mind_every_film();
     let cfg = &shared.cfg;
     announce_key(cfg);
     log(serde_json::json!({
@@ -1357,6 +1396,55 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a b.mp4\"\r\nContent-T
         assert!(read_multipart(&mut &b"nothing"[..], "XyZ", &mut Vec::new(), 4).is_err());
     }
 
+    /// What a body takes in memory is never more than it counts for.
+    #[test]
+    fn a_body_takes_at_most_what_it_counts_for() {
+        // What is asked for comes in pieces of at least 32.
+        fn piece(bytes: usize) -> usize {
+            (bytes > 0) as usize * (bytes + 8).next_multiple_of(16).max(32)
+        }
+        fn held(v: &Value) -> usize {
+            32 + match v {
+                Value::String(s) => piece(s.len()),
+                Value::Array(a) if a.is_empty() => 0,
+                Value::Array(a) => {
+                    piece(32 * a.len().next_power_of_two().max(4)) + a.iter().map(|v| held(v) - 32).sum::<usize>()
+                }
+                Value::Object(o) if o.is_empty() => 0,
+                // (Once there are several, each holds five or more.)
+                Value::Object(o) => {
+                    let leaves = if o.len() <= 11 { 1 } else { o.len().div_ceil(6) };
+                    let above = if leaves == 1 { 0 } else { leaves.div_ceil(5) };
+                    let inside = o.iter().map(|(k, v)| piece(k.len()) + held(v) - 32).sum::<usize>();
+                    piece(632) * leaves + piece(728) * above + inside
+                }
+                _ => 0,
+            }
+        }
+        let nested = |open: &str, close: &str, n: usize| open.repeat(n) + "0" + &close.repeat(n);
+        let many: Vec<String> = (0..500).map(|i| format!(r#""{i:03}":0"#)).collect();
+        for text in [
+            "[0,0,0,0,0,0,0,0,0]".to_string(),
+            "[[0],[0],[0],[0]]".into(),
+            "[[],[],[]]".into(),
+            r#"[{"":0},{"":0},{"":0}]"#.into(),
+            r#"["a","","b","abcdefghijk"]"#.into(),
+            r#"{"a":0,"b":0,"c":0,"d":0,"e":0,"f":0}"#.into(),
+            format!("{{{}}}", many.join(",")),
+            format!("[{}]", vec!["0"; 33].join(",")),
+            format!("[{}]", vec!["[0,0,0,0,0]"; 33].join(",")),
+            format!("[{}]", vec![r#""a""#; 17].join(",")),
+            nested("[", "]", 100),
+            nested(r#"{"":"#, "}", 100),
+        ] {
+            let counts = takes(text.as_bytes());
+            let holds = held(&serde_json::from_str(&text).unwrap()) as u64;
+            assert!(holds <= counts, "{text}: {holds} > {counts}");
+        }
+        assert_eq!(takes(b""), 0);
+        assert_eq!(takes(&[b'a'; 300]), 300, "a long text takes what it is long");
+    }
+
     /// A large file across many reads keeps every byte, even when the
     /// delimiter straddles reads.
     #[test]
@@ -1431,7 +1519,7 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a b.mp4\"\r\nContent-T
             mounts: Vec::new(),
             open: AtomicUsize::new(0),
             work_us: AtomicU64::new(0),
-            bodies: 1000 * A_BYTE,
+            memory: 8000,
             taken: AtomicU64::new(0),
             cfg,
         };
@@ -1463,22 +1551,26 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a b.mp4\"\r\nContent-T
             .find(|h| h.field.equiv("Retry-After"))
             .map(|h| h.value.as_str().to_string());
         assert_eq!(after.as_deref(), Some("15"));
-        // Nor do open requests take more memory than there is for them, but
-        // one alone may, and what is answered makes room.
+        // Nor do open requests take more memory than there is for them: an
+        // eighth of it all together, a quarter one that is alone.
         let shared = Arc::new(shared);
-        let (large, small) = (shared.room_for(900), shared.room_for(100));
-        assert!(large.is_ok() && small.is_ok());
-        let e = shared.room_for(1).err().expect("busy");
+        let room = || Room::none(&shared);
+        let (mut a, mut b, mut c) = (room(), room(), room());
+        assert!(a.more(500).is_ok() && b.more(400).is_ok() && a.more(100).is_ok());
+        let e = c.more(1).expect_err("busy");
         assert_eq!((e.status, e.code.as_str(), e.retry), (429, "busy", true));
         assert_eq!(e.extra["limit"], "memory");
-        assert!(shared.room_for(0).is_ok(), "what it was refused was not kept");
-        drop(large);
-        assert!(shared.room_for(800).is_ok());
-        drop(small);
+        drop(c);
+        // What is answered makes room.
+        drop(a);
+        assert!(b.more(600).is_ok());
+        assert_eq!(shared.taken.load(Ordering::SeqCst), 1000);
+        assert!(b.more(1000).is_ok(), "it is alone");
+        assert!(room().more(1).is_err() && room().more(0).is_err());
+        let e = b.more(1).expect_err("too large");
+        assert_eq!((e.status, e.code.as_str(), e.retry), (413, "over_limit", false));
+        drop(b);
         assert_eq!(shared.taken.load(Ordering::SeqCst), 0);
-        let alone = shared.room_for(5000);
-        assert!(alone.is_ok() && shared.room_for(1).is_err());
-        drop(alone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
