@@ -111,6 +111,48 @@ impl Held {
     }
 }
 
+/// How much of the way between two places it is, `u` of the way along: each
+/// place counts as much as it is told to.
+fn share(from: f64, to: f64, u: f64) -> f64 {
+    if from == to {
+        return u;
+    }
+    let (a, b) = (from * (1.0 - u), to * u);
+    match a + b > 0.0 {
+        true => b / (a + b),
+        false if to > 0.0 => 1.0,
+        false => 0.0,
+    }
+}
+
+/// `s` of the way from `a` to `b`.
+fn mixed(a: P, b: P, s: f64) -> P {
+    match s > 0.0 {
+        true => [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s],
+        false => a,
+    }
+}
+
+/// A point of what is drawn on one bone, as one of what is drawn on another
+/// that moves with it.
+fn carried(rig: &Rig, from: usize, p: P, on: usize, t: f64) -> Option<P> {
+    if from == on {
+        return Some(p);
+    }
+    let back = Affine(rig.bone_posed(on, t)).inverse()?;
+    Some(apply(back.mul(Affine(rig.bone_posed(from, t))), p))
+}
+
+/// The end of the limb a bone is on, as a point of what is drawn on that.
+fn end_on(rig: &Rig, on: usize, t: f64) -> Option<P> {
+    let (low, end) = rig.lower(rig.limb(on)?)?;
+    // (A hand turns on it.)
+    match end == rig.pivot(on) {
+        true => Some(end),
+        false => carried(rig, low, end, on, t),
+    }
+}
+
 /// A value worked out once. (Working it out may ask for it: a thing that
 /// waits for itself goes round and stops elsewhere.)
 fn kept<T: Copy>(cell: &OnceLock<T>, work: impl FnOnce() -> T) -> T {
@@ -409,28 +451,17 @@ impl Solved {
         let now = self.now(when);
         match &self.moves {
             Moves::Drawing => numbers(self.moved(now, when)),
-            Moves::Limb { bones, .. } => {
-                let (p, much) = self.reach(&now, when, t);
+            Moves::Limb { rig, bones, .. } => {
+                let (p, much, s) = self.reach(&now, when, t);
                 let mut v = vec![p[0], p[1], much];
-                let held = match (now.to, now.from) {
-                    (Stand::On(i) | Stand::Left(i), _) | (_, Stand::On(i) | Stand::Left(i)) => Some(&self.holds[i].by),
-                    _ => None,
-                };
-                for k in bones {
-                    let at = match held {
-                        None => k.own.as_ref().and_then(|p| match p.eval(t)?.as_slice() {
-                            [x, y, ..] => Some([*x, *y]),
-                            _ => None,
-                        }),
-                        Some(by) => by.bone.as_ref().filter(|b| b.bone == k.bone).map(|_| by.at.at(when)),
-                    };
+                for at in self.brought(rig, bones, &now, s, when, t) {
                     v.extend(at.unwrap_or([f64::NAN; 2]));
                 }
                 v
             }
             Moves::Param => self.value(now, when, t).to_vec(),
             Moves::Gaze { amount } => {
-                let (p, much) = self.reach(&now, when, t);
+                let (p, much, _) = self.reach(&now, when, t);
                 let told = amount.as_ref().and_then(|a| a.eval(t)?.first().copied());
                 vec![p[0], p[1], much * told.unwrap_or(1.0)]
             }
@@ -449,25 +480,65 @@ impl Solved {
         }
     }
 
-    /// Where something turns or reaches, and how much.
-    fn reach(&self, now: &Now, when: When, t: f64) -> (P, f64) {
+    /// Where something turns or reaches, how much, and how much of that is
+    /// where it goes (the rest is where it comes from).
+    fn reach(&self, now: &Now, when: When, t: f64) -> (P, f64, f64) {
         let (a, b) = (self.point(now.from, when, t), self.point(now.to, when, t));
         let w = |p: &Option<(P, f64)>| p.map_or(0.0, |p| p.1);
         let much = w(&a) + (w(&b) - w(&a)) * now.u;
-        (self.between(a, b, now), much)
+        (self.between(a, b, now), much, share(w(&a), w(&b), now.u))
     }
 
     /// Between two points, on its way.
     fn between(&self, a: Option<(P, f64)>, b: Option<(P, f64)>, now: &Now) -> P {
         let p = match (a, b) {
-            (Some((a, wa)), Some((b, wb))) if wa > 0.0 && wb > 0.0 => {
-                [a[0] + (b[0] - a[0]) * now.u, a[1] + (b[1] - a[1]) * now.u]
-            }
-            (Some((a, w)), other) if w > 0.0 || other.is_none() => a,
-            (_, Some((b, _))) => b,
-            _ => [0.0; 2],
+            (Some((a, wa)), Some((b, wb))) => mixed(a, b, share(wa, wb, now.u)),
+            (Some((p, _)), None) | (None, Some((p, _))) => p,
+            (None, None) => [0.0; 2],
         };
         [p[0], p[1] - now.arc * 4.0 * now.u * (1.0 - now.u)]
+    }
+
+    /// The points on `bones` that get to where a limb reaches (none: the end of
+    /// the limb does), `s` of the way from those of where it comes from to those
+    /// of where it goes.
+    fn brought(&self, rig: &Rig, bones: &[Touching], now: &Now, s: f64, when: When, t: f64) -> Vec<Option<P>> {
+        let of = |stand: Stand| -> Vec<Option<P>> {
+            let point = |k: &Touching| match stand {
+                Stand::Free => match k.own.as_ref()?.eval(t)?.as_slice() {
+                    [x, y, ..] => Some([*x, *y]),
+                    _ => None,
+                },
+                Stand::On(i) | Stand::Left(i) => {
+                    let by = &self.holds[i].by;
+                    by.bone.as_ref().filter(|b| b.bone == k.bone).map(|_| by.at.at(when))
+                }
+            };
+            bones.iter().map(point).collect()
+        };
+        if s <= 0.0 || s >= 1.0 || now.from == now.to {
+            return of(if s <= 0.0 { now.from } else { now.to });
+        }
+        let (from, to) = (of(now.from), of(now.to));
+        let (from, to) = (from.as_slice(), to.as_slice());
+        // (Of several, the first bone's counts.)
+        let first = |of: &[Option<P>]| {
+            let some = (0..bones.len()).filter(|k| of[*k].is_some());
+            some.min_by_key(|k| bones[*k].bone)
+        };
+        let (a, b) = (first(from), first(to));
+        let mut out = vec![None; bones.len()];
+        // Both, as points of one bone.
+        if let Some(k) = b.or(a) {
+            let on = bones[k].bone;
+            let at = |of: &[Option<P>], i: Option<usize>| match i {
+                Some(i) => carried(rig, bones[i].bone, of[i]?, on, t),
+                None => end_on(rig, on, t),
+            };
+            let both = at(from, a).zip(at(to, b));
+            out[k] = both.map(|(a, b)| mixed(a, b, s)).or(to[k]).or(from[k]);
+        }
+        out
     }
 
     fn value(&self, now: Now, when: When, t: f64) -> P {
