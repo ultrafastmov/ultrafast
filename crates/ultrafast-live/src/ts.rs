@@ -269,6 +269,17 @@ fn unit(pes: &[u8], key: bool) -> Option<Unit> {
     })
 }
 
+/// How many units there are in what [`TsWriter`] wrote (of a whole file: all
+/// of them; none is counted behind what can't be read).
+pub fn units(input: impl Read) -> io::Result<u64> {
+    let mut r = TsReader::new(input);
+    let mut n = 0;
+    while r.next_unit()?.is_some() {
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// How many frames of what [`TsWriter`] wrote make a film of their own: the
 /// units that are whole (the last may have been cut off), up to where no
 /// frame shown among them is missing (with B-frames, some come later).
@@ -435,10 +446,17 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 20);
+        assert_eq!(units(&out[..]).unwrap(), 20);
         // Something else in the middle ends it.
         let mut bad = out.clone();
         bad[starts[9]] = 0;
         assert!(whole_units(&bad[..]).unwrap() <= 9);
+        // Wherever 512 bytes of it are others, not all can be read.
+        for from in (0..out.len() - 512).step_by(37) {
+            let mut bad = out.clone();
+            bad[from..from + 512].fill(0);
+            assert!(units(&bad[..]).unwrap() < 20, "from {from}");
+        }
     }
 
     /// With B-frames, what is whole ends where every frame shown is there.
