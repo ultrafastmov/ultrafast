@@ -16,12 +16,16 @@ pub(super) struct Body {
     pub whole: P,
     /// Where what it does puts the end of an arm or leg, by its top.
     pub ends: Vec<Option<End>>,
+    /// Where an arm with nothing to do rests, by its top.
+    pub rests: Vec<Option<End>>,
     /// Which way what it does points an arm, by its top.
     pub aims: Vec<Option<Aim>>,
     /// How it bends for what it does.
     pub bends: Bend,
-    /// What it looks at, and how much.
-    pub look: Option<(P, f64)>,
+    /// How far its trunk is tipped forward of how it is posed (radians).
+    pub tipped: f64,
+    /// What it looks at, and how much each.
+    pub looks: Vec<(P, f64)>,
     /// How wide its eyes are, and how open its mouth.
     pub eyes: f64,
     pub mouth: f64,
@@ -39,9 +43,15 @@ pub(super) struct Bend {
 }
 
 impl Bend {
-    /// The one of two that is more.
+    /// The one of two that is more, as far down as either.
     pub fn or(self, o: Bend) -> Bend {
-        if o.much.abs() > self.much.abs() { o } else { self }
+        let much = if o.much.abs() > self.much.abs() { o.much } else { self.much };
+        let down = |b: Bend| b.knees * b.much * b.much;
+        let most = down(self).max(down(o));
+        Bend {
+            much,
+            knees: if much == 0.0 { self.knees } else { (most / (much * much)).min(1.0) },
+        }
     }
 
     pub fn times(self, k: f64) -> Bend {
@@ -212,9 +222,11 @@ impl Body {
             shift: vec![[0.0; 2]; bones],
             whole: [0.0; 2],
             ends: vec![None; bones],
+            rests: vec![None; bones],
             aims: vec![None; bones],
             bends: Bend::default(),
-            look: None,
+            tipped: 0.0,
+            looks: Vec::new(),
             eyes: 0.0,
             mouth: 0.0,
             held_up: 0.0,
@@ -245,10 +257,54 @@ impl Body {
     }
 
     pub fn look(&mut self, at: P, much: f64) {
-        if much > self.look.map_or(0.0, |l| l.1) {
-            self.look = Some((at, much));
+        if much > 0.0 {
+            self.looks.push((at, much));
         }
     }
+}
+
+/// The least of 0..1 that is enough (where `off` is no more than 0), or where
+/// it is nearest to that.
+fn enough(off: impl Fn(f64) -> f64) -> f64 {
+    const STEPS: usize = 24;
+    let at = |k: usize| k as f64 / STEPS as f64;
+    let (mut best, mut least) = (0, f64::INFINITY);
+    for k in 0..=STEPS {
+        let o = off(at(k));
+        if o < least - 1e-9 {
+            (best, least) = (k, o);
+        }
+        if o <= 0.0 {
+            break;
+        }
+    }
+    // (It may be so between two steps only.)
+    let (from, mut to) = (at(best.saturating_sub(1)), at((best + 1).min(STEPS)));
+    if least > 0.0 {
+        let mut a = from;
+        for _ in 0..18 {
+            let (p, q) = (a + (to - a) / 3.0, to - (to - a) / 3.0);
+            match off(p) <= off(q) {
+                true => to = q,
+                false => a = p,
+            }
+        }
+        to = (a + to) / 2.0;
+        if off(to) > 0.0 {
+            return to;
+        }
+    } else {
+        to = at(best);
+    }
+    let mut out = from;
+    for _ in 0..18 {
+        let m = (out + to) / 2.0;
+        match off(m) <= 0.0 {
+            true => to = m,
+            false => out = m,
+        }
+    }
+    to
 }
 
 pub(super) fn mid(a: P, b: P, u: f64) -> P {
@@ -303,47 +359,30 @@ impl Rig {
         };
         let elbow = self.bones[low].pivot;
         let long = length(sub(elbow, self.bones[a].pivot)) + length(sub(end, elbow));
-        // Easy for an arm at first, then nearly straight.
-        let easy = |u: f64| long * (0.88 + (most - 0.88) * smooth(u / 0.4));
         let hip = self.joint(torso, body, 0.0, [0.0; 2]).0;
         let d = sub(to, hip);
-        // Toward it: ahead or below, unless it is well behind. Its knees bend
-        // for what is below its hips.
-        let dir = if d[0] < -0.35 * long && d[1] < 0.5 * long {
-            -1.0
-        } else {
-            1.0
-        };
+        // Its knees bend for what is below its hips.
         let knees = smooth(d[1] / (0.65 * self.parts.leg.max(1.0)));
         let of = |much: f64| Bend { much, knees };
         let off = |u: f64| {
             let (lean, by) = self.bent(of(u), body);
-            length(sub(to, self.joint(a, body, lean, by).0)) - easy(u.abs())
+            length(sub(to, self.joint(a, body, lean, by).0)) / long.max(1e-9)
         };
-        if off(0.0) <= 0.0 {
-            return none;
-        }
-        const STEPS: usize = 24;
-        let at = |k: usize| dir * k as f64 / STEPS as f64;
-        let mut best = (0.0, off(0.0));
-        for k in 1..=STEPS {
-            let o = off(at(k));
-            if o <= 0.0 {
-                let (mut out, mut enough) = (at(k - 1), at(k));
-                for _ in 0..16 {
-                    let m = (out + enough) / 2.0;
-                    match off(m) <= 0.0 {
-                        true => enough = m,
-                        false => out = m,
-                    }
-                }
-                return of(enough);
+        // As far as is easy for an arm at first, then only as far as it must.
+        const EASY: f64 = 0.88;
+        let forth = |dir: f64| {
+            let need = |stretch: f64| enough(|x| off(dir * x) - stretch);
+            match need(EASY.min(most)) {
+                easy if easy > 0.0 => easy + (need(most) - easy) * smooth(easy / 0.4),
+                _ => 0.0,
             }
-            if o < best.1 - 1e-9 {
-                best = (at(k), o);
-            }
-        }
-        of(best.0)
+        };
+        // Toward it: ahead or below, unless it is well behind.
+        let beyond = |x: f64| smooth(x / (0.2 * long.max(1e-9)) + 0.5);
+        let back = beyond(-0.35 * long - d[0]) * beyond(0.5 * long - d[1]);
+        let ahead = if back < 1.0 { forth(1.0) } else { 0.0 };
+        let behind = if back > 0.0 { forth(-1.0) } else { 0.0 };
+        of(ahead * (1.0 - back) - behind * back)
     }
 
     /// What arm `a` is told to reach (own px) and how much, when that doesn't
@@ -396,6 +435,7 @@ impl Rig {
         }
         let (lean, by) = self.bent(bend, body);
         body.whole = add(body.whole, by);
+        body.tipped += lean;
         for &(b, much) in &self.parts.spine {
             body.turn[b] += lean * much;
         }

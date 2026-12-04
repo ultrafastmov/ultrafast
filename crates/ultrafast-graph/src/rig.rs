@@ -68,6 +68,13 @@ fn mixed(a: f64, b: f64, u: f64) -> f64 {
     a + toward(a, b) * u
 }
 
+/// From one turn of an arm to another as a shoulder goes: never through
+/// `behind`, the turn that has it up and back.
+fn swung(a: f64, b: f64, u: f64, behind: f64) -> f64 {
+    let own = |x: f64| (x - behind).rem_euclid(std::f64::consts::TAU);
+    a + (own(b) - own(a)) * u
+}
+
 /// How it steps.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Gait {
@@ -550,6 +557,7 @@ impl Rig {
             }
         }
         acts.sort_by(|a, b| a.at.total_cmp(&b.at));
+        acts::in_turn(&mut acts);
         if bad.iter().any(|w| w.error) {
             return (None, bad);
         }
@@ -1185,6 +1193,9 @@ impl Rig {
         // Turns (as drawn, not from the parent) that limbs give their bones,
         // one over the other.
         let mut held: Vec<[Option<(f64, f64)>; 3]> = vec![[None; 3]; self.bones.len()];
+        // The same of an arm's second bone, from the first: an elbow bends
+        // one way only.
+        let mut folds: Vec<[Option<(f64, f64)>; 3]> = held.clone();
         let breathe = self.num("breathe", t, 0.0);
         let breath = (t * std::f64::consts::TAU / 3.4 + self.seed).sin();
         let look = self.two("look", t).map(|p| self.inward(p, t));
@@ -1212,10 +1223,15 @@ impl Rig {
             for (a, w) in held[b].into_iter().flatten() {
                 facing = mixed(facing, a, w);
             }
+            for (a, w) in folds[b].into_iter().flatten() {
+                let own = toward(base, facing);
+                facing = base + own + (a - own) * w;
+            }
             // (What it does looks elsewhere for a moment.)
-            let (acts, w) = body.look.unwrap_or(([0.0; 2], 0.0));
-            let looks = [look.map(|p| (p, much * (1.0 - w))), (w > 0.0).then_some((acts, w))];
-            for (p, much) in looks.into_iter().flatten() {
+            let all: f64 = body.looks.iter().map(|l| l.1).sum();
+            let own = look.map(|p| (p, much * (1.0 - all.min(1.0))));
+            let acts = body.looks.iter().map(|(p, w)| (*p, w / all.max(1.0)));
+            for (p, much) in own.into_iter().chain(acts) {
                 let d = sub(p, at);
                 match bone.looks {
                     Looks::Head => {
@@ -1270,18 +1286,31 @@ impl Rig {
                 Some((self.inward([*v.first()?, *v.get(1)?], t), w))
             });
             let end = body.ends[b].filter(|_| how.ends);
-            if reach.is_none() && end.is_none() {
+            let rests = body.rests[b].filter(|_| how.ends);
+            if reach.is_none() && end.is_none() && rests.is_none() {
                 continue;
             }
             let Some((low, own)) = self.lower(b) else { continue };
             let knee = self.bones[low].pivot;
             // Elbows bend back, knees forward, unless they say.
             let bend = bone.bend.unwrap_or(if bone.leg.is_some() { 1.0 } else { -1.0 });
+            // (A neck or a tail that reaches goes the short way.)
+            let hangs = std::f64::consts::FRAC_PI_2 - angle(sub(knee, bone.pivot));
+            let arm = self.parts.arms.contains(&Some(b)) && (-1.2..2.0).contains(&hangs);
             let mut bring = |slot: usize, point: P, to: P, w: f64| {
+                use std::f64::consts::{FRAC_PI_2, PI};
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
                 let (top, bottom) = two_bones(at, to, length(u), length(l), bend);
-                out[b].turn = mixed(out[b].turn, top - angle(u), w);
-                held[low][slot] = Some((bottom - angle(l), w));
+                if arm {
+                    let behind = base - body.tipped - 0.75 * PI - angle(u);
+                    out[b].turn = swung(out[b].turn, top - angle(u), w, behind);
+                    let side = bend.signum() * FRAC_PI_2;
+                    let fold = side + toward(side, bottom - top);
+                    folds[low][slot] = Some((fold - toward(angle(u), angle(l)), w));
+                } else {
+                    out[b].turn = mixed(out[b].turn, top - angle(u), w);
+                    held[low][slot] = Some((bottom - angle(l), w));
+                }
             };
             let brought = |does: bool| {
                 let of = match does {
@@ -1301,6 +1330,9 @@ impl Rig {
                 }
                 // An arm: from what it does to what it reaches.
                 (end, reach) => {
+                    if let Some(e) = rests {
+                        bring(0, brought(true), e.to, e.much);
+                    }
                     if let Some(e) = end {
                         // (A hand brings its palm, a foot its ankle.)
                         let point = if bone.leg.is_some() { own } else { brought(true) };

@@ -75,6 +75,8 @@ pub(super) struct Act {
     /// (and its turn), once known.
     pub need: OnceLock<Bend>,
     pub there: OnceLock<(P, f64)>,
+    /// The same as its hand leaves with it.
+    pub left: OnceLock<(P, f64)>,
 }
 
 /// What a line may say.
@@ -85,6 +87,9 @@ pub(super) const KEYS: &[&str] = &[
 
 /// Seconds a hand stays with what it takes or leaves.
 const GRAB: f64 = 0.08;
+/// Seconds it looks there before it goes, and how long after it still does.
+const LOOKS: f64 = 0.12;
+const LOOKED: f64 = 0.65;
 /// Just before the moment that counts: where a thing is until a hand has it.
 pub(super) const JUST: f64 = 1e-3;
 
@@ -142,6 +147,7 @@ impl Act {
             under: text(p, "how") == Some("under"),
             need: OnceLock::new(),
             there: OnceLock::new(),
+            left: OnceLock::new(),
         })
     }
 
@@ -174,6 +180,20 @@ impl Act {
         match self.does {
             Does::PickUp => t.min(self.at - self.early),
             _ => t,
+        }
+    }
+}
+
+/// What is thrown is taken first: there is no winding up before.
+pub(super) fn in_turn(acts: &mut [Act]) {
+    for k in 1..acts.len() {
+        let (before, now) = acts.split_at_mut(k);
+        let b = &mut now[0];
+        let same = |a: &&Act| a.does == Does::PickUp && (0..2).any(|s| a.arms[s] && b.arms[s]);
+        if b.does == Does::Throw
+            && let Some(a) = before.iter().rev().find(same)
+        {
+            b.before = b.before.min((b.at - a.at - GRAB).max(0.0));
         }
     }
 }
@@ -301,16 +321,22 @@ impl Rig {
             match a.does {
                 // (It has jumped back for good.)
                 Does::Startle => self.startles(a, t, body, stands),
-                Does::Throw if t > a.at - a.before && t < a.at + 2.0 * a.after => self.throws(a, t, body, stands),
+                Does::Throw if t > a.at - 1.1 * a.before.max(0.1) && t < a.at + 2.0 * a.after.max(0.1) => {
+                    self.throws(a, t, body, stands)
+                }
                 Does::Climb if there > 0.0 => self.climbs(a, t, body, stands),
+                Does::PickUp | Does::PutDown
+                    if t > a.at - a.before - LOOKS && t < a.at + GRAB + a.after.max(LOOKED) =>
+                {
+                    self.stoops(a, t, body)
+                }
                 _ if there <= 0.0 || back >= 1.0 => {}
                 Does::Sit => self.sit(a, t, body, stands),
                 Does::Crouch => {
                     let much = 0.62 * a.size * soft(there) * (1.0 - soft(back));
                     body.bends = body.bends.or(Bend { much, knees: 1.0 });
                 }
-                Does::PickUp | Does::PutDown => self.stoops(a, t, body),
-                Does::Climb | Does::Throw => {}
+                Does::PickUp | Does::PutDown | Does::Climb | Does::Throw => {}
             }
         }
     }
@@ -489,12 +515,13 @@ impl Rig {
             return;
         }
         for (side, arm) in self.parts.arms.iter().enumerate() {
-            let Some(arm) = arm.filter(|a| body.ends[*a].is_none()) else {
-                continue;
-            };
-            if let Some(to) = self.rest(side, arm, body, stands) {
+            let Some(arm) = *arm else { continue };
+            let much = much * (1.0 - body.aims[arm].map_or(0.0, |a| a.much));
+            if much > 0.0
+                && let Some(to) = self.rest(side, arm, body, stands)
+            {
                 let pitch = None;
-                body.put(arm, End { to, much, pitch });
+                body.rests[arm] = Some(End { to, much, pitch });
             }
         }
     }
@@ -503,6 +530,7 @@ impl Rig {
     /// that back.
     fn leans(&self, body: &mut Body, deg: f64, head: f64, arms: f64) {
         let r = deg.to_radians();
+        body.tipped += r;
         for &(b, much) in &self.parts.spine {
             body.turn[b] += r * much;
         }
@@ -559,22 +587,15 @@ impl Rig {
             t,
             &[
                 (a.at - 0.95 * a.before, 0.0, Both),
-                (a.at - 0.03, 1.0, Both),
+                (a.at - f64::min(0.03, 0.3 * a.before), 1.0, Both),
                 (a.at + GRAB + 0.08 * a.after, 1.0, Both),
                 (a.at + GRAB + 0.95 * a.after, 0.0, Both),
             ],
         );
         body.bends = body.bends.or(need.times(much));
         // It looks where its hand goes, first.
-        let look = keyed(
-            t,
-            &[
-                (a.at - a.before - 0.12, 0.0, Both),
-                (a.at - a.before + 0.16, 1.0, Both),
-                (a.at + 0.2, 1.0, Both),
-                (a.at + 0.65, 0.0, Both),
-            ],
-        );
+        let look = smooth((t - a.at + a.before + LOOKS) / (LOOKS + 0.16));
+        let look = look * (1.0 - smooth((t - a.at - 0.2) / (LOOKED - 0.2)));
         if let Some(to) = a.to.as_ref().and_then(|p| self.own(p, a.when(t), t)) {
             body.look(to, look);
         }
@@ -606,31 +627,57 @@ impl Rig {
             let t = keys.last().map_or(t, |k| t.max(k.0));
             keys.push((t, s));
         }
-        // One thing after another.
+        // One thing after another. Where there is no time for all of the way
+        // back from one and the way to the next, both are shorter.
+        let does = |a: &&Act| a.arms[side] && matches!(a.does, Does::PickUp | Does::PutDown | Does::Throw);
+        let mine: Vec<&Act> = self.acts.iter().filter(does).collect();
+        let (lead, rest) = (
+            |a: &Act| if a.does == Does::Throw { a.before } else { 0.82 * a.before },
+            |a: &Act| match a.does {
+                Does::PickUp => a.after.min((a.until - a.at - GRAB).max(0.0)),
+                Does::PutDown => 0.7 * a.after,
+                _ => 0.0,
+            },
+        );
+        let left = |a: &Act| a.at + if a.does == Does::Throw { 0.0 } else { GRAB };
+        // Between one and the next: how much there is of what they take, and
+        // whether that is enough to come back at all. (Thrown soon, a thing
+        // goes straight from where it was taken.)
+        let between = |k: usize| match (mine.get(k), mine.get(k + 1)) {
+            (Some(a), Some(b)) => {
+                let has = (b.at - left(a)).max(0.0);
+                let part = (has / (rest(a) + lead(b)).max(1e-6)).min(1.0);
+                match b.does {
+                    Does::Throw if part < 1.0 => ((has / lead(b).max(1e-6)).min(1.0), false),
+                    _ => (part, has > 0.4),
+                }
+            }
+            _ => (1.0, true),
+        };
         let mut keys: Vec<(f64, Spot)> = Vec::new();
-        for a in self.acts.iter().filter(|a| a.arms[side]) {
+        for (k, a) in mine.iter().copied().enumerate() {
             let was = keys.last().map_or(Spot::Free, |k| k.1);
+            let to = lead(a) * if k > 0 { between(k - 1).0 } else { 1.0 };
+            let (part, comes) = between(k);
+            let back = rest(a) * part;
+            go(&mut keys, a.at - to, was);
             match a.does {
-                Does::PickUp | Does::PutDown => {
-                    go(&mut keys, a.at - 0.82 * a.before, was);
+                Does::Throw => go(&mut keys, a.at - 0.7 * to, Spot::Free),
+                _ => {
                     go(&mut keys, a.at, Spot::At(a));
                     go(&mut keys, a.at + GRAB, Spot::At(a));
                 }
-                Does::Throw => {
-                    go(&mut keys, a.at - a.before, was);
-                    go(&mut keys, a.at - 0.7 * a.before, Spot::Free);
-                }
-                _ => {}
             }
+            let next = mine.get(k + 1).map_or(f64::INFINITY, |b| b.at - lead(b) * part);
             match a.does {
-                Does::PickUp => {
-                    go(&mut keys, a.at + GRAB + a.after, Spot::Carry(a));
-                    if a.until.is_finite() {
+                Does::PickUp if comes => {
+                    go(&mut keys, a.at + GRAB + back, Spot::Carry(a));
+                    if a.until < next {
                         go(&mut keys, a.until, Spot::Carry(a));
-                        go(&mut keys, a.until + 0.5, Spot::Free);
+                        go(&mut keys, (a.until + 0.5).min(next), Spot::Free);
                     }
                 }
-                Does::PutDown => go(&mut keys, a.at + GRAB + 0.7 * a.after, Spot::Free),
+                Does::PutDown if comes => go(&mut keys, a.at + GRAB + back, Spot::Free),
                 _ => {}
             }
         }
@@ -652,16 +699,21 @@ impl Rig {
         };
         // Between a place and where it carries things its hand keeps to its
         // chest, whatever that does: always within reach.
-        let along = |act: &Act, place: P, q: P, u: f64| {
-            let there = act.there.get_or_init(|| self.holder(arm, &self.trunk(act.at, true).0));
+        let along = |act: &Act, leaves: bool, place: P, q: P, u: f64| {
+            // (Just before it goes: its hand is there still.)
+            let (known, t) = match leaves {
+                false => (&act.there, act.at),
+                true => (&act.left, act.at + GRAB - 1e-6),
+            };
+            let there = known.get_or_init(|| self.holder(arm, &self.trunk(t, true).0));
             let of = |p: P, (at, turn): (P, f64)| turned(sub(p, at), -turn);
             on(mid(of(place, *there), of(q, now), u))
         };
         let ((p, beside), much) = match (at(from.1), at(to.1)) {
             (Some(a), Some(b)) => {
                 let p = match (from.1, to.1) {
-                    (Spot::At(act), Spot::Carry(_)) => along(act, a.0, b.0, u),
-                    (Spot::Carry(_), Spot::At(act)) => along(act, b.0, a.0, 1.0 - u),
+                    (Spot::At(act), Spot::Carry(_)) => along(act, true, a.0, b.0, u),
+                    (Spot::Carry(_), Spot::At(act)) => along(act, false, b.0, a.0, 1.0 - u),
                     _ => mid(a.0, b.0, u),
                 };
                 ((p, mid(a.1, b.1, u)), 1.0)
@@ -870,8 +922,8 @@ impl Rig {
             let Some(arm_) = self.parts.arms[side] else { continue };
             if a.arms[side] {
                 self.aim(body, arm_, arm, much);
-            } else if !self.busy(side, t) {
-                self.aim(body, arm_, other, much);
+            } else {
+                self.aim(body, arm_, other, much * (1.0 - self.busy(side, t)));
             }
         }
         // It steps into it, and back; the foot behind comes up on its toes.
@@ -902,14 +954,18 @@ impl Rig {
         }
     }
 
-    /// Whether a hand holds something at `t`, or is on its way to.
-    fn busy(&self, side: usize, t: f64) -> bool {
-        let mut on = false;
+    /// How much a hand holds something at `t`, or is on its way to: 0..1.
+    fn busy(&self, side: usize, t: f64) -> f64 {
+        let mut on = 0.0;
+        let mut goes = |to: f64, from: f64| on += (to - on) * smooth((t - from) / 0.25);
         for a in self.acts.iter().filter(|a| a.arms[side]) {
             match a.does {
-                Does::PickUp if t >= a.at - a.before => on = t < a.until,
-                Does::PutDown if t >= a.at + a.after => on = false,
-                Does::Throw if t >= a.at => on = false,
+                Does::PickUp => {
+                    goes(1.0, a.at - a.before);
+                    goes(0.0, a.until);
+                }
+                Does::PutDown => goes(0.0, a.at + a.after - 0.25),
+                Does::Throw => goes(0.0, a.at),
                 _ => {}
             }
         }
@@ -944,7 +1000,9 @@ impl Rig {
         let (back, high) = (0.8 * a.size * tall * jump, 0.2 * a.size * tall * jump);
         let air = 0.46 * a.size.sqrt() * jump;
         let (at, land) = (a.at, a.at + air);
+        // (Told to be quicker, every part of it is.)
         let k = a.before / 0.35;
+        let (soon, q) = (k.min(1.0), (a.after / 2.4).min(1.0));
         let done = land + a.after;
         let u = match air > 0.0 {
             true => ((t - at) / air).clamp(0.0, 1.0),
@@ -957,8 +1015,8 @@ impl Rig {
             t,
             &[
                 (land, -0.06, Out),
-                (land + 0.35, -0.11, Both),
-                (land + 1.0, -0.06, Both),
+                (land + 0.35 * q, -0.11, Both),
+                (land + 1.0 * q, -0.06, Both),
                 (done, 0.0, Both),
             ],
         ) * tall;
@@ -971,9 +1029,9 @@ impl Rig {
             t,
             &[
                 (land, 0.0, Out),
-                (land + 0.1, 0.16, Both),
-                (land + 0.45, 0.05, Both),
-                (land + 1.2, 0.03, Both),
+                (land + 0.1 * q, 0.16, Both),
+                (land + 0.45 * q, 0.05, Both),
+                (land + 1.2 * q, 0.03, Both),
                 (done, 0.0, Both),
             ],
         );
@@ -1006,54 +1064,46 @@ impl Rig {
             t,
             &[
                 (seen, 0.0, Out),
-                (seen + 0.15, 5.0, Both),
+                (seen + 0.15 * soon, 5.0, Both),
                 (at - 0.05 * k, -6.0, Both),
-                (at + 0.5 * air + 0.05, -16.0, Both),
-                (land + 0.1, 7.0, Out),
-                (land + 0.5, -5.0, Both),
-                (land + 1.5, 0.0, Both),
+                (at + 0.5 * air + 0.05 * q, -16.0, Both),
+                (land + 0.1 * q, 7.0, Out),
+                (land + 0.5 * q, -5.0, Both),
+                (land + 1.5 * q, 0.0, Both),
             ],
         );
         self.leans(body, torso * m, 0.4, 0.0);
-        let on = smooth((t - seen - 0.06) / 0.2) * (1.0 - smooth((t - done + 0.7) / 0.7));
+        let on = smooth((t - seen - 0.06 * soon) / 0.2) * (1.0 - smooth((t - done + 0.7 * q) / (0.7 * q).max(1e-6)));
         let lines = [(0.0, 120.0, 52.0, 30.0), (0.03, 106.0, 45.0, 26.0)];
         for (side, (late, top, then, last)) in lines.into_iter().enumerate() {
-            let Some(arm) = self.parts.arms[side].filter(|_| !self.busy(side, t)) else {
-                continue;
-            };
+            let Some(arm) = self.parts.arms[side] else { continue };
+            let on = on * (1.0 - self.busy(side, t));
             let t = t - late;
             let upper = keyed(
                 t,
                 &[
-                    (seen + 0.06, 4.0, Both),
+                    (seen + 0.06 * soon, 4.0, Both),
                     (at - 0.04 * k, 25.0, Out),
-                    (at + 0.6 * air + 0.04, top * m, Both),
-                    (land + 0.28, then, Both),
-                    (land + 0.85, last, Both),
+                    (at + 0.6 * air + 0.04 * q, top * m, Both),
+                    (land + 0.28 * q, then, Both),
+                    (land + 0.85 * q, last, Both),
                 ],
             );
             let elbow = keyed(
                 t,
                 &[
-                    (seen + 0.06, 12.0, Both),
+                    (seen + 0.06 * soon, 12.0, Both),
                     (at - 0.04 * k, 70.0, Out),
-                    (at + 0.6 * air + 0.04, 38.0, Both),
-                    (land + 0.28, 86.0, Both),
-                    (land + 0.85, 94.0, Both),
+                    (at + 0.6 * air + 0.04 * q, 38.0, Both),
+                    (land + 0.28 * q, 86.0, Both),
+                    (land + 0.85 * q, 94.0, Both),
                 ],
             );
-            let wrist = keyed(t, &[(at, -10.0, Both), (land + 0.4, 25.0, Both)]);
+            let wrist = keyed(t, &[(at, -10.0, Both), (land + 0.4 * q, 25.0, Both)]);
             self.aim(body, arm, [upper, upper + elbow, upper + elbow + wrist], on);
         }
-        let look = keyed(
-            t,
-            &[
-                (seen, 0.0, Out),
-                (seen + 0.12, 1.0, Both),
-                (done - 0.8, 1.0, Both),
-                (done, 0.0, Both),
-            ],
-        );
+        let look = keyed(t, &[(seen, 0.0, Out), (seen + 0.12 * soon, 1.0, Both)]);
+        let look = look * (1.0 - smooth((t - done + 0.8 * q) / (0.8 * q).max(1e-6)));
         match a.to.as_ref().and_then(|p| self.own(p, t, t)) {
             Some(p) => body.look(p, look),
             None => {
@@ -1067,10 +1117,10 @@ impl Rig {
             m * keyed(
                 t,
                 &[
-                    (at - 0.1, 0.0, Out),
-                    (at + 0.1, 0.8, Both),
-                    (land + 0.5, 0.35, Both),
-                    (land + 1.5, 0.0, Both),
+                    (at - 0.1 * soon, 0.0, Out),
+                    (at + 0.1 * q, 0.8, Both),
+                    (land + 0.5 * q, 0.35, Both),
+                    (land + 1.5 * q, 0.0, Both),
                 ],
             ),
         );
@@ -1123,12 +1173,13 @@ impl Rig {
         };
         let away = |phase: f64| bump(smooth((c + phase).rem_euclid(1.0) / TAKES));
         let hop = smooth((t - a.at + 0.02) / 0.32);
+        let soon = (a.before / 0.4).min(1.0);
         let dip = tall
             * keyed(
                 t,
                 &[
-                    (a.at - 0.35, 0.0, Both),
-                    (a.at - 0.06, 0.1, Out),
+                    (a.at - 0.35 * soon, 0.0, Both),
+                    (a.at - 0.06 * soon, 0.1, Out),
                     (a.at + 0.12, -0.06, Both),
                     (on, 0.0, Both),
                 ],
@@ -1226,7 +1277,8 @@ mod tests {
     fn flows(r: &Rig, from: f64, to: f64, most: f64) {
         let ends = |t: f64| {
             let [a, b] = feet(r, t);
-            [near(r, t), far(r, t), a, b, spot(r, "head", [0.0, -170.0], t)]
+            let head = |p: P| spot(r, "head", p, t);
+            [near(r, t), far(r, t), a, b, head([0.0, -170.0]), head([20.0, -190.0])]
         };
         let step = 1.0 / 480.0;
         let mut was = ends(from);
@@ -1239,6 +1291,105 @@ mod tests {
             }
             was = now;
         }
+    }
+
+    /// When it jumps, and by how much: what changes as much in a small part of
+    /// a step as in all of it. (An elbow that gets straight does so quickly:
+    /// less than that isn't seen.)
+    fn jumps(r: &Rig, from: f64, to: f64) -> Vec<(f64, f64)> {
+        const SEEN: f64 = 2.5;
+        let step = 1.0 / 120.0;
+        let change = |a: &[f64], b: &[f64], k: usize| match k >= ROOT && (k - ROOT) % PER_BONE == 2 {
+            true => toward(a[k].to_radians(), b[k].to_radians()).to_degrees().abs(),
+            false => (b[k] - a[k]).abs(),
+        };
+        let mut out = Vec::new();
+        let mut was = r.at(from);
+        for n in 1..=((to - from) / step) as usize {
+            let t = from + step * n as f64;
+            let now = r.at(t);
+            let big: Vec<usize> = (0..now.len()).filter(|k| change(&was, &now, *k) > SEEN).collect();
+            if !big.is_empty() {
+                let fine: Vec<Vec<f64>> = (0..=32).map(|p| r.at(t - step * (1.0 - p as f64 / 32.0))).collect();
+                let most = |k: usize| fine.windows(2).map(|w| change(&w[0], &w[1], k)).fold(0.0, f64::max);
+                let jump = |k: &usize| most(*k) > 0.5 * change(&was, &now, *k);
+                out.extend(big.into_iter().find(jump).map(|k| (t, change(&was, &now, k))));
+            }
+            was = now;
+        }
+        out
+    }
+
+    /// Whatever it does, with the time it usually has for it and with less, and
+    /// one thing soon after another.
+    #[test]
+    fn nothing_it_does_jumps() {
+        // (The floor, a table, a shelf, over its head, behind it.)
+        let places = ["[45,-5]", "[35,-80]", "[30,-185]", "[3,-220]", "[-30,-60]"];
+        let mut all: Vec<String> = Vec::new();
+        for p in places {
+            all.push(format!(r#"{{"do":"pick_up","at":2,"until":3.2,"to":{p}}}"#));
+            all.push(format!(
+                r#"{{"do":"pick_up","at":0.5,"to":[45,-5]}},{{"do":"put_down","at":2.4,"to":{p},"before":0.3,"after":0.3}}"#
+            ));
+        }
+        for a in [
+            r#""do":"throw","to":[300,-120]"#,
+            r#""do":"throw","how":"under","to":[300,-120]"#,
+            r#""do":"startle","to":[200,0]"#,
+            r#""do":"startle","to":[200,0],"before":0.15,"after":0.5"#,
+            r#""do":"sit","until":3.5,"to":[-24,-50]"#,
+            r#""do":"crouch","until":3"#,
+            r#""do":"climb","until":4,"to":[30,-350]"#,
+            r#""do":"climb","until":4,"to":[30,-350],"before":0.2"#,
+        ] {
+            all.push(format!(r#"{{{a},"at":2}}"#));
+        }
+        for gap in [0.6, 1.0] {
+            let at = 1.6 + gap;
+            for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 1)] {
+                let (a, b) = (places[a], places[b]);
+                let first = format!(r#"{{"do":"pick_up","at":1.6,"to":{a}}}"#);
+                all.push(format!(r#"{first},{{"do":"put_down","at":{at},"to":{b}}}"#));
+                all.push(format!(
+                    r#"{first},{{"do":"pick_up","arm":"far","at":{at},"to":{b}}}"#
+                ));
+            }
+            all.push(format!(
+                r#"{{"do":"pick_up","at":1.6,"to":[45,-5]}},{{"do":"throw","at":{at}}}"#
+            ));
+            let then = format!(r#"{{"do":"pick_up","at":{at},"to":[35,-80]}}"#);
+            all.push(format!(r#"{{"do":"startle","size":0.2,"at":1.6}},{then}"#));
+            all.push(format!(
+                r#"{{"do":"sit","at":0.5,"until":1.6,"to":[-24,-50]}},{then}"#
+            ));
+            all.push(format!(r#"{{"do":"throw","arm":"far","at":1.6}},{then}"#));
+        }
+        let mut bad = Vec::new();
+        for (k, acts) in all.iter().enumerate() {
+            let gait = ["none", "idle"][k % 2];
+            let j = jumps(&does(&format!(r#""gait":"{gait}""#), acts), 0.8, 4.2);
+            if let Some(worst) = j.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                bad.push(format!("{gait} {acts}: {worst:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{} of {}: {bad:#?}", bad.len(), all.len());
+    }
+
+    /// A place out of reach that moves is followed without steps.
+    #[test]
+    fn it_leans_smoothly_to_what_is_out_of_reach() {
+        let r = does(
+            r#""reach_arm":{"keys":[[0,[120,-60]],[2,[90,-330]],[4,[-90,-300]]]}"#,
+            r#"{"do":"crouch","at":9}"#,
+        );
+        assert_eq!(jumps(&r, 0.0, 4.0), Vec::new());
+        let lean = |t: f64| spot(&r, "head", [0.0, -170.0], t);
+        let far = |a: f64, b: f64| length(sub(lean(a), lean(b)));
+        // (It moves by as much in each of two halves of a moment.)
+        let moved: Vec<f64> = (1..400).map(|k| far(0.01 * k as f64, 0.01 * (k - 1) as f64)).collect();
+        assert!(moved.iter().all(|d| *d < 2.0), "{moved:?}");
+        assert!(far(0.0, 2.0) > 10.0, "{:?} {:?}", lean(0.0), lean(2.0));
     }
 
     #[test]
