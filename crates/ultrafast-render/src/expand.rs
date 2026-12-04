@@ -221,6 +221,7 @@ pub(crate) const FROM_PACKS: usize = if cfg!(test) { 4_000 } else { 150_000 };
 /// Whether `doc` comes to no more than `most` nodes, with every component
 /// where it is used (counted, not made).
 fn fits(doc: &Document, most: usize) -> Result<(), RenderError> {
+    ultrafast_gpu::may_go_on()?;
     fn come<'a>(
         doc: &'a Document,
         nodes: &'a BTreeMap<String, ultrafast_graph::Node>,

@@ -2833,6 +2833,9 @@ fn layout_text(
             }
         }
         for (gl, si) in glyphs {
+            if ultrafast_graph::stopped() {
+                return Err(r.endless());
+            }
             let st = &rich.styles[*si];
             let gi = unit_base + gl.unit as usize;
             let w = ((reveal - gi as f64) / softness).clamp(0.0, 1.0);
@@ -3195,6 +3198,9 @@ pub fn text_node(
     let mut g = Geometry::empty();
     let ((paths, groups), images, units) = layout_text(id, node, fmt, t, outer, fonts, base)?;
     for (path, w, group) in paths {
+        if ultrafast_graph::stopped() {
+            return Err(GeomError::Endless(id.to_string()));
+        }
         flatten_closed(&path, w, group, &mut g).map_err(|_| GeomError::Endless(id.to_string()))?;
     }
     g.groups = groups;

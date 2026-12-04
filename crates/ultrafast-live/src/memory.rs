@@ -2,7 +2,10 @@
 //! pack may ask for more than there is, and a computer whose memory is full
 //! stands still and ends other programs first. Work on films without packs
 //! runs as it always has: it is not watched, and what it takes counts for
-//! nothing.
+//! nothing. Except on a server, which draws strangers' films of every kind
+//! (see [`server`]).
+
+pub mod server;
 
 use crate::unfinished;
 use std::collections::VecDeque;
@@ -202,7 +205,7 @@ fn watch(begins: bool) {
     ultrafast_gpu::mind(begins && film);
     if !begins {
         KEPT.store(own.saturating_sub(OTHER.load(Ordering::SeqCst)), Ordering::SeqCst);
-        ultrafast_gpu::go_on();
+        go_on();
         return;
     }
     let Some(host) = ultrafast_gpu::host_memory() else { return };
@@ -222,6 +225,10 @@ fn watch(begins: bool) {
     if let Some(why) = too_much(now, MOST.load(Ordering::SeqCst)) {
         over(&why, now);
     }
+    begin_watching();
+}
+
+fn begin_watching() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("memory".into()).spawn(watching);
@@ -249,18 +256,22 @@ fn for_picture(pixels: u64) -> u64 {
 
 fn watching() {
     let mut left = Left::default();
-    while let Some(wait) = look(&mut left) {
+    loop {
+        let wait = match (pack::turn(), server::turn()) {
+            (None, None) => 50,
+            (packs, film) => {
+                // (The memory isn't known here.)
+                let Some(now) = now(&mut left) else { return };
+                let waits = [packs.map(|turn| look(turn, now)), film.map(|turn| server::look(turn, now))];
+                waits.into_iter().flatten().min().unwrap_or(50)
+            }
+        };
         std::thread::sleep(Duration::from_millis(wait));
     }
 }
 
-/// Ends what must end. How long until it looks again, in milliseconds (None:
-/// the memory isn't known here).
-fn look(left: &mut Left) -> Option<u64> {
-    let Some(turn) = pack::turn() else {
-        return Some(50);
-    };
-    let now = now(left)?;
+/// Ends what must end. How long until it looks again, in milliseconds.
+fn look(turn: u64, now: Now) -> u64 {
     let mut most = MOST.load(Ordering::SeqCst);
     if !SAID.load(Ordering::SeqCst) {
         most = most.min(now.other + for_picture(ultrafast_gpu::largest_drawn(false)));
@@ -271,16 +282,19 @@ fn look(left: &mut Left) -> Option<u64> {
     }
     // (Memory fills by a few GB a second, and more if several programs fill it.)
     let near = now.own.saturating_sub(now.other) > most.saturating_sub(now.other) / 4;
-    Some(match now.host.free {
+    match now.host.free {
         free if free < now.host.total / 8 || now.full_in(4 * SOON) => 4,
         free if near || free < now.host.total / 4 => 20,
         _ => 50,
-    })
+    }
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 /// Why work with packs should end.
 fn too_much(now: Now, most: u64) -> Option<String> {
-    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
     let Now { host, own, other, .. } = now;
     if own > most {
         return Some(format!(
@@ -317,10 +331,22 @@ fn over(why: &str, now: Now) {
          --workers, or leave parts out to find the one. Nothing half-written is left behind"
     );
     match ends {
-        Ends::Film if ultrafast_gpu::halted().is_none() => ultrafast_gpu::halt(&said),
+        Ends::Film if ultrafast_gpu::halted().is_none() => halt(&said),
         Ends::Film if !no_time(now) => {}
         _ => stop(&said, *last),
     }
+}
+
+/// Whatever works on a film ends as soon as it can, because of `why`.
+fn halt(why: &str) {
+    ultrafast_gpu::halt(why);
+    ultrafast_graph::stop(true);
+}
+
+/// What is worked on next is not stopped.
+fn go_on() {
+    ultrafast_graph::stop(false);
+    ultrafast_gpu::go_on();
 }
 
 fn stop(said: &str, last: fn(&str)) -> ! {
@@ -434,7 +460,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn at(free: u64, own: u64, other: u64) -> Now {
-        let host = HostMemory { total: 48 * GB, free };
+        let host = HostMemory { total: 48 * GB, free, swap: 0 };
         let fills = 0;
         Now {
             host,
@@ -449,7 +475,7 @@ mod tests {
         const MB: u64 = 1 << 20;
         // (As fourteen programs fill a computer of 8 GB, and as one does.)
         let stops = |free: u64, own: u64, fills: u64| {
-            let host = HostMemory { total: 8 * GB, free };
+            let host = HostMemory { total: 8 * GB, free, swap: 0 };
             let other = 60 * MB;
             let now = Now {
                 host,
@@ -542,6 +568,7 @@ mod tests {
         let host = HostMemory {
             total: 4 * GB,
             free: 4 * GB / 20,
+            swap: 0,
         };
         let (other, fills) = (0, 0);
         let small = |own: u64| {

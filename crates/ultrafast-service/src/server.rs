@@ -66,7 +66,7 @@ fn ending() -> Result<(), ApiError> {
     if !ENDING.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let why = "the server is stopping: a film that uses packs took too much of the computer's memory. Send the request again when the server \
+    let why = "the server is stopping: a film took too much of the computer's memory. Send the request again when the server \
                is back";
     Err(ApiError::new(503, "unavailable", why))
 }
@@ -1101,6 +1101,7 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
     });
     SERVERS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shared));
     ultrafast_live::memory::end_film(end_all);
+    ultrafast_live::memory::server::mind_every_film();
     let cfg = &shared.cfg;
     announce_key(cfg);
     log(serde_json::json!({
@@ -1157,6 +1158,7 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
                     }
                 }
             };
+            engine.settle();
             let ready_s = shared.started.elapsed().as_secs_f64();
             engine.start_s = Some(ready_s);
             shared.ready.store(true, Ordering::SeqCst);
@@ -1177,6 +1179,7 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
                 };
                 shared.busy.store(true, Ordering::SeqCst);
                 let t = Instant::now();
+                engine.begin();
                 next(&mut engine);
                 engine.rest();
                 shared.worked(t.elapsed());

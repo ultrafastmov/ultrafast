@@ -3,23 +3,49 @@
 //! it uses what it draws in, a small part of it.)
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// Memory in bytes: all there is to this process, and what is free of it.
+/// Memory in bytes: all there is to this process, what is free of it, and how
+/// much the computer can still put elsewhere when it is full (swap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemory {
     pub total: u64,
     pub free: u64,
+    pub swap: u64,
 }
 
 /// The computer's memory as this process may use it (a container's limit is
-/// its limit). None where this isn't known (other systems than Linux and
-/// macOS).
+/// its limit, and so is [`allow_memory`]'s). None where this isn't known
+/// (other systems than Linux and macOS).
 pub fn host_memory() -> Option<HostMemory> {
     #[cfg(target_os = "macos")]
-    return mac::host();
+    let m = mac::host()?;
     #[cfg(not(target_os = "macos"))]
-    host_memory_in(std::path::Path::new("/"))
+    let m = host_memory_in(std::path::Path::new("/"))?;
+    Some(match ALLOWED.load(Ordering::Relaxed) {
+        0 => m,
+        allowed => m.within(allowed, held_memory().unwrap_or(0)),
+    })
+}
+
+/// What this process may use, if someone said so (0: all there is).
+static ALLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// This process may use so many bytes of memory, as if the computer had no
+/// more.
+pub fn allow_memory(bytes: u64) {
+    ALLOWED.store(bytes, Ordering::Relaxed);
+}
+
+impl HostMemory {
+    /// As if there were `allowed` in all, of which `held` is used.
+    fn within(self, allowed: u64, held: u64) -> HostMemory {
+        HostMemory {
+            total: self.total.min(allowed),
+            free: self.free.min(allowed.saturating_sub(held)),
+            swap: 0,
+        }
+    }
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -29,6 +55,7 @@ fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
     let mut m = HostMemory {
         total: kilobytes(&info, "MemTotal:")?,
         free: kilobytes(&info, "MemAvailable:")?,
+        swap: kilobytes(&info, "SwapFree:").unwrap_or(0),
     };
     // Its control groups, from its own up.
     let top = root.join("sys/fs/cgroup");
@@ -44,10 +71,23 @@ fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
                 m.total = m.total.min(max);
                 m.free = m.free.min(max.saturating_sub(used.saturating_sub(cached)));
             }
+            if let (Some(max), Some(used)) = (number("memory.swap.max"), number("memory.swap.current")) {
+                m.swap = m.swap.min(max.saturating_sub(used));
+            }
             if !dir.pop() {
                 break;
             }
         }
+    }
+    // (Those of the older kind: a container sees its own at the top.)
+    let old = top.join("memory");
+    let number = |f: &str| read(old.join(f)).and_then(|s| s.trim().parse::<u64>().ok());
+    if let (Some(max), Some(used)) = (number("memory.limit_in_bytes"), number("memory.usage_in_bytes")) {
+        let stat = read(old.join("memory.stat")).unwrap_or_default();
+        let cached = ["total_active_file", "total_inactive_file"];
+        let cached = cached.map(|k| plain(&stat, k)).iter().sum::<u64>();
+        m.total = m.total.min(max);
+        m.free = m.free.min(max.saturating_sub(used.saturating_sub(cached)));
     }
     Some(m)
 }
@@ -102,9 +142,11 @@ mod mac {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
         let (free, files, spare) = (vm.free_count, vm.external_page_count, vm.purgeable_count);
         let free = (free as u64 + files as u64 + spare as u64) * page;
+        // (It writes what doesn't fit to files as large as it needs.)
         Some(HostMemory {
             total,
             free: free.min(total),
+            swap: total,
         })
     }
 
@@ -135,6 +177,42 @@ pub fn mind(on: bool) {
 
 pub(crate) fn minded() -> bool {
     MINDED.load(Ordering::Relaxed)
+}
+
+static PIECE: AtomicU64 = AtomicU64::new(u64::MAX);
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+static LOOK: OnceLock<fn(u64)> = OnceLock::new();
+
+/// The memory is looked at (see [`when_taken`]) whenever some `bytes` more of
+/// it were taken by what is drawn from here on. (A driver that runs on the CPU
+/// draws so far first: pictures take their memory when they are drawn in for
+/// the first time.)
+pub fn look_every(bytes: u64) {
+    PIECE.store(bytes, Ordering::SeqCst);
+}
+
+/// `look` looks at the memory, and may [`halt`] what takes it: so many bytes
+/// are taken next, at once.
+pub fn when_taken(look: fn(u64)) {
+    let _ = LOOK.set(look);
+}
+
+pub(crate) fn piece() -> u64 {
+    PIECE.load(Ordering::Relaxed)
+}
+
+/// So many bytes are taken.
+pub(crate) fn taking(bytes: u64) {
+    if TAKEN.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) > piece() {
+        look(bytes);
+    }
+}
+
+pub(crate) fn look(next: u64) {
+    TAKEN.store(0, Ordering::Relaxed);
+    if let Some(look) = LOOK.get() {
+        look(next);
+    }
 }
 
 static PIXELS: AtomicU64 = AtomicU64::new(0);
@@ -173,7 +251,9 @@ pub fn halted() -> Option<String> {
     halt_reason().clone()
 }
 
-pub(crate) fn may_go_on() -> Result<(), crate::GpuError> {
+/// An error if nothing more is given (see [`halt`]). Asked by whatever makes a
+/// lot out of little, again and again while it does.
+pub fn may_go_on() -> Result<(), crate::GpuError> {
     match halted() {
         Some(why) => Err(crate::GpuError::Halted(why)),
         None => Ok(()),
@@ -196,12 +276,18 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         };
-        write("proc/meminfo", "MemTotal:       64000000 kB\nMemFree:  1 kB\nMemAvailable:   32000000 kB\n");
+        write("proc/meminfo", "MemTotal:       64000000 kB\nMemFree:  1 kB\nMemAvailable:   32000000 kB\nSwapFree:  8000000 kB\n");
         let whole = HostMemory {
             total: 64_000_000 << 10,
             free: 32_000_000 << 10,
+            swap: 8_000_000 << 10,
         };
         assert_eq!(host_memory_in(&root), Some(whole));
+        // What someone said it may use is all there is.
+        let some = whole.within(5_000_000_000, 2_000_000_000);
+        assert_eq!((some.total, some.free, some.swap), (5_000_000_000, 3_000_000_000, 0));
+        assert_eq!(whole.within(u64::MAX, 1), HostMemory { swap: 0, ..whole });
+        assert_eq!(whole.within(1_000, 2_000).free, 0);
         // A group inside one with a limit, part of which is only cached files.
         write("proc/self/cgroup", "0::/a.slice/b.service\n");
         write("sys/fs/cgroup/a.slice/b.service/memory.max", "max\n");
@@ -209,8 +295,21 @@ mod tests {
         write("sys/fs/cgroup/a.slice/memory.max", "1000000\n");
         write("sys/fs/cgroup/a.slice/memory.current", "900000\n");
         write("sys/fs/cgroup/a.slice/memory.stat", "anon 5\nactive_file 100000\ninactive_file 50000\n");
+        write("sys/fs/cgroup/a.slice/b.service/memory.swap.max", "max\n");
+        write("sys/fs/cgroup/a.slice/memory.swap.max", "700000\n");
+        write("sys/fs/cgroup/a.slice/memory.swap.current", "100000\n");
         let m = host_memory_in(&root).unwrap();
-        assert_eq!((m.total, m.free), (1_000_000, 250_000));
+        assert_eq!((m.total, m.free, m.swap), (1_000_000, 250_000, 600_000));
+        // A container of the older kind.
+        std::fs::remove_dir_all(root.join("sys")).unwrap();
+        write("proc/self/cgroup", "9:memory:/docker/abc\n0::/system.slice\n");
+        write("sys/fs/cgroup/memory/memory.limit_in_bytes", "2000000\n");
+        write("sys/fs/cgroup/memory/memory.usage_in_bytes", "1500000\n");
+        write("sys/fs/cgroup/memory/memory.stat", "total_inactive_file 300000\ntotal_active_file 100000\n");
+        let m = host_memory_in(&root).unwrap();
+        assert_eq!((m.total, m.free), (2_000_000, 900_000));
+        write("sys/fs/cgroup/memory/memory.limit_in_bytes", "9223372036854771712\n");
+        assert_eq!(host_memory_in(&root), Some(whole), "no limit");
         std::fs::remove_dir_all(&root).unwrap();
         #[cfg(target_os = "linux")]
         {

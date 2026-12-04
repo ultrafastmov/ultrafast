@@ -351,8 +351,9 @@ impl Device {
     }
 
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture, GpuError> {
-        crate::host::may_go_on()?;
         let bytes = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel() as u64;
+        crate::host::taking(bytes);
+        crate::host::may_go_on()?;
         let shortage = || {
             let what = format!("texture {}x{} {:?}", desc.width, desc.height, desc.format);
             self.shortage(&what, bytes)
@@ -434,6 +435,7 @@ impl Device {
     /// Creates a shared storage buffer. With `init`, contents are copied in
     /// and the copy is counted as an upload.
     pub fn create_buffer(&self, len: usize, init: Option<&[u8]>) -> Result<Buffer, GpuError> {
+        crate::host::taking(len as u64);
         crate::host::may_go_on()?;
         let len = len.max(16);
         let raw = self
@@ -457,6 +459,7 @@ impl Device {
     /// A buffer only the GPU reads and writes (accumulators, simulation
     /// state). `read_buffer` / `write_buffer` must not be used on it.
     pub fn create_private_buffer(&self, len: usize) -> Result<Buffer, GpuError> {
+        crate::host::taking(len as u64);
         crate::host::may_go_on()?;
         let len = len.max(16);
         let raw = self

@@ -90,6 +90,18 @@ fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(400, "bad_request", message)
 }
 
+/// That the film that is worked on was told to stop, if it was: it takes too
+/// much memory.
+fn too_much() -> Option<ApiError> {
+    let (limit, why) = memory::server::over()?;
+    Some(ApiError::new(413, "over_limit", why).with("limit", limit))
+}
+
+/// What to answer for `e`, if it isn't that the film was told to stop.
+fn or_over(e: ApiError) -> ApiError {
+    too_much().unwrap_or(e)
+}
+
 fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
@@ -206,6 +218,10 @@ impl Engine {
     /// Parses and checks a request's document (references are still
     /// strings here) and its range.
     fn prepare(&self, document: &Value, range: Option<[f64; 2]>) -> Result<Prepared, ApiError> {
+        self.prepared(document, range).map_err(or_over)
+    }
+
+    fn prepared(&self, document: &Value, range: Option<[f64; 2]>) -> Result<Prepared, ApiError> {
         let text = canonical_json(document);
         let lim = &self.cfg.limits;
         if text.len() > lim.document_bytes {
@@ -283,6 +299,16 @@ impl Engine {
     /// Resolves the inputs and returns the document to render, reading only
     /// from `dir`.
     fn materialize(
+        &self,
+        document: &Value,
+        p: &Prepared,
+        grants: &Grants,
+        dir: &Path,
+    ) -> Result<(Document, crate::inputs::Resolved), ApiError> {
+        self.materialized(document, p, grants, dir).map_err(or_over)
+    }
+
+    fn materialized(
         &self,
         document: &Value,
         p: &Prepared,
@@ -938,14 +964,10 @@ impl Engine {
     }
 
     /// Runs `f`; a panic (a bug, or the GPU lost) rebuilds the renderer and
-    /// fails the request instead of the instance. So does a film with packs
-    /// that takes too much memory (`ultrafast_live::memory`): the new renderer
-    /// holds nothing of it.
+    /// fails the request instead of the instance. So does a film that takes
+    /// too much memory (`ultrafast_live::memory`): the new renderer holds
+    /// nothing of it.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Renderer) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        let too_much = || {
-            let why = ultrafast_gpu::halted()?;
-            Some(ApiError::new(413, "over_limit", why).with("limit", "pack_memory"))
-        };
         // (While it was read and checked.)
         let before = too_much();
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match before {
@@ -972,7 +994,10 @@ impl Engine {
         // (Nothing of it is worked on from here on: what is made anew may have
         // memory.)
         ultrafast_graph::pack::rest();
+        memory::server::rest();
         memory::let_go_of_all(|| self.renew());
+        // (What else the request asks for.)
+        memory::server::begin();
         match over {
             Some(e) => out.map_err(|_| e),
             None => out,
@@ -981,6 +1006,9 @@ impl Engine {
 
     /// A renderer that holds nothing.
     fn renew(&mut self) {
+        // (Two of them at once need more room than there may be.)
+        let pictures = std::panic::AssertUnwindSafe(|| self.renderer.release_gpu());
+        let _ = std::panic::catch_unwind(pictures);
         match Device::new()
             .map_err(|e| e.to_string())
             .and_then(|d| Renderer::new(d).map_err(|e| e.to_string()))
@@ -990,10 +1018,32 @@ impl Engine {
         }
     }
 
+    /// The server is about to draw its first film. What it began with and no
+    /// longer needs (a compiler for each thread that compiled something) is let
+    /// go if there is little room besides.
+    pub fn settle(&mut self) {
+        if memory::server::began_with_much() {
+            memory::let_go_of_all(|| self.renew());
+        }
+    }
+
+    /// A film is worked on from here on. What earlier ones left is let go if
+    /// there is little room besides.
+    pub fn begin(&mut self) {
+        memory::server::begin();
+        if memory::server::room_is_short() {
+            memory::let_go(|| self.renderer.release_gpu());
+        }
+        if memory::server::room_is_short() {
+            memory::let_go_of_all(|| self.renew());
+        }
+    }
+
     /// Whatever film was worked on, it is no longer. What those with packs
     /// left is let go, if it is much: it would count as the next one's.
     pub fn rest(&mut self) {
         ultrafast_graph::pack::rest();
+        memory::server::rest();
         memory::between_films(&mut self.renderer);
         if memory::much_is_kept() {
             memory::let_go_of_all(|| self.renew());
@@ -1259,6 +1309,9 @@ impl Engine {
             .into_iter()
             .map(|i| serde_json::json!({"node": i.node, "severity": i.severity, "message": i.message}))
             .collect();
+        if let Some(e) = too_much() {
+            return answer(vec![serde_json::json!({"node": "", "severity": "error", "message": e.message})]);
+        }
         if issues.iter().any(|i| i["severity"] == "error") {
             return answer(issues);
         }

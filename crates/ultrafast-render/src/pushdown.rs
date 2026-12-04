@@ -40,7 +40,7 @@
 //!   needs (see `Renderer::fineness`).
 
 use std::collections::{BTreeMap, HashMap};
-use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing, stopped};
 
 /// Pixelwise ops: transforming their inputs is the same as transforming
 /// their output.
@@ -399,7 +399,7 @@ fn shared(flat: &Flat, known: &mut Known) -> Vec<(NodeId, NodeId)> {
 /// A copy of the node `id` for the transform `t`, with everything under it
 /// when it is evaluated whole inside a kernel. Returns its id.
 fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known, most: usize) -> NodeId {
-    let deep = flat.doc.nodes.len() <= most && below(&flat.doc.nodes, id, known).inline;
+    let deep = flat.doc.nodes.len() <= most && !stopped() && below(&flat.doc.nodes, id, known).inline;
     let name = format!("{id}/{t}");
     let mut copy = flat.doc.nodes[id].clone();
     if deep {
@@ -426,6 +426,9 @@ fn unshare(flat: &mut Flat, most: usize) -> bool {
             return flat.doc.nodes.len() <= most;
         }
         for (t, s) in found {
+            if stopped() {
+                return false;
+            }
             let id = copy_for(flat, &t, &s, &mut known, most);
             let n = flat.doc.nodes.get_mut(&t).expect("transform");
             n.inputs.insert("source".into(), id);
@@ -504,7 +507,7 @@ impl Push<'_> {
             return id.clone();
         }
         let id = format!("{t}~{n}");
-        if self.nodes.len() <= self.most && worth_moving(self.nodes, n, &mut self.known) {
+        if self.nodes.len() <= self.most && !stopped() && worth_moving(self.nodes, n, &mut self.known) {
             let mut copy = self.nodes[n].clone();
             let inputs: Vec<(String, String)> = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
             for (port, src) in inputs {
@@ -575,7 +578,7 @@ pub fn distribute(flat: &mut Flat, most: usize) -> bool {
         most,
     };
     for t in order {
-        if p.nodes.len() > most {
+        if p.nodes.len() > most || stopped() {
             return false;
         }
         // (As it is by now: the transform of a transform moves what that one

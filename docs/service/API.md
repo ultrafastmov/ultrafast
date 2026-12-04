@@ -503,7 +503,7 @@ succeed later. Fixtures: [fixtures/errors/](fixtures/errors/).
 | 404 | `not_found` | No such route, job, upload or template (or not the caller's). |
 | 409 | `output_conflict` | `output.uri` exists and is not this request's render. `object`: its identity. |
 | 409 | `job_started` | `DELETE` on a job that is no longer queued. `job_status`. |
-| 413 | `over_limit` | A limit exceeded: an inline video over 32 MiB (use storage or a job), a body, a document, an input or an upload too large; a film that uses packs taking too much of the server's memory (`limit` is `pack_memory`). `limit`, `value`, `max`. |
+| 413 | `over_limit` | A limit exceeded: an inline video over 32 MiB (use storage or a job), a body, a document, an input or an upload too large; a film taking too much of the server's memory (`limit` is `memory`, or `pack_memory` if it uses packs and took more than those may). `limit`, `value`, `max`. |
 | 422 | `input_unavailable` | An input could not be fetched, is not at that version, or failed its integrity check. `location`, `reason`. |
 | 429 | `busy` | More requests waiting than the server queues (`limit: "queue"`, `max`: `ULTRAFAST_QUEUE`), or on Cloud more concurrent renders than the key may run (`limit: "concurrency"`). `retry_after_s`, also the `Retry-After` header: about how long the requests waiting need, from how long requests have been taking. `retry: true`. |
 | 500 | `render_failed` | The render itself failed (a bug or a GPU fault; the server recovers). `retry: true`. |
@@ -525,6 +525,7 @@ succeed later. Fixtures: [fixtures/errors/](fixtures/errors/).
 | Synchronous wall time | 10 minutes | |
 | Inline video | 32 MiB | |
 | Requests waiting for the GPU | 128 | `ULTRAFAST_QUEUE` |
+| Memory | all there is (a container's limit), but for the last 1/32 | `ULTRAFAST_MEMORY_MB` |
 | Concurrent renders per key (Cloud) | per plan | |
 
 One server renders one thing at a time on its GPU, in the order requests
