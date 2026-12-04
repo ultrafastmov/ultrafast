@@ -3,6 +3,27 @@
 
 use super::*;
 
+/// How many outlines of a node are kept (what it looks like now; color glyphs
+/// look otherwise at other sizes), and how many cuts of one: those of the
+/// sizes this frame and the last one saw it at (copies of a layer, two
+/// cameras, a blur's steps in a zoom).
+const OUTLINES_KEPT: usize = 3;
+const CUTS_KEPT: usize = 64;
+/// What the cuts of one outline may come to, in lines, when they are more than
+/// two.
+const CUT_LINES: usize = 1 << 20;
+
+/// A node's outline, kept.
+pub(crate) struct Built {
+    /// What the node shows ([`geom::content_key`]), and the size its color
+    /// glyphs are picked for.
+    content: u64,
+    strike: i32,
+    outline: Arc<geom::Outline>,
+    /// Its cuts: the step of sizes, the last frame that used it.
+    cuts: Vec<(i32, u64, Arc<geom::Cut>)>,
+}
+
 impl Renderer {
     /// Flattened geometry for a raster node, rebuilt only when its key
     /// changes, on texels `px` frame px wide.
@@ -31,47 +52,77 @@ impl Renderer {
         outer: ops::Affine,
         key: u64,
     ) -> Result<Arc<geom::Geometry>, RenderError> {
-        if let Some((k, _, _, g)) = self.geometry.get(name)
+        if let Some((k, g)) = self.geometry.get(name)
             && *k == key
         {
             return Ok(g.clone());
         }
+        // The outline is worked out at no size and no place of its own, cut for
+        // the size this frame shows it at, and put where it shows it. So it
+        // is the same whichever frames were drawn before it, and one that only
+        // moves, turns or zooms a little is not cut again.
         let node = &doc.nodes[id];
         let content = geom::content_key(node, t);
-        let full = outer.mul(geom::placement_affine(node, t));
-        // Moved, turned or shrunk but otherwise unchanged (the common
-        // animated case): map the geometry as last built instead of building
-        // it again (curves flattened for its size stay as fine; grown, it is
-        // built again).
-        if let Some((_, c, built_at, built)) = self.built.get(name)
-            && *c == content
-            && let Some(back) = built_at.inverse()
-        {
-            let m = full.mul(back);
-            let same_linear = (0..4).all(|i| (built_at.0[i] - full.0[i]).abs() < 1e-9);
-            // Largest stretch of the 2x2 part: its biggest singular value.
-            let [a, b, cc, d, ..] = m.0;
-            let (p, q) = ((a * a + b * b + cc * cc + d * d) / 2.0, (a * d - b * cc).abs());
-            let stretch = (p + (p * p - q * q).max(0.0).sqrt()).sqrt();
-            if same_linear || stretch <= 1.0005 {
-                let g = Arc::new(if same_linear {
-                    built.translated(full.0[4] - built_at.0[4], full.0[5] - built_at.0[5])
-                } else {
-                    built.transformed(m.0)
-                });
-                self.geometry.insert(name.to_string(), (key, content, full, g.clone()));
-                return Ok(g);
-            }
-        }
-        let g = Arc::new(match node.op.as_str() {
-            "text" => geom::text_node(id, node, &doc.format, t, outer, &mut self.fonts, &self.base_dir)?,
-            _ => geom::path(id, node, &doc.format, t, outer)?,
+        let step = geom::size_step(outer.stretch().0);
+        let strike = geom::strike_step(step);
+        let kept = self.built.get(id).and_then(|all| {
+            all.iter()
+                .position(|b| b.content == content && (b.strike == strike || !b.outline.has_images()))
         });
-        if let Some(m) = reveal_falls_short(node, g.units) {
-            self.diagnose(id, m);
-        }
-        self.geometry.insert(name.to_string(), (key, content, full, g.clone()));
-        self.built.insert(name.to_string(), (key, content, full, g.clone()));
+        let at = match kept {
+            Some(at) => at,
+            None => {
+                self.made += 1;
+                let outline = Arc::new(geom::outline_at_rest(
+                    id,
+                    node,
+                    &doc.format,
+                    t,
+                    geom::strike_size(strike),
+                    &mut self.fonts,
+                    &self.base_dir,
+                )?);
+                if let Some(m) = reveal_falls_short(node, outline.units()) {
+                    self.diagnose(id, m);
+                }
+                let all = self.built.entry(id.to_string()).or_default();
+                if all.len() == OUTLINES_KEPT {
+                    all.remove(0);
+                }
+                all.push(Built {
+                    content,
+                    strike,
+                    outline,
+                    cuts: Vec::new(),
+                });
+                all.len() - 1
+            }
+        };
+        let now = self.frame_no;
+        let built = &mut self.built.get_mut(id).expect("just made")[at];
+        let step = match built.outline.is_straight() {
+            true => 0,
+            false => step,
+        };
+        let cut = match built.cuts.iter_mut().find(|c| c.0 == step) {
+            Some(c) => {
+                c.1 = now;
+                c.2.clone()
+            }
+            None => {
+                self.cuts += 1;
+                let cut = Arc::new(built.outline.cut(geom::size_of(step), usize::MAX));
+                built.cuts.retain(|c| c.1 + 1 >= now);
+                built.cuts.push((step, now, cut.clone()));
+                let mut lines: usize = built.cuts.iter().map(|c| c.2.count()).sum();
+                while built.cuts.len() > CUTS_KEPT || built.cuts.len() > 2 && lines > CUT_LINES {
+                    lines -= built.cuts.remove(0).2.count();
+                }
+                cut
+            }
+        };
+        let g = Arc::new(cut.placed(&geom::outline_place(node, t, outer)));
+        self.geometry.insert(name.to_string(), (key, g.clone()));
         Ok(g)
     }
 
