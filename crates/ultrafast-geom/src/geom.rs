@@ -7,7 +7,7 @@
 //! label costs nothing per frame; an animated one re-flattens only.
 
 use crate::{Affine, GeomError, text};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Shape, Vec2};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -120,6 +120,309 @@ impl Geometry {
 
 /// Flattening tolerance in output pixels.
 const TOLERANCE: f64 = 0.1;
+
+/// How far from its curve a line of a [`Cut`] may be, about. (Curves are
+/// halved, so their lines are all about that far off, and all on one side:
+/// at any size they show no more than lines spread evenly at [`TOLERANCE`].)
+const CUT: f64 = TOLERANCE * 0.4;
+
+/// The outline of a layer at no size and no place of its own. What it looks
+/// like at a size is [`Outline::cut`], and where that goes is
+/// [`Cut::placed`]: neither depends on what was drawn before.
+#[derive(Debug, Clone, Default)]
+pub struct Outline {
+    /// Filled paths with curves, their weights and their color groups.
+    paths: Vec<(BezPath, f32, u32)>,
+    /// Or the lines of one without any: the same at every size.
+    straight: Option<Arc<Runs>>,
+    /// As [`Geometry::groups`].
+    groups: Vec<Option<[f32; 4]>>,
+    images: Vec<GlyphImage>,
+    units: usize,
+}
+
+impl Outline {
+    fn new(paths: Vec<(BezPath, f32, u32)>) -> Outline {
+        match paths.iter().all(|p| is_straight(&p.0)) {
+            true => Outline {
+                straight: Some(Arc::new(Runs::of(&paths, 1.0, usize::MAX))),
+                ..Default::default()
+            },
+            false => Outline {
+                paths,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A text's glyph units laid out (see [`Geometry::units`]).
+    pub fn units(&self) -> usize {
+        self.units
+    }
+
+    /// Whether what it shows depends on the size it is seen at (color glyphs
+    /// are bitmaps, picked by size).
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    /// Whether it is the same lines at every size.
+    pub fn is_straight(&self) -> bool {
+        self.straight.is_some()
+    }
+
+    /// Cut into lines fine enough where it is seen at `size` (texels per
+    /// unit), so that what changes with the size changes smoothly. It ends
+    /// once curves come to `most` lines.
+    pub fn cut(self: &Arc<Outline>, size: f64, most: usize) -> Cut {
+        Cut {
+            outline: self.clone(),
+            lines: match &self.straight {
+                Some(lines) => lines.clone(),
+                None => Arc::new(Runs::of(&self.paths, size, most)),
+            },
+        }
+    }
+}
+
+/// Lines end to end.
+#[derive(Debug, Default)]
+struct Runs {
+    points: Vec<[f64; 2]>,
+    /// How many of the points each has, its weight and its color group.
+    runs: Vec<(u32, f32, u32)>,
+}
+
+impl Runs {
+    fn of(paths: &[(BezPath, f32, u32)], size: f64, most: usize) -> Runs {
+        let mut r = Runs::default();
+        let mut left = most;
+        for (path, weight, group) in paths {
+            let mut new = true;
+            let made = cut_lines(path, size, left, &mut |a, b| {
+                if new || r.points.last() != Some(&[a.x, a.y]) {
+                    r.runs.push((1, *weight, *group));
+                    r.points.push([a.x, a.y]);
+                    new = false;
+                }
+                r.runs.last_mut().expect("just begun").0 += 1;
+                r.points.push([b.x, b.y]);
+            });
+            left = left.saturating_sub(made);
+            if left == 0 {
+                break;
+            }
+        }
+        r.points.shrink_to_fit();
+        r
+    }
+}
+
+/// An [`Outline`] cut into straight lines for a size.
+#[derive(Debug, Clone, Default)]
+pub struct Cut {
+    outline: Arc<Outline>,
+    lines: Arc<Runs>,
+}
+
+impl Cut {
+    /// How many lines it is.
+    pub fn count(&self) -> usize {
+        self.lines.points.len() - self.lines.runs.len()
+    }
+
+    /// The lines put where `m` maps them to, in output pixels.
+    pub fn placed(&self, m: &Affine) -> Geometry {
+        let mut g = Geometry::empty();
+        g.segments.reserve_exact(self.count() * 8);
+        let [a, b, c, d, e, f] = m.0;
+        let at = |p: &[f64; 2]| Point::new(a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f);
+        let mut rest = &self.lines.points[..];
+        for &(n, weight, group) in &self.lines.runs {
+            let (run, after) = rest.split_at(n as usize);
+            rest = after;
+            let mut last = at(&run[0]);
+            for p in &run[1..] {
+                let next = at(p);
+                g.push(last, next, weight, group);
+                last = next;
+            }
+        }
+        g.groups = self.outline.groups.clone();
+        g.units = self.outline.units;
+        for im in &self.outline.images {
+            let mut im = im.clone();
+            im.xf = m.mul(Affine(im.xf)).0;
+            g.push_image(im);
+        }
+        g
+    }
+}
+
+/// Whether a path has no curves.
+fn is_straight(path: &BezPath) -> bool {
+    !path
+        .elements()
+        .iter()
+        .any(|e| matches!(e, PathEl::QuadTo(..) | PathEl::CurveTo(..)))
+}
+
+/// How finely the size a layer is seen at is told apart: so many steps to
+/// the octave. (Between two steps an outline moves by less than a hundredth
+/// of a pixel, and a turn, which is off by some billionths, stays in its
+/// step.)
+const SIZE_STEPS: f64 = 64.0;
+
+/// The step of sizes that `stretch` (texels per unit) is in: pure in
+/// `stretch`, whatever was drawn before.
+pub fn size_step(stretch: f64) -> i32 {
+    (stretch.log2() * SIZE_STEPS)
+        .round()
+        .clamp(-12.0 * SIZE_STEPS, 30.0 * SIZE_STEPS) as i32
+}
+
+/// The size of a [`size_step`].
+pub fn size_of(step: i32) -> f64 {
+    2f64.powf(step as f64 / SIZE_STEPS)
+}
+
+/// Which half octave a [`size_step`] is in, from which a color glyph's bitmap
+/// is picked: never smaller than it needs.
+pub fn strike_step(step: i32) -> i32 {
+    (step + 31).div_euclid(32)
+}
+
+/// The size of a [`strike_step`].
+pub fn strike_size(strike: i32) -> f64 {
+    2f64.powf(strike as f64 / 2.0)
+}
+
+/// How often a curve is halved at most: one that bends around five billion
+/// pixels needs that.
+const MOST_HALVINGS: u32 = 18;
+
+/// Cuts `path` into closed contours of straight lines where it is seen at
+/// `size` texels per unit (fills need every subpath closed, whether or not
+/// the data closes it). Nothing jumps as the size changes: a curve is halved
+/// where it bends too much for a line, its halves again, and the point they
+/// meet at comes out of the middle of the line it splits, the closer to the
+/// curve the larger it is. The lines stay within about [`CUT`] of the
+/// curve. It ends once they are `most` or more; how many they are.
+fn cut_lines(path: &BezPath, size: f64, most: usize, line: &mut impl FnMut(Point, Point)) -> usize {
+    let mut made = 0;
+    let mut line = |a: Point, b: Point| {
+        if a != b {
+            made += 1;
+            line(a, b);
+        }
+        made
+    };
+    let mut start = Point::ZERO;
+    let mut last = Point::ZERO;
+    let mut open = false;
+    for el in path.iter() {
+        let mut so_far = 0;
+        match el {
+            PathEl::MoveTo(p) => {
+                if open {
+                    so_far = line(last, start);
+                }
+                start = p;
+                last = p;
+                open = true;
+            }
+            PathEl::LineTo(p) => {
+                so_far = line(last, p);
+                last = p;
+            }
+            PathEl::QuadTo(a, p) => {
+                cut_curve([last, a, a, p], true, size, &mut |_, a, b| so_far = line(a, b));
+                last = p;
+            }
+            PathEl::CurveTo(a, b, p) => {
+                cut_curve([last, a, b, p], false, size, &mut |_, a, b| so_far = line(a, b));
+                last = p;
+            }
+            PathEl::ClosePath => {
+                so_far = line(last, start);
+                last = start;
+                open = false;
+            }
+        }
+        if so_far >= most {
+            return so_far;
+        }
+    }
+    match open {
+        true => line(last, start),
+        false => made,
+    }
+}
+
+/// The lines of one curve at `size`, and which part of it each stands for: a
+/// cubic, or with `quad` a quadratic (its one control point twice).
+fn cut_curve(p: [Point; 4], quad: bool, size: f64, line: &mut impl FnMut([f64; 2], Point, Point)) {
+    // Its second derivative, at its start and its end: in between, it changes
+    // evenly.
+    let second = |a: Point, b: Point, c: Point| (a.to_vec2() + c.to_vec2()) - b.to_vec2() * 2.0;
+    let bend = match quad {
+        true => [second(p[0], p[1], p[3]) * 2.0; 2],
+        false => [second(p[0], p[1], p[2]) * 6.0, second(p[1], p[2], p[3]) * 6.0],
+    };
+    let ends = [(0.0, p[0], bend[0].hypot()), (1.0, p[3], bend[1].hypot())];
+    let mut halves = Halves {
+        p,
+        quad,
+        bend,
+        scale: size / (8.0 * CUT),
+        line,
+    };
+    halves.cut(ends[0], ends[1], 0);
+}
+
+/// A curve being cut.
+struct Halves<'a, F> {
+    p: [Point; 4],
+    quad: bool,
+    /// Its second derivative at its start and its end.
+    bend: [Vec2; 2],
+    /// Times a bend and the square of a step: how far a line over that step
+    /// is off the curve, in tolerances.
+    scale: f64,
+    line: &'a mut F,
+}
+
+impl<F: FnMut([f64; 2], Point, Point)> Halves<'_, F> {
+    /// The lines from one point to another: where on the curve they are, where
+    /// the lines meet there, and how much the curve bends there.
+    fn cut(&mut self, from: (f64, Point, f64), to: (f64, Point, f64), depth: u32) {
+        let step = to.0 - from.0;
+        let off = from.2.max(to.2) * step * step * self.scale;
+        // (Not a number: no halves.)
+        if !(off > 1.0) || depth == MOST_HALVINGS {
+            (self.line)([from.0, to.0], from.1, to.1);
+            return;
+        }
+        // Where the halves meet: from 0, in the middle of the line, to 1, on
+        // the curve, which it is on before either half is halved itself.
+        let grown = if off < 4.0 { off.log2() * 0.5 } else { 1.0 };
+        let t = 0.5 * (from.0 + to.0);
+        let middle = from.1.midpoint(to.1);
+        let at = middle + (self.at(t) - middle) * grown;
+        let bent = self.bend[0].lerp(self.bend[1], t).hypot();
+        self.cut(from, (t, at, bent), depth + 1);
+        self.cut((t, at, bent), to, depth + 1);
+    }
+
+    fn at(&self, t: f64) -> Point {
+        let s = 1.0 - t;
+        let [a, b, c, d] = self.p.map(Point::to_vec2);
+        match self.quad {
+            true => (a * (s * s) + b * (2.0 * s * t) + d * (t * t)).to_point(),
+            false => (a * (s * s * s) + b * (3.0 * s * s * t) + c * (3.0 * s * t * t) + d * (t * t * t)).to_point(),
+        }
+    }
+}
 
 /// Appends `path` (already in output space) as closed contours: fills need
 /// every subpath closed, whether or not the data closes it.
@@ -1576,6 +1879,17 @@ fn placement(r: &Reader, default_anchor: [f64; 2]) -> Affine {
         .mul(Affine::translate(-anchor[0], -anchor[1]))
 }
 
+/// [`placement`] with no `position`: how a node is turned and sized about its
+/// anchor.
+fn turn(r: &Reader, default_anchor: [f64; 2]) -> Affine {
+    let anchor = r.vecn("anchor", &default_anchor);
+    let scale = r.vecn("scale", &[1.0, 1.0]);
+    let rot = r.num("rotation", 0.0).to_radians();
+    Affine::rotate(rot)
+        .mul(Affine::scale(scale[0], scale[1]))
+        .mul(Affine::translate(-anchor[0], -anchor[1]))
+}
+
 fn to_kurbo(a: Affine) -> kurbo::Affine {
     kurbo::Affine::new(a.0)
 }
@@ -1768,18 +2082,23 @@ fn shape_path(r: &Reader, kind: &str, fmt: &Format) -> BezPath {
 
 /// Builds the geometry of a `path` node under `outer` (absorbed transforms).
 pub fn path(id: &str, node: &Node, fmt: &Format, t: f64, outer: Affine) -> Result<Geometry, GeomError> {
-    let r = Reader { id, node, t };
-    let local = local_path(id, node, fmt, t)?;
     let xf = outer.mul(placement_affine(node, t));
     let mut g = Geometry::empty();
-    match stroke_style(&r)? {
+    flatten_closed(&path_outline(id, node, fmt, t, xf)?, 1.0, 0, &mut g);
+    Ok(g)
+}
+
+/// A `path` node's filled outline where `xf` puts its own space.
+fn path_outline(id: &str, node: &Node, fmt: &Format, t: f64, xf: Affine) -> Result<BezPath, GeomError> {
+    let r = Reader { id, node, t };
+    let local = local_path(id, node, fmt, t)?;
+    Ok(match stroke_style(&r)? {
         Some(style) => {
             // Stroke in local space so width scales with the transform.
-            flatten_closed(&(to_kurbo(xf) * outlined(&local, &style)), 1.0, 0, &mut g);
+            to_kurbo(xf) * outlined(&local, &style)
         }
-        None => flatten_closed(&(to_kurbo(xf) * local), 1.0, 0, &mut g),
-    }
-    Ok(g)
+        None => to_kurbo(xf) * local,
+    })
 }
 
 /// A path's outline in its own space: morphed, trimmed and roughened, not yet
@@ -2423,7 +2742,7 @@ pub fn text_paths(
     fonts: &mut Fonts,
     base: &Path,
 ) -> Result<TextPaths, GeomError> {
-    layout_text(id, node, fmt, t, outer, fonts, base).map(|(paths, _, _)| paths)
+    layout_text(id, node, fmt, t, text_place(id, node, t, outer), 1.0, fonts, base).map(|(paths, _, _)| paths)
 }
 
 /// A text node's glyph outlines and colors ([`text_paths`]) and its color
@@ -2437,16 +2756,25 @@ pub fn text_layout(
     fonts: &mut Fonts,
     base: &Path,
 ) -> Result<(TextPaths, Vec<GlyphImage>), GeomError> {
-    layout_text(id, node, fmt, t, outer, fonts, base).map(|(paths, images, _)| (paths, images))
+    layout_text(id, node, fmt, t, text_place(id, node, t, outer), 1.0, fonts, base)
+        .map(|(paths, images, _)| (paths, images))
 }
 
-/// [`text_layout`], and the glyph units laid out (what `reveal` counts).
+/// Where `outer` puts a text's own space.
+fn text_place(id: &str, node: &Node, t: f64, outer: Affine) -> Affine {
+    outer.mul(placement(&Reader { id, node, t }, [0.0, 0.0]))
+}
+
+/// [`text_layout`] where `xf` puts the text's own space, seen at `seen` times
+/// the size that gives it, and the glyph units laid out (what `reveal`
+/// counts).
 fn layout_text(
     id: &str,
     node: &Node,
     fmt: &Format,
     t: f64,
-    outer: Affine,
+    xf: Affine,
+    seen: f64,
     fonts: &mut Fonts,
     base: &Path,
 ) -> Result<(TextPaths, Vec<GlyphImage>, usize), GeomError> {
@@ -2519,11 +2847,10 @@ fn layout_text(
     let softness = r.num("reveal_softness", 1.0).max(1e-3);
     let reveal_offset = r.vecn("reveal_offset", &[0.0, 0.0]);
 
-    let xf = outer.mul(placement(&r, [0.0, 0.0]));
     let style = stroke_style(&r)?;
     // Output pixels per layout pixel: color glyphs pick their bitmap strike
     // by the size they appear at.
-    let screen_scale = (xf.0[0] * xf.0[3] - xf.0[1] * xf.0[2]).abs().sqrt().max(1e-6);
+    let screen_scale = seen * (xf.0[0] * xf.0[3] - xf.0[1] * xf.0[2]).abs().sqrt().max(1e-6);
     let mut images: Vec<GlyphImage> = Vec::new();
 
     // Per-glyph animators: each glyph evaluates the glyph_* params at its
@@ -3029,7 +3356,8 @@ pub fn text_node(
     base: &Path,
 ) -> Result<Geometry, GeomError> {
     let mut g = Geometry::empty();
-    let ((paths, groups), images, units) = layout_text(id, node, fmt, t, outer, fonts, base)?;
+    let xf = text_place(id, node, t, outer);
+    let ((paths, groups), images, units) = layout_text(id, node, fmt, t, xf, 1.0, fonts, base)?;
     for (path, w, group) in paths {
         flatten_closed(&path, w, group, &mut g);
     }
@@ -3039,6 +3367,54 @@ pub fn text_node(
         g.push_image(im);
     }
     Ok(g)
+}
+
+/// The outline of a `path` or `text` node at no place of its own: its
+/// `position` and what it is under are put on by [`Cut::placed`]. `strike`
+/// is the size color glyphs are picked for ([`strike_size`]). Depends on
+/// nothing but the node's [`content_key`] and, where it has color glyphs, the
+/// strike.
+pub fn outline_at_rest(
+    id: &str,
+    node: &Node,
+    fmt: &Format,
+    t: f64,
+    strike: f64,
+    fonts: &mut Fonts,
+    base: &Path,
+) -> Result<Outline, GeomError> {
+    match node.op.as_str() {
+        "text" => {
+            let xf = turn(&Reader { id, node, t }, [0.0, 0.0]);
+            let ((paths, groups), images, units) = layout_text(id, node, fmt, t, xf, strike, fonts, base)?;
+            Ok(Outline {
+                groups,
+                images,
+                units,
+                ..Outline::new(paths)
+            })
+        }
+        _ => {
+            // (A shape's placement is in its outline.)
+            let xf = match node.params.contains_key(SHAPE) {
+                true => Affine::IDENTITY,
+                false => turn(&Reader { id, node, t }, [0.0, 0.0]),
+            };
+            Ok(Outline::new(vec![(path_outline(id, node, fmt, t, xf)?, 1.0, 0)]))
+        }
+    }
+}
+
+/// Where a node's outline from [`outline_at_rest`] goes under `outer`.
+pub fn outline_place(node: &Node, t: f64, outer: Affine) -> Affine {
+    let at = match node.params.contains_key(SHAPE) {
+        true => [0.0, 0.0],
+        false => {
+            let p = Reader { id: "", node, t }.vecn("position", &[0.0, 0.0]);
+            [p[0], p[1]]
+        }
+    };
+    outer.mul(Affine::translate(at[0], at[1]))
 }
 
 /// The node's own placement affine at `t` (position, anchor, scale,
@@ -3056,86 +3432,19 @@ pub fn placement_affine(node: &Node, t: f64) -> Affine {
 /// geometries with equal content keys and the same linear transform differ
 /// only by a translation.
 pub fn content_key(node: &Node, t: f64) -> u64 {
-    let mut n = node.clone();
-    n.params.remove("position");
-    geometry_key(&n, t, &Affine::IDENTITY)
-}
-
-impl Geometry {
-    /// The same geometry moved by (dx, dy).
-    /// The geometry mapped through the affine `m` (output px to output px):
-    /// type that turns or scales but keeps its shape.
-    pub fn transformed(&self, m: [f64; 6]) -> Geometry {
-        let map = |x: f32, y: f32| {
-            let (x, y) = (x as f64, y as f64);
-            ((m[0] * x + m[2] * y + m[4]) as f32, (m[1] * x + m[3] * y + m[5]) as f32)
-        };
-        let mut out = Geometry::empty();
-        out.segments = self.segments.clone();
-        for s in out.segments.chunks_exact_mut(8) {
-            let (ax, ay) = map(s[0], s[1]);
-            let (bx, by) = map(s[2], s[3]);
-            s[..4].copy_from_slice(&[ax, ay, bx, by]);
-            out.bounds = [
-                out.bounds[0].min(ax.min(bx)),
-                out.bounds[1].min(ay.min(by)),
-                out.bounds[2].max(ax.max(bx)),
-                out.bounds[3].max(ay.max(by)),
-            ];
-        }
-        out.groups = self.groups.clone();
-        out.units = self.units;
-        for im in &self.images {
-            let x = im.xf;
-            let mut im = im.clone();
-            im.xf = [
-                m[0] * x[0] + m[2] * x[1],
-                m[1] * x[0] + m[3] * x[1],
-                m[0] * x[2] + m[2] * x[3],
-                m[1] * x[2] + m[3] * x[3],
-                m[0] * x[4] + m[2] * x[5] + m[4],
-                m[1] * x[4] + m[3] * x[5] + m[5],
-            ];
-            out.push_image(im);
-        }
-        out
-    }
-
-    pub fn translated(&self, dx: f64, dy: f64) -> Geometry {
-        let (dx, dy) = (dx as f32, dy as f32);
-        let mut segments = self.segments.clone();
-        for s in segments.chunks_exact_mut(8) {
-            s[0] += dx;
-            s[1] += dy;
-            s[2] += dx;
-            s[3] += dy;
-        }
-        let b = self.bounds;
-        let images = self
-            .images
-            .iter()
-            .map(|im| {
-                let mut im = im.clone();
-                im.xf[4] += dx as f64;
-                im.xf[5] += dy as f64;
-                im
-            })
-            .collect();
-        Geometry {
-            segments,
-            bounds: [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy],
-            groups: self.groups.clone(),
-            images,
-            units: self.units,
-        }
-    }
+    keyed(node, t, &Affine::IDENTITY, Some("position"))
 }
 
 /// Stable hash of everything a geometry depends on, for caching.
 pub fn geometry_key(node: &Node, t: f64, outer: &Affine) -> u64 {
+    keyed(node, t, outer, None)
+}
+
+/// [`geometry_key`], apart from the param `without`.
+fn keyed(node: &Node, t: f64, outer: &Affine, without: Option<&str>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     node.op.hash(&mut h);
-    for (k, p) in &node.params {
+    for (k, p) in node.params.iter().filter(|(k, _)| Some(k.as_str()) != without) {
         k.hash(&mut h);
         match p {
             Param::Text(s) => s.hash(&mut h),
@@ -3198,6 +3507,154 @@ mod tests {
         let g = path("p", &n, &fmt, 0.0, Affine::IDENTITY).unwrap();
         assert_eq!(g.count(), 4);
         assert_eq!(g.bounds, [10.0, 10.0, 20.0, 20.0]);
+    }
+
+    /// The points a curve is cut into at `size`, and where on it they are.
+    fn points_of(p: &[Point], size: f64) -> Vec<(f64, Point)> {
+        let mut out = vec![(0.0, p[0])];
+        let (whole, quad) = match *p {
+            [a, b, c] => ([a, b, b, c], true),
+            [a, b, c, d] => ([a, b, c, d], false),
+            _ => unreachable!(),
+        };
+        cut_curve(whole, quad, size, &mut |part, _, b| out.push((part[1], b)));
+        out
+    }
+
+    /// Where those lines are at `t` (0 to 1).
+    fn walked(v: &[(f64, Point)], t: f64) -> Point {
+        let i = v.partition_point(|q| q.0 <= t).clamp(1, v.len() - 1);
+        let (a, b) = (v[i - 1], v[i]);
+        a.1.lerp(b.1, (t - a.0) / (b.0 - a.0))
+    }
+
+    /// The point of a curve at `t`.
+    fn on(p: &[Point], t: f64) -> Point {
+        let mut q = p.to_vec();
+        while q.len() > 1 {
+            q = q.windows(2).map(|w| w[0].lerp(w[1], t)).collect();
+        }
+        q[0]
+    }
+
+    /// Curves of all sizes and bends (from a fixed seed), each with sizes it
+    /// is seen at.
+    fn curves() -> Vec<(Vec<Point>, f64)> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut out = Vec::new();
+        for _ in 0..300 {
+            let reach = 10f64.powf(0.3 + 2.2 * next());
+            let n = 3 + (next() * 2.0) as usize;
+            let p: Vec<Point> = (0..n)
+                .map(|_| Point::new(reach * (2.0 * next() - 1.0), reach * (2.0 * next() - 1.0)))
+                .collect();
+            out.push((p, 2f64.powf(-3.0 + 9.0 * next())));
+        }
+        out
+    }
+
+    /// Lines stay within a little more than the tolerance of the curve.
+    #[test]
+    fn a_curve_is_cut_fine_enough_for_its_size() {
+        for (p, size) in curves() {
+            let v = points_of(&p, size);
+            for i in 0..=200 {
+                let t = i as f64 / 200.0;
+                let off = (walked(&v, t) - on(&p, t)).hypot() * size;
+                assert!(off <= 1.4 * CUT, "{off} px at {t} of {p:?} at size {size}");
+            }
+        }
+    }
+
+    /// Nor is it cut too coarsely where a film zooms in as far as it can.
+    #[test]
+    fn a_curve_is_cut_fine_enough_at_any_zoom() {
+        let quarter = [(0.0, 1.0), (0.5523, 1.0), (1.0, 0.5523), (1.0, 0.0)].map(|(x, y)| Point::new(x, y));
+        for size in [1e6, 3e7, 1e9] {
+            let v = points_of(&quarter, size);
+            // (A curve bent by a pixel over so many is lines of their root.)
+            assert!((v.len() as f64) < 8.0 * size.sqrt(), "{} points at size {size}", v.len());
+            for i in 0..=1000 {
+                let t = i as f64 / 1000.0;
+                let off = (walked(&v, t) - on(&quarter, t)).hypot() * size;
+                assert!(off <= 1.4 * CUT, "{off} px at {t}, size {size}");
+            }
+        }
+        // Numbers that no film has end, too.
+        for far in [1e30, 1e200, f64::INFINITY, f64::NAN] {
+            let p = quarter.map(|p| Point::new(p.x * far, p.y * far));
+            assert!(points_of(&p, 1.0).len() <= (1 << MOST_HALVINGS) + 1);
+        }
+    }
+
+    /// Where a curve is cut into more lines, or fewer, nothing moves: not at
+    /// the sizes that round to the same step either.
+    #[test]
+    fn a_curve_changes_smoothly_with_its_size() {
+        let same = |p: &[Point], a: f64, b: f64, most: f64| {
+            let (v, w) = (points_of(p, a), points_of(p, b));
+            for i in 0..=64 {
+                let t = i as f64 / 64.0;
+                let moved = (walked(&v, t) - walked(&w, t)).hypot() * b;
+                assert!(moved <= most, "{moved} px at {t} of {p:?} from size {a} to {b}");
+            }
+        };
+        for (p, size) in curves() {
+            // A millionth of a size, at sizes through all the changes.
+            for k in 0..40 {
+                let s = size * 2f64.powf(k as f64 * 0.23);
+                same(&p, s, s * (1.0 + 1e-6), 1e-4);
+            }
+            // One step of sizes to the next: a hundredth of a pixel at most.
+            for step in -64..64 {
+                same(&p, size * size_of(step), size * size_of(step + 1), 0.02);
+            }
+        }
+    }
+
+    /// A step of sizes is the same for a size and a turn of it.
+    #[test]
+    fn sizes_are_told_apart_by_their_step() {
+        for size in [
+            0.1,
+            0.5,
+            2f64.sqrt() / 2.0,
+            1.0,
+            2f64.sqrt(),
+            2.0,
+            2.0 * 2f64.sqrt(),
+            4.0,
+            40.0,
+        ] {
+            let step = size_step(size);
+            for i in 0..=3600 {
+                let (sin, cos) = (i as f64 * 0.1f64.to_radians()).sin_cos();
+                let turned = Affine([size * cos, size * sin, -size * sin, size * cos, 3.0, 4.0]);
+                assert_eq!(
+                    size_step(turned.stretch().0),
+                    step,
+                    "size {size} turned by {} degrees",
+                    i as f64 * 0.1
+                );
+            }
+            let back = size_of(step);
+            assert!((back / size - 1.0).abs() < 0.6 / SIZE_STEPS, "{size} is seen as {back}");
+        }
+        assert_eq!(
+            (strike_step(0), strike_step(1), strike_step(32), strike_step(33)),
+            (0, 1, 1, 2)
+        );
+        assert_eq!((strike_step(-31), strike_step(-32), strike_step(-33)), (0, -1, -1));
+        assert_eq!(
+            (size_step(0.0), size_step(f64::INFINITY)),
+            (size_step(1e-30), size_step(1e30))
+        );
     }
 
     #[test]

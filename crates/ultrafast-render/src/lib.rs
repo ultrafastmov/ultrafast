@@ -588,12 +588,15 @@ pub struct Renderer {
     wait_fused: bool,
     fonts: geom::Fonts,
     base_dir: PathBuf,
-    /// Built geometry per node: full key, content key (shape without
-    /// placement), the transform it was built under, the geometry.
-    geometry: HashMap<NodeId, (u64, u64, ops::Affine, Arc<geom::Geometry>)>,
-    /// The geometry each node last had built from scratch (key, content
-    /// key, placement), which turns and scales map instead of rebuilding.
-    built: HashMap<NodeId, (u64, u64, ops::Affine, Arc<geom::Geometry>)>,
+    /// The geometry of each node as last placed, with its key.
+    geometry: HashMap<NodeId, (u64, Arc<geom::Geometry>)>,
+    /// The outlines of each node it is placed from, and their cuts: see
+    /// [`Renderer::geometry_as`].
+    built: HashMap<NodeId, Vec<raster::Built>>,
+    /// How many outlines were ever worked out, and how many were cut into
+    /// lines (see [`Renderer::outlines_made`]).
+    made: u64,
+    cuts: u64,
     bounds: HashMap<NodeId, [f32; 4]>,
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
@@ -771,6 +774,8 @@ impl Renderer {
             base_dir: PathBuf::from("."),
             geometry: HashMap::new(),
             built: HashMap::new(),
+            made: 0,
+            cuts: 0,
             bounds: HashMap::new(),
             acc: None,
             videos: HashMap::new(),
@@ -1061,6 +1066,19 @@ impl Renderer {
                 .collect(),
             rest_ms_per_frame: rest / f,
         })
+    }
+
+    /// How many outlines of vector layers this renderer has worked out: a layer
+    /// that moves, turns or zooms keeps its own.
+    pub fn outlines_made(&self) -> u64 {
+        self.made
+    }
+
+    /// How many times this renderer has cut an outline into lines for a size:
+    /// a layer that moves or turns, or zooms by less than a hundredth, is not
+    /// cut again.
+    pub fn outlines_cut(&self) -> u64 {
+        self.cuts
     }
 
     /// Motion blur samples every group on every frame instead of only what
