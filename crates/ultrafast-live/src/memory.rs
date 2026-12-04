@@ -781,10 +781,25 @@ mod tests {
         assert!(small(3 * GB).is_some() && small(4 * GB / 10).is_none());
     }
 
-    /// The program itself, which keeps what it took each time.
+    /// The program itself, which keeps what it took each time. It reads the
+    /// whole process's memory and the module's own counts, so it runs alone in
+    /// a copy of the test program: tests beside it took and gave back memory
+    /// meanwhile (149.5 MB seen of 192 MB taken, as ffmpeg's test ended).
     #[cfg(target_os = "linux")]
     #[test]
     fn beginning_again_and_again_allows_no_more() {
+        const NAME: &str = "memory::tests::beginning_again_and_again_allows_no_more";
+        if std::env::var_os("ULTRAFAST_TEST_ALONE").is_none() {
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+                .env("ULTRAFAST_TEST_ALONE", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
         const MB: u64 = 1 << 20;
         let room = || ultrafast_gpu::host_memory().unwrap().free + ultrafast_gpu::held_memory().unwrap();
         // What it may hold, and what there is but for other programs: they take
