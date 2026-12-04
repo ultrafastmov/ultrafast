@@ -719,6 +719,95 @@ fn far_huge_and_vanishing_shapes_match() {
     assert!(worst <= 2 && off < 60, "worst {worst}, {off} off by more than 1");
 }
 
+/// Shapes that reach `big` px out of the frame, whose edges in it are the same
+/// however far that is: a corner, a band across, all around, a wedge, an edge
+/// at a zoom, a curve's flat end. `moving`: they all go somewhere.
+fn reaching(big: f64, moving: bool) -> Document {
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    let mut dice = Dice(67);
+    let path = |p: &[(f64, f64)]| {
+        let c: Vec<String> = p.iter().map(|(x, y)| format!("{x:.6} {y:.6}")).collect();
+        format!("M{}Z", c.join("L"))
+    };
+    // From (x, y), `far` px in direction `turn` (degrees), `side` px to its
+    // right.
+    let to = |x: f64, y: f64, turn: f64, far: f64, side: f64| {
+        let (s, c) = turn.to_radians().sin_cos();
+        (x + c * far - s * side, y + s * far + c * side)
+    };
+    let band = |turn: f64, w: f64| {
+        let end = |far: f64, side: f64| to(160.0, 90.0, turn, far, side);
+        path(&[end(-big, -w), end(big, -w), end(big, w), end(-big, w)])
+    };
+    let mut shapes = vec![
+        (path(&[(-big, -big), (big, -big), (big, big), (-big, big)]), json!({})),
+        (path(&[(100.0, 60.0), (big, 60.0), (big, big), (100.0, big)]), json!({})),
+        (band(27.0, 4.0), json!({})),
+        (band(-61.0, 0.7), json!({})),
+        (
+            path(&[
+                (40.0, 30.0),
+                to(40.0, 30.0, 20.0, big, 0.0),
+                to(40.0, 30.0, 33.0, big, 0.0),
+            ]),
+            json!({}),
+        ),
+        (
+            path(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
+            json!({"position": [210, 110], "rotation": 12, "scale": [big, big]}),
+        ),
+        // (Its other end is as far to the left.)
+        (
+            format!("M50 20C50 60 40 80 20 90L-{big:.0} 90L-{big:.0} 20Z"),
+            json!({}),
+        ),
+    ];
+    for i in 0..9 {
+        let p = [(0.0, 0.0), (14.0, 3.0), (9.0, 16.0)].map(|(x, y)| (x + 30.0 * i as f64, y + 12.0 * i as f64));
+        shapes.push((path(&p), json!({})));
+    }
+    for (i, (d, more)) in shapes.into_iter().enumerate() {
+        let mut p = more;
+        p["d"] = json!(d);
+        p["color"] = json!(color(&mut dice));
+        if moving {
+            let at = match p.get("position") {
+                Some(v) => [v[0].as_f64().unwrap(), v[1].as_f64().unwrap()],
+                None => [0.0, 0.0],
+            };
+            let v = [at[0] + dice.of(-60.0, 60.0), at[1] + dice.of(-40.0, 40.0)];
+            p["position"] = json!({"keys": [{"t": 0, "v": at, "ease": "linear"}, {"t": 1, "v": v}]});
+        }
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let out = pile(&mut nodes, &layers);
+    doc(&nodes, &out)
+}
+
+/// However large a shape is, its edges in the frame are where they are, to a
+/// hundredth of a pixel, and it can be drawn at all (its lines were once
+/// sorted into tiles that aren't there).
+#[test]
+fn shapes_far_larger_than_the_frame_match() {
+    for moving in [false, true] {
+        let near = reaching(20_000.0, moving);
+        let (worst, off, _) = both(&near, 0.5, 2);
+        assert!(worst <= 3 && off < 40, "worst {worst}, {off} off by more than 2");
+        let (a, report) = renderer(true).render_rgba8(&near, 0.5).unwrap();
+        assert_eq!(report.mb_samples > 1, moving);
+        for big in [60_000.0, 140_000.0, 3e6, 1e8, 1e12] {
+            let mut r = renderer(true);
+            let (b, _) = r.render_rgba8(&reaching(big, moving), 0.5).unwrap();
+            assert!(stacks(&r) > 0);
+            let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            assert!(worst <= 2, "{big} px, moving: {moving}: {worst} levels");
+        }
+    }
+}
+
 /// Big curves, and thin strokes of them, under a camera that turns (36 degrees
 /// in a second) at `size`.
 fn turning(size: f64) -> Document {
