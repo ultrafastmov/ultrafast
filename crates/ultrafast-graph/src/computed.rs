@@ -287,6 +287,16 @@ impl Computed {
         let all = self.of.at(t);
         Vals::from_fn(self.len, |i| all.get(self.from + i).copied().unwrap_or(0.0))
     }
+
+    /// [`Computed::eval`] into `out`, as many values as fit: how many there
+    /// are.
+    pub fn eval_to(&self, t: f64, out: &mut [f64]) -> usize {
+        let all = self.of.at(t);
+        for (i, v) in out.iter_mut().take(self.len).enumerate() {
+            *v = all.get(self.from + i).copied().unwrap_or(0.0);
+        }
+        self.len
+    }
 }
 
 impl std::fmt::Debug for Computed {

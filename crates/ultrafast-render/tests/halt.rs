@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;
+use ultrafast_render::plan::GroupKind;
 
 fn film(op: &str, width: u32) -> Document {
     Document::from_json(&format!(
@@ -77,6 +78,31 @@ fn nested(levels: usize) -> Document {
     Document::from_json(&format!(
         r##"{{"version": 1, "format": {{"width": 64, "height": 36, "fps": 30, "duration": 1}}, "output": "u",
             "components": {{{parts}}}, "nodes": {{"u": {{"op": "c{levels}"}}}}}}"##
+    ))
+    .unwrap()
+}
+
+/// A film of `n` rough outlines that boil, each moving: what stacks make of it
+/// before anything is drawn (each outline cut at each moment of the shutter,
+/// and the frame's data) is most of its work.
+fn boiling(n: usize) -> Document {
+    let mut nodes = String::new();
+    let mut names = Vec::new();
+    for i in 0..n {
+        let (x, y) = ((i * 37 % 64) as i64 - 32, (i * 91 % 36) as i64 - 18);
+        nodes += &format!(
+            r##""k{i}": {{"op": "path", "params": {{"d": "M0 0C300 0 300 300 0 300C-300 300 -300 0 0 0Z", "rough": [3, 0.5],
+                "boil": 24, "color": "#{:06x}", "position": {{"keys": [[0, [{x}, {y}]], [1, [{}, {}]]]}}}}}},"##,
+            i * 7919 % 0xffffff,
+            x + 30,
+            y + 20
+        );
+        names.push(format!("\"k{i}\""));
+    }
+    Document::from_json(&format!(
+        r##"{{"version": 1, "format": {{"width": 64, "height": 36, "fps": 30, "duration": 1, "motion_blur": {{"samples": 16, "shutter": 0.5}}}},
+            "output": "o", "nodes": {{{nodes} "o": {{"op": "over", "inputs": [{}]}}}}}}"##,
+        names.join(",")
     ))
     .unwrap()
 }
@@ -192,4 +218,57 @@ fn what_is_told_to_stop_gets_nothing_more() {
         let mut r = renderer().unwrap();
         assert!(r.render_rgba8(&few, 0.0).unwrap().0 == r.render_rgba8(&few, 0.0).unwrap().0);
     }
+
+    // Stacks stop in the middle too, while they make what they draw: their
+    // outlines, cut at each moment of the shutter, and the frame's data may
+    // come to much more than its pictures. And what was stopped leaves nothing
+    // that the next frame trusts: it is drawn as by a renderer of its own.
+    let film = boiling(32);
+    let stacked = || {
+        let mut r = renderer().unwrap();
+        r.set_stacks(true);
+        r
+    };
+    let mut r = stacked();
+    let mut t = 0.0;
+    let mut draw = |r: &mut Renderer| {
+        t += 0.01;
+        let begun = Instant::now();
+        (r.render_rgba8(&film, t).map(|_| ()).map_err(|e| e.to_string()), begun)
+    };
+    draw(&mut r).0.unwrap();
+    let groups = &r.plan().unwrap().groups;
+    assert!(groups.iter().any(|g| g.kind == GroupKind::Stack));
+    let mut whole = None;
+    for _ in 0..3 {
+        let (drawn, begun) = draw(&mut r);
+        drawn.unwrap();
+        let took = begun.elapsed();
+        whole = Some(whole.map_or(took, |w: Duration| w.min(took)));
+    }
+    let whole = whole.unwrap();
+    let wait = whole / 4;
+    let mut stopped = None;
+    for _ in 0..20 {
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            ultrafast_gpu::halt("enough");
+            Instant::now()
+        });
+        let (drawn, begun) = draw(&mut r);
+        let took = begun.elapsed();
+        let told = stopper.join().unwrap();
+        ultrafast_gpu::go_on();
+        if let Err(e) = drawn {
+            assert!(e.contains("enough"), "{e}");
+            if told > begun && took < whole * 6 / 10 {
+                stopped = Some(took);
+                break;
+            }
+        }
+    }
+    assert!(stopped.is_some(), "a draw takes {whole:?} and was never stopped in its middle");
+    eprintln!("stacks: a draw takes {whole:?}, one told to stop after {wait:?} ended after {:?}", stopped.unwrap());
+    let again = r.render_rgba8(&film, 0.5).unwrap().0;
+    assert!(again == stacked().render_rgba8(&film, 0.5).unwrap().0);
 }
