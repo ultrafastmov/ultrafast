@@ -56,6 +56,8 @@ const ARENA_ALIGN: usize = 256;
 
 struct RingSlot {
     arena: Shared<P<dyn MTLBuffer>>,
+    /// The arena counts against the device, as Vulkan's do.
+    _held: Arc<Held>,
     pending: Option<Shared<P<dyn MTLCommandBuffer>>>,
     /// A frame is being recorded into it (from `begin` until it is
     /// submitted or dropped): another thread must not take it.
@@ -214,12 +216,14 @@ impl Device {
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToZero);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToZero);
         let sampler = device.newSamplerStateWithDescriptor(&sd).ok_or(GpuError::NoDevice)?;
+        let live = Arc::new(AtomicU64::new(0));
         let mut slots = Vec::new();
         for _ in 0..FRAMES_IN_FLIGHT {
             let arena = device
                 .newBufferWithLength_options(ARENA_BYTES, MTLResourceOptions::StorageModeShared)
                 .ok_or(GpuError::NoDevice)?;
             slots.push(RingSlot {
+                _held: Held::new(&live, arena.allocatedSize() as u64),
                 arena: Shared(arena),
                 pending: None,
                 recording: false,
@@ -238,10 +242,10 @@ impl Device {
                         .and_then(|v| v.parse::<u64>().ok())
                         .map_or(0, |mb| mb << 20),
                 ),
+                peak_bytes: AtomicU64::new(live.load(Ordering::Relaxed)),
+                frame_peak: AtomicU64::new(live.load(Ordering::Relaxed)),
                 others: AtomicU64::new(0),
-                live: Arc::new(AtomicU64::new(0)),
-                peak_bytes: AtomicU64::new(0),
-                frame_peak: AtomicU64::new(0),
+                live,
             }),
         })
     }
@@ -573,6 +577,7 @@ impl Device {
                         .newBufferWithLength_options(ARENA_BYTES, MTLResourceOptions::StorageModeShared)
                         .ok_or_else(|| self.shortage("param arena", ARENA_BYTES as u64))?;
                     ring.1.push(RingSlot {
+                        _held: self.holds(arena.allocatedSize() as u64),
                         arena: Shared(arena),
                         pending: None,
                         recording: false,
