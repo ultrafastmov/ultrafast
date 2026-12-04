@@ -16,6 +16,7 @@ use super::*;
 use crate::ops::Affine;
 use crate::stack::{Step, Tree};
 use kurbo::BezPath;
+use std::borrow::Cow;
 use std::ops::Range;
 use ultrafast_graph::{Format, Node};
 
@@ -29,6 +30,10 @@ const HEADER: usize = 16;
 const ITEM: usize = 12;
 const SCOPE: usize = 8;
 const BLOCK_WORDS: usize = 5;
+/// A buffer of so many bytes gets a quarter of them to spare, smaller ones as
+/// much again.
+const LARGE: usize = 64 << 20;
+
 /// GPU bytes one run may use for entries, pieces and marks: what needs more
 /// is drawn in bands. With little memory free it makes do with less, down to
 /// the second.
@@ -104,6 +109,8 @@ struct Cut {
     lines: geom::Lines,
     /// Per block of lines: the sum of their |dx| + |dy|.
     reach: Vec<f32>,
+    /// Per block of lines, where they are, if they are kept exactly.
+    boxes: Vec<[f64; 4]>,
 }
 
 impl Cut {
@@ -114,10 +121,16 @@ impl Cut {
             .chunks(BLOCK)
             .map(|b| b.iter().map(|l| (l[2] - l[0]).abs() + (l[3] - l[1]).abs()).sum())
             .collect();
+        let around = |b: &[[kurbo::Point; 2]]| {
+            let grown = |r: [f64; 4], p: &kurbo::Point| ops::union(r, [p.x, p.y, p.x, p.y]);
+            b.iter().flatten().fold(NOWHERE, grown)
+        };
+        let boxes = lines.exact.chunks(BLOCK).map(around).collect();
         Arc::new(Cut {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             lines,
             reach,
+            boxes,
         })
     }
 }
@@ -136,6 +149,28 @@ fn level_scale(level: i32) -> f64 {
 /// The cuts of an outline that never changes, kept from frame to frame: the
 /// sizes it was seen at last.
 const STILL_CUTS: usize = 4;
+
+/// The lines of all cuts of all stacks kept from frame to frame, at most
+/// (sixteen bytes each): beyond them, only what is drawn.
+const CUT_LINES: usize = 4 << 20;
+
+/// How far out of the picture (texels) a shape may go to be drawn as it is:
+/// beyond, what the GPU's numbers leave out would show. The lines of larger
+/// ones are cut off [`MARGIN`] texels outside the picture.
+const FAR: f64 = (1u32 << 17) as f64;
+const MARGIN: f64 = 64.0;
+
+/// How large (texels, its width and height together) an outline is when its
+/// lines are kept exactly for that: whatever goes [`FAR`] out of the picture
+/// and is seen in it is that large. (A level stands for sizes within a
+/// hundredth of it.)
+const EXACT: f64 = FAR * 0.95;
+
+/// No bounds yet.
+const NOWHERE: [f64; 4] = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+
+/// Where what is in its place already is put.
+const HERE: &[Affine] = &[Affine::IDENTITY];
 
 // --------------------------------------------------- what outlasts a frame
 
@@ -160,6 +195,11 @@ struct KeptShape {
 }
 
 impl KeptShape {
+    /// The lines of all its cuts.
+    fn lines(&self) -> usize {
+        self.cuts.iter().map(|c| c.2.lines.lines.len()).sum()
+    }
+
     /// Which of its outlines is drawn at a level: a stroke's are as fine as
     /// they need to be, and change only every half octave.
     fn outline_for(&self, level: i32) -> i32 {
@@ -173,6 +213,10 @@ impl KeptShape {
 /// A stack's shapes and transforms.
 struct Kept {
     shapes: Vec<KeptShape>,
+    /// The lines of all their cuts.
+    cut_lines: usize,
+    /// The frame it was drawn in last.
+    drawn: u64,
     /// Those with more cuts than are kept.
     full: Vec<usize>,
     /// One of the plan's transform nodes for each that differs: a camera
@@ -261,6 +305,8 @@ impl Kept {
         };
         Ok(Kept {
             shapes,
+            cut_lines: 0,
+            drawn: 0,
             full: Vec::new(),
             moves,
             shared,
@@ -304,9 +350,12 @@ impl Kept {
         if wanted.is_empty() {
             return Ok(());
         }
-        type Made = Result<(Arc<BezPath>, Arc<Cut>), RenderError>;
+        // (A shape's last outline may be cut again. The others of a frame, one
+        // for each moment of its shutter, are not kept for it.)
+        let last: HashMap<usize, usize> = wanted.iter().enumerate().map(|(i, w)| (w.shape, i)).collect();
+        type Made = Result<(Option<Arc<BezPath>>, Arc<Cut>), RenderError>;
         let shapes = &self.shapes;
-        let one = |w: &Wanted| -> Made {
+        let one = |(i, w): &(usize, &Wanted)| -> Made {
             let k = &shapes[w.shape];
             let outline = match &k.outline {
                 Some((key, l, o)) if *key == w.key && *l == k.outline_for(w.level) => o.clone(),
@@ -322,19 +371,22 @@ impl Kept {
                     )?)
                 }
             };
-            let cut = Cut::new(geom::cut(&outline, level_scale(w.level), usize::MAX));
-            Ok((outline, cut))
+            let cut = Cut::new(geom::cut(&outline, level_scale(w.level), usize::MAX, EXACT));
+            // (It is cut again only if it has curves.)
+            let again = last[&w.shape] == *i && !cut.lines.straight;
+            Ok((again.then_some(outline), cut))
         };
         let threads = match wanted.len() {
             0..32 => 1,
             _ => std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
         };
+        let all: Vec<(usize, &Wanted)> = wanted.iter().enumerate().collect();
         let made: Vec<Made> = match threads {
-            1 => wanted.iter().map(one).collect(),
+            1 => all.iter().map(one).collect(),
             _ => {
-                let part = wanted.len().div_ceil(threads);
+                let part = all.len().div_ceil(threads);
                 std::thread::scope(|s| {
-                    let parts: Vec<_> = wanted
+                    let parts: Vec<_> = all
                         .chunks(part)
                         .map(|c| s.spawn(|| c.iter().map(one).collect::<Vec<Made>>()))
                         .collect();
@@ -348,22 +400,20 @@ impl Kept {
         for (w, m) in wanted.iter().zip(made) {
             let (outline, cut) = m?;
             let k = &mut self.shapes[w.shape];
-            // (It is cut again only if it has curves.)
-            k.outline = match cut.lines.straight {
-                true => None,
-                false => Some((w.key, k.outline_for(w.level), outline)),
-            };
+            k.outline = outline.map(|o| (w.key, k.outline_for(w.level), o));
+            self.cut_lines += cut.lines.lines.len();
             k.cuts.push((w.key, w.level, cut));
             match k.still {
                 // (It is cut again for each size it is seen at.)
                 true if k.cuts.len() > STILL_CUTS => {
-                    k.cuts.remove(0);
+                    self.cut_lines -= k.cuts.remove(0).2.lines.lines.len();
                 }
                 true => {}
                 false if k.cuts.len() == CUTS + 1 => self.full.push(w.shape),
                 false => {}
             }
         }
+        debug_assert_eq!(self.cut_lines, self.shapes.iter().map(KeptShape::lines).sum::<usize>());
         Ok(())
     }
 
@@ -372,8 +422,30 @@ impl Kept {
     fn trim(&mut self) {
         for s in std::mem::take(&mut self.full) {
             let cuts = &mut self.shapes[s].cuts;
-            cuts.drain(..cuts.len() - CUTS / 2);
+            let old = cuts.drain(..cuts.len() - CUTS / 2);
+            self.cut_lines -= old.map(|c| c.2.lines.lines.len()).sum::<usize>();
         }
+    }
+
+    /// Lets go of the cuts that none of `shown` is drawn with.
+    fn keep_only(&mut self, shown: &[Shown]) {
+        let mut used = std::collections::HashSet::new();
+        for s in shown {
+            if let What::Shape { index, key, level, .. } = &s.what
+                && let Some(c) = self.cut(*index, *key, *level)
+            {
+                used.insert(c.id);
+            }
+        }
+        self.cut_lines = 0;
+        for k in &mut self.shapes {
+            k.cuts.retain(|c| used.contains(&c.2.id));
+            if k.cuts.is_empty() {
+                k.outline = None;
+            }
+            self.cut_lines += k.lines();
+        }
+        self.full.clear();
     }
 }
 
@@ -1193,6 +1265,18 @@ impl Renderer {
             paint,
             ..
         } = found;
+        // (What is kept is for all stacks together.)
+        let others: usize = self.stacks.kept.values().map(|k| k.cut_lines).sum();
+        if others + kept.cut_lines > CUT_LINES {
+            kept.keep_only(&shown);
+            let gone = |k: &&mut Kept| k.drawn + 1 < self.frame_no;
+            self.stacks
+                .kept
+                .values_mut()
+                .filter(gone)
+                .for_each(|k| k.keep_only(&[]));
+        }
+        kept.drawn = self.frame_no;
         kept.make(plan, doc, &tree, wanted)?;
         let frame = Frame {
             kept: &kept,
@@ -1257,8 +1341,8 @@ impl Renderer {
         let cuts: Vec<&Arc<Cut>> = items
             .iter()
             .filter_map(|i| i.shape.as_ref())
-            .filter(|s| kept.shapes[s.index].still)
-            .map(|s| s.cut)
+            .filter(|s| kept.shapes[s.index].still && matches!(s.cut, Cow::Borrowed(_)))
+            .map(|s| &*s.cut)
             .collect();
         let has = |h: &Option<Heap>, id: u64| h.as_ref().is_some_and(|h| h.at.contains_key(&id));
         let new = |h: &Option<Heap>| -> Vec<&Arc<Cut>> {
@@ -1273,7 +1357,10 @@ impl Renderer {
             // Only what this frame draws is put in again.
             self.stacks.heap = None;
             put = new(&None);
-            let room = (lines(&put) * 2).next_power_of_two().max(HEAP_LINES);
+            let room = match lines(&put) {
+                n if n * 16 < LARGE => (n * 2).next_power_of_two().max(HEAP_LINES),
+                n => n + n / 4,
+            };
             self.stacks.heap = Some(Heap {
                 buf: self.device.create_private_buffer(room * 16)?,
                 room,
@@ -1350,8 +1437,13 @@ impl Renderer {
         let (buf, at) = match (&self.stacks.data, fits) {
             (Some(d), true) => (d.0.clone(), used),
             _ => {
-                let room = (bytes * 2).next_power_of_two().max(1 << 20);
-                (self.device.create_private_buffer(room)?, 0)
+                // (Not twice as much again where it is large.)
+                let room = match bytes {
+                    0..LARGE => (bytes * 2).next_power_of_two().max(1 << 20),
+                    _ => bytes + bytes / 4,
+                };
+                let room = room.next_multiple_of(1 << 16).min(self.device.max_buffer() as usize);
+                (self.device.create_private_buffer(room.max(bytes))?, 0)
             }
         };
         self.stacks.data = Some((buf.clone(), at + bytes, self.frame_no));
@@ -1367,7 +1459,7 @@ impl Renderer {
 /// A shape as an item.
 struct ShapeItem<'a> {
     index: usize,
-    cut: &'a Arc<Cut>,
+    cut: Cow<'a, Arc<Cut>>,
     at: &'a [Affine],
     paint: &'a [[f32; 5]],
     only: Option<usize>,
@@ -1411,7 +1503,11 @@ struct Frame<'a> {
 
 /// The bounds of an outline under `m` (no smaller than it is).
 fn bounds_of(cut: &Cut, m: &Affine) -> [f64; 4] {
-    let ([mx, my], [hx, hy]) = (cut.lines.middle, cut.lines.half);
+    around(cut.lines.middle, cut.lines.half, m)
+}
+
+/// The bounds of a box under `m`: its middle, half its size.
+fn around([mx, my]: [f64; 2], [hx, hy]: [f64; 2], m: &Affine) -> [f64; 4] {
     let [a, b, c, d, e, f] = m.0;
     let (x, y) = (a * mx + c * my + e, b * mx + d * my + f);
     let (rx, ry) = (a.abs() * hx + c.abs() * hy, b.abs() * hx + d.abs() * hy);
@@ -1433,6 +1529,102 @@ fn tight(cut: &Cut, m: &Affine) -> [f64; 4] {
         r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
     }
     r
+}
+
+/// The lines of `cut` where `m` puts them, as far as a picture of `size`
+/// texels at `origin` shows them. (What is above, below or to the right of it
+/// is not in it, and what is to the left shows like a line straight down.)
+fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2]) -> Arc<Cut> {
+    let lo = origin.map(|o| o as f64 - MARGIN);
+    let hi = [0, 1].map(|k| origin[k] as f64 + size[k] as f64 + MARGIN);
+    let middle = [0, 1].map(|k| (lo[k] + hi[k]) / 2.0);
+    let left = (lo[0] - middle[0]) as f32;
+    let mut lines: Vec<[f32; 4]> = Vec::new();
+    let mut put = |a: (f64, f64), b: (f64, f64)| {
+        let f = |p: (f64, f64)| {
+            let x = p.0.clamp(lo[0], hi[0]);
+            [(x - middle[0]) as f32, (p.1 - middle[1]) as f32]
+        };
+        let (a, b) = (f(a), f(b));
+        if a == b {
+            return;
+        }
+        // (A long way down the left side is one line.)
+        match lines.last_mut() {
+            Some(l) if a[0] == left && b[0] == left && l[0] == left && [l[2], l[3]] == a => l[3] = b[1],
+            _ => lines.push([a[0], a[1], b[0], b[1]]),
+        }
+    };
+    let [mx, my] = cut.lines.middle;
+    let seen = |k: usize| {
+        let Some(b) = cut.boxes.get(k / BLOCK) else {
+            return true;
+        };
+        let mid = |i: usize| (b[i] + b[i + 2]) / 2.0;
+        let half = |i: usize| (b[i + 2] - b[i]) / 2.0;
+        let r = around([mid(0), mid(1)], [half(0), half(1)], m);
+        // (A little more: these are sums of large numbers.)
+        let more = 1.0 + 1e-9 * r.iter().fold(0.0, |a: f64, v| a.max(v.abs()));
+        r[1] <= hi[1] + more && r[3] >= lo[1] - more && r[0] <= hi[0] + more
+    };
+    let mut shows = true;
+    for (k, l) in cut.lines.lines.iter().enumerate() {
+        // (Many at once are nowhere near it.)
+        if k % BLOCK == 0 {
+            shows = seen(k);
+        }
+        if !shows {
+            continue;
+        }
+        let (a, b) = match cut.lines.exact.get(k) {
+            Some([p, q]) => (m.apply(p.x, p.y), m.apply(q.x, q.y)),
+            None => {
+                let at = |x: f32, y: f32| m.apply(mx + x as f64, my + y as f64);
+                (at(l[0], l[1]), at(l[2], l[3]))
+            }
+        };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        if !(dx.is_finite() && dy.is_finite()) {
+            continue;
+        }
+        // The part of it between the picture's top and bottom.
+        let (mut from, mut to) = (0.0f64, 1.0f64);
+        if dy != 0.0 {
+            let (p, q) = ((lo[1] - a.1) / dy, (hi[1] - a.1) / dy);
+            (from, to) = (from.max(p.min(q)), to.min(p.max(q)));
+        } else if a.1 < lo[1] || a.1 > hi[1] {
+            continue;
+        }
+        if from >= to {
+            continue;
+        }
+        // Left of the picture, in its columns, right of it. (Its ends are the
+        // next lines' to the last bit.)
+        let at = |u: f64| match u {
+            0.0 => a,
+            1.0 => b,
+            _ => (a.0 + dx * u, a.1 + dy * u),
+        };
+        let crossed = |x: f64| match dx != 0.0 {
+            true => ((x - a.0) / dx).clamp(from, to),
+            false => from,
+        };
+        let (p, q) = (crossed(lo[0]), crossed(hi[0]));
+        let steps = [from, p.min(q), p.max(q), to];
+        for u in steps.windows(2) {
+            if u[0] < u[1] && at((u[0] + u[1]) / 2.0).0 <= hi[0] {
+                put(at(u[0]), at(u[1]));
+            }
+        }
+    }
+    let half = [0, 1].map(|k| (hi[k] - lo[k]) / 2.0);
+    Cut::new(geom::Lines {
+        middle,
+        half,
+        lines,
+        straight: true,
+        exact: Vec::new(),
+    })
 }
 
 /// How much longer lines get under any of `at`, at most: |dx| + |dy| after
@@ -1462,7 +1654,7 @@ impl<'a> Frame<'a> {
                 fade: &s.fade,
                 held: !s.fade.varies(),
                 tiles: [0; 4],
-                bounds: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+                bounds: NOWHERE,
                 shape: None,
                 fill: None,
                 picture: 0,
@@ -1507,39 +1699,78 @@ impl<'a> Frame<'a> {
                     }
                     let (at, paint) = (&self.at[at.clone()], &self.paint[paint.clone()]);
                     item.held &= at.len() == 1 && paint.len() == 1 && only.is_none();
+                    let mut far = false;
                     for (s, m) in at.iter().enumerate() {
                         if only.is_some_and(|o| o != s) {
                             continue;
                         }
-                        let b = bounds_of(cut, m);
-                        let o = &mut item.bounds;
-                        for k in 0..2 {
-                            // (A little more: the GPU's numbers are coarser.)
-                            o[k] = o[k].min(b[k] - self.origin[k] as f64 - 0.02);
-                            o[k + 2] = o[k + 2].max(b[k + 2] - self.origin[k] as f64 + 0.02);
-                        }
+                        let b = self.place(bounds_of(cut, m));
+                        far |= b[0] < -FAR || b[1] < -FAR || b[2] > w + FAR || b[3] > h + FAR;
+                        item.bounds = ops::union(item.bounds, b);
                     }
-                    item.shape = Some(ShapeItem {
+                    let mut shape = ShapeItem {
                         index: *index,
-                        cut,
+                        cut: Cow::Borrowed(cut),
                         at,
                         paint,
                         only: *only,
                         grow: grow(at),
-                    });
+                    };
+                    if far {
+                        // Each sample's lines, as far as the picture shows
+                        // them.
+                        shape.at = HERE;
+                        shape.grow = 1.0;
+                        for (s, m) in at.iter().enumerate() {
+                            if only.is_some_and(|o| o != s) && at.len() > 1 {
+                                continue;
+                            }
+                            let bounds = self.place(bounds_of(cut, m));
+                            let Some(tiles) = self.touched(bounds) else {
+                                continue;
+                            };
+                            let shape = ShapeItem {
+                                cut: Cow::Owned(near(cut, m, self.origin, self.size)),
+                                only: if at.len() > 1 { Some(s) } else { *only },
+                                ..shape
+                            };
+                            out.push(Item {
+                                tiles,
+                                bounds,
+                                shape: Some(shape),
+                                ..item
+                            });
+                        }
+                        continue;
+                    }
+                    item.shape = Some(shape);
                 }
             }
-            let b = item.bounds;
-            // (Not a number, or nowhere near.)
-            if !(b[0] < w && b[1] < h && b[2] > 0.0 && b[3] > 0.0) {
-                continue;
+            if let Some(tiles) = self.touched(item.bounds) {
+                item.tiles = tiles;
+                out.push(item);
             }
-            let tile = |v: f64, most: i64| ((v.clamp(-1e9, 1e9) / TILE as f64).floor() as i64).clamp(0, most - 1);
-            let (tw, th) = (tiles(self.size[0]), tiles(self.size[1]));
-            item.tiles = [tile(b[0], tw), tile(b[1], th), tile(b[2], tw) + 1, tile(b[3], th) + 1];
-            out.push(item);
         }
         out
+    }
+
+    /// The tiles that bounds touch, of those the picture has.
+    fn touched(&self, b: [f64; 4]) -> Option<[i64; 4]> {
+        let (w, h) = (self.size[0] as f64, self.size[1] as f64);
+        // (Not a number, or nowhere near.)
+        if !(b[0] < w && b[1] < h && b[2] > 0.0 && b[3] > 0.0) {
+            return None;
+        }
+        let tile = |v: f64, most: i64| ((v.clamp(-1e9, 1e9) / TILE as f64).floor() as i64).clamp(0, most - 1);
+        let (tw, th) = (tiles(self.size[0]), tiles(self.size[1]));
+        Some([tile(b[0], tw), tile(b[1], th), tile(b[2], tw) + 1, tile(b[3], th) + 1])
+    }
+
+    /// Bounds from the frame's texels to the picture's. (A little more: the
+    /// GPU's numbers are coarser.)
+    fn place(&self, b: [f64; 4]) -> [f64; 4] {
+        let [x, y] = self.origin.map(|o| o as f64);
+        [b[0] - x - 0.02, b[1] - y - 0.02, b[2] - x + 0.02, b[3] - y + 0.02]
     }
 
     /// Where each shape is (frame px), in the middle of the shutter.
@@ -1591,11 +1822,36 @@ impl<'a> Frame<'a> {
                 e.max(p).max(m) <= most.0 && e + p + m <= most.1
             });
             if fits || n >= th {
+                // Lines that are not kept (of outlines that change) come last,
+                // for all bands.
+                let (mut own, mut cuts, mut words) = (HashMap::new(), Vec::new(), 0);
+                for s in items.iter().filter_map(|i| i.shape.as_ref()) {
+                    if !at.contains_key(&s.cut.id) && !own.contains_key(&s.cut.id) {
+                        own.insert(s.cut.id, words);
+                        words += s.cut.lines.lines.len() * 4;
+                        cuts.push(&s.cut);
+                    }
+                }
                 let mut data = Vec::new();
-                let mut bands = Vec::new();
-                for r in rows {
-                    let band = self.band(items, at, r, &mut data);
-                    bands.push(band);
+                let bands: Vec<Band> = rows.iter().map(|r| self.band(items, at, &own, *r, &mut data)).collect();
+                // (Counted from each band's start.)
+                let end = data.len();
+                for b in &bands {
+                    let from = b.at / 4;
+                    let blocks = from + data[from + 6] as usize;
+                    for k in 0..b.moving + b.held {
+                        let first = &mut data[blocks + k * BLOCK_WORDS + 1];
+                        if *first & IN_FRAME != 0 {
+                            *first += (end - from) as u32;
+                        }
+                    }
+                }
+                data.reserve_exact(words + 4);
+                for c in cuts {
+                    let l = &c.lines.lines;
+                    data.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(l.as_ptr().cast::<u32>(), l.len() * 4)
+                    });
                 }
                 return (data, bands);
             }
@@ -1609,11 +1865,14 @@ impl<'a> Frame<'a> {
         (t[1] < t[3]).then_some(t)
     }
 
-    /// Room for the pieces of a block of `lines` lines that reach `reach`
-    /// in all: a line of |dx| + |dy| texels is in at most 3 tiles more than
-    /// it crosses the edges of.
-    fn pieces(lines: usize, reach: f32, grow: f64) -> usize {
-        3 * lines + (reach as f64 * grow * 1.01 / TILE as f64).ceil() as usize + 4
+    /// Room for the pieces of a block of `lines` lines that reach `reach` in
+    /// all, in the tiles `t`: a line of |dx| + |dy| texels is in at most 3
+    /// tiles more than it crosses the edges of, and in no more than there are
+    /// on a straight way through all of `t`.
+    fn pieces(lines: usize, reach: f32, grow: f64, t: &[i64; 4]) -> usize {
+        let long = (reach as f64 * grow * 1.01 / TILE as f64).ceil() as usize;
+        let way = (t[2] - t[0] + t[3] - t[1] - 1) as usize;
+        long.saturating_add(3 * lines + 4).min(lines * way)
     }
 
     /// Bytes of entries, pieces and marks that rows `r` need.
@@ -1628,15 +1887,23 @@ impl<'a> Frame<'a> {
             entries += n * ((t[2] - t[0]) * (t[3] - t[1])) as u64;
             let len = s.cut.lines.lines.len();
             for (k, reach) in s.cut.reach.iter().enumerate() {
-                pieces += n * Self::pieces((len - k * BLOCK).min(BLOCK), *reach, s.grow) as u64;
+                pieces += n * Self::pieces((len - k * BLOCK).min(BLOCK), *reach, s.grow, &t) as u64;
             }
         }
         let marks = tiles(self.size[0]) as u64 * (r.1 - r.0) as u64 * count.div_ceil(32).max(1) * 4;
         (entries * 8, pieces * 12, marks)
     }
 
-    /// The data of rows `r`, put at the end of `data`.
-    fn band(&self, items: &[Item], at: &HashMap<u64, usize>, r: (i64, i64), data: &mut Vec<u32>) -> Band {
+    /// The data of rows `r`, put at the end of `data`. `at`: where lines that
+    /// are kept are, `own`: where others are among them.
+    fn band(
+        &self,
+        items: &[Item],
+        at: &HashMap<u64, usize>,
+        own: &HashMap<u64, usize>,
+        r: (i64, i64),
+        data: &mut Vec<u32>,
+    ) -> Band {
         data.resize(data.len().next_multiple_of(64), 0);
         let base = data.len();
         let here: Vec<(&Item, [i64; 4])> = items.iter().filter_map(|i| Some((i, Self::part(i, r)?))).collect();
@@ -1721,45 +1988,34 @@ impl<'a> Frame<'a> {
             }
             items_w.extend(w);
         }
-        // Lines of outlines that change come with the data.
-        let mut frame_lines: Vec<u32> = Vec::new();
-        let mut in_frame: HashMap<u64, usize> = HashMap::new();
-        let at_lines = at_floats + floats.len();
-        for (i, _) in &here {
-            let Some(s) = &i.shape else { continue };
-            if !at.contains_key(&s.cut.id) && !in_frame.contains_key(&s.cut.id) {
-                in_frame.insert(s.cut.id, at_lines + frame_lines.len());
-                frame_lines.extend(s.cut.lines.lines.iter().flatten().map(|v| word(*v)));
-            }
-        }
-        let room_for = |i: &Item, s: &ShapeItem, k: usize| {
-            let len = s.cut.lines.lines.len();
-            Self::pieces((len - k * BLOCK).min(BLOCK), s.cut.reach[k], s.grow).min(u32::MAX as usize / 2) as u64
-                * if i.held { 0 } else { 1 }
+        let room_for = |s: &ShapeItem, t: &[i64; 4], k: usize| {
+            let lines = (s.cut.lines.lines.len() - k * BLOCK).min(BLOCK);
+            Self::pieces(lines, s.cut.reach[k], s.grow, t)
         };
         let all_moving: u64 = here
             .iter()
-            .filter_map(|(i, _)| Some((i, i.shape.as_ref()?)))
-            .map(|(i, s)| (0..s.cut.reach.len()).map(|k| room_for(i, s, k)).sum::<u64>())
+            .filter(|(i, _)| !i.held)
+            .filter_map(|(i, t)| Some((i.shape.as_ref()?, t)))
+            .map(|(s, t)| (0..s.cut.reach.len()).map(|k| room_for(s, t, k) as u64).sum::<u64>())
             .sum();
         let mut piece = [0u64, all_moving * self.samples as u64];
-        for (id, (i, _)) in here.iter().enumerate() {
+        for (id, (i, t)) in here.iter().enumerate() {
             let Some(s) = &i.shape else { continue };
             let len = s.cut.lines.lines.len();
             let kind = i.held as usize;
-            for (k, reach) in s.cut.reach.iter().enumerate() {
+            for k in 0..s.cut.reach.len() {
                 let lines = (len - k * BLOCK).min(BLOCK);
                 let first = match at.get(&s.cut.id) {
                     Some(h) => (h + k * BLOCK) as u32,
-                    None => IN_FRAME | (in_frame[&s.cut.id] + k * BLOCK * 4) as u32,
+                    None => IN_FRAME | (own[&s.cut.id] + k * BLOCK * 4) as u32,
                 };
-                let room = Self::pieces(lines, *reach, s.grow);
+                let room = room_for(s, t, k);
                 blocks[kind].push([id as u32, first, lines as u32, piece[kind] as u32, room as u32]);
                 // (Pieces of a block that moves are one room a sample on.)
                 piece[kind] += room as u64 * if i.held { 1 } else { self.samples as u64 };
             }
         }
-        let at_blocks = at_lines + frame_lines.len();
+        let at_blocks = at_floats + floats.len();
         let at_rows = at_blocks + (blocks[0].len() + blocks[1].len()) * BLOCK_WORDS;
         let words = n.div_ceil(32).max(1);
         let mut head = [0u32; HEADER];
@@ -1805,7 +2061,6 @@ impl<'a> Frame<'a> {
             data.extend(w);
         }
         data.extend(floats);
-        data.extend(frame_lines);
         let counts = [blocks[0].len(), blocks[1].len()];
         for b in blocks.into_iter().flatten() {
             data.extend(b);

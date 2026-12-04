@@ -292,8 +292,9 @@ pub fn strike_size(strike: i32) -> f64 {
     2f64.powf(strike as f64 / 2.0)
 }
 
-/// How often a curve is halved at most.
-const MOST_HALVINGS: u32 = 12;
+/// How often a curve is halved at most: one that bends around ten billion
+/// pixels needs that.
+const MOST_HALVINGS: u32 = 18;
 
 /// Cuts `path` into closed contours of straight lines where it is seen at
 /// `size` texels per unit (fills need every subpath closed, whether or not
@@ -2072,17 +2073,21 @@ pub struct Lines {
     pub lines: Vec<[f32; 4]>,
     /// The outline has no curves: its lines are the same at every size.
     pub straight: bool,
+    /// The lines of one so large that numbers of half the size don't do: as
+    /// they are, not about the middle.
+    pub exact: Vec<[Point; 2]>,
 }
 
 /// Cuts `path` (a filled outline in its own space) into lines fine enough
 /// at `scale` device texels per unit (see [`Outline::cut`]: nothing jumps as
-/// it changes its size, and it ends once curves come to `most` lines).
-pub fn cut(path: &BezPath, scale: f64, most: usize) -> Lines {
+/// it changes its size, and it ends once curves come to `most` lines). One
+/// that comes to more than `far` texels keeps them exactly, too.
+pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
     let straight = is_straight(path);
-    let mut pts: Vec<(Point, Point)> = Vec::new();
-    cut_lines(path, scale, most, &mut |a, b| pts.push((a, b)));
+    let mut pts: Vec<[Point; 2]> = Vec::new();
+    cut_lines(path, scale, most, &mut |a, b| pts.push([a, b]));
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    for p in pts.iter().flat_map(|(a, b)| [a, b]) {
+    for p in pts.iter().flatten() {
         b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
     }
     if pts.is_empty() || !b.iter().all(|v| v.is_finite()) {
@@ -2093,17 +2098,22 @@ pub fn cut(path: &BezPath, scale: f64, most: usize) -> Lines {
     }
     let middle = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
     let at = |p: &Point| [(p.x - middle[0]) as f32, (p.y - middle[1]) as f32];
+    let half = [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0];
     Lines {
         middle,
-        half: [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0],
+        half,
         straight,
         lines: pts
             .iter()
-            .map(|(a, b)| {
+            .map(|[a, b]| {
                 let (a, b) = (at(a), at(b));
                 [a[0], a[1], b[0], b[1]]
             })
             .collect(),
+        exact: match (half[0] + half[1]) * 2.0 * scale > far {
+            true => pts,
+            false => Vec::new(),
+        },
     }
 }
 
@@ -3614,6 +3624,31 @@ mod tests {
                 let off = (walked(&v, t) - on(&p, t)).hypot() * size;
                 assert!(off <= 1.4 * TOLERANCE, "{off} px at {t} of {p:?} at size {size}");
             }
+        }
+    }
+
+    /// Nor is it cut too coarsely where a film zooms in as far as it can.
+    #[test]
+    fn a_curve_is_cut_fine_enough_at_any_zoom() {
+        let quarter = [(0.0, 1.0), (0.5523, 1.0), (1.0, 0.5523), (1.0, 0.0)].map(|(x, y)| Point::new(x, y));
+        for size in [1e6, 3e7, 1e9] {
+            let v = points_of(&quarter, size);
+            // (A curve bent by a pixel over so many is lines of their root.)
+            assert!(
+                (v.len() as f64) < 8.0 * size.sqrt(),
+                "{} points at size {size}",
+                v.len()
+            );
+            for i in 0..=1000 {
+                let t = i as f64 / 1000.0;
+                let off = (walked(&v, t) - on(&quarter, t)).hypot() * size;
+                assert!(off <= 1.4 * TOLERANCE, "{off} px at {t}, size {size}");
+            }
+        }
+        // Numbers that no film has end, too.
+        for far in [1e30, 1e200, f64::INFINITY, f64::NAN] {
+            let p = quarter.map(|p| Point::new(p.x * far, p.y * far));
+            assert!(points_of(&p, 1.0).len() <= (1 << MOST_HALVINGS) + 1);
         }
     }
 
