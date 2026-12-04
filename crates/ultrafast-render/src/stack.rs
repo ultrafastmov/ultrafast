@@ -404,6 +404,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pile_larger_than_any_kernel_is_still_one_stack() {
+        // What limits a kernel's size never cuts a stack: it is drawn by a
+        // kernel of its own, whatever it holds.
+        let moving = r#","position":{"keys":[{"t":0,"v":[0,0]},{"t":1,"v":[9,9]}]}"#;
+        let p = plan(&pile(600, moving), "o599", true);
+        assert_eq!(p.groups.len(), 1, "{}", p.describe());
+        assert_eq!(stacks(&p)[0].stack.as_ref().unwrap().shapes.len(), 600);
+        // Not stacked, the same pile is cut into several kernels.
+        assert!(plan(&pile(600, moving), "o599", false).groups.len() > 1);
+    }
+
+    #[test]
     fn shapes_lit_textured_shared_or_blended_stay_out() {
         let moving = r#","position":{"keys":[{"t":0,"v":[0,0]},{"t":1,"v":[9,9]}]}"#;
         let nodes = pile(20, moving)
