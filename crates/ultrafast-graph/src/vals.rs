@@ -6,6 +6,13 @@ use std::ops::{Deref, DerefMut};
 
 const INLINE: usize = 16;
 
+/// Puts `v` into `out`, as much as fits, and says how many there are.
+pub(crate) fn put(v: &[f64], out: &mut [f64]) -> usize {
+    let n = v.len().min(out.len());
+    out[..n].copy_from_slice(&v[..n]);
+    v.len()
+}
+
 /// Up to 16 numbers inline, more on the heap. Derefs to `[f64]`.
 #[derive(Debug, Clone)]
 pub enum Vals {

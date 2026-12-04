@@ -70,6 +70,9 @@ impl Renderer {
         {
             return Ok(g.clone());
         }
+        // (What is told to stop makes no more lines: a film's outlines may
+        // come to much more than its pictures.)
+        ultrafast_gpu::may_go_on()?;
         // The outline is worked out at no size and no place of its own, cut for
         // the size this frame shows it at, and put where it shows it. So it
         // is the same whichever frames were drawn before it, and one that only
@@ -86,7 +89,7 @@ impl Renderer {
         // large its curves are drawn; one drawing of any film, too.)
         let own = self.geometry.get(name).map_or(0, |(_, g)| g.count());
         let most = match doc.holds_packs() {
-            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own)),
+            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own) + self.stacks.lines()),
             false => geom::MOST_EVER,
         };
         let too_many = || too_many(doc, id);

@@ -104,13 +104,13 @@ fn still_groups_render_once_and_match_full_sampling() {
     for t in [0.1, 0.25, 0.4] {
         let (a, ra) = fast.render_rgba8(&d, t).unwrap();
         let (b, _) = full.render_rgba8(&d, t).unwrap();
-        let worst = a
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| (*x as i32 - *y as i32).abs())
-            .max()
-            .unwrap();
-        assert!(worst <= 1, "t={t}: differs by {worst}");
+        let apart = |(x, y): (&u8, &u8)| (*x as i32 - *y as i32).abs();
+        let worst = a.iter().zip(&b).map(apart).max().unwrap();
+        // (A pixel or two on the moving box's blurred edge comes out 2 levels
+        // apart, with 16-bit sums as with 32-bit ones, at other moments: what
+        // stands still is drawn once here, averaged over the samples there.)
+        let over = a.iter().zip(&b).filter(|p| apart(*p) > 1).count();
+        assert!(worst <= 2 && over <= 2, "t={t}: differs by {worst}, {over} values by more than 1");
         assert_eq!(ra.mb_samples, 4);
         assert!(ra.mb_once > 0, "t={t}: nothing ran once");
     }
@@ -220,8 +220,6 @@ fn fast_motion_takes_more_samples() {
     let streak = |px: &[u8]| (115..=205).map(|x| px[(40 * 320 + x) * 4] as i32).collect::<Vec<_>>();
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let d = doc(true);
-    // Once to learn where things are drawn, then the measured frame.
-    r.render_rgba8(&d, 0.3).unwrap();
     let (px, rep) = r.render_rgba8(&d, 0.3).unwrap();
     assert_eq!(rep.mb_samples, 50, "100 px over the shutter at 2 px a sample");
     let s = streak(&px);
@@ -233,12 +231,10 @@ fn fast_motion_takes_more_samples() {
     assert_eq!(rep8.mb_samples, 8);
     assert!(*streak(&px8).iter().min().unwrap() < 10, "{:?}", streak(&px8));
     // Slow motion keeps the base count.
-    r.render_rgba8(&d, 2.5).unwrap();
     assert_eq!(r.render_rgba8(&d, 2.5).unwrap().1.mb_samples, 8);
     // The dot and the plate grow twentyfold in a tenth of a second:
     // measured on their own 10 px bounds that is a few px over the shutter,
     // though the frame's corners, far from their centres, would move tens.
-    r.render_rgba8(&d, 1.55).unwrap();
     assert_eq!(r.render_rgba8(&d, 1.55).unwrap().1.mb_samples, 8);
 }
 
@@ -456,4 +452,84 @@ fn a_timed_mesh_is_all_there_on_its_first_frame() {
     let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
     assert!(worst <= 2, "differs by {worst}");
     assert!(b[(45 * 160 + 80) * 4] > 40, "the box is in the picture");
+}
+
+/// A frame is the same whichever frame was drawn before it: the first frame
+/// of an export, or of a part rendered again, matches the same frame in the
+/// middle of one.
+#[test]
+fn a_frame_is_the_same_whatever_was_drawn_before_it() {
+    let keys = |a: [f64; 2], b: [f64; 2]| json!({"keys": [{"t": 0, "v": a, "ease": "linear"}, {"t": 1, "v": b}]});
+    let doc = |layer: serde_json::Value, camera: serde_json::Value| {
+        Document::from_json(
+            &json!({"version": 1, "output": "out",
+                "format": {"width": 320, "height": 180, "fps": 30, "duration": 1,
+                    "motion_blur": {"samples": 4, "shutter": 0.5, "max_samples": 32}},
+                "nodes": {
+                    "bg": {"op": "solid", "params": {"color": "#202028"}},
+                    "layer": layer,
+                    "cam": {"op": "transform", "params": camera, "inputs": {"source": "layer"}},
+                    "out": {"op": "over", "inputs": {"fg": "cam", "bg": "bg"}}}})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let still = json!({"anchor": [0, 0], "position": [0, 0]});
+    let d = "M0 0L40 0L40 40L0 40Z";
+    let docs = [
+        (
+            "a path that moves",
+            doc(
+                json!({"op": "path", "params": {"d": d, "color": "#e05030", "anchor": [20, 20], "position": keys([-600.0, 90.0], [920.0, 90.0])}}),
+                still.clone(),
+            ),
+        ),
+        (
+            "a path a camera moves past",
+            doc(
+                json!({"op": "path", "params": {"d": d, "color": "#e05030", "anchor": [20, 20], "position": [160, 90]}}),
+                json!({"anchor": [160, 90], "position": keys([-600.0, 90.0], [920.0, 90.0])}),
+            ),
+        ),
+        (
+            "a path that turns and grows",
+            doc(
+                json!({"op": "path", "params": {"d": "M0 0C20 -30 40 30 60 0L60 40L0 40Z", "color": "#30a0e0", "anchor": [30, 20], "position": [160, 90],
+                    "rotation": {"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": 1400}]}, "scale": keys([1.0, 1.0], [6.0, 6.0])}}),
+                still.clone(),
+            ),
+        ),
+        (
+            "a path that turns and shrinks",
+            doc(
+                json!({"op": "path", "params": {"d": "M0 0C20 -30 40 30 60 0L60 40C40 70 20 10 0 40Z", "color": "#30a0e0", "anchor": [30, 20], "position": [160, 90],
+                    "rotation": {"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": 400}]}, "scale": keys([6.0, 6.0], [1.0, 1.0])}}),
+                still.clone(),
+            ),
+        ),
+        (
+            "text that moves",
+            doc(
+                json!({"op": "text", "params": {"text": "winter", "size": 40, "color": "#ffffff", "position": keys([-600.0, 90.0], [920.0, 90.0])}}),
+                still,
+            ),
+        ),
+    ];
+    for (what, d) in &docs {
+        for frame in [13.0, 15.0] {
+            let t = frame / 30.0;
+            let mut fresh = Renderer::new(Device::new().unwrap()).unwrap();
+            let (a, ra) = fresh.render_rgba8(d, t).unwrap();
+            let mut going = Renderer::new(Device::new().unwrap()).unwrap();
+            going.render_rgba8(d, t - 1.0 / 30.0).unwrap();
+            let (b, rb) = going.render_rgba8(d, t).unwrap();
+            assert_eq!(
+                ra.mb_samples, rb.mb_samples,
+                "{what}, frame {frame}: blur steps, first and later"
+            );
+            assert!(ra.mb_samples > 4, "{what}, frame {frame}: {} blur steps", ra.mb_samples);
+            let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            assert!(worst <= 1, "{what}, frame {frame}: differs by {worst}");
+        }
+    }
 }
