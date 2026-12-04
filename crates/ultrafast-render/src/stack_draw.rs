@@ -1259,6 +1259,22 @@ impl Renderer {
         let mut hdr = header(doc, self.frame_t, self.view).to_vec();
         hdr.extend([sample as f32, samples as f32]);
         let heap = self.stacks.heap.as_ref().map(|h| h.buf.clone());
+        // (Nothing a kernel reads may be larger than the GPU lets it read: what
+        // is past that would be lost, not drawn. What blurs is then drawn a
+        // blur step at a time, which needs less: see `motion_blur_phases`. A
+        // driver on the CPU says 128 MB, but reads up to what it gives one
+        // allocation, 2 GB: past that, pictures came out wrong.)
+        let most = match self.device.is_cpu() {
+            true => self.device.max_buffer().max((1 << 31) - 1),
+            false => self.device.max_buffer(),
+        };
+        let needs = ready.bands.iter().map(|b| b.entries.max(b.pieces).max(b.marks)).max().unwrap_or(0);
+        let needs = needs.max(heap.as_ref().map_or(0, |h| h.len() as u64)).max(ready.data.len() as u64);
+        if needs > most {
+            let tree = plan.groups[gi].stack.as_ref().expect("a stack");
+            let first = tree.shapes.first().map_or(String::new(), |s| plan.nodes[s.node].id.clone());
+            return Err(RenderError::TooMuchAtOnce(first, needs.div_ceil(1 << 20), most >> 20));
+        }
         let mut tex: Vec<&Texture> = inputs.iter().map(|p| &p.tex).collect();
         tex.resize(plan::MAX_TEXTURES, &self.placeholder);
         for band in &ready.bands {
@@ -1470,6 +1486,8 @@ impl Renderer {
                 n if n * 16 < LARGE => (n * 2).next_power_of_two().max(HEAP_LINES),
                 n => n + n / 4,
             };
+            // (With room to spare only as far as a kernel can read it.)
+            let room = room.min((self.device.max_buffer() / 16) as usize).max(lines(&put));
             self.stacks.heap = Some(Heap {
                 buf: self.device.create_private_buffer(room * 16)?,
                 room,

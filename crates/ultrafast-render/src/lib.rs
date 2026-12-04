@@ -123,6 +123,15 @@ pub enum RenderError {
          with a smaller scale"
     )]
     Endless(NodeId),
+    /// Shapes of a stack that need more of one buffer than the GPU lets a
+    /// kernel read: what is past that would be lost, not drawn. (One that
+    /// blurs is drawn a blur step at a time first: this is said when even
+    /// that needs too much.)
+    #[error(
+        "node `{0}` and the shapes drawn with it need {1} MB in one buffer, and the GPU reads at most {2} MB of one: draw fewer of them, or \
+         with fewer lines"
+    )]
+    TooMuchAtOnce(NodeId, u64, u64),
     /// A frame that doesn't fit in GPU memory, with everything kept from
     /// earlier frames already let go.
     #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]
@@ -2593,8 +2602,16 @@ impl Renderer {
                     continue;
                 }
                 only[g] = false;
-                self.mb_acc[g] = None;
-                self.blur_stack(active, g, doc, &times, list, report, installed)?;
+                let acc = self.mb_acc[g].take();
+                match self.blur_stack(active, g, doc, &times, list, report, installed) {
+                    // (More than the GPU reads at once with all its samples:
+                    // it is drawn a sample at a time, with the rest.)
+                    Err(RenderError::TooMuchAtOnce(..)) => {
+                        only[g] = true;
+                        self.mb_acc[g] = acc;
+                    }
+                    drawn => drawn?,
+                }
             }
             if !only.iter().any(|o| *o) {
                 continue;
