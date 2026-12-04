@@ -430,6 +430,14 @@ fn smooth(x: f64) -> f64 {
 pub fn now(holds: &[Span], t: f64, frame: f64, stays: bool, lead: f64) -> Now {
     // (Of two at once the later one counts.)
     if let Some(i) = holds.iter().rposition(|h| h.holds(frame)) {
+        // The frame a hold begins in opens before it does: until then what
+        // goes there is still on its way, as in the frame before.
+        if t + EARLY < holds[i].from {
+            let way = now(holds, t, t, stays, lead);
+            if way.to == Stand::On(i) {
+                return way;
+            }
+        }
         return Now::at(Stand::On(i));
     }
     let gone = |h: &Span| h.until <= frame + EARLY;
@@ -684,5 +692,25 @@ mod tests {
         let h = [span(0.0, 5.0, None, None), span(2.0, 3.0, None, None)];
         assert_eq!(now(&h, 2.5, 2.5, true, 0.0), Now::at(Stand::On(1)));
         assert_eq!(now(&h, 3.5, 3.5, true, 0.0), Now::at(Stand::On(0)));
+    }
+
+    #[test]
+    fn what_goes_to_a_hold_is_on_its_way_until_it_begins() {
+        // A limb takes 0.3 s to get there, so it goes straight on from the first.
+        let h = [span(1.0, 1.25, None, None), span(1.45, 2.0, None, None)];
+        let at = |t: f64, frame: f64| now(&h, t, frame, false, 0.3);
+        // The frame at 1.45 opens half a frame (at 60 a second) before it.
+        let opens = 1.45 - 0.5 / 60.0;
+        let (a, b) = (at(opens - 1e-6, 1.45 - 1.0 / 60.0), at(opens + 1e-6, 1.45));
+        assert_eq!((b.from, b.to), (Stand::Left(0), Stand::On(1)));
+        assert!((a.u - b.u).abs() < 1e-4 && b.u < 0.999, "{a:?} {b:?}");
+        assert_eq!(at(1.45, 1.45), Now::at(Stand::On(1)));
+        // From nowhere, too.
+        let h = [span(1.45, 2.0, None, None)];
+        let b = now(&h, opens + 1e-6, 1.45, false, 0.3);
+        assert_eq!((b.from, b.to), (Stand::Free, Stand::On(0)));
+        // Told to take no time, it is there for the whole frame.
+        let h = [span(1.45, 2.0, Some(0.0), None)];
+        assert_eq!(now(&h, opens + 1e-6, 1.45, false, 0.3), Now::at(Stand::On(0)));
     }
 }
