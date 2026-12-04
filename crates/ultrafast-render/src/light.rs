@@ -1112,6 +1112,7 @@ mod tests {
             groups: Vec::new(),
             images: Vec::new(),
             units: 0,
+            blocks: Vec::new(),
         };
         let (area, length) = measure(&strip(4.0));
         assert_eq!((area, length), (400.0, 208.0));
