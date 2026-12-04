@@ -107,6 +107,8 @@ One line each. `at` is the moment that counts; the body gets there by then
 - `what` sticks the thing to the hand until it is put down, thrown, or another
   figure picks it up. `arm`: near (default), far or both (`apart`: px between
   the hands).
+- The lines go with the figure into every shot. A shot may leave the thing out
+  if it doesn't show the figure go to it; `check` says from when to when it does.
 - A pack person takes these lines as `items` of its node.
 
 ## Things that touch
@@ -124,6 +126,11 @@ only check. Use them for everything a hand, foot or seat meets.
 Two hands on one tool: animate the tool, stick both hands to it. The arms,
 the lean and the knees follow. At the top of a swing keep the hands below the
 chin and let the tool go over the head: raised arms hide the face.
+
+Draw that tool in front of its figure, or the body hides the handle when the
+figure bends. Then draw a small closed fist on the tool at each grip, in the
+skin's color (a `path` in the tool's own component), or the handle covers half
+of each hand. A `motion_blur` `shutter` of 0.3 to 0.35 keeps a fast handle whole.
 
 ## Again and again
 
