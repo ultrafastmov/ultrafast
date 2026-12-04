@@ -32,8 +32,22 @@ fn ask(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, String)>
     Some((said.split_whitespace().nth(1)?.parse().ok()?, said))
 }
 
-/// A film of `n` nodes of `op` in a line, each over the one before.
+/// A film of `n` nodes of `op` in a line, each over the one before (of a `rig`,
+/// `n` bones that hang from one another).
 fn line(n: usize, op: &str) -> String {
+    if op == "rig" {
+        let bone = |k: usize| match k {
+            0 => r#"{"id": "b0", "pivot": [0, 0], "source": "limb"}"#.to_string(),
+            k => format!(r#"{{"id": "b{k}", "pivot": [0, 1], "source": "limb", "parent": "b{}"}}"#, k - 1),
+        };
+        let bones: Vec<String> = (0..n).map(bone).collect();
+        return format!(
+            r#"{{"document": {{"version": 1, "format": {{"width": 32, "height": 18, "fps": 30, "duration": 1}},
+                "nodes": {{"limb": {{"op": "path", "params": {{"d": "M0 0h2v9h-2Z"}}}},
+                    "r": {{"op": "rig", "params": {{"position": [16, 9]}}, "items": [{}]}}}}, "output": "r"}}, "t": 0.5}}"#,
+            bones.join(",")
+        );
+    }
     let mut nodes = r#""n0": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}"#.to_string();
     for i in 1..=n {
         let before = i - 1;
@@ -83,6 +97,7 @@ fn a_film_of_many_nodes_in_a_line_is_answered() {
         assert!(begun.elapsed().as_secs() < 120, "it never came");
     }
     for (n, op) in [
+        (2_400, "rig"),
         (4_000, "transform"),
         (4_000, "opacity"),
         (3_000, "over"),
