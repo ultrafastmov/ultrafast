@@ -198,7 +198,7 @@ pub(super) const OPS: &[OpSchema] = &[OpSchema {
             "to",
             "text|number[]",
             "pick_up: where `what` is; sit: a seat right behind it",
-            "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side)",
+            "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there)",
         ),
         ("lands", "number", "0.6 s later", "throw: s, when it lands"),
         ("arc", "number", "as it would fall", "throw: px it rises on its way"),

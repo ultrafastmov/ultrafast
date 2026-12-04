@@ -101,7 +101,7 @@ One line each. `at` is the moment that counts; the body gets there by then
 | `{"do": "put_down", "at": 4, "to": "table.top"}` | lets go | where the hand leaves it |
 | `{"do": "throw", "at": 3, "to": [1100, 560], "lands": 3.6}` | leaves the hand | where it lands; `how: "under"` tosses it |
 | `{"do": "startle", "at": 2, "to": [900, 800]}` | off the ground | what startles it; `size` 0.2 only flinches, 1 jumps back and stays there |
-| `{"do": "climb", "at": 1, "until": 5, "to": [820, 240], "rungs": 46}` | hops on | the highest hold; stand it right in front |
+| `{"do": "climb", "at": 1, "until": 5, "to": [820, 240], "rungs": 46}` | hops on | the highest hold; stand it right in front (a second climb goes on from there) |
 | `{"do": "crouch", "at": 2, "until": 3}` | is down | |
 
 - `what` sticks the thing to the hand until it is put down, thrown, or another

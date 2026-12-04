@@ -257,6 +257,47 @@ enum Spot<'a> {
     Carry(&'a Act),
 }
 
+/// How a figure climbs (own px).
+struct Climb {
+    /// The highest hold.
+    to: P,
+    /// Where its hips are as it hangs on, and how far a limb goes at a time.
+    hips: P,
+    each: f64,
+    /// How often each limb takes the next hold (halves too; none: it stays).
+    rounds: f64,
+    /// Where the near hand first holds on.
+    start: f64,
+    /// When it hangs on, and the seconds of a round.
+    on: f64,
+    round: f64,
+    /// Where the body is by the climb before, if any, and its lean (degrees).
+    from: Option<(P, f64)>,
+}
+
+impl Climb {
+    /// How many rounds it has done at `t`.
+    fn done(&self, t: f64) -> f64 {
+        ((t - self.on) / self.round).clamp(0.0, self.rounds)
+    }
+
+    /// Where its hips are after `c` rounds: it pulls itself up in each.
+    fn up(&self, c: f64, tall: f64) -> P {
+        let pull = (2.0 * TAU * c).sin();
+        [self.hips[0] + 0.01 * tall * pull, self.hips[1] - self.each * (c - 0.05 * pull)]
+    }
+
+    /// Where its hips are once it is up.
+    fn ends(&self) -> P {
+        [self.hips[0], self.hips[1] - self.each * self.rounds]
+    }
+}
+
+/// How a climbing body sways, after `c` rounds (degrees).
+fn sway(c: f64) -> f64 {
+    3.0 * (2.0 * TAU * c + 0.6).sin()
+}
+
 impl Rig {
     /// What a figure lacks to do this.
     pub(super) fn lacks(&self, a: &Act) -> Option<String> {
@@ -1132,43 +1173,87 @@ impl Rig {
 
     // -- climbing -----------------------------------------------------------
 
-    fn climbs(&self, a: &Act, t: f64, body: &mut Body, stands: &[Option<Stand>]) {
-        let Some(to) = a.to.as_ref().and_then(|p| self.own(p, t, t)) else {
-            return;
-        };
+    /// The climb `a` at `t`: from the ground, or from where the one before it
+    /// got to.
+    fn climb(&self, a: &Act, t: f64) -> Option<Climb> {
+        let to = a.to.as_ref().and_then(|p| self.own(p, t, t))?;
         let p = &self.parts;
         let tall = p.leg + p.ankle;
-        let Some(shoulder) = p.arms.iter().flatten().next().map(|b| self.bones[*b].pivot) else {
-            return;
-        };
+        let shoulder = p.arms.iter().flatten().next().map(|b| self.bones[*b].pivot)?;
+        let was = self
+            .acts
+            .iter()
+            .filter(|b| b.does == Does::Climb && b.at < a.at)
+            .max_by(|x, y| x.at.total_cmp(&y.at))
+            .and_then(|b| self.climb(b, t));
+        let from = was.as_ref().map(|w| {
+            let c = w.done(t);
+            (w.up(c, tall), 14.0 + sway(c))
+        });
         // How far each limb goes at a time; on a ladder, whole rungs.
         let lean = 14f64.to_radians();
         let body_up = (p.hip[1] - shoulder[1]) * lean.cos();
-        let hips = [to[0] - 0.5 * tall, -1.02 * tall];
+        let ground = was.as_ref().map_or(-1.02 * tall, |w| w.ends()[1]);
+        let hips = [to[0] - 0.5 * tall, ground];
         let side = to[0] - (hips[0] + (p.hip[1] - shoulder[1]) * lean.sin());
         let most = ((0.95 * p.arm).powi(2) - side * side).max(0.0).sqrt().min(0.64 * tall);
         let first = hips[1] - body_up - most;
         let mut each = 0.36 * tall;
         let high = (first - to[1]).max(0.0);
         // Where the near hand first holds on, lower than it ever reaches; the
-        // far one is half a round ahead.
-        let (start, rounds);
+        // far one is half a round ahead. (Going on, there may be no more.)
+        let least = if was.is_some() { 0.0 } else { 0.5 };
+        let (mut start, rounds);
         if a.rungs > 0.0 {
             each = 2.0 * a.rungs * (each / (2.0 * a.rungs)).round().max(1.0);
             let y = first + 0.75 * each;
             start = to[1] + ((y - to[1]) / a.rungs).ceil() * a.rungs;
-            rounds = ((2.0 * ((start - to[1]) / each - 0.5)).round() / 2.0).max(0.5);
+            rounds = ((2.0 * ((start - to[1]) / each - 0.5)).round() / 2.0).max(least);
         } else {
-            rounds = ((2.0 * (high / each + 0.25)).round() / 2.0).max(0.5);
-            each = high / (rounds - 0.25);
+            rounds = match high > 0.0 {
+                true => ((2.0 * (high / each + 0.25)).round() / 2.0).max(0.5),
+                false => least,
+            };
+            if rounds > 0.0 {
+                each = high / (rounds - 0.25);
+            }
             start = first + 0.75 * each;
         }
+        let mut hips = hips;
+        if rounds <= 0.0 {
+            // (It stays where it is.)
+            hips = was.as_ref().map_or(hips, Climb::ends);
+            start = hips[1];
+        }
         let on = a.at + 0.3;
-        let each_round = match a.until.is_finite() {
+        let round = match a.until.is_finite() && rounds > 0.0 {
             true => ((a.until - on) / rounds).max(0.05),
             false => 0.85,
         };
-        let c = ((t - on) / each_round).clamp(0.0, rounds);
+        Some(Climb {
+            to,
+            hips,
+            each,
+            rounds,
+            start,
+            on,
+            round,
+            from,
+        })
+    }
+
+    fn climbs(&self, a: &Act, t: f64, body: &mut Body, stands: &[Option<Stand>]) {
+        let Some(l) = self.climb(a, t) else {
+            return;
+        };
+        // (Up there already, it stays as the climb before left it.)
+        if l.from.is_some() && l.rounds <= 0.0 {
+            return;
+        }
+        let p = &self.parts;
+        let tall = p.leg + p.ankle;
+        let (to, each, start, c) = (l.to, l.each, l.start, l.done(t));
+        let on = l.on;
         // A limb holds on while the body goes past it, then takes the next.
         const TAKES: f64 = 0.3;
         let risen = |phase: f64| {
@@ -1178,7 +1263,10 @@ impl Rig {
         let away = |phase: f64| bump(smooth((c + phase).rem_euclid(1.0) / TAKES));
         let hop = smooth((t - a.at + 0.02) / 0.32);
         let soon = (a.before / 0.4).min(1.0);
-        let dip = tall
+        // From the ground it gets down for a jump; going on, it doesn't.
+        let fresh = if l.from.is_some() { 0.0 } else { 1.0 };
+        let dip = fresh
+            * tall
             * keyed(
                 t,
                 &[
@@ -1188,17 +1276,18 @@ impl Rig {
                     (on, 0.0, Both),
                 ],
             );
-        let pull = (2.0 * TAU * c).sin();
-        let up = [hips[0] + 0.01 * tall * pull, hips[1] - each * (c - 0.05 * pull)];
-        let d = sub(up, p.hip);
+        // The body goes from where it stands, or where the climb before has
+        // it, to where this one does.
+        let (was, leant) = l.from.unwrap_or((p.hip, 0.0));
+        let d = sub(l.up(c, tall), was);
         body.whole = add(body.whole, [d[0] * hop, d[1] * hop + dip]);
         body.held_up = body.held_up.max(hop);
-        let sway = 3.0 * (2.0 * TAU * c + 0.6).sin();
-        self.leans(body, (14.0 + sway) * hop, 0.0, 0.0);
-        if let Some(h) = p.head {
+        self.leans(body, (14.0 + sway(c) - leant) * hop, 0.0, 0.0);
+        if let (Some(h), None) = (p.head, l.from) {
             let looks = smooth((t - a.at + a.before) / 0.35);
             body.turn[h] -= (24.0 * looks).to_radians();
         }
+        let hips = l.hips;
         // A rung is at `to`, and so on down.
         let rung = |y: f64| match a.rungs > 0.0 {
             true => to[1] + ((y - to[1]) / a.rungs).round() * a.rungs,
@@ -1214,13 +1303,18 @@ impl Rig {
             let y = rung(hips[1] + 0.74 * tall) - if i % 2 == 1 { 0.5 * each } else { 0.0 };
             let x = to[0] - foot[0] - 0.1 * tall * away(phase);
             let y = y - foot[1] + if a.rungs > 0.0 { 0.0 } else { 0.5 * foot[1] };
-            let at = mid(stand.to, [x, y - each * risen(phase)], hop);
+            // (Going on, a foot goes from the rung it is on.)
+            let from = match l.from {
+                Some(_) => body.ends[b].map_or(stand.to, |e| e.to),
+                None => stand.to,
+            };
+            let at = mid(from, [x, y - each * risen(phase)], hop);
             body.put(
                 b,
                 End {
-                    to: sub(at, [0.0, 0.12 * tall * bump(hop)]),
+                    to: sub(at, [0.0, 0.12 * tall * bump(hop) * fresh]),
                     much: smooth((t - a.at + a.before) / 0.1),
-                    pitch: Some(pitch * hop),
+                    pitch: Some(pitch * hop.max(1.0 - fresh)),
                 },
             );
         }
@@ -1590,6 +1684,46 @@ mod tests {
                 }
             }
             flows(&r, 0.2, 7.0, 3.0);
+        }
+    }
+
+    /// A climb after a climb goes on from where the first got to: to the same
+    /// hold it does nothing, higher it climbs on, and nothing jumps.
+    #[test]
+    fn it_climbs_on_from_where_it_got_to() {
+        for rungs in ["", r#","rungs":20"#] {
+            let climb = |at: f64, until: f64, to: f64| {
+                format!(r#"{{"do":"climb","at":{at},"until":{until},"to":[45,{to}]{rungs}}}"#)
+            };
+            let once = does(r#""gait":"idle""#, &climb(1.0, 3.0, -300.0));
+            let again = does(
+                r#""gait":"idle""#,
+                &format!("{},{}", climb(1.0, 3.0, -300.0), climb(4.0, 5.0, -300.0)),
+            );
+            for k in 0..140 {
+                let t = 0.05 * k as f64;
+                assert_eq!(once.at(t), again.at(t), "{rungs} at {t}");
+            }
+            let on = does(
+                r#""gait":"idle""#,
+                &format!("{},{}", climb(1.0, 3.0, -300.0), climb(4.0, 6.0, -420.0)),
+            );
+            assert_eq!(jumps(&on, 0.5, 7.0), Vec::new(), "{rungs}");
+            flows(&on, 0.5, 7.0, 3.0);
+            let hands = |t: f64| [near(&on, t), far(&on, t)];
+            let top = |t: f64| hands(t).iter().map(|h| h[1]).fold(f64::MAX, f64::min);
+            assert!((top(3.5) + 300.0).abs() < 12.0, "{rungs}: {}", top(3.5));
+            assert!((top(7.0) + 420.0).abs() < 12.0, "{rungs}: {}", top(7.0));
+            // Its hips never go higher than the hands can hold them.
+            let hips = |t: f64| spot(&on, "hips", [0.0, -100.0], t)[1];
+            assert!(hips(3.5) > top(3.5) && hips(7.0) > top(7.0), "{} {}", hips(3.5), hips(7.0));
+            // While a hand holds on, it stays, also as the second climb starts.
+            for k in 0..300 {
+                let t = 3.0 + 0.0095 * k as f64;
+                let (a, b) = (hands(t), hands(t + 0.0095));
+                let least = (0..2).map(|i| length(sub(a[i], b[i]))).fold(f64::MAX, f64::min);
+                assert!(least < 0.2, "{rungs} at {t}: {least}");
+            }
         }
     }
 

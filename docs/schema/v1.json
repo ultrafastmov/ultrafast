@@ -16174,7 +16174,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side)"
+                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there)"
                     },
                     "toe": {
                       "anyOf": [
