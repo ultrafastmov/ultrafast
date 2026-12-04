@@ -112,6 +112,8 @@ struct Cut {
     reach: Vec<f32>,
     /// Per block of lines, where they are, if they are kept exactly.
     boxes: Vec<[f64; 4]>,
+    /// Per block of lines, their bounds about the middle.
+    blocks: Vec<[f32; 4]>,
 }
 
 impl Cut {
@@ -127,11 +129,20 @@ impl Cut {
             b.iter().flatten().fold(NOWHERE, grown)
         };
         let boxes = lines.exact.chunks(BLOCK).map(around).collect();
+        let bound = |r: [f32; 4], l: &[f32; 4]| {
+            [r[0].min(l[0]).min(l[2]), r[1].min(l[1]).min(l[3]), r[2].max(l[0]).max(l[2]), r[3].max(l[1]).max(l[3])]
+        };
+        let blocks = lines
+            .lines
+            .chunks(BLOCK)
+            .map(|b| b.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], bound))
+            .collect();
         Arc::new(Cut {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             lines,
             reach,
             boxes,
+            blocks,
         })
     }
 }
@@ -1784,6 +1795,19 @@ fn grow(at: &[Affine]) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// Where the blocks of an item's lines can be (see [`Frame::spots`]): none
+/// for one that keeps them all.
+type Spots = Option<Vec<[i32; 3]>>;
+
+/// Whether block `k` can draw in tiles `t` of a band: not when it is above
+/// their rows, below them, or right of them.
+fn shows(spots: &Spots, k: usize, t: &[i64; 4]) -> bool {
+    spots.as_ref().is_none_or(|v| {
+        let [top, bottom, left] = v[k].map(i64::from);
+        bottom >= t[1] && top < t[3] && left < t[2]
+    })
+}
+
 /// Number of tiles that cover `n` texels.
 fn tiles(n: u32) -> i64 {
     (n as i64 + TILE - 1) / TILE
@@ -1925,6 +1949,51 @@ impl<'a> Frame<'a> {
         Ok(out)
     }
 
+    /// For each shape that reaches out of the picture: where each block of its
+    /// lines can be, wherever the samples it is drawn at put it, as tiles of the
+    /// picture (top row, bottom row, left column; a texel to spare, as the
+    /// GPU's numbers are coarser). A block above, below or right of the tiles
+    /// a band draws adds nothing to them (one left of them does: how far in
+    /// the shape is), so it is left out there, and so is the room for its
+    /// pieces. Worked out from the ranges of the matrices' numbers: never
+    /// less than where it is.
+    fn spots(&self, items: &[Item]) -> Vec<Spots> {
+        let (w, h) = (self.size[0] as f64, self.size[1] as f64);
+        let edge = TILE as f64;
+        let o = self.origin.map(|v| v as f64);
+        let tile = |v: f64| (v / TILE as f64).floor().clamp(-1e9, 1e9) as i32;
+        let span = |(a0, a1): (f64, f64), (x0, x1): (f64, f64)| {
+            let p = [a0 * x0, a0 * x1, a1 * x0, a1 * x1];
+            (p.iter().copied().fold(f64::MAX, f64::min), p.iter().copied().fold(f64::MIN, f64::max))
+        };
+        let of = |i: &Item| -> Spots {
+            let s = i.shape.as_ref()?;
+            let b = i.bounds;
+            if b[1] >= -edge && b[3] <= h + edge && b[2] <= w + edge {
+                return None;
+            }
+            let drawn = |(n, _): &(usize, &Affine)| s.at.len() == 1 || s.only.is_none_or(|o| o == *n);
+            let (mut lo, mut hi) = ([f64::MAX; 6], [f64::MIN; 6]);
+            for (_, m) in s.at.iter().enumerate().filter(drawn) {
+                for (k, v) in m.0.iter().enumerate() {
+                    (lo[k], hi[k]) = (lo[k].min(*v), hi[k].max(*v));
+                }
+            }
+            let [mx, my] = s.cut.lines.middle;
+            let at = |k: usize| (lo[k], hi[k]);
+            let blocks = s.cut.blocks.iter().map(|bb| {
+                let x = (mx + bb[0] as f64, mx + bb[2] as f64);
+                let y = (my + bb[1] as f64, my + bb[3] as f64);
+                let (ax, cy, bx, dy) = (span(at(0), x), span(at(2), y), span(at(1), x), span(at(3), y));
+                let left = ax.0 + cy.0 + lo[4] - o[0];
+                let (top, bottom) = (bx.0 + dy.0 + lo[5] - o[1], bx.1 + dy.1 + hi[5] - o[1]);
+                [tile(top - 1.0), tile(bottom + 1.0), tile(left - 1.0)]
+            });
+            Some(blocks.collect())
+        };
+        items.iter().map(of).collect()
+    }
+
     /// The tiles that bounds touch, of those the picture has.
     fn touched(&self, b: [f64; 4]) -> Option<[i64; 4]> {
         let (w, h) = (self.size[0] as f64, self.size[1] as f64);
@@ -1981,6 +2050,7 @@ impl<'a> Frame<'a> {
     /// `most`: bytes of one buffer, and of all of them.
     fn data(&self, items: &[Item], at: &HashMap<u64, usize>, most: (u64, u64)) -> (Vec<u32>, Vec<Band>) {
         let th = tiles(self.size[1]);
+        let spots = self.spots(items);
         let mut n = 1;
         loop {
             let per = (th + n - 1) / n;
@@ -1989,7 +2059,7 @@ impl<'a> Frame<'a> {
                 .filter(|r| r.0 < r.1)
                 .collect();
             let fits = rows.iter().all(|&r| {
-                let (e, p, m) = self.needs(items, r);
+                let (e, p, m) = self.needs(items, &spots, r);
                 e.max(p).max(m) <= most.0 && e + p + m <= most.1
             });
             if fits || n >= th {
@@ -2005,7 +2075,7 @@ impl<'a> Frame<'a> {
                 }
                 let mut data = Vec::new();
                 // (What is told to stop makes no more of it: see `stack_data`.)
-                let made: Option<Vec<Band>> = rows.iter().map(|r| self.band(items, at, &own, *r, &mut data)).collect();
+                let made: Option<Vec<Band>> = rows.iter().map(|r| self.band(items, &spots, at, &own, *r, &mut data)).collect();
                 let Some(bands) = made else {
                     return (Vec::new(), Vec::new());
                 };
@@ -2054,10 +2124,10 @@ impl<'a> Frame<'a> {
     }
 
     /// Bytes of entries, pieces and marks that rows `r` need.
-    fn needs(&self, items: &[Item], r: (i64, i64)) -> (u64, u64, u64) {
+    fn needs(&self, items: &[Item], spots: &[Spots], r: (i64, i64)) -> (u64, u64, u64) {
         let (mut entries, mut pieces) = (0u64, 0u64);
         let mut count = 0u64;
-        for i in items {
+        for (ii, i) in items.iter().enumerate() {
             let Some(t) = Self::part(i, r) else { continue };
             count += 1;
             let Some(s) = &i.shape else { continue };
@@ -2065,7 +2135,9 @@ impl<'a> Frame<'a> {
             entries += n * ((t[2] - t[0]) * (t[3] - t[1])) as u64;
             let len = s.cut.lines.lines.len();
             for (k, reach) in s.cut.reach.iter().enumerate() {
-                pieces += n * Self::pieces((len - k * BLOCK).min(BLOCK), *reach, s.grow, &t) as u64;
+                if shows(&spots[ii], k, &t) {
+                    pieces += n * Self::pieces((len - k * BLOCK).min(BLOCK), *reach, s.grow, &t) as u64;
+                }
             }
         }
         let marks = tiles(self.size[0]) as u64 * (r.1 - r.0) as u64 * count.div_ceil(32).max(1) * 4;
@@ -2077,6 +2149,7 @@ impl<'a> Frame<'a> {
     fn band(
         &self,
         items: &[Item],
+        spots: &[Spots],
         at: &HashMap<u64, usize>,
         own: &HashMap<u64, usize>,
         r: (i64, i64),
@@ -2085,6 +2158,7 @@ impl<'a> Frame<'a> {
         data.resize(data.len().next_multiple_of(64), 0);
         let base = data.len();
         let here: Vec<(&Item, [i64; 4])> = items.iter().filter_map(|i| Some((i, Self::part(i, r)?))).collect();
+        let index: Vec<usize> = (0..items.len()).filter(|&k| Self::part(&items[k], r).is_some()).collect();
         let n = here.len();
         // Entries: those that move, one set a sample, then those that don't.
         let area = |t: &[i64; 4]| ((t[2] - t[0]) * (t[3] - t[1])) as u64;
@@ -2180,9 +2254,13 @@ impl<'a> Frame<'a> {
         let rooms = |i: &Item| if once(i) { 1 } else { self.samples as u64 };
         let all_moving: u64 = here
             .iter()
-            .filter(|(i, _)| !i.held)
-            .filter_map(|(i, t)| Some((i, i.shape.as_ref()?, t)))
-            .map(|(i, s, t)| (0..s.cut.reach.len()).map(|k| room_for(s, t, k) as u64 * rooms(i)).sum::<u64>())
+            .zip(&index)
+            .filter(|((i, _), _)| !i.held)
+            .filter_map(|((i, t), ii)| Some((i, i.shape.as_ref()?, t, &spots[*ii])))
+            .map(|(i, s, t, spots)| {
+                let shown = (0..s.cut.reach.len()).filter(|&k| shows(spots, k, t));
+                shown.map(|k| room_for(s, t, k) as u64 * rooms(i)).sum::<u64>()
+            })
             .sum();
         let mut piece = [0u64, all_moving];
         for (id, (i, t)) in here.iter().enumerate() {
@@ -2193,6 +2271,9 @@ impl<'a> Frame<'a> {
             let len = s.cut.lines.lines.len();
             let kind = i.held as usize;
             for k in 0..s.cut.reach.len() {
+                if !shows(&spots[index[id]], k, t) {
+                    continue;
+                }
                 let lines = (len - k * BLOCK).min(BLOCK);
                 let first = match at.get(&s.cut.id) {
                     Some(h) => (h + k * BLOCK) as u32,
