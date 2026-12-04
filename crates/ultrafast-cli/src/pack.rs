@@ -442,11 +442,23 @@ fn remove(spec: &str) -> Result<()> {
 }
 
 fn check(dir: &Path) -> Result<()> {
-    let issues: Vec<_> = match Pack::open(dir) {
-        Ok(p) => packs::check(&p)
-            .into_iter()
-            .map(|i| json!({ "part": i.node, "severity": i.severity, "message": i.message }))
-            .collect(),
+    let issues: Vec<_> = match Pack::open(dir).map(Arc::new) {
+        Ok(p) => {
+            let mut found: Vec<_> = packs::check(&p)
+                .into_iter()
+                .map(|i| json!({ "part": i.node, "severity": i.severity, "message": i.message }))
+                .collect();
+            let bad = |found: &[serde_json::Value], name: &str| found.iter().any(|i| i["part"] == name && i["severity"] == "error");
+            for name in &p.names() {
+                // (What it comes to when it is laid out, without drawing it.)
+                let why = match bad(&found, name) {
+                    true => None,
+                    false => laid_out(&p, name).err(),
+                };
+                found.extend(why.map(|e| json!({ "part": name, "severity": "error", "message": e.to_string() })));
+            }
+            found
+        }
         Err(e) => vec![json!({ "part": "", "severity": "error", "message": e })],
     };
     let ok = issues.iter().all(|i| i["severity"] != "error");
@@ -752,6 +764,13 @@ fn cell_document(p: &Arc<Pack>, name: &str, part: &pack::Part, size: [usize; 2])
     }
     doc.borrow_all();
     Ok(doc)
+}
+
+/// How many nodes a part comes to when it is laid out by itself.
+fn laid_out(p: &Arc<Pack>, name: &str) -> Result<usize> {
+    let part = p.part(name).map_err(anyhow::Error::msg)?;
+    let doc = cell_document(p, name, &part, [640, 480])?;
+    Ok(ultrafast_render::laid_out_nodes(&doc, Path::new("."))?)
 }
 
 /// Puts a cell, drawn twice as large, on a page, its corners rounded.

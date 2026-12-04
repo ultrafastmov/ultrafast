@@ -23,6 +23,7 @@ fn lay(doc: &Document) -> (Flat, Vec<String>) {
         kept: &mut kept,
         diagnostics: &mut diagnostics,
         inspect: false,
+        most: usize::MAX,
     };
     let (flat, _) = x.laid_out(doc).unwrap();
     let bad = diagnostics.iter().map(|d| format!("{}: {}", d.node, d.message));

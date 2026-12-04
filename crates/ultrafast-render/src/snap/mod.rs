@@ -309,6 +309,7 @@ pub fn misses(doc: &Document, base: &Path) -> Vec<Problem> {
         kept: &mut kept,
         diagnostics: &mut diagnostics,
         inspect: true,
+        most: usize::MAX,
     }
     .laid_out(doc);
     match laid {

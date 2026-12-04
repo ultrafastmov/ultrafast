@@ -190,8 +190,8 @@ impl Document {
             change = change.max(c);
         }
         if change == Change::Structure {
-            // (Other parts may be used now, or other versions of them.)
-            if next.packs_read() && next.uses_packs() {
+            // (Other parts may be used now, other versions of them, or none.)
+            if next.packs_read() && (next.uses_packs() || next.holds_packs()) {
                 next.borrow_parts();
             }
             next.validate()?;

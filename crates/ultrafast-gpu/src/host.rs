@@ -2,6 +2,9 @@
 //! up. (What a driver that runs on the CPU sets aside for pictures says little:
 //! it uses what it draws in, a small part of it.)
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
 /// Memory in bytes: all there is to this process, and what is free of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemory {
@@ -10,12 +13,16 @@ pub struct HostMemory {
 }
 
 /// The computer's memory as this process may use it (a container's limit is
-/// its limit). None where this isn't known (other systems than Linux).
+/// its limit). None where this isn't known (other systems than Linux and
+/// macOS).
 pub fn host_memory() -> Option<HostMemory> {
-    let root = std::path::Path::new("/");
-    host_memory_in(root)
+    #[cfg(target_os = "macos")]
+    return mac::host();
+    #[cfg(not(target_os = "macos"))]
+    host_memory_in(std::path::Path::new("/"))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok();
     let info = read(root.join("proc/meminfo"))?;
@@ -47,6 +54,9 @@ fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
 
 /// What this process holds in memory (None where this isn't known).
 pub fn held_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return mac::held();
+    #[cfg(not(target_os = "macos"))]
     kilobytes(&std::fs::read_to_string("/proc/self/status").ok()?, "VmRSS:")
 }
 
@@ -60,6 +70,118 @@ fn kilobytes(text: &str, key: &str) -> Option<u64> {
 fn plain(text: &str, key: &str) -> u64 {
     let line = text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' '));
     line.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
+/// On macOS: what is free, or only keeps files and what programs can do
+/// without. (Compiled, but not run on a Mac yet.)
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::HostMemory;
+
+    pub fn host() -> Option<HostMemory> {
+        let mut total = 0u64;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: the name ends in 0, and `size` bytes of `total` may be written.
+        let read = unsafe {
+            let to = (&raw mut total).cast();
+            libc::sysctlbyname(c"hw.memsize".as_ptr(), to, &mut size, std::ptr::null_mut(), 0)
+        };
+        // SAFETY: plain numbers.
+        let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `count` says how much of `vm` may be written.
+        #[allow(deprecated)]
+        let asked = unsafe {
+            let to = (&raw mut vm).cast();
+            libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, to, &mut count)
+        };
+        if read != 0 || asked != libc::KERN_SUCCESS || total == 0 {
+            return None;
+        }
+        // SAFETY: asks for one number.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+        let (free, files, spare) = (vm.free_count, vm.external_page_count, vm.purgeable_count);
+        let free = (free as u64 + files as u64 + spare as u64) * page;
+        Some(HostMemory {
+            total,
+            free: free.min(total),
+        })
+    }
+
+    pub fn held() -> Option<u64> {
+        // SAFETY: plain numbers.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is of the kind that is asked for.
+        let asked = unsafe {
+            let to = (&raw mut info).cast::<libc::rusage_info_t>();
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, to)
+        };
+        (asked == 0).then_some(info.ri_phys_footprint)
+    }
+}
+
+static HALT: Mutex<Option<String>> = Mutex::new(None);
+/// (Asked for every allocation.)
+static HALTED: AtomicBool = AtomicBool::new(false);
+
+static MINDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether what is drawn from here on may be told to stop. (A driver that runs
+/// on the CPU gets it in small pieces then: it takes the memory it was given
+/// only as it draws, and what it was told to draw can't be taken back.)
+pub fn mind(on: bool) {
+    MINDED.store(on, Ordering::SeqCst);
+}
+
+pub(crate) fn minded() -> bool {
+    MINDED.load(Ordering::Relaxed)
+}
+
+static PIXELS: AtomicU64 = AtomicU64::new(0);
+
+/// A picture of so many pixels is drawn.
+pub fn drawing(pixels: u64) {
+    PIXELS.fetch_max(pixels, Ordering::Relaxed);
+}
+
+/// The pixels of the largest picture drawn since this was last asked `anew`.
+pub fn largest_drawn(anew: bool) -> u64 {
+    match anew {
+        true => PIXELS.swap(0, Ordering::Relaxed),
+        false => PIXELS.load(Ordering::Relaxed),
+    }
+}
+
+/// Nothing more is given to what is being drawn, because of `why`: what asks
+/// for memory or a kernel fails with it, until [`go_on`].
+pub fn halt(why: &str) {
+    *halt_reason() = Some(why.to_string());
+    HALTED.store(true, Ordering::SeqCst);
+}
+
+/// What is drawn next gets what it asks for again.
+pub fn go_on() {
+    HALTED.store(false, Ordering::SeqCst);
+    *halt_reason() = None;
+}
+
+/// Why nothing more is given (see [`halt`]).
+pub fn halted() -> Option<String> {
+    if !HALTED.load(Ordering::SeqCst) {
+        return None;
+    }
+    halt_reason().clone()
+}
+
+pub(crate) fn may_go_on() -> Result<(), crate::GpuError> {
+    match halted() {
+        Some(why) => Err(crate::GpuError::Halted(why)),
+        None => Ok(()),
+    }
+}
+
+fn halt_reason() -> MutexGuard<'static, Option<String>> {
+    HALT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

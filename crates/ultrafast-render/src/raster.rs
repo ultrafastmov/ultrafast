@@ -3,12 +3,19 @@
 
 use super::*;
 
+/// The most lines that what a film with packs draws may come to at once (each
+/// place a layer is drawn at counts).
+pub(crate) const MOST_LINES: usize = if cfg!(test) { 200_000 } else { 32_000_000 };
+
 /// How many outlines of a node are kept (what it looks like now; color glyphs
 /// look otherwise at other sizes), and how many cuts of one: those of the
 /// sizes this frame and the last one saw it at (copies of a layer, two
 /// cameras, a blur's steps in a zoom).
 const OUTLINES_KEPT: usize = 3;
 const CUTS_KEPT: usize = 64;
+/// What the cuts of one outline may come to, in lines, when they are more than
+/// two.
+const CUT_LINES: usize = 1 << 20;
 
 /// A node's outline, kept.
 pub(crate) struct Built {
@@ -95,6 +102,13 @@ impl Renderer {
                 all.len() - 1
             }
         };
+        // (What a film with packs draws comes to only so many lines, however
+        // large its curves are drawn.)
+        let own = self.geometry.get(name).map_or(0, |(_, g)| g.count());
+        let most = match doc.holds_packs() {
+            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own)),
+            false => usize::MAX,
+        };
         let now = self.frame_no;
         let built = &mut self.built.get_mut(id).expect("just made")[at];
         let step = match built.outline.is_straight() {
@@ -108,16 +122,24 @@ impl Renderer {
             }
             None => {
                 self.cuts += 1;
-                let cut = Arc::new(built.outline.cut(geom::size_of(step), usize::MAX));
-                built.cuts.retain(|c| c.1 + 1 >= now);
-                if built.cuts.len() == CUTS_KEPT {
-                    built.cuts.remove(0);
+                let cut = Arc::new(built.outline.cut(geom::size_of(step), most));
+                if cut.count() >= most {
+                    return Err(RenderError::TooManyLines(id.to_string(), MOST_LINES));
                 }
+                built.cuts.retain(|c| c.1 + 1 >= now);
                 built.cuts.push((step, now, cut.clone()));
+                let mut lines: usize = built.cuts.iter().map(|c| c.2.count()).sum();
+                while built.cuts.len() > CUTS_KEPT || built.cuts.len() > 2 && lines > CUT_LINES {
+                    lines -= built.cuts.remove(0).2.count();
+                }
                 cut
             }
         };
+        if cut.count() >= most {
+            return Err(RenderError::TooManyLines(id.to_string(), MOST_LINES));
+        }
         let g = Arc::new(cut.placed(&geom::outline_place(node, t, outer)));
+        self.lines = self.lines.saturating_sub(own) + g.count();
         self.geometry.insert(name.to_string(), (key, g.clone()));
         Ok(g)
     }
