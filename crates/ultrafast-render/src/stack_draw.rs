@@ -391,6 +391,8 @@ impl Kept {
         type Made = Result<(Option<Arc<BezPath>>, Arc<Cut>), RenderError>;
         let shapes = &self.shapes;
         let one = |(i, w): &(usize, &Wanted)| -> Made {
+            // (What is told to stop cuts no more.)
+            ultrafast_gpu::may_go_on()?;
             // (Of any film, one drawing comes to no more than that.)
             let room = left.load(Ordering::Relaxed).min(geom::MOST_EVER);
             if room == 0 {
@@ -1405,6 +1407,9 @@ impl Renderer {
         let items = frame
             .items(most)
             .map_err(|shape| crate::raster::too_many(doc, &plan.nodes[tree.shapes[shape].node].id))?;
+        // (What is told to stop leaves its items and data unmade, and goes no
+        // further: a frame's data may come to much more than its pictures.)
+        ultrafast_gpu::may_go_on()?;
         // (What picking and inspection read; an export asks for neither.)
         let bounds: Vec<(usize, [f64; 4])> = match self.sequential {
             true => Vec::new(),
@@ -1421,6 +1426,7 @@ impl Renderer {
             self.stacks.scratch.min((free / 3).max(LEAST_SCRATCH)),
         );
         let (data, bands) = frame.data(&items, &lines, most);
+        ultrafast_gpu::may_go_on()?;
         let bounds = frame.bounds(&items);
         let buf = self.put_data(data, list)?;
         let ready = Ready {
@@ -1471,17 +1477,29 @@ impl Renderer {
                 at: HashMap::new(),
             });
         }
-        if let Some(heap) = &mut self.stacks.heap {
-            let mut bytes: Vec<[f32; 4]> = Vec::with_capacity(lines(&put));
-            let start = heap.used;
-            for c in put {
-                heap.at.insert(c.id, start + bytes.len());
-                bytes.extend_from_slice(&c.lines.lines);
+        let filled = match &mut self.stacks.heap {
+            None => Ok(()),
+            Some(heap) => {
+                let mut bytes: Vec<[f32; 4]> = Vec::with_capacity(lines(&put));
+                let start = heap.used;
+                for c in put {
+                    // (What is told to stop copies no more: see `put_lines`.)
+                    if ultrafast_gpu::halted().is_some() {
+                        break;
+                    }
+                    heap.at.insert(c.id, start + bytes.len());
+                    bytes.extend_from_slice(&c.lines.lines);
+                }
+                heap.used += bytes.len();
+                let buf = heap.buf.clone();
+                self.put_lines(&buf, start, &bytes, list)
             }
-            heap.used += bytes.len();
-            let buf = heap.buf.clone();
-            self.put_lines(&buf, start, &bytes, list)?;
+        };
+        if filled.is_err() {
+            // (What its buffer holds is not known now: nothing is kept there.)
+            self.stacks.heap = None;
         }
+        filled?;
         let heap = self.stacks.heap.as_ref();
         Ok(cuts
             .iter()
@@ -1502,6 +1520,7 @@ impl Renderer {
         }
         let put = self.kernels.tool("stack_put", PUT).map_err(RenderError::Setup)?;
         for (k, part) in data.chunks(1 << 20).enumerate() {
+            ultrafast_gpu::may_go_on()?;
             let to = at + (k << 20);
             let mut p = whole(&self.placeholder, 0.0).to_vec();
             p.extend([part.len() as f32, (to >> 20) as f32, (to & 0xfffff) as f32]);
@@ -1761,6 +1780,10 @@ impl<'a> Frame<'a> {
         let (w, h) = (self.size[0] as f64, self.size[1] as f64);
         let mut out = Vec::with_capacity(self.shown.len());
         for s in self.shown {
+            // (What is told to stop goes no further: see `stack_data`.)
+            if ultrafast_gpu::halted().is_some() {
+                break;
+            }
             let mut item = Item {
                 scope: s.scope,
                 fade: &s.fade,
@@ -1846,6 +1869,9 @@ impl<'a> Frame<'a> {
                         for (s, m) in at.iter().enumerate() {
                             if only.is_some_and(|o| o != s) && at.len() > 1 {
                                 continue;
+                            }
+                            if ultrafast_gpu::halted().is_some() {
+                                break;
                             }
                             let bounds = self.place(bounds_of(cut, m));
                             let Some(tiles) = self.touched(bounds) else {
@@ -1960,7 +1986,11 @@ impl<'a> Frame<'a> {
                     }
                 }
                 let mut data = Vec::new();
-                let bands: Vec<Band> = rows.iter().map(|r| self.band(items, at, &own, *r, &mut data)).collect();
+                // (What is told to stop makes no more of it: see `stack_data`.)
+                let made: Option<Vec<Band>> = rows.iter().map(|r| self.band(items, at, &own, *r, &mut data)).collect();
+                let Some(bands) = made else {
+                    return (Vec::new(), Vec::new());
+                };
                 // (Counted from each band's start.)
                 let end = data.len();
                 for b in &bands {
@@ -1975,6 +2005,9 @@ impl<'a> Frame<'a> {
                 }
                 data.reserve_exact(words + 4);
                 for c in cuts {
+                    if ultrafast_gpu::halted().is_some() {
+                        return (Vec::new(), Vec::new());
+                    }
                     let l = &c.lines.lines;
                     data.extend_from_slice(unsafe {
                         std::slice::from_raw_parts(l.as_ptr().cast::<u32>(), l.len() * 4)
@@ -2030,7 +2063,7 @@ impl<'a> Frame<'a> {
         own: &HashMap<u64, usize>,
         r: (i64, i64),
         data: &mut Vec<u32>,
-    ) -> Band {
+    ) -> Option<Band> {
         data.resize(data.len().next_multiple_of(64), 0);
         let base = data.len();
         let here: Vec<(&Item, [i64; 4])> = items.iter().filter_map(|i| Some((i, Self::part(i, r)?))).collect();
@@ -2053,6 +2086,9 @@ impl<'a> Frame<'a> {
         let mut rows: Vec<u32> = Vec::new();
         let word = |v: f32| v.to_bits();
         for (id, (i, t)) in here.iter().enumerate() {
+            if ultrafast_gpu::halted().is_some() {
+                return None;
+            }
             let (tw, th) = (t[2] - t[0], t[3] - t[1]);
             let mut w = [0u32; ITEM];
             w[4] = t[0] as u32 | (t[1] as u32) << 16;
@@ -2128,6 +2164,9 @@ impl<'a> Frame<'a> {
         let mut piece = [0u64, all_moving * self.samples as u64];
         for (id, (i, t)) in here.iter().enumerate() {
             let Some(s) = &i.shape else { continue };
+            if ultrafast_gpu::halted().is_some() {
+                return None;
+            }
             let len = s.cut.lines.lines.len();
             let kind = i.held as usize;
             for k in 0..s.cut.reach.len() {
@@ -2195,7 +2234,7 @@ impl<'a> Frame<'a> {
         let row_count = rows.len();
         data.extend(rows);
         data.extend(fades);
-        Band {
+        Some(Band {
             at: base * 4,
             first_row: r.0 as usize,
             tile_rows: (r.1 - r.0) as usize,
@@ -2205,6 +2244,6 @@ impl<'a> Frame<'a> {
             entries: next_held * 8,
             pieces: piece[1] * 12,
             marks: tiles(self.size[0]) as u64 * (r.1 - r.0) as u64 * words as u64 * 4,
-        }
+        })
     }
 }

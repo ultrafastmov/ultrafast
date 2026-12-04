@@ -70,6 +70,9 @@ impl Renderer {
         {
             return Ok(g.clone());
         }
+        // (What is told to stop makes no more lines: a film's outlines may
+        // come to much more than its pictures.)
+        ultrafast_gpu::may_go_on()?;
         // The outline is worked out at no size and no place of its own, cut for
         // the size this frame shows it at, and put where it shows it. So it
         // is the same whichever frames were drawn before it, and one that only
