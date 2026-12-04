@@ -28,7 +28,7 @@ use crate::ffmpeg::{self, Pixels};
 use crate::master::Loudness;
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), target_os = "linux", windows))]
 use crate::output::Rate;
-use crate::output::{Container, Quality, Settings, Target, VideoCodec};
+use crate::output::{Container, Settings, Target, VideoCodec};
 use crate::parts::{self, Board, Short, Splits};
 use crate::pieces::{self, Pieces, stem};
 use crate::resume::{self, Shelf};
@@ -184,8 +184,10 @@ pub struct ExportTiming {
 /// What one frame cost (`ULTRAFAST_DEBUG_FRAMES=1` prints each): the moment it
 /// shows and what the renderer says of it.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 struct Costs(f64, ultrafast_render::FrameReport);
 
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 impl Costs {
     fn print(&self, gpu_ms: f64) {
         if std::env::var_os("ULTRAFAST_DEBUG_FRAMES").is_none() {
@@ -1471,7 +1473,7 @@ mod nvenc {
             quality,
             cap: t.video.and_then(|v| v.max_bitrate),
             preset: [1, 4, 5, 7][t.quality as usize],
-            multipass: t.quality == Quality::Master,
+            multipass: t.quality == crate::output::Quality::Master,
             b_frames: ffmpeg::nvenc_b_frames(codec),
             gop: ffmpeg::GOP,
             key_qp_delta: if codec == VideoCodec::H264 { KEY_QP_DELTA } else { 0 },
