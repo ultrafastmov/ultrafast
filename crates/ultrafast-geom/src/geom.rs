@@ -4314,11 +4314,23 @@ mod tests {
         assert!((segs[0].start().x - 25.0).abs() < 1e-6 && (segs[0].end().x - 75.0).abs() < 1e-6);
     }
 
-    /// How many lines a path really comes to when it is cut.
+    /// How many lines a path really comes to when it is cut. (Where n times
+    /// a cubic's n-th falls an ulp short of the whole, kurbo ends the cubic
+    /// with one more line, some 1e-15 px long, at its end: macOS's arcs did
+    /// that. It draws nothing, and isn't counted.)
     fn cut(path: &BezPath, tolerance: f64) -> usize {
-        let mut lines = 0;
-        kurbo::flatten(path.iter(), tolerance, |el| {
-            lines += matches!(el, PathEl::LineTo(_) | PathEl::ClosePath) as usize
+        let (mut lines, mut last, mut start) = (0, Point::ZERO, Point::ZERO);
+        kurbo::flatten(path.iter(), tolerance, |el| match el {
+            PathEl::MoveTo(p) => (last, start) = (p, p),
+            PathEl::LineTo(p) => {
+                lines += ((p - last).hypot() > tolerance * 1e-6) as usize;
+                last = p;
+            }
+            PathEl::ClosePath => {
+                lines += 1;
+                last = start;
+            }
+            _ => {}
         });
         lines
     }
@@ -4347,7 +4359,9 @@ mod tests {
         ];
         for (d, bends) in shapes {
             let shape = BezPath::from_svg(d).unwrap();
-            for size in [0.01, 0.3, 1.0, 30.0, 1e3, 1e5, 1e6] {
+            // (And sizes an ulp or so apart, where kurbo's rounding differs.)
+            let nudged = (0..40).map(|k| 0.3 * (1.0 + k as f64 * 1e-16));
+            for size in [0.01, 0.3, 1.0, 30.0, 1e3, 1e5, 1e6].into_iter().chain(nudged) {
                 let path = kurbo::Affine::scale(size) * &shape;
                 for tolerance in [0.1, 0.02, 0.5] {
                     let (said, is) = (lines_of(&path, tolerance), cut(&path, tolerance) as f64);
