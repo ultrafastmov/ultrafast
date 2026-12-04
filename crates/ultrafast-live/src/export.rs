@@ -140,6 +140,24 @@ pub struct ExportTiming {
     pub upload_bytes: u64,
 }
 
+/// What one frame cost (`ULTRAFAST_DEBUG_FRAMES=1` prints each): the moment it
+/// shows and what the renderer says of it.
+#[derive(Debug, Clone, Copy)]
+struct Costs(f64, ultrafast_render::FrameReport);
+
+impl Costs {
+    fn print(&self, gpu_ms: f64) {
+        if std::env::var_os("ULTRAFAST_DEBUG_FRAMES").is_none() {
+            return;
+        }
+        let Costs(t, r) = self;
+        eprintln!(
+            "frame: t={t:.4} cpu {:.2} ms (plan {:.2}), submit {:.2} ms, gpu {gpu_ms:.2} ms, samples {}, kernels {}, once {}",
+            r.cpu_encode_ms, r.plan_ms, r.submit_ms, r.mb_samples, r.kernels_run, r.mb_once
+        );
+    }
+}
+
 impl ExportTiming {
     /// One line: per-frame milliseconds of each part.
     pub fn summary(&self, frames: u64) -> String {
@@ -1166,15 +1184,16 @@ mod nvenc {
                 enc.finish(&mut *write)?;
                 Ok(busy)
             });
-            let mut inflight: VecDeque<(ultrafast_gpu::Submitted, usize)> = VecDeque::new();
+            let mut inflight: VecDeque<(ultrafast_gpu::Submitted, usize, Costs)> = VecDeque::new();
             // False once the encoder thread has stopped on an error (which
             // its join reports).
-            let hand_over = |inflight: &mut VecDeque<(ultrafast_gpu::Submitted, usize)>,
+            let hand_over = |inflight: &mut VecDeque<(ultrafast_gpu::Submitted, usize, Costs)>,
                              timing: &mut ExportTiming|
              -> Result<bool, String> {
-                let (sub, slot) = inflight.pop_front().unwrap();
+                let (sub, slot, costs) = inflight.pop_front().unwrap();
                 let w0 = Instant::now();
                 let gpu_ms = sub.wait().map_err(|e| e.to_string())?.gpu_ms;
+                costs.print(gpu_ms);
                 timing.gpu += gpu_ms / 1000.0;
                 if let Some(total) = run.gpu_us {
                     total.fetch_add((gpu_ms * 1000.0) as u64, Ordering::Relaxed);
@@ -1198,7 +1217,7 @@ mod nvenc {
                     let slot = (i as usize) % slots;
                     let buf = &bufs[slot];
                     let c0 = Instant::now();
-                    let (sub, _) = renderer
+                    let (sub, report) = renderer
                         .submit_frame_with(doc, clock.time(i), |o| {
                             let mut p = o.header.to_vec();
                             p.extend(o.origin);
@@ -1218,7 +1237,7 @@ mod nvenc {
                         })
                         .map_err(|e| e.to_string())?;
                     timing.render_cpu += c0.elapsed().as_secs_f64();
-                    inflight.push_back((sub, slot));
+                    inflight.push_back((sub, slot, Costs(clock.time(i), report)));
                     progress(encoded.load(Ordering::Relaxed), total);
                 }
                 while !inflight.is_empty() {

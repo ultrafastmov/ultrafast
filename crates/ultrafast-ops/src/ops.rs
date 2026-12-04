@@ -6,7 +6,7 @@
 //! into a reused buffer.
 
 use crate::OpsError;
-use ultrafast_graph::{Format, Node, Param};
+use ultrafast_graph::{Format, Node, Nums, Param};
 
 pub use ultrafast_geom::{Affine, parse_hex, srgb_to_linear, text};
 
@@ -539,22 +539,47 @@ pub const INVERSE: &str = "_inverse";
 /// Forward matrix of a `transform` node:
 /// p' = T(position) * R(rotation) * K(skew) * S(scale) * T(-anchor) * p.
 pub fn transform_affine(node: &Node, fmt: &Format, t: f64) -> Affine {
-    let p = Packer { id: "", node, t };
-    let center = [fmt.width as f64 / 2.0, fmt.height as f64 / 2.0];
-    let pos = p.vecn("position", &center);
-    let anchor = p.vecn("anchor", &center);
-    let scale = p.vecn("scale", &[1.0, 1.0]);
-    let rot = p.num("rotation", 0.0).to_radians();
-    let skew = p.num("skew", 0.0).to_radians();
-    let m = Affine::translate(pos[0], pos[1])
-        .mul(Affine::rotate(rot))
-        .mul(Affine::skew_x(skew))
-        .mul(Affine::scale(scale[0], scale[1]))
-        .mul(Affine::translate(-anchor[0], -anchor[1]));
-    match undoes(node) {
-        // (At zero scale nothing shows, whatever this one does.)
-        true => m.inverse().unwrap_or(Affine::IDENTITY),
-        false => m,
+    Transform::of(node, fmt).at(t)
+}
+
+/// A `transform`'s move, its params found once: for asking at many times.
+pub struct Transform<'a> {
+    position: Nums<'a, 2>,
+    anchor: Nums<'a, 2>,
+    scale: Nums<'a, 2>,
+    rotation: Nums<'a, 1>,
+    skew: Nums<'a, 1>,
+    undoes: bool,
+}
+
+impl<'a> Transform<'a> {
+    pub fn of(node: &'a Node, fmt: &Format) -> Self {
+        let center = [fmt.width as f64 / 2.0, fmt.height as f64 / 2.0];
+        Transform {
+            position: Nums::of(node, "position", center),
+            anchor: Nums::of(node, "anchor", center),
+            scale: Nums::of(node, "scale", [1.0, 1.0]),
+            rotation: Nums::of(node, "rotation", [0.0]),
+            skew: Nums::of(node, "skew", [0.0]),
+            undoes: undoes(node),
+        }
+    }
+
+    /// At the node's own time `t`.
+    pub fn at(&self, t: f64) -> Affine {
+        let (pos, anchor, scale) = (self.position.at(t), self.anchor.at(t), self.scale.at(t));
+        let rot = self.rotation.at(t)[0].to_radians();
+        let skew = self.skew.at(t)[0].to_radians();
+        let m = Affine::translate(pos[0], pos[1])
+            .mul(Affine::rotate(rot))
+            .mul(Affine::skew_x(skew))
+            .mul(Affine::scale(scale[0], scale[1]))
+            .mul(Affine::translate(-anchor[0], -anchor[1]));
+        match self.undoes {
+            // (At zero scale nothing shows, whatever this one does.)
+            true => m.inverse().unwrap_or(Affine::IDENTITY),
+            false => m,
+        }
     }
 }
 
@@ -995,8 +1020,13 @@ impl Packer<'_> {
         out.extend(self.vecn(name, default).into_iter().map(|x| x as f32));
     }
 
+    /// `name` as `N` numbers, as [`Packer::vecn`] reads it: one number stands
+    /// for all of them, and what is missing is 0.
+    fn arr<const N: usize>(&self, name: &str, default: [f64; N]) -> [f64; N] {
+        Nums::of(self.node, name, default).at(self.t)
+    }
     fn num(&self, name: &str, default: f64) -> f64 {
-        self.vecn(name, &[default])[0]
+        self.arr(name, [default])[0]
     }
 
     /// Packs a gradient: stops (from `stops`, else `a`/`b`), interpolation

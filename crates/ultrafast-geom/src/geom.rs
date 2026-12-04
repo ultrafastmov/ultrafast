@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use ultrafast_graph::{Format, Node, Param};
+use ultrafast_graph::{Format, Node, Nums, Param};
 use unicode_script::{Script, UnicodeScript};
 
 /// Flattened geometry ready for upload: per segment two float4s,
@@ -2009,8 +2009,13 @@ impl Reader<'_> {
         v.resize(default.len(), 0.0);
         v
     }
+    /// `name` as `N` numbers, as [`Reader::vecn`] reads it: one number stands
+    /// for all of them, and what is missing is 0.
+    fn arr<const N: usize>(&self, name: &str, default: [f64; N]) -> [f64; N] {
+        Nums::of(self.node, name, default).at(self.t)
+    }
     fn num(&self, name: &str, default: f64) -> f64 {
-        self.vecn(name, &[default])[0]
+        self.arr(name, [default])[0]
     }
     fn text(&self, name: &str) -> Option<&str> {
         text(self.node, name)
@@ -2048,14 +2053,41 @@ impl Reader<'_> {
 /// The node's own placement: position, anchor, scale, rotation (degrees).
 /// Unlike the `transform` op, geometry stays vector until rasterization.
 fn placement(r: &Reader, default_anchor: [f64; 2]) -> Affine {
-    let pos = r.vecn("position", &default_anchor);
-    let anchor = r.vecn("anchor", &default_anchor);
-    let scale = r.vecn("scale", &[1.0, 1.0]);
-    let rot = r.num("rotation", 0.0).to_radians();
-    Affine::translate(pos[0], pos[1])
-        .mul(Affine::rotate(rot))
-        .mul(Affine::scale(scale[0], scale[1]))
-        .mul(Affine::translate(-anchor[0], -anchor[1]))
+    Placement::of(r.node, default_anchor).at(r.t)
+}
+
+/// A node's own placement, its params found once: for asking at many times.
+pub struct Placement<'a> {
+    position: Nums<'a, 2>,
+    anchor: Nums<'a, 2>,
+    scale: Nums<'a, 2>,
+    rotation: Nums<'a, 1>,
+}
+
+impl<'a> Placement<'a> {
+    fn of(node: &'a Node, default_anchor: [f64; 2]) -> Self {
+        Placement {
+            position: Nums::of(node, "position", default_anchor),
+            anchor: Nums::of(node, "anchor", default_anchor),
+            scale: Nums::of(node, "scale", [1.0, 1.0]),
+            rotation: Nums::of(node, "rotation", [0.0]),
+        }
+    }
+
+    /// A path's (None: a shape's is in its outline).
+    pub fn of_path(node: &'a Node) -> Option<Self> {
+        (!node.params.contains_key(SHAPE)).then(|| Placement::of(node, [0.0, 0.0]))
+    }
+
+    /// At the node's own time `t`.
+    pub fn at(&self, t: f64) -> Affine {
+        let (pos, anchor, scale) = (self.position.at(t), self.anchor.at(t), self.scale.at(t));
+        let rot = self.rotation.at(t)[0].to_radians();
+        Affine::translate(pos[0], pos[1])
+            .mul(Affine::rotate(rot))
+            .mul(Affine::scale(scale[0], scale[1]))
+            .mul(Affine::translate(-anchor[0], -anchor[1]))
+    }
 }
 
 /// [`placement`] with no `position`: how a node is turned and sized about its
@@ -2127,15 +2159,15 @@ fn stroke_style(r: &Reader) -> Result<Option<kurbo::Stroke>, GeomError> {
 /// More dashes along one path than this are a line.
 const MOST_DASHES: f64 = 100_000.0;
 
-/// What a path outlined in `style` fills.
-fn outlined(path: &BezPath, style: &kurbo::Stroke) -> Result<BezPath, Endless> {
+/// What a path outlined in `style` fills, no further off than `fine`.
+fn outlined(path: &BezPath, style: &kurbo::Stroke, fine: f64) -> Result<BezPath, Endless> {
     // (Its two sides, its joins and its ends come to several times its lines.)
-    fits(path, TOLERANCE, may_come_to() / 4)?;
+    fits(path, fine * 4.0, may_come_to() / 4)?;
     if !(style.width.abs() <= LARGEST) {
         return Err(Endless);
     }
     let opts = kurbo::StrokeOpts::default();
-    let draw = |style: &kurbo::Stroke| kurbo::stroke(path.iter(), style, &opts, TOLERANCE * 0.25);
+    let draw = |style: &kurbo::Stroke| kurbo::stroke(path.iter(), style, &opts, fine);
     let dash = &style.dash_pattern;
     if dash.is_empty() {
         return Ok(draw(style));
@@ -2293,10 +2325,91 @@ fn path_outline(id: &str, node: &Node, fmt: &Format, t: f64, xf: Affine) -> Resu
     Ok(match stroke_style(&r)? {
         Some(style) => {
             // Stroke in local space so width scales with the transform.
-            to_kurbo(xf) * outlined(&local, &style).map_err(|_| r.endless())?
+            to_kurbo(xf) * outlined(&local, &style, TOLERANCE * 0.25).map_err(|_| r.endless())?
         }
         None => to_kurbo(xf) * local,
     })
+}
+
+/// A path's filled outline in its own space, not yet placed: its stroke's
+/// when it has one, as fine as it needs to be at `scale` device texels per
+/// unit.
+pub fn filled_outline(id: &str, node: &Node, fmt: &Format, t: f64, scale: f64) -> Result<BezPath, GeomError> {
+    let local = local_path(id, node, fmt, t)?;
+    Ok(match stroke_style(&Reader { id, node, t })? {
+        Some(style) => {
+            // (A hundredth of a pixel: what it is made of changes between two
+            // half octaves of sizes, and shows no more than that.)
+            let fine = TOLERANCE * 0.025 / scale.max(1.0);
+            outlined(&local, &style, fine).map_err(|_| GeomError::Endless(id.to_string()))?
+        }
+        None => local,
+    })
+}
+
+/// An outline cut into straight lines, closed, about its middle.
+#[derive(Debug, Clone, Default)]
+pub struct Lines {
+    /// The middle of its bounds, which the lines are measured from.
+    pub middle: [f64; 2],
+    /// Half its bounds' size.
+    pub half: [f64; 2],
+    /// Start and end of each line.
+    pub lines: Vec<[f32; 4]>,
+    /// The outline has no curves: its lines are the same at every size.
+    pub straight: bool,
+    /// The lines of one so large that numbers of half the size don't do: as
+    /// they are, not about the middle.
+    pub exact: Vec<[Point; 2]>,
+    /// The [`size_step`] above which it is too large to draw.
+    pub top: i32,
+    /// The largest of the path's numbers (see [`placed_within`]).
+    pub reach: f64,
+}
+
+/// Cuts `path` (a filled outline in its own space) into lines fine enough
+/// at `scale` device texels per unit (see [`Outline::cut`]: nothing jumps as
+/// it changes its size, and it ends once curves come to `most` lines). One
+/// that comes to more than `far` texels keeps them exactly, too.
+pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
+    let straight = is_straight(path);
+    let mut pts: Vec<[Point; 2]> = Vec::new();
+    cut_lines(path, scale, most, &mut |a, b| pts.push([a, b]));
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for p in pts.iter().flatten() {
+        b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+    }
+    let largest = reach(path);
+    let top = top_step(largest);
+    if pts.is_empty() || !b.iter().all(|v| v.is_finite()) {
+        return Lines {
+            straight,
+            top,
+            reach: largest,
+            ..Default::default()
+        };
+    }
+    let middle = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+    let at = |p: &Point| [(p.x - middle[0]) as f32, (p.y - middle[1]) as f32];
+    let half = [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0];
+    Lines {
+        middle,
+        half,
+        straight,
+        top,
+        reach: largest,
+        lines: pts
+            .iter()
+            .map(|[a, b]| {
+                let (a, b) = (at(a), at(b));
+                [a[0], a[1], b[0], b[1]]
+            })
+            .collect(),
+        exact: match (half[0] + half[1]) * 2.0 * scale > far {
+            true => pts,
+            false => Vec::new(),
+        },
+    }
 }
 
 /// A path's outline in its own space: morphed, trimmed and roughened, not yet
@@ -3296,7 +3409,8 @@ fn layout_text(
             }
             match &style {
                 Some(s) => {
-                    let unit = outlined(&(to_kurbo(local) * (*outline).clone()), s).map_err(|_| r.endless())?;
+                    let unit = outlined(&(to_kurbo(local) * (*outline).clone()), s, TOLERANCE * 0.25)
+                        .map_err(|_| r.endless())?;
                     let place = xf.mul(Affine::translate(ox, oy));
                     front.push((to_kurbo(place) * unit, w as f32, st.color));
                 }
@@ -3639,11 +3753,53 @@ pub fn outline_place(node: &Node, t: f64, outer: Affine) -> Affine {
 /// The node's own placement affine at `t` (position, anchor, scale,
 /// rotation), as text and path geometry apply it.
 pub fn placement_affine(node: &Node, t: f64) -> Affine {
-    // (A shape's are in its outline.)
-    if node.params.contains_key(SHAPE) {
-        return Affine::IDENTITY;
+    Placement::of_path(node).map_or(Affine::IDENTITY, |p| p.at(t))
+}
+
+/// Params that place a path: they move its outline, not change it.
+const PLACED_BY: &[&str] = &["position", "anchor", "scale", "rotation"];
+
+/// Whether a path's own placement changes over time.
+pub fn placement_changes(node: &Node) -> bool {
+    !node.params.contains_key(SHAPE)
+        && PLACED_BY
+            .iter()
+            .any(|k| node.params.get(*k).is_some_and(Param::is_animated))
+}
+
+/// The params of a path that change its outline over time.
+fn outlined_by(node: &Node) -> impl Iterator<Item = (&String, &Param)> {
+    // (A `shape` drawn as a path is placed by its outline.)
+    let shape = node.params.contains_key(SHAPE);
+    node.params.iter().filter(move |(k, p)| {
+        p.is_animated()
+            && !matches!(k.as_str(), "color" | "opacity" | "fill_rule")
+            && (shape || !PLACED_BY.contains(&k.as_str()))
+    })
+}
+
+/// Whether a path's outline changes over time, where it is placed aside.
+pub fn outline_changes(node: &Node) -> bool {
+    let boils = node.params.contains_key(ROUGH)
+        && node
+            .params
+            .get("boil")
+            .is_some_and(|p| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|b| *b > 0.0)));
+    boils || outlined_by(node).next().is_some()
+}
+
+/// Which of its outlines a path has at `t` (its own time); see
+/// [`outline_changes`].
+pub fn outline_key(node: &Node, t: f64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (k, p) in outlined_by(node) {
+        k.hash(&mut h);
+        for v in p.eval(t).unwrap_or_default() {
+            v.to_bits().hash(&mut h);
+        }
     }
-    placement(&Reader { id: "", node, t }, [0.0, 0.0])
+    redrawn(node, t).hash(&mut h);
+    h.finish() | 1
 }
 
 /// Hash of what a geometry's shape depends on apart from where it is
@@ -4141,8 +4297,21 @@ mod emoji_tests {
         assert!(f.resolve(&abs, 400, false, &dir).is_ok());
         // With packs, what it doesn't name is refused, though it was read
         // for another film before; in a list, joined, or by any other name.
-        f.set_own(own(&["a title", "[hi]{font='other.otf'}", "fonts/Brand.ttfx", "xfonts/Brand.ttf"]));
-        for name in ["fonts/Brand.ttf", &abs, "Inter, fonts/Brand.ttf", "'fonts/Brand.ttf'", "Brand.ttf", "./fonts/Brand.ttf", ".ttf"] {
+        f.set_own(own(&[
+            "a title",
+            "[hi]{font='other.otf'}",
+            "fonts/Brand.ttfx",
+            "xfonts/Brand.ttf",
+        ]));
+        for name in [
+            "fonts/Brand.ttf",
+            &abs,
+            "Inter, fonts/Brand.ttf",
+            "'fonts/Brand.ttf'",
+            "Brand.ttf",
+            "./fonts/Brand.ttf",
+            ".ttf",
+        ] {
             let e = f.resolve(name, 400, false, &dir).unwrap_err();
             assert!(e.contains("a pack names a font file"), "{name}: {e}");
         }
@@ -4158,7 +4327,10 @@ mod emoji_tests {
             // (Not a name that is part of it.)
             assert!(f.resolve("Brand.ttf", 400, false, &dir).is_err());
             let _ = f.ensure_family("No Such Family Of A Pack");
-            assert!(f.resolve(name, 400, false, &dir).is_ok() || name.contains("Poppins"), "{words:?}");
+            assert!(
+                f.resolve(name, 400, false, &dir).is_ok() || name.contains("Poppins"),
+                "{words:?}"
+            );
         }
         // No family is asked for that only a pack names, and it isn't
         // remembered as missing.
