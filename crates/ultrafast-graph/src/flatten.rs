@@ -231,17 +231,21 @@ impl Document {
         if crate::stopped() {
             return Err(DocumentError::Component(format!("stopped at `{prefix}`")));
         }
-        let resolve_input = |src: &str| -> Result<NodeId, DocumentError> {
-            if let Some(port) = src.strip_prefix('$') {
-                ports.get(port).cloned().ok_or_else(|| {
+        // What node `id` reads on `port`: a node of this graph, or what the
+        // instance was given on one of its ports (`$name`).
+        let resolve_input = |id: &str, port: &str, src: &str| -> Result<NodeId, DocumentError> {
+            if let Some(given) = src.strip_prefix('$') {
+                ports.get(given).cloned().ok_or_else(|| {
                     DocumentError::Component(format!(
-                        "input `${port}` is not connected on the instance at `{prefix}`"
+                        "input `${given}` is not connected on the instance at `{prefix}`"
                     ))
                 })
             } else {
-                ids.get(src)
-                    .cloned()
-                    .ok_or_else(|| DocumentError::MissingOutput(format!("{prefix}{src}")))
+                ids.get(src).cloned().ok_or_else(|| DocumentError::MissingInput {
+                    node: format!("{prefix}{id}"),
+                    port: port.to_string(),
+                    target: format!("{prefix}{src}"),
+                })
             }
         };
         for (id, node) in graph {
@@ -277,7 +281,7 @@ impl Document {
                     let mut inner_ports = HashMap::new();
                     for p in &comp.inputs {
                         if let Some(src) = node.inputs.get(p) {
-                            inner_ports.insert(p.clone(), resolve_input(src)?);
+                            inner_ports.insert(p.clone(), resolve_input(id, p, src)?);
                         } else if comp.optional.contains(p) {
                             let empty = format!("{prefix}{id}/__no_{p}");
                             out.insert(empty.clone(), clear());
@@ -364,13 +368,13 @@ impl Document {
                     n.inputs = node
                         .inputs
                         .iter()
-                        .map(|(port, src)| Ok((port.clone(), resolve_input(src)?)))
+                        .map(|(port, src)| Ok((port.clone(), resolve_input(id, port, src)?)))
                         .collect::<Result<_, DocumentError>>()?;
                     for item in &mut n.items {
                         item.params = substitute(&item.params, params, prefix)?;
                         cues.params(&mut item.params, &flat_id, &node_chain);
                         for src in item.sources_mut() {
-                            *src = resolve_input(src)?;
+                            *src = resolve_input(id, "items", src)?;
                         }
                     }
                     if let Some(layers) = n.layers() {

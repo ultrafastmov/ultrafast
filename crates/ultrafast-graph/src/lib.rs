@@ -473,6 +473,37 @@ fn layer_port(port: &str) -> Option<usize> {
     (port.len() == 2 + k.to_string().len()).then_some(k)
 }
 
+/// The first node of `nodes` that reads a list of holds ([`snap::is_list`]):
+/// they draw nothing, and are taken out before a film is laid out, so what
+/// read one would read a node that isn't there. `within` comes first in the
+/// error ("component `c` ").
+fn lists_read(nodes: &BTreeMap<NodeId, Node>, within: &str) -> Result<(), DocumentError> {
+    for (id, node) in nodes {
+        let inputs = node.inputs.iter().map(|(port, t)| {
+            let said = match (node.op.as_str(), layer_port(port)) {
+                ("over", Some(k)) => format!("layer {} of its `inputs`", k + 1),
+                _ => format!("input `{port}`"),
+            };
+            (said, t)
+        });
+        let items = node.items.iter().enumerate().flat_map(|(i, item)| {
+            item.sources()
+                .map(move |(key, t)| (format!("`{key}` of its item `{}`", item.name(i)), t))
+        });
+        for (port, target) in inputs.chain(items) {
+            if let Some(list) = nodes.get(target).filter(|n| snap::is_list(n)) {
+                return Err(DocumentError::ReadsList {
+                    at: format!("{within}node `{id}`"),
+                    port,
+                    list: target.clone(),
+                    op: list.op.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Inputs as a map of port to node id, or as a list of node ids, which are
 /// the ports `in0`, `in1`, ... in order.
 pub(crate) fn inputs_map_or_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, NodeId>, D::Error> {
@@ -806,6 +837,17 @@ pub enum DocumentError {
     MissingOutput(NodeId),
     #[error("node `{node}` input `{port}` references missing node `{target}`")]
     MissingInput { node: NodeId, port: String, target: NodeId },
+    /// A node that reads a list of holds (`snap`, `touch`), which is no
+    /// picture: `at` is "node `id`", or "component `c` node `id`".
+    #[error(
+        "{at} reads `{list}` ({port}), but `{list}` is a `{op}` list, which draws nothing: no node may read it. Take it out of {at}'s inputs; a `{op}` list works where it is, read by nothing"
+    )]
+    ReadsList {
+        at: String,
+        port: String,
+        list: NodeId,
+        op: String,
+    },
     /// Nodes that read one another in a ring, in that order.
     #[error("cycle: {}", ring(.0))]
     Cycle(Vec<NodeId>),
@@ -834,6 +876,7 @@ impl DocumentError {
             DocumentError::MissingInput { node, .. } => Some(node),
             DocumentError::Cycle(nodes) => nodes.first().map(String::as_str),
             DocumentError::BadParam { at, .. } => at.split('`').nth_back(1),
+            DocumentError::ReadsList { at, .. } => at.split('`').nth_back(1),
             _ => None,
         }
     }
@@ -1183,6 +1226,10 @@ impl Document {
                 }
             }
         }
+        lists_read(&self.nodes, "")?;
+        for (name, c) in &self.components {
+            lists_read(&c.nodes, &format!("component `{name}` "))?;
+        }
         self.reachable_topo_order().map(|_| ())
     }
 
@@ -1456,6 +1503,68 @@ mod tests {
         let order = doc().reachable_topo_order().unwrap();
         assert!(!order.contains(&"unused".to_string()));
         assert_eq!(order.last().unwrap(), "comp");
+    }
+
+    /// A `snap` or `touch` list draws nothing and is taken out before a film
+    /// is laid out: a node that reads one is refused when the document is
+    /// read, naming itself and the list (it was "output node `hold` does not
+    /// exist", at no node). A list read by nothing is as before.
+    #[test]
+    fn a_node_that_reads_a_list_of_holds_is_named() {
+        let film = |out: &str, more: &str| {
+            format!(
+                r##"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":1}},"output":"out","nodes":{{
+                "man":{{"op":"solid"}},"cup":{{"op":"solid"}},
+                "hold":{{"op":"snap","items":[{{"what":"cup","to":"man"}}]}},
+                "meet":{{"op":"touch","items":[{{"what":"cup","to":"man"}}]}},
+                "out":{out}}}{more}}}"##
+            )
+        };
+        let refused = |out: &str, more: &str| match Document::from_json(&film(out, more)) {
+            Err(e @ DocumentError::ReadsList { .. }) => e,
+            other => panic!("{out}: {other:?}"),
+        };
+        let e = refused(r#"{"op":"over","inputs":["man","cup","hold"]}"#, "");
+        assert_eq!(e.node(), Some("out"));
+        let said = e.to_string();
+        assert!(
+            said.starts_with("node `out` reads `hold` (layer 3 of its `inputs`)"),
+            "{said}"
+        );
+        assert!(said.contains("a `snap` list, which draws nothing"), "{said}");
+        let e = refused(r#"{"op":"over","inputs":{"fg":"meet","bg":"man"}}"#, "");
+        assert!(
+            e.to_string().contains("reads `meet` (input `fg`)") && e.to_string().contains("`touch` list"),
+            "{e}"
+        );
+        let e = refused(r#"{"op":"scene2d","items":[{"id":"near","source":"hold"}]}"#, "");
+        assert!(e.to_string().contains("(`source` of its item `near`)"), "{e}");
+        // Inside a component, too.
+        let e = refused(
+            r#"{"op":"solid"}"#,
+            r#","components":{"lamp":{"output":"o","nodes":{"a":{"op":"solid"},"h":{"op":"snap","items":[]},"o":{"op":"over","inputs":["a","h"]}}}}"#,
+        );
+        assert_eq!(e.node(), Some("o"));
+        assert!(e.to_string().starts_with("component `lamp` node `o` reads `h`"), "{e}");
+        // Read by nothing, as lists are meant to be: fine.
+        Document::from_json(&film(r#"{"op":"over","inputs":["man","cup"]}"#, "")).unwrap();
+    }
+
+    /// A node in a component that reads a node the component doesn't have is
+    /// a missing input, named, not a missing output.
+    #[test]
+    fn a_missing_input_in_a_component_is_named() {
+        let d = Document::from_json(
+            r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":1},"output":"out","nodes":{
+            "out":{"op":"lamp"}},"components":{"lamp":{"output":"o","nodes":{"o":{"op":"over","inputs":{"fg":"nope","bg":"nope"}}}}}}"##,
+        )
+        .unwrap();
+        let e = d.flatten().map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&e, DocumentError::MissingInput { node, target, .. } if node == "out/o" && target == "out/nope"),
+            "{e:?}"
+        );
+        assert_eq!(e.node(), Some("out/o"));
     }
 
     #[test]
