@@ -1,6 +1,7 @@
 // One threadgroup per block of up to 64 lines and sample.
 // Block: item, first line, lines, first piece, pieces it has room for (per
-// sample). A first line of 2^31 or more is in the frame's data instead.
+// sample it shows in). A first line of 2^31 or more is in the frame's data
+// instead.
 static const uint BLOCK = 5;
 
 groupshared uint g_need[64];
@@ -99,7 +100,8 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
     uint before = 0;
     for (uint i = 0; i < li; i++) before += g_need[i];
     uint room = fd(o + 4);
-    uint first = fd(o + 3) + s * room;
+    // (What shows in one sample only has room for that one.)
+    uint first = fd(o + 3) + (only_in(flags) != 0 ? 0 : s) * room;
     h.next = min(first + before, first + room);
     h.end = min(h.next + g_need[li], first + room);
     float slope = q.y > p.y ? (q.x - p.x) / (q.y - p.y) : 0.0;

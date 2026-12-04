@@ -2043,7 +2043,7 @@ impl<'a> Frame<'a> {
             let Some(t) = Self::part(i, r) else { continue };
             count += 1;
             let Some(s) = &i.shape else { continue };
-            let n = if i.held { 1 } else { self.samples as u64 };
+            let n = if i.held || s.only.is_some() { 1 } else { self.samples as u64 };
             entries += n * ((t[2] - t[0]) * (t[3] - t[1])) as u64;
             let len = s.cut.lines.lines.len();
             for (k, reach) in s.cut.reach.iter().enumerate() {
@@ -2070,9 +2070,11 @@ impl<'a> Frame<'a> {
         let n = here.len();
         // Entries: those that move, one set a sample, then those that don't.
         let area = |t: &[i64; 4]| ((t[2] - t[0]) * (t[3] - t[1])) as u64;
+        // (What shows in one sample only has one set, as what holds still has.)
+        let once = |i: &Item| i.held || i.shape.as_ref().is_some_and(|s| s.only.is_some());
         let moving: u64 = here
             .iter()
-            .filter(|(i, _)| i.shape.is_some() && !i.held)
+            .filter(|(i, _)| i.shape.is_some() && !once(i))
             .map(|(_, t)| area(t))
             .sum();
         let mut next_moving = 0u64;
@@ -2122,7 +2124,7 @@ impl<'a> Frame<'a> {
                 }
                 (Some(s), _) => {
                     let each = |one: bool| if one { 1 } else { self.all };
-                    let next = if i.held { &mut next_held } else { &mut next_moving };
+                    let next = if once(i) { &mut next_held } else { &mut next_moving };
                     w[6] = *next as u32;
                     *next += area(t);
                     w[7] = flags | if s.paint[0][4] > 0.5 { EVEN_ODD } else { 0 };
@@ -2155,13 +2157,16 @@ impl<'a> Frame<'a> {
             let lines = (s.cut.lines.lines.len() - k * BLOCK).min(BLOCK);
             Self::pieces(lines, s.cut.reach[k], s.grow, t)
         };
+        // Pieces of a block that moves are one room a sample on, but for what
+        // shows in one sample only.
+        let rooms = |i: &Item| if once(i) { 1 } else { self.samples as u64 };
         let all_moving: u64 = here
             .iter()
             .filter(|(i, _)| !i.held)
-            .filter_map(|(i, t)| Some((i.shape.as_ref()?, t)))
-            .map(|(s, t)| (0..s.cut.reach.len()).map(|k| room_for(s, t, k) as u64).sum::<u64>())
+            .filter_map(|(i, t)| Some((i, i.shape.as_ref()?, t)))
+            .map(|(i, s, t)| (0..s.cut.reach.len()).map(|k| room_for(s, t, k) as u64 * rooms(i)).sum::<u64>())
             .sum();
-        let mut piece = [0u64, all_moving * self.samples as u64];
+        let mut piece = [0u64, all_moving];
         for (id, (i, t)) in here.iter().enumerate() {
             let Some(s) = &i.shape else { continue };
             if ultrafast_gpu::halted().is_some() {
@@ -2177,8 +2182,7 @@ impl<'a> Frame<'a> {
                 };
                 let room = room_for(s, t, k);
                 blocks[kind].push([id as u32, first, lines as u32, piece[kind] as u32, room as u32]);
-                // (Pieces of a block that moves are one room a sample on.)
-                piece[kind] += room as u64 * if i.held { 1 } else { self.samples as u64 };
+                piece[kind] += room as u64 * rooms(i);
             }
         }
         let at_blocks = at_floats + floats.len();

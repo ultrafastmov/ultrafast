@@ -55,7 +55,7 @@ uint item(uint i) { return at_items() + i * ITEM; }
 // The one sample it shows in, plus one (0: every sample).
 uint only_in(uint flags) { return flags >> 16; }
 // Its first entry at sample `s` of this run. What holds still has one set of
-// entries for all of them.
+// entries for all of them, and so has what shows in one sample only.
 uint entry_of(uint it, uint flags, uint s) {
-    return fd(it + 6) + ((flags & HELD) != 0 ? 0 : s * n_entries());
+    return fd(it + 6) + ((flags & HELD) != 0 || only_in(flags) != 0 ? 0 : s * n_entries());
 }
