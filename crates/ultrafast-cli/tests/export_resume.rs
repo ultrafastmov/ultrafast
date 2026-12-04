@@ -497,7 +497,12 @@ fn listed(card: bool) {
         return;
     }
     let s = Scratch::new(&format!("listed-{card}"));
-    s.film(&shots(COLORS));
+    // (At 60 frames a second each shot of ten is two pieces: more parts than
+    // are taken away or damaged below.)
+    let mut film = shots(COLORS);
+    film["format"]["fps"] = json!(60);
+    s.film(&film);
+    const ALL: u64 = 2400;
     let export = || {
         // (NVENC makes a part of every piece, ffmpeg one of each run of them.)
         let workers = if card { "2" } else { "5" };
@@ -527,7 +532,7 @@ fn listed(card: bool) {
         return;
     }
     assert!(parts.len() >= 5, "{parts:?}");
-    assert_eq!(parts.iter().map(|p| p.1).sum::<u64>(), 1200, "{parts:?}");
+    assert_eq!(parts.iter().map(|p| p.1).sum::<u64>(), ALL, "{parts:?}");
     // As a kill leaves it: whole, but not by its name yet.
     let unnamed = |part: &Path| {
         let to = part.with_extension(format!("partial{ending}"));
@@ -548,12 +553,12 @@ fn listed(card: bool) {
     std::fs::rename(s.0.join("out.mp4"), s.0.join("first.mp4")).unwrap();
     let said1 = export();
     let lost: u64 = parts[1..4].iter().map(|p| p.1).sum();
-    assert_eq!(reused(&said1), 1200 - lost, "{said1}");
+    assert_eq!(reused(&said1), ALL - lost, "{said1}");
     same_film(&s.0.join("out.mp4"), &s.0.join("first.mp4"));
     // All are there now, by their names and whole.
     assert_eq!(s.kept(|n| n.contains(".partial.")), Vec::<PathBuf>::new());
-    assert_eq!(list().iter().map(|p| p.1).sum::<u64>(), 1200);
-    assert_eq!(reused(&export()), 1200);
+    assert_eq!(list().iter().map(|p| p.1).sum::<u64>(), ALL);
+    assert_eq!(reused(&export()), ALL);
 }
 
 #[test]

@@ -20,10 +20,11 @@ use ultrafast_graph::Document;
 /// so that pieces cost no extra key frames there.
 const LONG: u64 = crate::ffmpeg::GOP as u64;
 
-/// The fewest frames a piece has at `fps`, a second's: shorter shots share
-/// one, as each piece has an encoder of its own.
+/// The fewest frames a piece has at `fps`, two seconds': shorter shots share
+/// one, as each piece has an encoder of its own (and opening and closing one
+/// takes some 50 ms of the processor).
 fn short(fps: f64) -> u64 {
-    (fps.round() as u64).max(24)
+    ((fps * 2.0).round() as u64).max(24)
 }
 
 /// Whether `target` can be encoded in pieces. Not where the encoder has to
@@ -401,6 +402,8 @@ mod tests {
         assert_eq!(of(&d, json!({})), [120, 330, 580, 830, 1080]);
         // The same cuts at half the rate.
         assert_eq!(of(&d, json!({"fps": 30})), [60, 165, 415]);
+        // Shots under two seconds share a piece with the one before them.
+        assert_eq!(of(&film(&[1.5, 3.0, 4.5], 20.0), json!({})), [180, 430, 680, 930]);
         // Nothing but the film says where: all of a piece, every so often.
         assert_eq!(of(&film(&[], 12.0), json!({})), [250, 500]);
         assert!(of(&film(&[], 4.0), json!({})).is_empty());

@@ -217,7 +217,7 @@ backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
   nothing; waiting for an encoder doesn't count.) The film looks the same as
   one exported in one go. Of hardware-encoded H.264 and HEVC, the data is the
   same too, but for the rest of the pieces it stopped in (a piece is a shot,
-  or about 250 frames of a long one).
+  or about 250 frames of a long one; shots under two seconds share one).
 - Edit the film and run the same command again: only what changed is
   rendered. A frame is used again only if rendering it would give the same
   picture, so change one shot, and only that shot is rendered. The export says
