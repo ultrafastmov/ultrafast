@@ -429,7 +429,9 @@ what a line says, and which line counts at a moment). It works in two steps
   that depth. A camera over both changes nothing, so one scene can have many.
 - Nothing is kept from one moment to the next: each sample of a blurred frame
   is worked out again. Which line counts is the frame's, so a pick-up never
-  blends two places.
+  blends two places. How far something is on its way there is the moment's:
+  a frame opens before the line it shows begins, and until then what goes
+  there is still on its way.
 - It keeps the size it had when it was taken, then grows and shrinks with where
   it is stuck. Let go, it stays at the depth where it was left.
 - A bone is asked for by itself (`Rig::bone_at`): a cup in one hand can be

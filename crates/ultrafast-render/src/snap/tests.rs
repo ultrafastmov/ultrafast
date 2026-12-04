@@ -1675,6 +1675,34 @@ fn a_cup_is_taken_between_two_frames() {
     }
 }
 
+/// The frame a hold begins in opens before it does: until then a hand or a cup
+/// on its way there goes on from where the frame before left it.
+#[test]
+fn a_frame_a_hold_begins_in_is_on_the_way_until_then() {
+    let nodes = |lines: Json| {
+        json!({"body": art(), "arm": art(), "hand": art(), "cup": art(),
+            "man": with(man(), json!({"params": {"position": [700, 900]}})),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [815, 640]}},
+            "out": over(&["man", "cup_at"]), "holds": snap(lines)})
+    };
+    // (Both begin on a frame and take 0.2 s to get there.)
+    let hand = json!([{"what": "man.hand_near", "to": "cup_at", "from": 2, "until": 3, "before": 0.2}]);
+    let cup = json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "until": 3, "before": 0.2}]);
+    for (lines, id, p) in [(hand, "hand", [40.0, -190.0]), (cup, "cup", [0.0, 0.0])] {
+        let flat = laid(&film(nodes(lines.clone()), json!({})));
+        let at = |t: f64| lands(&flat, id, p, t);
+        let there = |t: f64| match id {
+            "hand" => far(at(t), [815.0, 640.0]),
+            _ => far(at(t), palm(&flat, t)),
+        };
+        // The frame at 2 s opens half a frame before it.
+        let opens = 2.0 - 0.5 / 60.0;
+        let (a, b) = (at(opens - 1e-6), at(opens + 1e-6));
+        assert!(far(a, b) < 1e-3, "{lines}: {a:?} {b:?}");
+        assert!(there(opens + 1e-6) > 0.1 && there(2.0) < 1e-3, "{lines}");
+    }
+}
+
 /// A figure looks at a thing for a while, in a part too, and turns there and
 /// back.
 #[test]
