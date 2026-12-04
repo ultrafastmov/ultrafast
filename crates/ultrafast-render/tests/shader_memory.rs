@@ -30,8 +30,15 @@ fn a_shader_too_large_for_its_threads_says_so() {
     let start = Instant::now();
     r.render_rgba8(&shader(100_000_000), 0.0).unwrap();
     let said = r.diagnostics();
+    // ultrafast reads what a SPIR-V kernel keeps before a driver compiles it.
+    // A Metal kernel is MSL, which it doesn't read: Metal's compiler refuses
+    // the kernel itself, and says only that.
+    let why = match ultrafast_gpu::BACKEND {
+        "vulkan" => "take 381 MB for each pixel",
+        _ => "Compilation failed",
+    };
     assert!(
-        said.len() == 1 && said[0].node == "a" && said[0].message.contains("take 381 MB for each pixel"),
+        said.len() == 1 && said[0].node == "a" && said[0].message.contains(why),
         "{said:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
