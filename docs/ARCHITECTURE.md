@@ -408,9 +408,14 @@ A pinned person is hidden by what stands in front of them. The pin makes a
 second, small `render3d` of the same scene that keeps only what is on the
 camera's side of an upright plane through the pinned point and above the ground
 there, and lays it `atop` the person: only where the person is. It goes through
-the same pass with the same sampling, so its edges are the building's own. It
-is drawn only as far as the person goes (measured on the CPU), so it costs
-little for many people, and shares the frame's shadow map.
+the same pass with the same sampling, so its edges are the building's own.
+
+That second drawing goes only as far as the person does (measured on the CPU)
+and shares the frame's shadow map, so it costs the GPU little. The CPU does
+more: for each person it draws every mesh of the scene again, and with motion
+blur once for each moment the scene is drawn at. With many people and many
+meshes that adds up. A town made as one mesh with `items` is one draw each time,
+and `"behind": false` turns hiding off for a person.
 
 ### Things that touch
 
