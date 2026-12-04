@@ -36,6 +36,7 @@ pub mod estimate;
 pub mod export;
 pub mod ffmpeg;
 pub mod master;
+pub mod memory;
 pub mod output;
 pub mod parts;
 #[cfg(all(feature = "audio", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
@@ -478,7 +479,11 @@ impl Session {
     fn replace(&mut self, mut doc: Document) {
         doc.revision = self.doc.revision + 1;
         doc.structure_revision = self.doc.structure_revision + 1;
+        let packs = self.doc.holds_packs();
         self.doc = doc;
+        if packs {
+            memory::between_films(&mut self.renderer);
+        }
         self.renderer.clear_diagnostics();
         self.epoch += 1;
     }

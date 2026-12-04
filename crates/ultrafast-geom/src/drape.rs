@@ -141,10 +141,14 @@ impl Drape {
 
     /// `path`, hanging so.
     pub fn over(&self, path: &BezPath) -> BezPath {
+        let tolerance = (self.thigh / 2000.0).clamp(0.01, 0.25);
+        // (Its lines are worked with one by one; what draws it says that it is
+        // too large.)
+        if crate::geom::fits(path, tolerance, crate::geom::MOST_EDGE).is_err() {
+            return path.clone();
+        }
         let mut lines: Vec<PathEl> = Vec::new();
-        kurbo::flatten(path.iter(), (self.thigh / 2000.0).clamp(0.01, 0.25), |el| {
-            lines.push(el)
-        });
+        kurbo::flatten(path.iter(), tolerance, |el| lines.push(el));
         let (mut length, mut low) = (0.0, self.hip.y);
         let (mut at, mut start) = (Point::ZERO, Point::ZERO);
         for el in &lines {

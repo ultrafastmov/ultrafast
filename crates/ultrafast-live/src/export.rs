@@ -366,6 +366,9 @@ impl<'a> Run<'a> {
         if set(self.cancel) || set(self.board.map(|(b, _)| &b.stop)) {
             return Err(CANCELLED.into());
         }
+        if let Some(why) = ultrafast_gpu::halted() {
+            return Err(why);
+        }
         match self.deadline {
             Some(d) if Instant::now() >= d => return Err(DEADLINE_PASSED.into()),
             _ => {}

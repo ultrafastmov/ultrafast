@@ -37,6 +37,12 @@ pub fn rough(path: &BezPath, amount: f64, size: f64, seed: u32) -> BezPath {
     if amount <= 0.0 || !amount.is_finite() || !size.is_finite() {
         return path.clone();
     }
+    // (Its lines are worked with one by one; what draws it says that it is too
+    // large.)
+    let tolerance = (size / 60.0).clamp(0.02, 0.5);
+    if crate::geom::fits(path, tolerance, crate::geom::MOST_EDGE).is_err() {
+        return path.clone();
+    }
     let k = seed.wrapping_mul(2);
     let moved = |p: Point| {
         let (x, y) = (p.x / size, p.y / size);
@@ -45,7 +51,7 @@ pub fn rough(path: &BezPath, amount: f64, size: f64, seed: u32) -> BezPath {
     };
     // Straight and curved pieces alike, in lines short enough to bend.
     let mut lines: Vec<PathEl> = Vec::new();
-    kurbo::flatten(path.iter(), (size / 60.0).clamp(0.02, 0.5), |el| lines.push(el));
+    kurbo::flatten(path.iter(), tolerance, |el| lines.push(el));
     let mut length = 0.0;
     let (mut at, mut start) = (Point::ZERO, Point::ZERO);
     for el in &lines {

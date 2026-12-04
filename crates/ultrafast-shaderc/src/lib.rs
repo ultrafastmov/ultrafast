@@ -9,6 +9,8 @@
 //! A [`Compiler`] is not thread-safe; the renderer owns one on a dedicated
 //! compile thread.
 
+mod spirv;
+
 use libloading::{Library, Symbol};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -62,6 +64,29 @@ pub enum CompileError {
     Load(String),
     #[error("slang compile failed:\n{0}")]
     Compile(String),
+    /// Its arrays don't fit in what a thread may keep (see [`MOST_OWN`]).
+    #[error(
+        "the arrays of this shader take {0} for each pixel that is drawn at once; they may take {most}. Make them smaller, or work their \
+         values out where they are used",
+        most = kilobytes(MOST_OWN)
+    )]
+    TooLarge(String),
+}
+
+/// What each thread of a kernel may keep for itself, in bytes (its arrays, and
+/// those its functions have wherever they are called). A driver sets it aside
+/// for every pixel that is drawn at once: for hundreds on a processor, for tens
+/// of thousands on a graphics card. Films' kernels keep 14 KB at most; with 256
+/// KB, a driver that runs on the processor took 24 s and 1.2 GB to compile one.
+pub const MOST_OWN: u64 = 64 << 10;
+
+fn kilobytes(bytes: u64) -> String {
+    match bytes {
+        b if b < 10 << 20 => format!("{} KB", b.div_ceil(1 << 10)),
+        b if b < 10 << 30 => format!("{} MB", b >> 20),
+        b if b < 1 << 50 => format!("{} GB", b >> 30),
+        _ => "no known amount of memory".to_string(),
+    }
 }
 
 /// Output of a compile: target code plus where it came from.
@@ -81,6 +106,7 @@ impl Compiled {
 type SpCreateSession = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type SpCreateCompileRequest = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type SpDestroyCompileRequest = unsafe extern "C" fn(*mut c_void);
+type SpDestroySession = unsafe extern "C" fn(*mut c_void);
 type SpSetCodeGenTarget = unsafe extern "C" fn(*mut c_void, c_int);
 type SpSetTargetFlags = unsafe extern "C" fn(*mut c_void, c_int, u32);
 type SpSetOptimizationLevel = unsafe extern "C" fn(*mut c_void, c_int);
@@ -125,6 +151,8 @@ fn write_whole(path: &Path, data: &[u8]) {
 struct Slang {
     _lib: Library,
     session: *mut c_void,
+    /// (Not in every old Slang.)
+    destroy_session: Option<SpDestroySession>,
     create_request: SpCreateCompileRequest,
     destroy_request: SpDestroyCompileRequest,
     set_target: SpSetCodeGenTarget,
@@ -413,6 +441,14 @@ impl Compiler {
         entries: &[(&str, Stage)],
         target: Target,
     ) -> Result<Compiled, CompileError> {
+        let out = self.get(source, entries, target)?;
+        match spirv::own_memory(&out.code) {
+            own if own > MOST_OWN => Err(CompileError::TooLarge(kilobytes(own))),
+            _ => Ok(out),
+        }
+    }
+
+    fn get(&mut self, source: &str, entries: &[(&str, Stage)], target: Target) -> Result<Compiled, CompileError> {
         let names: Vec<&str> = entries.iter().map(|e| e.0).collect();
         let entries_key: Vec<String> = entries.iter().map(|(n, s)| format!("{n}:{s:?}")).collect();
         let key_entries: Vec<&str> = entries_key.iter().map(String::as_str).collect();
@@ -508,6 +544,22 @@ unsafe fn open(path: &Path) -> Result<Library, libloading::Error> {
     unsafe { Library::new(path) }
 }
 
+impl Drop for Slang {
+    /// Gives back what its session holds (some 150 MB, and more for all that
+    /// was compiled with it). A renderer that is made anew makes one for each
+    /// of its compile threads that has something to compile, and they are
+    /// dropped with it.
+    fn drop(&mut self) {
+        if let Some(destroy) = self.destroy_session
+            && !self.session.is_null()
+        {
+            // SAFETY: this library made it (see `load`), and a request is
+            // destroyed as soon as it is done (see `compile`).
+            unsafe { destroy(self.session) };
+        }
+    }
+}
+
 impl Slang {
     fn load(dir: &Path) -> Result<Self, CompileError> {
         // Windows releases keep the DLLs in bin/.
@@ -523,7 +575,9 @@ impl Slang {
                 }};
             }
             let create_session = sym!("spCreateSession", SpCreateSession);
+            let destroy_session = lib.get::<SpDestroySession>(b"spDestroySession\0").ok().map(|s| *s);
             let s = Slang {
+                destroy_session,
                 create_request: sym!("spCreateCompileRequest", SpCreateCompileRequest),
                 destroy_request: sym!("spDestroyCompileRequest", SpDestroyCompileRequest),
                 set_target: sym!("spSetCodeGenTarget", SpSetCodeGenTarget),

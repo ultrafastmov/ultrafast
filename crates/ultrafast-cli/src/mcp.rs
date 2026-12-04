@@ -15,13 +15,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ultrafast_graph::Document;
-use ultrafast_graph::pack::Store;
-use ultrafast_live::Session;
+use ultrafast_graph::pack::{self, Store};
+use ultrafast_live::{Session, memory};
 use ultrafast_mcp::core;
 use ultrafast_mcp::rpc::{Info, Roots, Toolbox, json_text, text};
 
+/// What other films with packs may keep while one is worked on, so that they
+/// are quickly drawn again. (If it goes over for that, it is tried without.)
+const WARM: u64 = 2 << 30;
+/// So much of it makes no difference.
+const A_BIT: u64 = 64 << 20;
+
 struct Local {
     sessions: HashMap<PathBuf, Session>,
+    /// Those that worked with packs, the last one last.
+    packed: Vec<PathBuf>,
     roots: Roots,
     skills: bool,
 }
@@ -118,14 +126,44 @@ impl Local {
 
     fn session(&mut self, path: &Path) -> Result<&mut Session, String> {
         let key = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // What other films with packs keep would count as this one's: those
+        // that were longest not worked on go first (they are read anew when
+        // they are asked for).
+        while memory::more_is_kept_than(WARM)
+            && let Some(i) = self.packed.iter().position(|p| *p != key)
+        {
+            let film = self.packed.remove(i);
+            memory::let_go(|| drop(self.sessions.remove(&film)));
+        }
         if !self.sessions.contains_key(&key) {
             let s = Session::load(&key)?;
             self.sessions.insert(key.clone(), s);
         }
         let s = self.sessions.get_mut(&key).unwrap();
-        // Pick up edits made to the file by anyone.
+        // Pick up edits made to the file by anyone. (Work on it is work with
+        // packs if it uses any, before the edits or after.)
+        s.doc.work_on();
+        let packs = s.doc.holds_packs();
         s.poll_file();
+        s.doc.work_on();
+        if packs || s.doc.holds_packs() {
+            self.packed.retain(|p| *p != key);
+            self.packed.push(key);
+        }
         Ok(s)
+    }
+
+    /// The call is over: its film is worked on no longer. Why it was told to
+    /// stop, if it was; then all that films with packs took is let go.
+    fn rest(&mut self) -> Option<String> {
+        let too_much = ultrafast_gpu::halted();
+        // (The films stay; none is worked on.)
+        pack::rest();
+        if too_much.is_some() {
+            let films = std::mem::take(&mut self.packed);
+            memory::let_go_of_all(|| films.iter().for_each(|f| drop(self.sessions.remove(f))));
+        }
+        too_much
     }
 
     /// Runs `f` with the session's renderer and document.
@@ -166,7 +204,20 @@ impl Toolbox for Local {
     }
 
     fn call(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        let mut out = self.run(name, a)?;
+        let kept = memory::theirs() > A_BIT;
+        let mut done = self.run(name, a);
+        let mut too_much = self.rest();
+        // Some of it was earlier films', or this one's before it was edited:
+        // once more, with all there is to a film. (A check says it as a
+        // problem of the film.)
+        if too_much.is_some() && kept && (done.is_err() || name == "ultrafast_check") {
+            done = self.run(name, a);
+            too_much = self.rest();
+        }
+        let mut out = match too_much {
+            None => done?,
+            Some(why) => done.map_err(|_| why)?,
+        };
         // A driver that renders on the CPU makes every render many times
         // slower. The server's stderr reaches the client's log, not the
         // agent: say it in the results of the tools that render.
@@ -432,10 +483,12 @@ impl Local {
 pub fn serve() -> Result<()> {
     let mut server = Local {
         sessions: HashMap::new(),
+        packed: Vec::new(),
         roots: Roots::default(),
         skills: ultrafast_mcp::skills::wanted(),
     };
     let info = Info::new(ultrafast_mcp::tools::instructions(false));
+    memory::end_film(ultrafast_mcp::rpc::fail_running);
     ultrafast_mcp::rpc::serve_stdio(&mut server, &info)?;
     Ok(())
 }

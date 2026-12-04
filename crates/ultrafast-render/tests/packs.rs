@@ -169,9 +169,10 @@ fn what_is_not_the_pack_it_was_made_with_is_not_drawn() {
     assert!(Pack::open(&p.0.join("toys/1.0.0")).unwrap().print().is_none());
 }
 
-/// What is too long for one kernel is drawn in several, and looks as it does
-/// in one (as the frozen film draws it): also where a camera goes close, and
-/// where a warp moves it.
+/// What is too long for one kernel is drawn in several, and looks as the
+/// frozen film draws it (cut too, as any film's kernels are, though not
+/// always in the same places): also where a camera goes close, and where a
+/// warp moves it.
 #[test]
 fn a_part_too_long_for_one_kernel_stays_sharp() {
     let p = Packs::new("long");
@@ -207,12 +208,21 @@ fn a_part_too_long_for_one_kernel_stays_sharp() {
         let mut alone = Document::from_json(&frozen.to_json()).unwrap();
         alone.load_packs(Arc::new(Store::new(Vec::new())));
         assert!(doc.holds_packs() && !alone.holds_packs());
+        // The most shapes any one kernel draws.
+        let most = |r: &Renderer| {
+            let p = r.plan().unwrap();
+            let shapes = p
+                .groups
+                .iter()
+                .map(|g| g.nodes.iter().filter(|&&i| p.nodes[i].def.name == "shape").count());
+            shapes.max().unwrap_or(0)
+        };
         let a = r.render_rgba8(&doc, 1.5).unwrap().0;
         r.prepare(&doc).unwrap();
-        let kernels = r.plan().unwrap().groups.len();
+        let packed = most(&r);
         let b = r.render_rgba8(&alone, 1.5).unwrap().0;
         r.prepare(&alone).unwrap();
-        assert!(kernels > r.plan().unwrap().groups.len() || part == "waving", "{part}: it was not cut");
+        assert!(packed < 280 && most(&r) < 280, "{part}: it was not cut");
         let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(off <= 2, "{part} under {how}: {off}");
         // (It shows something.)
@@ -244,4 +254,59 @@ fn edits_bring_in_the_parts_they_name() {
     ])
     .unwrap();
     assert!(doc.borrowed().is_empty());
+}
+
+/// A drawing laid over itself, moved, `n` times: each time doubles it.
+fn doubled(n: usize) -> Value {
+    let mut nodes = serde_json::Map::new();
+    nodes.insert("x0".into(), json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z", "color": "#c00000"}}));
+    for i in 1..=n {
+        nodes.insert(format!("t{i}"), json!({"op": "transform", "inputs": {"source": format!("x{}", i - 1)}, "params": {"position": [i, 1]}}));
+        nodes.insert(format!("x{i}"), json!({"op": "over", "inputs": {"fg": format!("t{i}"), "bg": format!("x{}", i - 1)}}));
+    }
+    json!({"about": "x", "nodes": nodes, "output": format!("x{n}")})
+}
+
+/// What would double without end is refused before it fills the memory.
+#[test]
+fn what_doubles_itself_is_refused_at_once() {
+    let p = Packs::new("much");
+    p.write("endless", doubled(45));
+    p.write("twice", doubled(5));
+    let film = |op: &str| p.doc(json!({"a": {"op": op}, "sky": {"op": "solid"}, "o": {"op": "over", "inputs": ["sky", "a"]}}));
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let begun = std::time::Instant::now();
+    let doc = film("toys:endless");
+    assert!(doc.pack_troubles().iter().all(|t| !t.error), "{:?}", doc.pack_troubles());
+    let e = r.render_rgba8(&doc, 0.0).err().expect("refused").to_string();
+    assert!(e.contains("comes to more than 150000 nodes"), "{e}");
+    assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
+    let px = r.render_rgba8(&film("toys:twice"), 0.0).unwrap().0;
+    assert_eq!(at(&px, 4, 4), [0xc0, 0, 0, 255]);
+}
+
+/// A curve is more lines the larger it is drawn: so many, and no more.
+#[test]
+fn curves_drawn_very_large_are_refused() {
+    let p = Packs::new("large");
+    let d: String = (0..30_000).map(|i| format!("C{} {} {} {} {} {}", i * 37 % 90, i * 91 % 90, i * 53 % 90, i * 17 % 90, i * 71 % 90, i * 29 % 90)).collect();
+    p.write(
+        "knot",
+        json!({"about": "x", "params": {"scale": 1}, "output": "k",
+            "nodes": {"k": {"op": "path", "params": {"d": format!("M0 0{d}Z"), "scale": "$scale", "color": "#c00000"}}}}),
+    );
+    let film = |scale: f64| {
+        let knots: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+        let mut nodes: serde_json::Map<String, Value> = knots.iter().map(|k| (k.clone(), json!({"op": "toys:knot", "params": {"scale": scale}}))).collect();
+        nodes.insert("o".into(), json!({"op": "over", "inputs": knots}));
+        p.doc(Value::Object(nodes))
+    };
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let few = film(1.0);
+    assert!(few.pack_troubles().iter().all(|t| !t.error), "{:?}", few.pack_troubles());
+    let px = r.render_rgba8(&few, 0.0).unwrap().0;
+    let e = r.render_rgba8(&film(1000.0), 0.0).err().expect("refused").to_string();
+    assert!(e.contains("may come to 32000000 lines at most"), "{e}");
+    // What is drawn next is as it was.
+    assert!(r.render_rgba8(&few, 0.0).unwrap().0 == px);
 }

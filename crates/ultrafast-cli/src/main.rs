@@ -11,7 +11,6 @@ use ultrafast_render::{Mode, Renderer};
 mod export;
 mod gpulock;
 mod mcp;
-mod memory;
 mod pack;
 mod serve;
 
@@ -219,9 +218,9 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
-    // (A server has other callers' films in it, and limits of its own.)
-    if cmd != "serve" {
-        memory::for_packs();
+    // (A program that has several films in it minds each by itself.)
+    if !matches!(cmd.as_str(), "serve" | "mcp") {
+        ultrafast_live::memory::end_program(|_| {});
     }
     match cmd.as_str() {
         "--version" | "-V" | "version" => {
@@ -1038,6 +1037,7 @@ fn main() -> Result<()> {
                     Err(e) => println!("{}: error: {e}", doc_path.display()),
                 }
                 r.release_document();
+                ultrafast_live::memory::between_films(&mut r);
             }
             pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             eprintln!("served for {:.1} s", ready.elapsed().as_secs_f64());
@@ -1071,6 +1071,7 @@ fn main() -> Result<()> {
                     Err(e) => println!("{}: error: {e}", doc_path.display()),
                 }
                 r.release_document();
+                ultrafast_live::memory::between_films(&mut r);
             }
             pipelines(r.device()).into_iter().for_each(|l| println!("{l}"));
             println!("warmed in {:.1} s", t0.elapsed().as_secs_f64());

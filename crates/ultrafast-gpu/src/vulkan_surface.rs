@@ -5,7 +5,7 @@
 //! acquired with a fence, so the CPU waits until the display has released
 //! one; a frame then only signals a semaphore for the present after it.
 
-use super::{CommandList, Device, GpuError, Inner, Retained, TexInner, Texture, color_range, err};
+use super::{CommandList, Device, GpuError, Inner, Retained, TexInner, Texture, Untouched, color_range, err};
 use crate::{PixelFormat, TextureDesc};
 use ash::vk;
 use ash::vk::Handle;
@@ -302,6 +302,7 @@ impl Shared {
                     },
                     device: inner.clone(),
                     swapchain: true,
+                    untouched: Untouched::new(false),
                 }),
             });
             s.rendered

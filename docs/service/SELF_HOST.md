@@ -123,6 +123,22 @@ request's scratch, the video it renders included, go to
 on disk rather than in `/tmp`, which many systems keep in memory.
 `ULTRAFAST_USD_PER_MINUTE` puts a price in `/v1/estimate`.
 
+## Memory
+
+A film that would fill the server's memory is stopped, and only its own
+request fails (`413 over_limit`, `limit` is `memory`); other films are drawn
+as before. How much a film takes is not limited: it is stopped once less
+than 1/32 of the memory is left (the container's limit counts as all there
+is, and swap as left, unless the film took three quarters of the memory).
+`ULTRAFAST_MEMORY_MB` says how much the server may use in all, as if the
+computer had no more. If a film can't be stopped in time (a shader that takes
+gigabytes to compile), the server answers everything that waits with `503` and
+ends, rather than be ended: run it so that it starts again (`--restart
+unless-stopped` in Docker).
+
+Without a GPU, 2 GB is enough for most films at 1080p, and 4 GB for nearly
+all. With one, films are drawn in the GPU's memory.
+
 ## Remote MCP
 
 `/mcp` serves the MCP tools over Streamable HTTP for agents that connect
