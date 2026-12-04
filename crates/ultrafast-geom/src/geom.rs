@@ -165,6 +165,11 @@ impl Outline {
         top_step(self.reach)
     }
 
+    /// The largest of its numbers (see [`placed_within`]).
+    pub fn reach(&self) -> f64 {
+        self.reach
+    }
+
     /// A text's glyph units laid out (see [`Geometry::units`]).
     pub fn units(&self) -> usize {
         self.units
@@ -462,6 +467,17 @@ impl<F: FnMut([f64; 2], Point, Point)> Halves<'_, F> {
 /// thousand: nothing beyond it is seen, and cutting a curve that is so long
 /// comes to no end.)
 pub const LARGEST: f64 = 1e9;
+
+/// Whether an outline whose largest number is `reach` keeps its numbers within
+/// [`LARGEST`] where `m` puts it. (Worked out from that number alone, so never
+/// less than what any of its points placed comes to: it refuses all that a
+/// look at each placed point would, and at most a little more.)
+pub fn placed_within(reach: f64, m: &Affine) -> bool {
+    let [a, b, c, d, e, f] = m.0;
+    let x = (a.abs() + c.abs()) * reach + e.abs();
+    let y = (b.abs() + d.abs()) * reach + f.abs();
+    x <= LARGEST && y <= LARGEST
+}
 
 /// The most lines that any one drawing comes to, in any film.
 pub const MOST_EVER: usize = 32_000_000;
@@ -2347,6 +2363,8 @@ pub struct Lines {
     pub exact: Vec<[Point; 2]>,
     /// The [`size_step`] above which it is too large to draw.
     pub top: i32,
+    /// The largest of the path's numbers (see [`placed_within`]).
+    pub reach: f64,
 }
 
 /// Cuts `path` (a filled outline in its own space) into lines fine enough
@@ -2361,11 +2379,13 @@ pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
     for p in pts.iter().flatten() {
         b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
     }
-    let top = top_step(reach(path));
+    let largest = reach(path);
+    let top = top_step(largest);
     if pts.is_empty() || !b.iter().all(|v| v.is_finite()) {
         return Lines {
             straight,
             top,
+            reach: largest,
             ..Default::default()
         };
     }
@@ -2377,6 +2397,7 @@ pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
         half,
         straight,
         top,
+        reach: largest,
         lines: pts
             .iter()
             .map(|[a, b]| {

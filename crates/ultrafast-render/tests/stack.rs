@@ -859,6 +859,8 @@ fn shapes_far_larger_than_the_frame_match() {
 /// What is zoomed until its numbers are a billion px is refused, as path data
 /// with such numbers is, whichever engine draws it: before it is cut, still
 /// and moving, with curves and without, and seen at a smaller size first.
+/// Where it is put counts too: one that is a billion px across, 100 px from
+/// the corner, is past it.
 #[test]
 fn what_is_zoomed_past_any_frame_is_refused() {
     for d in ["M0 0h100v100h-100Z", "M0 0C100 0 100 100 0 100C-100 100 -100 0 0 0Z"] {
@@ -884,7 +886,7 @@ fn what_is_zoomed_past_any_frame_is_refused() {
             for moving in [false, true] {
                 let mut r = renderer(stack);
                 r.render_rgba8(&film(json!([9e6, 9e6]), moving), 0.5).unwrap();
-                for big in [1.2e7, 1e9, 1e12, 1e30, 1e200] {
+                for big in [1e7, 1.2e7, 1e9, 1e12, 1e30, 1e200] {
                     let e = r.render_rgba8(&film(json!([big, big]), moving), 0.5).map(|_| ());
                     assert!(
                         matches!(&e, Err(RenderError::Endless(id)) if id == "far"),

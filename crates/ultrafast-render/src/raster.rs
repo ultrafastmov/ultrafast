@@ -129,6 +129,7 @@ impl Renderer {
         };
         let now = self.frame_no;
         let built = &mut self.built.get_mut(id).expect("just made")[at];
+        let reach = built.outline.reach();
         // (One that is zoomed until its numbers are too large is refused as
         // it is where it has such numbers.)
         if step > built.outline.top_step() {
@@ -161,7 +162,12 @@ impl Renderer {
         if cut.count() >= most {
             return Err(too_many());
         }
-        let g = Arc::new(cut.placed(&geom::outline_place(node, t, outer)));
+        // (Nor one put so far that its numbers come to more than that.)
+        let place = geom::outline_place(node, t, outer);
+        if cut.count() > 0 && !geom::placed_within(reach, &place) {
+            return Err(too_many());
+        }
+        let g = Arc::new(cut.placed(&place));
         self.lines = self.lines.saturating_sub(own) + g.count();
         self.geometry.insert(name.to_string(), (key, g.clone()));
         Ok(g)

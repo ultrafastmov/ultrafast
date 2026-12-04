@@ -1732,6 +1732,7 @@ fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2], most: usize) ->
         straight: true,
         exact: Vec::new(),
         top: i32::MAX,
+        reach: lo.iter().chain(&hi).fold(0.0, |r: f64, v| r.max(v.abs())),
     })
 }
 
@@ -1812,6 +1813,13 @@ impl<'a> Frame<'a> {
                         continue;
                     }
                     let (at, paint) = (&self.at[at.clone()], &self.paint[paint.clone()]);
+                    // (Nor where it is put so far that its numbers come to more
+                    // than that, at any moment it is drawn at.)
+                    let drawn = |(s, _): &(usize, &Affine)| only.is_none_or(|o| o == *s);
+                    let within = |(_, m): (usize, &Affine)| geom::placed_within(cut.lines.reach, m);
+                    if !at.iter().enumerate().filter(drawn).all(within) {
+                        return Err(*index);
+                    }
                     item.held &= at.len() == 1 && paint.len() == 1 && only.is_none();
                     let mut far = false;
                     for (s, m) in at.iter().enumerate() {
