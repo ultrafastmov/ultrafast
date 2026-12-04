@@ -316,7 +316,14 @@ fn a_film_without_packs_is_never_held() {
 fn an_agents_films_are_each_held_alone() {
     let d = Dir::new("many");
     let films = d.large_films(4);
+    // (Its kernels first, compiled and kept on disk: a program that compiles
+    // them holds far more while it does, and the programs below find them
+    // there. So what a film takes is measured as they find it, and on a card
+    // too, a film is drawn alike each time.)
     let Some(mut a) = Agent::new(&d, "100000") else { return };
+    a.drawn(&d, &films[0]);
+    drop(a);
+    let mut a = Agent::new(&d, "100000").unwrap();
     let before = held(&a.child, "VmRSS:");
     let first = a.drawn(&d, &films[0]);
     let (most, kept) = (held(&a.child, "VmHWM:"), held(&a.child, "VmRSS:").saturating_sub(before));
