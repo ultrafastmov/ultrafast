@@ -3,6 +3,7 @@
 //! largest parts of real packs stay far under them.
 
 use super::rules::DEEPEST;
+use crate::path_text::number_end;
 use crate::{Component, Node, NodeId, Param};
 use std::collections::{BTreeMap, HashMap};
 
@@ -535,32 +536,6 @@ fn measure(d: &str) -> (u64, f64) {
         args.clear();
     }
     (segments, if length.is_finite() { length } else { 1e12 })
-}
-
-/// Where the number at the start of `s` ends (0: there is none).
-fn number_end(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
-    let digits = i;
-    let mut dot = false;
-    while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && !dot)) {
-        dot |= b[i] == b'.';
-        i += 1;
-    }
-    if i == digits {
-        return 0;
-    }
-    if i < b.len() && matches!(b[i], b'e' | b'E') {
-        let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
-        let mut j = i + 1 + sign;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > i + 1 + sign {
-            i = j;
-        }
-    }
-    i
 }
 
 #[cfg(test)]

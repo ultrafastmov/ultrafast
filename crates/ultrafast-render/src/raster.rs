@@ -80,6 +80,12 @@ impl Renderer {
             _ => geom::path(id, node, &doc.format, t, outer),
         };
         geom::most_lines(usize::MAX);
+        // (Too many lines before any of them is made: the same answer.)
+        if let Err(ultrafast_geom::GeomError::Endless(_)) = &g
+            && doc.holds_packs()
+        {
+            return Err(RenderError::TooManyLines(id.to_string(), MOST_LINES));
+        }
         let g = Arc::new(g?);
         if g.count() >= most {
             return Err(RenderError::TooManyLines(id.to_string(), MOST_LINES));
