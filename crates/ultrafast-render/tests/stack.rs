@@ -873,7 +873,9 @@ fn shapes_far_larger_than_the_frame_match() {
         // (Path data of a billion and more is refused in any film.)
         let refused = renderer(true).render_rgba8(&reaching(1e12, moving), 0.5);
         assert!(matches!(refused, Err(RenderError::Endless(_))));
-        for big in [60_000.0, 140_000.0, 3e6, 1e8, 9e8] {
+        // (The last is as large as may be drawn: the square scaled so much
+        // and turned has a corner 9.5e8 px away.)
+        for big in [60_000.0, 140_000.0, 3e6, 1e8, 8e8] {
             let mut r = renderer(true);
             let (b, _) = r.render_rgba8(&reaching(big, moving), 0.5).unwrap();
             assert!(stacks(&r) > 0);
