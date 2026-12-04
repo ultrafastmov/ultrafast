@@ -435,10 +435,10 @@ impl Renderer {
         let acc = self.accumulator(rw, rh, groups, list)?;
 
         let hdr = header(doc, t, self.view);
-        let n = geo.count();
+        let segments = lines_in(geo, region);
+        let n = segments.len() / 8;
         if n > 0 {
-            let seg_bytes =
-                unsafe { std::slice::from_raw_parts(geo.segments.as_ptr().cast::<u8>(), geo.segments.len() * 4) };
+            let seg_bytes = unsafe { std::slice::from_raw_parts(segments.as_ptr().cast::<u8>(), segments.len() * 4) };
             let mut p = hdr.to_vec();
             p.extend([n as f32, rw as f32, rh as f32, x0 as f32, y0 as f32]);
             list.dispatch_ex(
@@ -502,4 +502,32 @@ impl Renderer {
             scale: px,
         })
     }
+}
+
+/// The lines of `geo` that draw in `region` (texels, as `k_raster_lines` takes
+/// it): all of them, unless some are above it, below it or right of it, which
+/// add nothing to what is read there. (Those left of it add how far into the
+/// region the shape is: they stay.) Worked out as the GPU does, with a texel
+/// to spare, so the GPU adds up exactly what it did with all of them. A shape
+/// far larger than the picture sends only its part of it, at each step of a
+/// blur.
+fn lines_in(geo: &geom::Geometry, region: [i64; 4]) -> std::borrow::Cow<'_, [f32]> {
+    let [x0, y0, x1, y1] = region;
+    let (ox, oy) = (x0 as f32, y0 as f32);
+    let (w, h) = ((x1 - x0) as f32, (y1 - y0) as f32);
+    let b = geo.bounds;
+    if b[1] - oy >= -1.0 && b[3] - oy <= h + 1.0 && b[2] - ox <= w + 1.0 {
+        return std::borrow::Cow::Borrowed(&geo.segments);
+    }
+    let away = |s: &[f32]| {
+        let (ay, by) = (s[1] - oy, s[3] - oy);
+        s[1] == s[3] || ay.max(by) < -1.0 || ay.min(by) > h + 1.0 || (s[0] - ox).min(s[2] - ox) > w + 1.0
+    };
+    let mut kept = Vec::new();
+    for s in geo.segments.chunks_exact(8) {
+        if !away(s) {
+            kept.extend_from_slice(s);
+        }
+    }
+    std::borrow::Cow::Owned(kept)
 }
