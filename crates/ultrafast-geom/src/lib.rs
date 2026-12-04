@@ -30,6 +30,13 @@ pub enum GeomError {
         param: String,
         reason: String,
     },
+    /// Its outline comes to more lines than can be drawn, or one of its
+    /// numbers is too large (or isn't one).
+    #[error(
+        "node `{0}`: its outline is too large to draw (a number beyond 1,000,000,000 px, or more than 32,000,000 lines): draw it smaller, or \
+         with a smaller scale"
+    )]
+    Endless(NodeId),
 }
 
 // Helpers shared with the renderer, which re-exports them from `ops` and

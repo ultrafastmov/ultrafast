@@ -5,6 +5,7 @@
 //! (0, 0, 5) looking at the origin. Units are arbitrary.
 
 use crate::RenderError;
+use crate::geom::{Endless, PathTrouble, fits, read_path};
 use crate::ops::text;
 use std::path::Path;
 use ultrafast_graph::{Node, Param};
@@ -207,7 +208,8 @@ impl MeshData {
 /// Builds a primitive. All fit in a unit box centered at the origin.
 pub fn primitive(kind: &str, segments: usize) -> Option<MeshData> {
     let mut m = MeshData::default();
-    let seg = segments.max(3);
+    // (As round as it can be seen to be; each of them is a ring of corners.)
+    let seg = segments.clamp(3, MOST_SEGMENTS);
     let tau = std::f32::consts::TAU;
     match kind {
         "cube" => {
@@ -526,7 +528,10 @@ pub fn build_mesh(id: &str, node: &Node, base: &Path, fonts: &mut crate::geom::F
         }
         (None, "path") => {
             let d = text(node, "d").ok_or_else(|| bad("d", "path mesh needs `d` (SVG path data)".into()))?;
-            let path = kurbo::BezPath::from_svg(d).map_err(|e| bad("d", format!("invalid SVG path data: {e}")))?;
+            let path = read_path(d).map_err(|e| match e {
+                PathTrouble::Endless => RenderError::Endless(id.to_string()),
+                PathTrouble::Invalid(e) => bad("d", format!("invalid SVG path data: {e}")),
+            })?;
             extrude(
                 &[path],
                 p.num("units", 100.0) as f64,
@@ -562,6 +567,26 @@ mod tests {
     }
 
     #[test]
+    fn what_is_too_large_is_not_made_into_a_mesh() {
+        for n in ["1e10", "1e14", "1e18", "1e30", "1e60"] {
+            let node: Node = serde_json::from_str(&format!(
+                r#"{{"op": "mesh", "params": {{"primitive": "path", "d": "M0 0C{n} 0 {n} {n} 0 {n}Z"}}}}"#
+            ))
+            .unwrap();
+            let made = build_mesh("m", &node, Path::new("."), &mut crate::geom::Fonts::new());
+            assert!(matches!(made, Err(RenderError::Endless(id)) if id == "m"), "{n}");
+        }
+        // (Read as a path, then too many lines.)
+        let many = kurbo::BezPath::from_svg(&format!("M0 0{}", "l1 0l0 1".repeat(200_000))).unwrap();
+        assert!(extrude(&[many], 100.0, 0.5, 0.0).is_err());
+        // However many rings are asked for.
+        for k in ["sphere", "cylinder", "cone", "torus"] {
+            let m = primitive(k, usize::MAX).unwrap();
+            assert!(m.vertices.len() < 20_000_000, "{k}: {}", m.vertices.len());
+        }
+    }
+
+    #[test]
     fn affine_inverse_roundtrips() {
         let m = Mat4::translate(1.0, 2.0, 3.0)
             .mul(&Mat4::rotate_xyz([10.0, 20.0, 30.0]))
@@ -580,6 +605,12 @@ mod tests {
     }
 }
 
+/// The most lines an outline that is extruded comes to.
+const MOST_EDGES: usize = 200_000;
+
+/// The most rings of a round solid.
+pub(crate) const MOST_SEGMENTS: usize = 1024;
+
 /// Extrudes 2D outlines (output-space px, y down) into a mesh: front and
 /// back caps tessellated with the nonzero rule, side walls from the
 /// flattened contours. `units` px make one world unit; the result is
@@ -593,6 +624,12 @@ pub fn extrude(paths: &[kurbo::BezPath], units: f64, depth: f64, bevel: f64) -> 
     use lyon_tessellation::path::Path as LPath;
     use lyon_tessellation::{FillOptions, FillRule, FillTessellator, FillVertex};
 
+    // (Before it is cut.)
+    if paths.iter().any(|p| fits(p, 0.25, MOST_EDGES) == Err(Endless)) {
+        return Err(format!(
+            "it is too large to draw (a number beyond 1,000,000,000, or more than {MOST_EDGES} lines)"
+        ));
+    }
     // Bounds for centering.
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     for p in paths {
