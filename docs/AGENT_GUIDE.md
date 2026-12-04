@@ -213,7 +213,11 @@ backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
   however it stopped: a crash, `kill`, Ctrl-C, a full disk. Run the same
   command again and it goes on from there. Hardware-encoded H.264 and HEVC
   lose about the last second; other codecs lose the parts they were in the
-  middle of. (An export that ran for less than 10 seconds may keep nothing.)
+  middle of. (An export that rendered for less than 10 seconds may keep
+  nothing; waiting for an encoder doesn't count.) The film looks the same as
+  one exported in one go. Of hardware-encoded H.264 and HEVC, the data is the
+  same too, but for the rest of the pieces it stopped in (a piece is a shot,
+  or about 250 frames of a long one).
 - Edit the film and run the same command again: only what changed is
   rendered. A frame is used again only if rendering it would give the same
   picture, so change one shot, and only that shot is rendered. The export says

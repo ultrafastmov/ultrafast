@@ -238,7 +238,9 @@ pub fn stem(first: u64) -> String {
 pub struct Writer<'p, 'a> {
     pieces: &'p Pieces<'a>,
     stream: crate::ts::Stream,
-    track: crate::mux::Track,
+    /// The file of the piece it is in (None: the one before it could not be
+    /// ended, or this one's could not be made, as on a disk that is full).
+    track: Option<crate::mux::Track>,
     /// The run's frames, on the output's own clock; and the piece's first.
     run: Range<u64>,
     start: u64,
@@ -254,7 +256,7 @@ impl<'p, 'a> Writer<'p, 'a> {
         Ok(Writer {
             pieces,
             stream,
-            track: pieces.begin(first, stream)?,
+            track: Some(pieces.begin(first, stream)?),
             start: run.start,
             frames: 0,
             run,
@@ -268,39 +270,61 @@ impl<'p, 'a> Writer<'p, 'a> {
         // Every frame of the piece before it is there: they were encoded on
         // their own.
         if self.frames > 0 && self.pieces.end_of(self.start) == next {
+            self.end()?;
             let frames = next..self.pieces.end_of(next).min(self.run.end);
-            let track = self.pieces.begin(frames, self.stream)?;
-            let done = std::mem::replace(&mut self.track, track);
-            self.pieces.end(self.start..next, done)?;
-            (self.start, self.frames) = (next, 0);
+            self.track = Some(self.pieces.begin(frames, self.stream)?);
         }
+        let track = self.track.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
         // Its times count from the piece's own first frame.
         let fps = self.pieces.clock.fps;
         let since = self.start - self.run.start;
         let shown = shown.checked_sub(since).ok_or(std::io::ErrorKind::InvalidData)?;
         let pts = crate::mux::time_of(shown, fps);
         let dts = crate::mux::time_of(self.frames, fps);
-        if self.track.write(data, pts, dts, key)? {
+        if track.write(data, pts, dts, key)? {
             self.pieces.save(Shelf::HOLD);
         }
         self.frames += 1;
         Ok(())
     }
 
+    /// The piece has all its frames. (If that can't be put on the disk, what
+    /// is there is the start of one, and nothing more goes into it.)
+    fn end(&mut self) -> std::io::Result<()> {
+        let track = self.track.take().ok_or(std::io::ErrorKind::NotConnected)?;
+        let next = self.start + self.frames;
+        self.pieces.end(self.start..next, track)?;
+        (self.start, self.frames) = (next, 0);
+        Ok(())
+    }
+
     /// The run's frames are all there: the last piece is whole.
-    pub fn finish(self) -> std::io::Result<()> {
+    pub fn finish(mut self) -> std::io::Result<()> {
         if self.frames > 0 {
-            self.pieces.end(self.start..self.start + self.frames, self.track)?;
+            self.end()?;
         }
         self.pieces.save(std::time::Duration::ZERO);
         Ok(())
     }
 
-    /// It stops in the middle of a piece: what it has of it is in its file.
+    /// The frames so far are in files: those of the piece it is in, too.
     pub fn flush(&mut self) -> std::io::Result<()> {
-        self.track.flush()?;
+        if let Some(track) = &mut self.track {
+            track.flush()?;
+        }
         self.pieces.save(std::time::Duration::ZERO);
         Ok(())
+    }
+
+    /// The run ends before all its frames came. A piece that has all of its
+    /// own is whole: the run may have stopped where it waits for the next
+    /// one's encoder.
+    pub fn stop(mut self) -> std::io::Result<()> {
+        let end = self.pieces.end_of(self.start).min(self.run.end);
+        match self.track.is_some() && self.start + self.frames == end {
+            true => self.finish(),
+            false => self.flush(),
+        }
     }
 }
 
@@ -441,12 +465,99 @@ mod tests {
         assert_eq!((first.data[0], first.key), (30, true));
         // Its times start anew.
         assert_eq!(first.pts, crate::mux::time_of(0, 60.0));
-        // One that stops is in the middle of a piece.
+        // One that stops in the middle of a piece has what came of it.
         let mut w = Writer::start(&p, 280..300, Stream::H264).unwrap();
         w.write(&[1; 300], 0, true).unwrap();
-        w.flush().unwrap();
-        drop(w);
+        w.stop().unwrap();
         assert!(dir.join(stem(280) + crate::resume::UNFINISHED).exists());
+        assert!(!p.file(280).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An export may stop right where a piece ends, to wait for the next
+    /// one's encoder: that piece is whole, to its last frame.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn one_that_stops_where_a_piece_ends_has_all_of_it() {
+        use crate::ts::{Stream, TsReader};
+        let dir = std::env::temp_dir().join(format!("ultrafast-stops-{}", std::process::id()));
+        let clock = Clock {
+            fps: 60.0,
+            first: 100,
+            total: 200,
+        };
+        let no_keys = || -> Keys<'_> { unreachable!("nothing is kept") };
+        // As H.264's frames come, and HEVC's (0 4 2 1 3 8 ..., the last group
+        // a short one).
+        let plain: Vec<u64> = (0..30).collect();
+        let mut grouped = vec![0u64];
+        while grouped.len() < 30 {
+            let (at, end) = (grouped.len() as u64 - 1, (grouped.len() as u64 + 3).min(29));
+            grouped.push(end);
+            grouped.extend((at + 1..end).rev());
+        }
+        for (stream, order, later) in [(Stream::H264, plain, 0), (Stream::Hevc, grouped, 3)] {
+            // The run's last piece, and one that others follow.
+            for (first, run) in [(250, 250..280), (100, 100..280)] {
+                for frames in [29, 30] {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let p = Pieces::new(dir.clone(), clock, vec![130, 250], &no_keys);
+                    let mut w = Writer::start(&p, run.clone(), stream).unwrap();
+                    for f in &order[..frames] {
+                        w.write(&[*f as u8; 400], f + later, *f == 0).unwrap();
+                    }
+                    assert!(p.finished().is_empty());
+                    w.stop().unwrap();
+                    let left = dir.join(stem(first) + crate::resume::UNFINISHED);
+                    assert_eq!(left.exists(), frames < 30);
+                    if frames < 30 {
+                        assert!(p.finished().is_empty() && !p.file(first).exists());
+                        continue;
+                    }
+                    assert_eq!(p.finished(), [first..first + 30]);
+                    let file = std::fs::File::open(p.file(first)).unwrap();
+                    let mut r = TsReader::new(std::io::BufReader::new(file));
+                    let mut units = 0;
+                    while r.next_unit().unwrap().is_some() {
+                        units += 1;
+                    }
+                    assert_eq!(units, 30);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A piece that could not be put on the disk is not whole, whether it was
+    /// to end when the next one began or when the export stopped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_piece_the_disk_has_no_room_for_is_not_whole() {
+        use crate::ts::Stream;
+        let dir = std::env::temp_dir().join(format!("ultrafast-full-{}", std::process::id()));
+        let clock = Clock {
+            fps: 60.0,
+            first: 100,
+            total: 200,
+        };
+        let no_keys = || -> Keys<'_> { unreachable!("nothing is kept") };
+        for (full, frames) in [(100, 31), (100, 30), (130, 151), (130, 150), (100, 10)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // (Its file is one that is always full. Frames go there when a
+            // piece ends: they fit into what is held until then.)
+            std::os::unix::fs::symlink("/dev/full", dir.join(stem(full) + crate::resume::UNFINISHED)).unwrap();
+            let p = Pieces::new(dir.clone(), clock, vec![130, 250], &no_keys);
+            let mut w = Writer::start(&p, 100..280, Stream::H264).unwrap();
+            let failed = (0..frames).find(|i| w.write(&[*i as u8; 400], *i, [0, 30, 150].contains(i)).is_err());
+            let ends = [30, 150].into_iter().find(|f| *f + 100 > full);
+            assert_eq!(failed, ends.filter(|f| *f < frames), "{full}, {frames} frames");
+            assert!(w.stop().is_err() || failed.is_some());
+            let whole: &[Range<u64>] = if full == 100 { &[] } else { &[100..130] };
+            assert_eq!(p.finished(), whole, "{full}, {frames} frames");
+            assert!(!p.file(full).exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

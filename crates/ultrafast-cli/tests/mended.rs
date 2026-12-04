@@ -55,11 +55,11 @@ fn the_same(name: &str, more: &[&str]) {
     let _ = child.kill();
     child.wait().unwrap();
     said(export("stopped.mp4", &[]));
-    // The frames it had are kept, so the piece it stopped in is encoded in
-    // two: no other is different.
+    // The frames it had are kept, so the piece it stopped in (a shot) is
+    // encoded in two: no frame of another is different.
     let other = different(&one, &s.path("stopped.mp4"));
-    let span = other.first().zip(other.last()).map_or(0, |(a, b)| b - a + 1);
-    assert!(span <= 120, "{other:?}");
+    let shot = |f: &usize| f / 120;
+    assert_eq!(other.first().map(shot), other.last().map(shot), "{other:?}");
     // And mended it is the film rendered whole again.
     let mut colors = COLORS;
     colors[3] = "#102030";

@@ -1546,8 +1546,9 @@ mod nvenc {
             Held::Kept(files)
         }
 
-        /// The frames have stopped coming: all are in files.
-        fn finish(self) {
+        /// The frames have stopped coming: all are in files. They were the
+        /// film's last, or it `stopped` before.
+        fn finish(self, stopped: bool) {
             let held = match self {
                 Held::Starting(units, rx) => match rx.recv() {
                     Ok(Held::Kept(files)) => Held::put(Some(files), units),
@@ -1556,7 +1557,10 @@ mod nvenc {
                 held => held,
             };
             if let Held::Kept(mut files) = held {
-                let _ = files.flush();
+                let _ = match stopped {
+                    true => files.stop(),
+                    false => files.flush(),
+                };
             }
         }
     }
@@ -1697,7 +1701,7 @@ mod nvenc {
                     }
                     enc.finish(&mut write)
                 })();
-                held.finish();
+                held.finish(done.is_err() || decoded < total);
                 done.map(|()| busy)
             });
             let mut inflight: VecDeque<(ultrafast_gpu::Submitted, usize)> = VecDeque::new();
@@ -1783,9 +1787,9 @@ mod nvenc {
                 return Err(e);
             }
             (Sink::Part(files), Ok(())) => files.finish().map_err(|e| format!("the part: {e}"))?,
-            (Sink::Part(mut files), Err(e)) => {
-                // What it has of the piece it is in is in its file.
-                let _ = files.flush();
+            (Sink::Part(files), Err(e)) => {
+                // What it has is kept.
+                let _ = files.stop();
                 return Err(e);
             }
         }
