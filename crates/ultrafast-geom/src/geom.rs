@@ -123,8 +123,8 @@ const TOLERANCE: f64 = 0.1;
 
 /// How far from its curve a line of a [`Cut`] may be, about. (Curves are
 /// halved, so their lines are all about that far off, and all on one side:
-/// they come to as much as lines spread evenly at twice that.)
-const CUT: f64 = TOLERANCE * 0.5;
+/// at any size they show no more than lines spread evenly at [`TOLERANCE`].)
+const CUT: f64 = TOLERANCE * 0.4;
 
 /// The outline of a layer at no size and no place of its own. What it looks
 /// like at a size is [`Outline::cut`], and where that goes is
