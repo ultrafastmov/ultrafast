@@ -884,6 +884,171 @@ fn what_a_figure_does_with_a_thing_that_is_not_there_is_said() {
     assert!(found.iter().any(|m| m.contains("there is no `lgo`") && m.contains("did you mean `log`?")), "{found:?}");
 }
 
+/// Whatever it does with it, wherever it is told to go, and whoever draws it.
+#[test]
+fn a_thing_that_is_nowhere_is_said_once() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let parts = json!({"person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}}});
+    for (acts, at, says) in [
+        (json!([{"do": "pick_up", "what": "lgo", "at": 2}]), "pick_up@2", "`what`: there is no `lgo`"),
+        (json!([{"do": "pick_up", "what": "lgo", "at": 2, "to": [590, 790]}]), "pick_up@2", "`what`: there is no `lgo`"),
+        (json!([{"do": "put_down", "id": "down", "what": "lgo.grip", "at": 3, "to": [640, 690]}]), "down", "`what`: there is no `lgo`"),
+        (json!([{"do": "throw", "what": "lgo", "at": 3, "to": [900, 500]}]), "throw@3", "`what`: there is no `lgo`"),
+        (json!([{"do": "put_down", "at": 3, "to": "tabel"}]), "put_down@3", "`to`: there is no `tabel`"),
+    ] {
+        for part in [false, true] {
+            let (man, at) = match part {
+                true => (json!({"op": "person", "params": {"position": [500, 800]}, "items": acts}), format!("man/figure#{at}: {says}")),
+                false => (person(json!([500, 800]), acts.clone()), format!("man#{at}: {says}")),
+            };
+            let nodes = json!({"dot": dot, "man": man,
+                "log": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+                "table": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": [640, 690]}},
+                "out": {"op": "over", "inputs": ["table", "man", "log"]}});
+            one(&said(nodes.clone(), parts.clone()), &[&at]);
+            // (Nobody in the picture does it.)
+            let mut hidden = nodes;
+            hidden["out"]["inputs"] = json!(["table", "log"]);
+            assert_eq!(said(hidden, parts.clone()), Vec::<String>::new(), "{acts}");
+        }
+    }
+}
+
+/// A man with a log in one shot, and alone in another that `y` says more of.
+fn alone_in_another(acts: &Json, y: &Json, part: bool, man: Json) -> (Json, Json) {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let head = json!({"id": "head", "parent": "torso", "pivot": [0, -310], "tip": [0, -360], "source": "dot"});
+    let mut figure = person(json!([0, 0]), json!([head]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let who = match part {
+        true => json!({"op": "person", "params": {"position": [500, 800]}, "items": acts}),
+        false => {
+            let mut items = vec![head];
+            items.extend(acts.as_array().unwrap().clone());
+            person(json!([500, 800]), json!(items))
+        }
+    };
+    let nodes = json!({"dot": dot, "paper": {"op": "solid"}, "man": with(who, man),
+        "log": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+        "x": {"op": "over", "inputs": ["paper", "man", "log"]},
+        "y": {"op": "over", "inputs": ["paper", "man"]},
+        "out": {"op": "sequence", "items": [
+            {"id": "x", "source": "x", "duration": 3}, with(json!({"id": "y", "source": "y"}), y.clone())]}});
+    (nodes, json!({"person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}}}))
+}
+
+/// A figure does what it does in every shot it is in. Where the thing is in
+/// another, that is wrong only if a frame shows the figure go to it.
+#[test]
+fn a_shot_without_the_thing_is_wrong_only_where_the_figure_goes_to_it() {
+    let acts = |what: &str| json!([{"do": "pick_up", "id": "take", "what": what, "at": 2}]);
+    // (It looks there from 1.08 s of its clock on, and is up again at 2.98 s.)
+    let none = json!({});
+    for part in [false, true] {
+        for (y, man, wrong) in [
+            (json!({"duration": 1}), &none, None),
+            (json!({"duration": 2, "speed": 0.5}), &none, None),
+            (json!({"duration": 2, "from": 3}), &none, None),
+            (json!({"duration": 3}), &none, Some("from 4.1 to 6.0 s")),
+            (json!({"duration": 1.5}), &none, Some("from 4.1 to 4.5 s")),
+            (json!({"duration": 1, "from": 2.5}), &none, Some("from 3.0 to 3.5 s")),
+            // (Gone by then.)
+            (json!({"duration": 3}), &json!({"timing": {"out": 1}}), None),
+        ] {
+            let (nodes, parts) = alone_in_another(&acts("log"), &y, part, man.clone());
+            let found = said(nodes, parts.clone());
+            match wrong {
+                None => assert_eq!(found, Vec::<String>::new(), "{y} {man} {part}"),
+                Some(when) => {
+                    let at = if part { "out/y/man/figure#take" } else { "out/y/man#take" };
+                    one(&found, &[at, "`what`: `log` is not in this shot", when]);
+                }
+            }
+            // One that is nowhere is said, whatever is shown of it.
+            let (nodes, parts) = alone_in_another(&acts("lgo"), &y, part, man.clone());
+            let found = said(nodes, parts);
+            let says = |at: &str| found.iter().any(|m| m.starts_with(at) && m.contains("there is no `lgo`"));
+            assert!(says("out/x/man") && says("out/y/man"), "{y} {man} {part}: {found:?}");
+        }
+    }
+}
+
+/// The same of everything else that goes somewhere.
+#[test]
+fn what_is_done_with_a_thing_in_another_shot_counts_where_it_is_seen() {
+    let (early, late, shown) = (json!({"duration": 1}), json!({"duration": 1, "from": 5.2}), json!({"duration": 3}));
+    for (act, then) in [
+        (json!({"do": "put_down", "at": 2, "to": "log"}), false),
+        (json!({"do": "sit", "at": 2, "until": 4, "to": "log"}), false),
+        (json!({"do": "startle", "at": 2, "to": "log"}), false),
+        // (Up there, it stays there.)
+        (json!({"do": "climb", "at": 2, "to": "log"}), true),
+    ] {
+        for (y, wrong) in [(&early, false), (&shown, true), (&late, then)] {
+            let (nodes, parts) = alone_in_another(&json!([act]), y, false, json!({}));
+            let found = said(nodes, parts);
+            let says = found.iter().any(|m| m.contains("`log` is not in this shot"));
+            assert_eq!(says, wrong, "{act} {y}: {found:?}");
+            assert_eq!(found.is_empty(), !wrong, "{act} {y}: {found:?}");
+        }
+    }
+    // (A throw looks the same wherever it goes.)
+    let (nodes, parts) = alone_in_another(&json!([{"do": "throw", "at": 2, "to": "log"}]), &shown, false, json!({}));
+    assert_eq!(said(nodes, parts), Vec::<String>::new());
+}
+
+/// What such a shot shows is what the figure does without the thing: it stands
+/// there before it takes it, and as it carries it once it has.
+#[test]
+fn a_figure_stands_the_same_without_what_it_takes_in_another_shot() {
+    let acts = json!([{"do": "pick_up", "id": "take", "what": "log", "at": 2}]);
+    for part in [false, true] {
+        let of = |acts: &Json, y: Json| {
+            let (nodes, parts) = alone_in_another(acts, &y, part, json!({}));
+            let doc = film(nodes, parts);
+            let (flat, holds) = {
+                let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
+                let mut x = crate::expand::Expander {
+                    device: None,
+                    base_dir: Path::new("."),
+                    fonts: &mut fonts,
+                    kept: &mut kept,
+                    diagnostics: &mut diagnostics,
+                    inspect: true,
+                };
+                x.laid_out(&doc).unwrap()
+            };
+            // (Every number is known: one that isn't is worked out again for
+            // each bone.)
+            let known = holds.unwrap().movers.iter().all(|m| m.numbers.cell.solved.get().is_some());
+            (flat, known)
+        };
+        let (dot, bone) = match part {
+            true => ("man/dot", "man/figure/"),
+            false => ("dot", "man/"),
+        };
+        let at = |f: &Flat, shot: &str, b: &str, t: f64| {
+            lands_by(f, &format!("out/{shot}/{dot}"), &format!("out/{shot}/{bone}{b}"), [0.0, -176.0], t)
+        };
+        let ((before, known), (after, known_after)) =
+            (of(&acts, json!({"duration": 1})), of(&acts, json!({"duration": 2, "from": 4})));
+        assert!(known && known_after, "{part}");
+        let (idle, _) = of(&json!([]), json!({"duration": 1}));
+        for b in ["hand_near", "hand_far", "shin_near", "torso"] {
+            for k in 0..60 {
+                let t = 3.0 + k as f64 / 60.0;
+                assert!(far(at(&before, "y", b, t), at(&idle, "y", b, t)) < 1e-6, "{part} {b} at {t}");
+            }
+        }
+        // In the shot with the log it has that in its hand, in front of it.
+        let hand = at(&after, "y", "hand_near", 3.5);
+        assert!(hand[1] < 640.0 && hand[0] > 530.0, "{hand:?}");
+        assert!(far(at(&after, "x", "hand_near", 2.99), at(&after, "y", "hand_near", 3.0)) < 12.0);
+    }
+}
+
 #[test]
 fn a_figure_throws_what_it_holds_and_another_takes_it() {
     let dot = json!({"op": "shape", "params": {"size": [4, 4]}});

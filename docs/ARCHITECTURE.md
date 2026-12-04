@@ -434,6 +434,9 @@ what a line says, and which line counts at a moment). It works in two steps
   it is stuck. Let go, it stays at the depth where it was left.
 - A bone is asked for by itself (`Rig::bone_at`): a cup in one hand can be
   reached by the other. What waits for itself stops, and `check` names it.
+- What a figure does goes with it into every shot. Where a shot has no such
+  thing and another has, that is an error only if a frame shows the figure move
+  for it (`snap/acts.rs` compares its poses with the thing in two places).
 
 `check` works the same points out without a GPU (`snap/check.rs`): how far apart
 they are in px of the frame, for each frame they are seen in. A `touch` list

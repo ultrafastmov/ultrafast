@@ -18,6 +18,7 @@
 //! transforms to multiply and the numbers of its line: nothing here keeps
 //! anything from one frame to the next.
 
+mod acts;
 mod check;
 mod places;
 mod solve;
@@ -285,6 +286,8 @@ pub(crate) struct Holds {
     movers: Vec<Mover>,
     /// Lines that are only checked.
     touches: Vec<Line>,
+    /// What is wrong if a figure is in the picture: its graph and node.
+    figures: Vec<(usize, NodeId, Problem)>,
     pub problems: Vec<Problem>,
 }
 
@@ -355,7 +358,8 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
                     }
                     None => (g, s.as_str(), format!("{id}.{k}")),
                 };
-                let hold = Hold::always(&format!("{prefix}{id}"), &called, to);
+                let of = acts::called(format!("{prefix}{id}"), n, k);
+                let hold = Hold::always(&of, &called, to);
                 let what = Name {
                     node: id.clone(),
                     part: Part::Point(k.clone()),
@@ -435,6 +439,7 @@ pub(crate) fn prepare(doc: &Document, inspect: bool) -> Option<(Document, Holds)
         }
     }
     let holds = Holds {
+        figures: (0..scene.graphs.len()).flat_map(|g| acts::nowhere(&scene, g)).collect(),
         scene: Scene::of(d.clone()),
         movers,
         touches,
@@ -692,6 +697,11 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
             }
             let _ = m.numbers.cell.solved.set(solved);
         }
+        for (g, id, p) in &holds.figures {
+            if laid.seen(&holds.scene.laid(*g, id)) > 0 && !problems.contains(p) {
+                problems.push(p.clone());
+            }
+        }
     }
     // Its transform is on the film's clock: what it follows may be on any.
     for id in films {
@@ -777,6 +787,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     type Read = (Hold, Point, Point, Option<NodeId>, Option<(Beside, Spot)>);
     let mut read: Vec<Read> = Vec::new();
     let list = m.lines.first().map_or(0, |l| l.graph);
+    let mut spared = false;
     for l in &m.lines {
         let clock = &scene.graphs[l.graph].chain;
         let mut bad = |message: String| {
@@ -832,7 +843,11 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         };
         match found {
             Ok((to, top, look)) => read.push((l.hold.clone(), by, to, top, look)),
-            Err(why) => bad(format!("`to`: {why}")),
+            Err(why) => match acts::missing(laid, m, l, me, why) {
+                Some((key, why)) => bad(format!("`{}`: {why}", key.unwrap_or("to"))),
+                // (Wherever that is, nothing here goes there.)
+                None => spared = true,
+            },
         }
     }
     let tops: Vec<Option<NodeId>> = read.iter().map(|r| r.3.clone()).collect();
@@ -860,7 +875,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         holds.push(held);
         depths.push(depth);
     }
-    if holds.is_empty() {
+    if holds.is_empty() && !spared {
         return None;
     }
     let f = &scene.doc.format;

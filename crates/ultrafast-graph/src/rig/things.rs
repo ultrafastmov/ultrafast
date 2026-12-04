@@ -12,6 +12,30 @@ use crate::{Document, NodeId, Timing};
 pub const THINGS: &str = "/things";
 /// Where what an item does goes, when that is named: a param of the rig.
 pub const GOES: &str = "do_to_";
+/// What such a param of a figure is for: what messages call what it does, and
+/// which of that's keys names the place.
+pub fn goes_by(n: &Node, param: &str) -> Option<(String, &'static str)> {
+    let name = param.strip_prefix(GOES).filter(|_| n.op == "rig")?;
+    let (_, item) = (n.items.iter().enumerate()).find(|(k, i)| is_act(i) && i.name(*k) == name)?;
+    let act = Act::of(name, &item.params, &n.params).ok()?;
+    Some((act.label(), if act.named.is_some() { "to" } else { "what" }))
+}
+
+/// The things a figure takes, puts down and throws, as they are named: each
+/// with what messages call what it does.
+pub fn handled(n: &Node) -> Vec<(String, &str)> {
+    let acts = n.items.iter().enumerate().filter(|(_, i)| n.op == "rig" && is_act(i));
+    acts.filter_map(|(k, i)| {
+        let act = Act::of(&i.name(k), &i.params, &n.params).ok()?;
+        let handles = matches!(act.does, Does::PickUp | Does::PutDown | Does::Throw);
+        match i.params.get("what").filter(|_| handles) {
+            Some(Param::Text(s)) if !s.is_empty() => Some((act.label(), s.as_str())),
+            _ => None,
+        }
+    })
+    .collect()
+}
+
 /// Seconds before the moment a thing is taken at which its place is read: a
 /// frame's time may be the frame after it.
 pub(super) const BEFORE: &str = "do_before";
@@ -142,12 +166,14 @@ fn thing(graph: &Graph, all: &[Graph], what: &str) -> Option<(String, (String, N
             Some((name, (graph.prefix.clone(), node)))
         }
         Some((prefix, name)) => {
-            let there = all.iter().find(|g| g.prefix == prefix).and_then(|g| of(g.nodes, name));
-            // (Named in full, whatever is there.)
-            let (name, node) = there.unwrap_or_else(|| {
-                let node = name.split(['.', '#']).next().unwrap_or(name);
-                (name.to_string(), node.to_string())
-            });
+            let (name, node) = match all.iter().find(|g| g.prefix == prefix) {
+                Some(g) => of(g.nodes, name)?,
+                // (Named in full, whatever is there.)
+                None => {
+                    let node = name.split(['.', '#']).next().unwrap_or(name);
+                    (name.to_string(), node.to_string())
+                }
+            };
             Some((crate::snap::scoped(prefix, &name), (prefix.to_string(), node)))
         }
     }
