@@ -67,6 +67,32 @@ fn both(d: &Document, t: f64, over: u8) -> (u8, usize, FrameReport) {
     (worst, off, report)
 }
 
+/// `d` at `t`, exactly: a picture without blur for each of `n` blur steps,
+/// averaged (as light). Layers drawn one by one at every step, as in [`both`],
+/// add up their steps in 16-bit floats: 128 of them come out 4 levels dark.
+fn averaged(d: &Document, t: f64, n: u32) -> Vec<u8> {
+    let span = d.format.motion_blur.unwrap().shutter / d.format.fps;
+    let mut still = d.clone();
+    still.format.motion_blur = None;
+    let mut r = renderer(false);
+    let light = |v: u8| match f64::from(v) / 255.0 {
+        v if v <= 0.04045 => v / 12.92,
+        v => ((v + 0.055) / 1.055).powf(2.4),
+    };
+    let mut sum = Vec::new();
+    for i in 0..n {
+        let at = t - span / 2.0 + span * (f64::from(i) + 0.5) / f64::from(n);
+        let (p, _) = r.render_rgba8(&still, at).unwrap();
+        sum.resize(p.len(), 0.0);
+        sum.iter_mut().zip(&p).for_each(|(s, v)| *s += light(*v));
+    }
+    let level = |s: &f64| match s / f64::from(n) {
+        v if v <= 0.0031308 => (v * 12.92 * 255.0).round() as u8,
+        v => ((1.055 * v.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8,
+    };
+    sum.iter().map(level).collect()
+}
+
 /// Numbers that look random, the same every time.
 struct Dice(u64);
 
@@ -720,11 +746,12 @@ fn outlines_that_change_at_every_step_match() {
     let mut d = doc(&nodes, &out);
     let mb = d.format.motion_blur.as_mut().unwrap();
     (mb.samples, mb.max_samples) = (128, None);
-    let (worst, _, report) = both(&d, 0.2, 2);
+    let mut new = renderer(true);
+    let (a, report) = new.render_rgba8(&d, 0.2).unwrap();
+    assert!(stacks(&new) > 0, "no stack in the plan");
     assert_eq!(report.mb_samples, 128);
-    // (Layers drawn one by one add up their steps in 16-bit floats: at 128
-    // that alone is off by 4, the more steps the more.)
-    assert!(worst <= 5, "worst {worst}");
+    let worst = a.iter().zip(&averaged(&d, 0.2, 128)).map(|(x, y)| x.abs_diff(*y)).max();
+    assert!(worst <= Some(2), "worst {worst:?}");
 }
 
 /// Shapes far off the frame, huge, or scaled to nothing cost and show nothing
