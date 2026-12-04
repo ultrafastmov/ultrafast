@@ -174,6 +174,14 @@ impl Act {
         )
     }
 
+    /// From when to when a throw moves its body.
+    fn throwing(&self) -> (f64, f64) {
+        (
+            self.at - 1.1 * self.before.max(0.1),
+            self.at + 2.0 * self.after.max(0.1),
+        )
+    }
+
     /// The moment at which where it goes is read: what a hand picks up lies
     /// there until then.
     fn when(&self, t: f64) -> f64 {
@@ -182,6 +190,39 @@ impl Act {
             _ => t,
         }
     }
+}
+
+/// An over-hand throw at `t`: how far it leans its torso forward, and its
+/// throwing arm (degrees forward of straight down, with the torso), which goes
+/// once round: back, up behind, over the top, down in front.
+fn overhand(a: &Act, t: f64) -> (f64, f64) {
+    let (w, r) = (a.before.max(0.1), a.after.max(0.1) / 1.3);
+    let (s, at) = (a.at - w, a.at);
+    let torso = keyed(
+        t,
+        &[
+            (s, 0.0, Both),
+            (s + 0.42 * w, -10.0, Both),
+            (s + 0.8 * w, -9.0, Both),
+            (at - 0.12 * w, -2.0, In),
+            (at, 24.0, Out),
+            (at + 0.4 * r, 36.0, Both),
+            (at + 1.3 * r, 0.0, Both),
+        ],
+    );
+    let upper = keyed(
+        t,
+        &[
+            (s, 5.0, Both),
+            (s + 0.38 * w, -55.0, Both),
+            (s + 0.78 * w, -85.0, Both),
+            (at - 0.16 * w, -112.0, In),
+            (at, -196.0, Out),
+            (at + 0.35 * r, -305.0, Both),
+            (at + 1.2 * r, -352.0, Both),
+        ],
+    );
+    (torso, upper)
 }
 
 /// What is thrown is taken first: there is no winding up before.
@@ -362,9 +403,7 @@ impl Rig {
             match a.does {
                 // (It has jumped back for good.)
                 Does::Startle => self.startles(a, t, body, stands),
-                Does::Throw if t > a.at - 1.1 * a.before.max(0.1) && t < a.at + 2.0 * a.after.max(0.1) => {
-                    self.throws(a, t, body, stands)
-                }
+                Does::Throw if t > a.throwing().0 && t < a.throwing().1 => self.throws(a, t, body, stands),
                 Does::Climb if there > 0.0 => self.climbs(a, t, body, stands),
                 Does::PickUp | Does::PutDown
                     if t > a.at - a.before - LOOKS && t < a.at + GRAB + a.after.max(LOOKED) =>
@@ -845,18 +884,8 @@ impl Rig {
             other = [u, u + 16.0, u + 16.0];
             (go, stride) = ((0.3, 0.34), 0.22);
         } else {
-            torso = keyed(
-                t,
-                &[
-                    (s, 0.0, Both),
-                    (s + 0.42 * w, -10.0, Both),
-                    (s + 0.8 * w, -9.0, Both),
-                    (at - 0.12 * w, -2.0, In),
-                    (at, 24.0, Out),
-                    (at + 0.4 * r, 36.0, Both),
-                    (at + 1.3 * r, 0.0, Both),
-                ],
-            );
+            let upper;
+            (torso, upper) = overhand(a, t);
             head = keyed(
                 t,
                 &[
@@ -892,20 +921,8 @@ impl Rig {
                     ],
                 ),
             ];
-            // The arm goes once round: back, up behind, over the top, down in
-            // front; the forearm lags, then snaps straight.
-            let upper = keyed(
-                t,
-                &[
-                    (s, 5.0, Both),
-                    (s + 0.38 * w, -55.0, Both),
-                    (s + 0.78 * w, -85.0, Both),
-                    (at - 0.16 * w, -112.0, In),
-                    (at, -196.0, Out),
-                    (at + 0.35 * r, -305.0, Both),
-                    (at + 1.2 * r, -352.0, Both),
-                ],
-            );
+            // (The arm goes once round, see `overhand`;) the forearm lags, then
+            // snaps straight.
             let fore = keyed(
                 t,
                 &[
@@ -997,6 +1014,62 @@ impl Rig {
             };
             body.put(b, end);
         }
+    }
+
+    /// While an over-hand throw swings arm `b` round, past `behind`, and the
+    /// arm also reaches for something with a part (`share`, the reach's own)
+    /// that is more than none and less than all: the whole turn that what it
+    /// reaches is counted in (as [`Rig::wound`] counts), so that the arm goes
+    /// on smoothly where it passes `behind`. That is the turn the arm is in
+    /// where the reach is all as it lets go, or the one it gets to where it is
+    /// all as it takes. None while the arm doesn't pass `behind` in that time.
+    pub(super) fn round_turn(&self, b: usize, t: f64, share: impl Fn(f64) -> f64) -> Option<f64> {
+        let side = self.parts.arms.iter().position(|a| *a == Some(b))?;
+        let a = self
+            .acts
+            .iter()
+            .find(|a| a.does == Does::Throw && !a.under && a.arms[side] && t > a.throwing().0 && t < a.throwing().1)?;
+        let (lo, hi) = a.throwing();
+        let partial = |x: f64| {
+            let w = share(x);
+            w > 0.0 && w < 1.0
+        };
+        // Where the part is none or all, before `t` and after it (or where the
+        // throw begins or ends).
+        let edge = |dir: f64| {
+            const STEP: f64 = 1.0 / 480.0;
+            let mut inside = t;
+            loop {
+                let next = (inside + dir * STEP).clamp(lo, hi);
+                if !partial(next) {
+                    let (mut p, mut q) = (inside, next);
+                    for _ in 0..40 {
+                        let m = 0.5 * (p + q);
+                        match partial(m) {
+                            true => p = m,
+                            false => q = m,
+                        }
+                    }
+                    return (q, share(q));
+                }
+                if next == lo || next == hi {
+                    return (next, share(next));
+                }
+                inside = next;
+            }
+        };
+        let ((from, w), (to, _)) = (edge(-1.0), edge(1.0));
+        let turn = |x: f64| (Self::wound(a, x) / TAU).floor();
+        let (first, last) = (turn(from), turn(to));
+        (first != last).then_some(if w > 0.0 { first } else { last })
+    }
+
+    /// How far an over-hand throw has swung its arm round at `t`, as its
+    /// shoulder goes (radians from `behind`, see `shoulder`), counted on past
+    /// whole turns: as the throw alone has it.
+    fn wound(a: &Act, t: f64) -> f64 {
+        let (torso, upper) = overhand(a, t);
+        1.25 * PI - upper.to_radians() + (torso * a.size).to_radians()
     }
 
     /// How much a hand holds something at `t`, or is on its way to: 0..1.
@@ -1761,6 +1834,42 @@ mod tests {
             assert_eq!(jumps(&r, 0.0, 2.0), Vec::new(), "{below}");
             close(near(&r, 1.8), [0.0, -150.0 + below], 0.5);
         }
+    }
+
+    /// A line that takes the throwing hand while the arm goes round, behind
+    /// and over the top, takes it without a jump, before the throw lets go or
+    /// soon after; and one that lets go of it as it winds up lets it go so.
+    /// (Not a place right behind its head: the shoulder steps forward under
+    /// it, and that it passes `behind` is another matter.)
+    #[test]
+    fn a_hand_taken_while_it_throws_goes_there_without_a_jump() {
+        let mut bad = Vec::new();
+        let mut n = 0;
+        for to in ["[40,-110]", "[30,-190]", "[-35,-120]", "[5,-205]"] {
+            for keys in [
+                "[1.7,0],[2.0,1]",
+                "[1.85,0],[2.15,1]",
+                "[1.9,0],[2.2,1]",
+                "[2.0,0],[2.2,1]",
+                "[1.6,0],[2.4,1]",
+                "[1.3,0],[1.6,1]",
+                "[1.0,1],[1.9,0]",
+                "[1.7,1],[2.1,0]",
+            ] {
+                for how in ["over", "under"] {
+                    n += 1;
+                    let r = does(
+                        &format!(r#""gait":"idle","reach_arm":{to},"reach_mix_arm":{{"keys":[{keys}]}}"#),
+                        &format!(r#"{{"do":"throw","at":2,"how":"{how}"}}"#),
+                    );
+                    let j = jumps(&r, 0.9, 4.2);
+                    if let Some(worst) = j.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                        bad.push(format!("{how} to {to}, mix {keys}: {worst:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {n}: {bad:#?}", bad.len());
     }
 
     #[test]
