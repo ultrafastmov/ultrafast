@@ -81,6 +81,7 @@ impl Compiled {
 type SpCreateSession = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type SpCreateCompileRequest = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type SpDestroyCompileRequest = unsafe extern "C" fn(*mut c_void);
+type SpDestroySession = unsafe extern "C" fn(*mut c_void);
 type SpSetCodeGenTarget = unsafe extern "C" fn(*mut c_void, c_int);
 type SpSetTargetFlags = unsafe extern "C" fn(*mut c_void, c_int, u32);
 type SpSetOptimizationLevel = unsafe extern "C" fn(*mut c_void, c_int);
@@ -125,6 +126,8 @@ fn write_whole(path: &Path, data: &[u8]) {
 struct Slang {
     _lib: Library,
     session: *mut c_void,
+    /// (Not in every old Slang.)
+    destroy_session: Option<SpDestroySession>,
     create_request: SpCreateCompileRequest,
     destroy_request: SpDestroyCompileRequest,
     set_target: SpSetCodeGenTarget,
@@ -508,6 +511,22 @@ unsafe fn open(path: &Path) -> Result<Library, libloading::Error> {
     unsafe { Library::new(path) }
 }
 
+impl Drop for Slang {
+    /// Gives back what its session holds (some 150 MB, and more for all that
+    /// was compiled with it). A renderer that is made anew makes one for each
+    /// of its compile threads that has something to compile, and they are
+    /// dropped with it.
+    fn drop(&mut self) {
+        if let Some(destroy) = self.destroy_session
+            && !self.session.is_null()
+        {
+            // SAFETY: this library made it (see `load`), and a request is
+            // destroyed as soon as it is done (see `compile`).
+            unsafe { destroy(self.session) };
+        }
+    }
+}
+
 impl Slang {
     fn load(dir: &Path) -> Result<Self, CompileError> {
         // Windows releases keep the DLLs in bin/.
@@ -523,7 +542,9 @@ impl Slang {
                 }};
             }
             let create_session = sym!("spCreateSession", SpCreateSession);
+            let destroy_session = lib.get::<SpDestroySession>(b"spDestroySession\0").ok().map(|s| *s);
             let s = Slang {
+                destroy_session,
                 create_request: sym!("spCreateCompileRequest", SpCreateCompileRequest),
                 destroy_request: sym!("spDestroyCompileRequest", SpDestroyCompileRequest),
                 set_target: sym!("spSetCodeGenTarget", SpSetCodeGenTarget),
