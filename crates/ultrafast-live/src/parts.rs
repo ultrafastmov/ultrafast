@@ -23,6 +23,16 @@ pub fn split(total: u64, workers: u64) -> Vec<Range<u64>> {
     (0..n).map(|i| total * i / n..total * (i + 1) / n).collect()
 }
 
+/// Where a part that is being rendered may be split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Splits {
+    /// Nowhere: starting in the middle means replaying a simulation.
+    Never,
+    Anywhere,
+    /// At these frames, in order: the pieces of a film.
+    At(Vec<u64>),
+}
+
 /// Like [`split`] for the frames `span`, with the ends of parts moved to a
 /// cut near them (`cuts`, in order): a part then shows as few shots as it
 /// can, so changing one changes few parts, and starts where a key frame
@@ -68,11 +78,18 @@ struct Part {
 
 impl Part {
     /// Where to split it so each half is long enough (None: too short).
-    fn middle(&self) -> Option<u64> {
+    fn middle(&self, splits: &Splits) -> Option<u64> {
         let left = self.at.max(self.frames.start)..self.frames.end;
         let mid = left.start + left.end.saturating_sub(left.start) / 2;
-        (self.state == State::Taken && mid >= left.start + SPLIT_FRAMES && mid + SPLIT_FRAMES <= left.end)
-            .then_some(mid)
+        let fits = |m: &u64| *m >= left.start + SPLIT_FRAMES && *m + SPLIT_FRAMES <= left.end;
+        if self.state != State::Taken {
+            return None;
+        }
+        match splits {
+            Splits::Never => None,
+            Splits::Anywhere => Some(mid).filter(fits),
+            Splits::At(frames) => frames.iter().copied().filter(fits).min_by_key(|m| m.abs_diff(mid)),
+        }
     }
 }
 
@@ -90,9 +107,7 @@ struct Inner {
 /// Which parts are waiting, being rendered and done; shared by the workers.
 pub struct Board {
     inner: Mutex<Inner>,
-    /// Whether a part being rendered may be split (not where starting in
-    /// the middle means replaying a simulation).
-    splits: bool,
+    splits: Splits,
     /// Set when the export has failed or was given up: workers stop at
     /// their next frame.
     pub stop: AtomicBool,
@@ -123,7 +138,7 @@ pub enum Short {
 impl Board {
     /// `done`: runs of frames that need no rendering, in order; `parts` the
     /// rest.
-    pub fn new(parts: &[Range<u64>], done: &[Range<u64>], splits: bool) -> Board {
+    pub fn new(parts: &[Range<u64>], done: &[Range<u64>], splits: Splits) -> Board {
         let part = |frames: &Range<u64>, state| Part {
             frames: frames.clone(),
             state,
@@ -153,7 +168,7 @@ impl Board {
         self.lock().active += 1;
     }
 
-    /// A worker has nothing left to do.
+    /// A worker stops, with parts left (its export has failed).
     pub fn leave(&self) {
         self.lock().active -= 1;
     }
@@ -167,15 +182,26 @@ impl Board {
         let b = self.lock();
         b.parts
             .iter()
-            .any(|p| p.state == State::Waiting || (self.splits && p.middle().is_some()))
+            .any(|p| p.state == State::Waiting || p.middle(&self.splits).is_some())
     }
 
     /// The next part for a worker that last did the one ending at `after`:
     /// the one that follows, so its caches and simulations carry on; else
     /// from the longest run waiting, its middle where the worker before it
     /// will reach its start; else half of what another worker has left.
+    ///
+    /// None: there is nothing for it, and it is no longer active. (Counted in
+    /// one go: one that runs short just then keeps its part, as the last.)
     pub fn take(&self, after: Option<u64>) -> Option<Taken> {
         let mut b = self.lock();
+        let taken = self.next(&mut b, after);
+        if taken.is_none() {
+            b.active -= 1;
+        }
+        taken
+    }
+
+    fn next(&self, b: &mut Inner, after: Option<u64>) -> Option<Taken> {
         if self.stop.load(Ordering::Relaxed) {
             return None;
         }
@@ -201,13 +227,13 @@ impl Board {
         });
         let part = match part {
             Some(i) => i,
-            None if self.splits => {
+            None => {
                 // The one with most left.
                 let (i, mid) = b
                     .parts
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, p)| Some((i, p.middle()?)))
+                    .filter_map(|(i, p)| Some((i, p.middle(&self.splits)?)))
                     .max_by_key(|&(i, mid)| b.parts[i].frames.end - mid)?;
                 let end = std::mem::replace(&mut b.parts[i].frames.end, mid);
                 b.parts.insert(
@@ -220,7 +246,6 @@ impl Board {
                 );
                 i + 1
             }
-            None => return None,
         };
         let p = &mut b.parts[part];
         p.state = State::Taken;
@@ -344,7 +369,7 @@ mod tests {
 
     #[test]
     fn workers_keep_to_runs_of_their_own() {
-        let b = Board::new(&hundreds(8), &[], false);
+        let b = Board::new(&hundreds(8), &[], Splits::Never);
         b.join();
         b.join();
         // The second starts in the middle of what the first will reach.
@@ -367,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_free_worker_takes_half_of_what_another_has_left() {
-        let b = Board::new(&hundreds(2), &[], true);
+        let b = Board::new(&hundreds(2), &[], Splits::Anywhere);
         b.join();
         b.join();
         assert_eq!(b.take(None).unwrap().frames, 0..100);
@@ -385,13 +410,30 @@ mod tests {
         // What is left is too short to share.
         assert!(b.reach(159, 170));
         assert!(!b.has_work() && b.take(Some(159)).is_none());
+        assert_eq!(b.active(), 1, "the one that found nothing has left");
         b.done(159);
         assert_eq!(b.finished(), [0..100, 100..159, 159..200]);
     }
 
     #[test]
+    fn a_film_in_pieces_is_split_between_them() {
+        let b = Board::new(&hundreds(2), &[], Splits::At(vec![40, 100, 130, 170, 190]));
+        b.join();
+        b.join();
+        assert_eq!(b.take(None).unwrap().frames, 0..100);
+        assert_eq!(b.take(None).unwrap().frames, 100..200);
+        assert!(b.reach(100, 119));
+        b.done(0);
+        // Half of what is left would be from 159 on: the piece nearest.
+        assert_eq!(b.take(Some(100)).unwrap().frames, 170..200);
+        assert!(b.reach(100, 169) && !b.reach(100, 170));
+        // No piece starts where both halves are long enough.
+        assert!(b.reach(170, 175) && !b.has_work());
+    }
+
+    #[test]
     fn parts_already_done_are_not_taken() {
-        let b = Board::new(&[100..200, 300..400], &[0..100, 200..300], true);
+        let b = Board::new(&[100..200, 300..400], &[0..100, 200..300], Splits::Anywhere);
         b.join();
         assert_eq!(b.take(None).unwrap().frames, 100..200);
         b.done(100);
@@ -403,7 +445,7 @@ mod tests {
 
     #[test]
     fn running_out_of_memory_steps_the_workers_down_to_one() {
-        let b = Board::new(&hundreds(4), &[], true);
+        let b = Board::new(&hundreds(4), &[], Splits::Anywhere);
         for _ in 0..3 {
             b.join();
         }
@@ -418,8 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn the_last_worker_keeps_the_part_it_ran_short_on() {
+        let b = Board::new(&hundreds(1), &[], Splits::Never);
+        b.join();
+        b.join();
+        let t = b.take(None).unwrap();
+        // The other finds nothing, and is gone before the first runs short.
+        assert!(b.take(None).is_none());
+        assert_eq!(b.active(), 1);
+        assert_eq!(b.short_of_memory(&t), Short::Again);
+        assert_eq!(b.take(None).unwrap().frames, 0..100);
+    }
+
+    #[test]
     fn a_failed_export_hands_out_nothing_more() {
-        let b = Board::new(&hundreds(4), &[], true);
+        let b = Board::new(&hundreds(4), &[], Splits::Anywhere);
         b.join();
         b.fail("first".into());
         b.fail("second".into());

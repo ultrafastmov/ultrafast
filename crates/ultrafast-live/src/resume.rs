@@ -5,11 +5,13 @@
 
 use crate::output::Target;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use ultrafast_graph::snap::{self, Tie};
-use ultrafast_graph::{Document, Node};
+use ultrafast_graph::{Document, Node, NodeId, Param, Timing};
 use ultrafast_render::{media_path, ops};
 
 /// Ops whose picture depends on every frame before it.
@@ -20,10 +22,13 @@ pub fn simulated(doc: &Document) -> bool {
 
 /// The keys of a film's parts.
 pub struct Keys<'a> {
-    doc: &'a Document,
+    doc: Cow<'a, Document>,
     /// Each node's own content: its JSON, the files it names as they are
     /// now, and for an instance everything a component can hold.
-    nodes: HashMap<&'a str, [u8; 32]>,
+    nodes: HashMap<String, [u8; 32]>,
+    /// What lays the shots of sequences over one another (see [`joins`]):
+    /// its content without when it does that, where that may be left out.
+    joins: HashMap<String, Option<[u8; 32]>>,
     /// What every part depends on: the engine, the GPU, the format, what is
     /// written.
     base: [u8; 32],
@@ -35,13 +40,18 @@ pub struct Keys<'a> {
 impl<'a> Keys<'a> {
     /// Keys for exporting `doc` (files relative to `dir`) as `target` with
     /// the GPU called `gpu`.
-    pub fn new(doc: &'a Document, dir: &Path, target: &Target, gpu: &str) -> Keys<'a> {
+    pub fn new(doc: Cow<'a, Document>, dir: &Path, target: &Target, gpu: &str) -> Keys<'a> {
         // Sound is mixed in at the end, whatever the parts are.
         let target = Target { audio: None, ..*target };
         let engine = std::env::current_exe().ok().map(|p| stamp(&p));
-        // Parts of different encoders don't join.
+        // Parts of different encoders don't join. (How many there may be, and
+        // when they are opened, makes no difference to what they make.)
+        let same = |k: &str| ["ULTRAFAST_NVENC_SESSIONS", "ULTRAFAST_NVENC_AHEAD"].contains(&k);
         let mut encoder: Vec<_> = std::env::vars_os()
-            .filter(|(k, _)| k.to_string_lossy().starts_with("ULTRAFAST_NVENC"))
+            .filter(|(k, _)| {
+                let k = k.to_string_lossy();
+                k.starts_with("ULTRAFAST_NVENC") && !same(&k)
+            })
             .collect();
         encoder.sort();
         let mut h = blake3::Hasher::new();
@@ -62,7 +72,7 @@ impl<'a> Keys<'a> {
         let base = *h.finalize().as_bytes();
         let mut components = HashMap::new();
         for name in doc.components.keys() {
-            component(doc, name, dir, &mut components);
+            component(&doc, name, dir, &mut components);
         }
         let nodes = doc
             .nodes
@@ -74,89 +84,237 @@ impl<'a> Keys<'a> {
                 if let Some(c) = components.get(n.op.as_str()) {
                     h.update(c);
                 }
-                (id.as_str(), *h.finalize().as_bytes())
+                (id.clone(), *h.finalize().as_bytes())
+            })
+            .collect();
+        let joins = joins(&doc)
+            .into_iter()
+            .map(|(id, n, free)| {
+                let always = Node {
+                    timing: None,
+                    ..n.clone()
+                };
+                let whenever = || content(&serde_json::to_value(&always).unwrap_or_default(), dir);
+                (id.to_string(), free.then(whenever))
             })
             .collect();
         Keys {
-            doc,
             nodes,
+            joins,
             base,
-            simulated: simulated(doc),
-            ties: snap::ties(doc),
+            simulated: simulated(&doc),
+            ties: snap::ties(&doc),
+            doc,
         }
     }
 
     /// The key of the frames whose first is at `first` seconds and whose last
     /// is at `last`.
     pub fn part(&self, first: f64, last: f64) -> String {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut stack = vec![self.doc.output.as_str()];
+        let mut h = blake3::Hasher::new();
+        h.update(&self.base);
+        let say = |id: Option<&str>, h: &mut blake3::Hasher| {
+            h.update(id.unwrap_or_default().as_bytes());
+            h.update(b"\0");
+        };
+        let top = self.stands(&self.doc.output, first, last);
+        say(top, &mut h);
+        let mut stack: Vec<&str> = top.into_iter().collect();
         // A simulation shows what came before: everything counts.
         if self.simulated {
-            stack.extend(self.nodes.keys());
+            stack.extend(self.nodes.keys().map(String::as_str));
         }
+        // Each node, and what stands at its inputs.
+        let mut seen: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            if seen.contains_key(id) {
                 continue;
             }
-            if let Some(n) = self.doc.nodes.get(id) {
-                stack.extend(self.shown(id, n, first, last));
-            }
+            let n = self.doc.nodes.get(id);
+            let shown = n.map_or(Vec::new(), |n| self.shown(id, n, first, last));
+            let at_inputs: Vec<Option<&str>> = shown.into_iter().map(|s| self.stands(s, first, last)).collect();
+            stack.extend(at_inputs.iter().flatten());
+            seen.insert(id, at_inputs);
         }
-        // What it shows may be stuck to things it doesn't.
+        // What it shows may be stuck to things it doesn't: they count as they
+        // are, with all they are drawn from and seen through.
         let mut held = vec![false; self.ties.len()];
         loop {
-            let here = |t: &Tie| t.moves.as_ref().is_none_or(|id| seen.contains(id.as_str()));
+            let here = |t: &Tie| t.moves.as_ref().is_none_or(|id| seen.contains_key(id.as_str()));
             let Some(k) = (0..held.len()).find(|k| !held[*k] && here(&self.ties[*k])) else {
                 break;
             };
             held[k] = true;
-            seen.extend(self.ties[k].on.iter().map(String::as_str));
+            for id in &self.ties[k].on {
+                seen.entry(id.as_str()).or_default();
+            }
         }
-        let mut ids: Vec<&str> = seen.into_iter().collect();
-        ids.sort_unstable();
-        let mut h = blake3::Hasher::new();
-        h.update(&self.base);
         for (t, _) in self.ties.iter().zip(&held).filter(|(_, held)| **held) {
             h.update(t.said.as_bytes());
             h.update(b"\0");
         }
-        for id in ids {
-            h.update(id.as_bytes());
+        for (id, at_inputs) in seen {
+            say(Some(id), &mut h);
+            h.update(self.content(id, first, last));
+            at_inputs.into_iter().for_each(|s| say(s, &mut h));
             h.update(b"\0");
-            h.update(self.nodes.get(id).unwrap_or(&[0; 32]));
         }
         h.finalize().to_hex().to_string()
     }
 
+    /// What counts of a node in the frames from `first` to `last`. What lays
+    /// a shot over another all through them is the same wherever its cuts
+    /// are.
+    fn content(&self, id: &str, first: f64, last: f64) -> &[u8; 32] {
+        let on = |t: Timing| t.in_point.is_none_or(|at| at <= first) && t.out_point.is_none_or(|out| out > last);
+        let on = |id: &str| self.doc.nodes.get(id).and_then(|n| n.timing).is_some_and(on);
+        let whenever = self.joins.get(id).and_then(Option::as_ref);
+        whenever
+            .filter(|_| on(id))
+            .or_else(|| self.nodes.get(id))
+            .unwrap_or(&[0; 32])
+    }
+
+    /// What shows in the frames from `first` to `last` where the node `id`
+    /// is read: itself, or under the shots of a sequence that are not on
+    /// then, the one that is (None: nothing).
+    fn stands<'n>(&'n self, id: &'n str, first: f64, last: f64) -> Option<&'n str> {
+        let mut at = id;
+        // (No longer a walk than there are nodes: one that holds itself is
+        // refused elsewhere.)
+        for _ in 0..=self.doc.nodes.len() {
+            let (Some(n), Some(join)) = (self.doc.nodes.get(at), self.joins.get(at)) else {
+                break;
+            };
+            let Some(next) = self.passes(at, n, first, last) else {
+                break;
+            };
+            // (How a shot that counts when it comes is come to, counts.)
+            let into = n.op == "transition" && n.inputs.get("b").map(String::as_str) == next;
+            if into && join.is_none() {
+                break;
+            }
+            at = next?;
+        }
+        Some(at)
+    }
+
     /// The inputs of a node that show in the frames from `first` to `last`:
-    /// all of them, or where its window is shut throughout, the one it passes
-    /// on. (Windows are judged at frames' own times, under motion blur too.)
-    fn shown(&self, id: &str, n: &'a Node, first: f64, last: f64) -> Vec<&'a str> {
-        let all = || n.sources().map(String::as_str).collect();
+    /// all of them, or the one it passes on.
+    fn shown<'n>(&self, id: &str, n: &'n Node, first: f64, last: f64) -> Vec<&'n str> {
+        match self.passes(id, n, first, last) {
+            None => n.sources().map(String::as_str).collect(),
+            Some(one) => one.into_iter().collect(),
+        }
+    }
+
+    /// The input a node passes on in the frames from `first` to `last`, if
+    /// that is all it does in them: its window is shut throughout, or it is a
+    /// transition that is yet to start, or over. (Some(None): it shows
+    /// nothing. Windows are judged at frames' own times, under motion blur
+    /// too.)
+    fn passes<'n>(&self, id: &str, n: &'n Node, first: f64, last: f64) -> Option<Option<&'n str>> {
+        if let Some((start, end)) = runs(n, self.doc.format.fps) {
+            let input = |port: &str| n.inputs.get(port).map(|s| Some(s.as_str()));
+            return match () {
+                () if last < start => input("a"),
+                () if first >= end => input("b"),
+                () => None,
+            };
+        }
         let shut = n
             .timing
             .as_ref()
             .filter(|_| n.timing_cues.is_none())
             .is_some_and(|t| t.out_point.is_some_and(|out| out <= first) || t.in_point.is_some_and(|at| at > last));
         if !shut || self.doc.components.contains_key(&n.op) {
-            return all();
+            return None;
         }
         // A list of layers shows its bottom one (a single one, nothing).
         if let Some(layers) = n.layers() {
             let under = layers.first().filter(|_| layers.len() > 1);
-            return under.map(|s| s.as_str()).into_iter().collect();
+            return Some(under.map(|s| s.as_str()));
         }
-        let Ok(def) = ops::resolve(id, n) else { return all() };
-        let Ok(ports) = ops::connected_ports(def, id, n) else {
-            return all();
-        };
-        ops::passthrough(def, ports.len())
-            .and_then(|i| n.inputs.get(&ports[i]))
-            .map(String::as_str)
-            .into_iter()
-            .collect()
+        let def = ops::resolve(id, n).ok()?;
+        let ports = ops::connected_ports(def, id, n).ok()?;
+        let through = ops::passthrough(def, ports.len()).and_then(|i| n.inputs.get(&ports[i]));
+        Some(through.map(String::as_str))
     }
+}
+
+/// When a transition runs, where plain numbers say so: from, and up to.
+fn runs(n: &Node, fps: f64) -> Option<(f64, f64)> {
+    if n.op != "transition" || n.timing.is_some() || n.timing_cues.is_some() {
+        return None;
+    }
+    let number = |name: &str, or: f64| match n.params.get(name) {
+        None => Some(or),
+        Some(Param::Number(v)) => Some(*v),
+        Some(_) => None,
+    };
+    let start = number("at", 0.0)?;
+    // (As the renderer has it: a frame at least.)
+    let long = number("duration", 0.8)?.max(1.0 / fps.max(1e-6));
+    (start.is_finite() && long.is_finite()).then_some((start, start + long))
+}
+
+/// What lays the shots of sequences over one another, their cuts and the
+/// transitions between them, and whether a shot that is on is drawn the same
+/// whenever it comes and goes. Shots share no nodes (see
+/// [`Document::with_shots`]), so one that isn't on changes nothing in those
+/// that are. But where much in a shot reads the same node, how that is drawn
+/// may depend on when things are on.
+fn joins(doc: &Document) -> Vec<(&str, &Node, bool)> {
+    let mut known = HashMap::new();
+    let mut shot = |id: &NodeId| {
+        let op = &doc.nodes.get(id).filter(|n| n.op.starts_with("sequence:"))?.op;
+        Some(!*known.entry(op).or_insert_with(|| crowded(doc, op, 0)))
+    };
+    let mut crossings: HashMap<&str, bool> = HashMap::new();
+    for (id, n) in doc.nodes.iter().filter(|(_, n)| n.op == "transition") {
+        if let Some(free) = n.inputs.get("b").and_then(&mut shot) {
+            crossings.insert(id, free);
+        }
+    }
+    let window_alone = |t: &Timing| {
+        *t == Timing {
+            in_point: t.in_point,
+            out_point: t.out_point,
+            ..Default::default()
+        }
+    };
+    let mut free = |id: &str, n: &Node| match n.op.as_str() {
+        "transition" => crossings.get(id).copied(),
+        "over" if n.timing_cues.is_none() && n.timing.as_ref().is_some_and(window_alone) => {
+            let top = n.inputs.get("fg")?;
+            crossings.get(top.as_str()).copied().or_else(|| shot(top))
+        }
+        _ => None,
+    };
+    doc.nodes
+        .iter()
+        .filter_map(|(id, n)| Some((id.as_str(), n, free(id, n)?)))
+        .collect()
+}
+
+/// The most readers a node of a shot has for that. (The renderer looks at
+/// when they are on where there are more than its most copies of a heavy
+/// layer; some nodes stand for two.)
+const READERS: usize = 2;
+
+/// Whether the component `name` has a node that many others in it read.
+fn crowded(doc: &Document, name: &str, depth: usize) -> bool {
+    let Some(c) = doc.components.get(name) else {
+        return false;
+    };
+    if depth > 16 {
+        return true;
+    }
+    let mut reads: HashMap<&str, usize> = HashMap::new();
+    for s in c.nodes.values().flat_map(Node::sources) {
+        *reads.entry(s.as_str()).or_default() += 1;
+    }
+    reads.values().any(|r| *r > READERS) || c.nodes.values().any(|n| crowded(doc, &n.op, depth + 1))
 }
 
 /// What a component's picture depends on: its own nodes (sound is mixed in at
@@ -217,7 +375,7 @@ fn content(v: &serde_json::Value, dir: &Path) -> [u8; 32] {
 
 /// What tells a file apart from another version of itself (a folder: from
 /// when its files were other ones): its size, and when it was written (ns).
-fn stamp(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn stamp(path: &Path) -> Option<(u64, u64)> {
     let time = |m: &std::fs::Metadata| {
         m.modified()
             .ok()
@@ -253,6 +411,80 @@ struct Kept {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Manifest {
     parts: BTreeMap<String, Kept>,
+    /// Parts being made, by their stems.
+    #[serde(default)]
+    making: BTreeMap<String, Making>,
+    /// The parts of a finished export stay too (`--keep-parts`).
+    #[serde(default)]
+    stay: bool,
+}
+
+/// A part being made.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Making {
+    /// Its frames, if it gets to make them all.
+    frames: Range<u64>,
+    key: String,
+}
+
+/// What ends the name of a part that is being written (its first frame
+/// begins it: `part0000500.partial.ts`), whose frames so far can be read.
+pub const UNFINISHED: &str = ".partial.ts";
+
+/// The unfinished parts in `dir`: each file, and the frame it starts at.
+fn unfinished(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut found: Vec<(PathBuf, u64)> = files
+        .filter_map(|f| {
+            let name = f.file_name();
+            let start = name.to_str()?.strip_prefix("part")?.strip_suffix(UNFINISHED)?;
+            Some((f.path(), start.parse().ok()?))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Frames in the unfinished parts in `dir`.
+pub fn unfinished_frames(dir: &Path) -> u64 {
+    unfinished(dir).iter().map(|(file, _)| whole_frames(file)).sum()
+}
+
+/// The frames that are whole in an unfinished part.
+fn whole_frames(file: &Path) -> u64 {
+    open_part(file).and_then(crate::ts::whole_units).unwrap_or(0)
+}
+
+fn open_part(file: &Path) -> std::io::Result<impl std::io::Read> {
+    Ok(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(file)?))
+}
+
+/// What tells `file` apart (see [`stamp`]), once what is in it is on the disk
+/// (where that can be had).
+fn on_the_disk(file: &Path) -> Option<(u64, u64)> {
+    let file_to_write = std::fs::File::options().write(true).open(file);
+    let _ = file_to_write.and_then(|f| f.sync_data());
+    stamp(file)
+}
+
+/// An export may stop here while it starts: the tests make it.
+fn may_stop() {
+    #[cfg(test)]
+    tests::may_stop();
+}
+
+/// The name the file of a part has until it is whole and on the list: that
+/// of `part0000500.mp4` is `part0000500.partial.mp4`.
+fn unnamed(name: &str) -> String {
+    match name.split_once('.') {
+        Some((stem, ending)) => format!("{stem}.partial.{ending}"),
+        None => format!("{name}.partial"),
+    }
+}
+
+/// Whether an export that wrote to `dir` left something to go on from.
+pub fn left(dir: &Path) -> bool {
+    dir.is_dir() && (!Shelf::open(dir).manifest.parts.is_empty() || !unfinished(dir).is_empty())
 }
 
 /// The parts of earlier runs of an export that can be used again, in its
@@ -260,52 +492,185 @@ struct Manifest {
 pub struct Shelf {
     dir: PathBuf,
     manifest: Manifest,
+    /// When the list was written, and whether it has changed since.
+    written: Option<Instant>,
+    changed: bool,
+    /// When the parts being made were started, by their stems.
+    started: HashMap<String, Instant>,
 }
 
 impl Shelf {
     const LIST: &str = "parts.json";
 
+    /// How long the list may be behind, and how long a part takes to make
+    /// that may be lost with it if this process stops: each writing of it
+    /// waits for the disk, as long as a few light frames take.
+    pub const HOLD: Duration = Duration::from_secs(1);
+
     /// The shelf in `dir`, with the parts whose files are still as they
-    /// were written.
+    /// were written (those an export was stopped in the middle of naming,
+    /// too).
     pub fn open(dir: &Path) -> Shelf {
         let mut manifest: Manifest = std::fs::read(dir.join(Self::LIST))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        manifest.parts.retain(|name, k| stamp(&dir.join(name)) == Some(k.file));
+        manifest.parts.retain(|name, k| {
+            let is = |name: &str| stamp(&dir.join(name)) == Some(k.file);
+            is(name) || is(&unnamed(name))
+        });
         Shelf {
             dir: dir.to_path_buf(),
             manifest,
+            written: None,
+            changed: false,
+            started: HashMap::new(),
         }
     }
 
-    /// The parts of the output's frames `span` that show what rendering
-    /// them now would, in order, none overlapping. Their files keep their
-    /// names.
-    pub fn usable(&self, span: &Range<u64>, key: impl Fn(&Range<u64>) -> String) -> Vec<(Range<u64>, String)> {
-        let mut found: Vec<(&Range<u64>, &String)> = self
+    /// Starts an export. A part the last one was in the middle of is a part
+    /// of its own, up to its last whole frame, if its frames still hold, and
+    /// is taken away otherwise. `key` is a part's key now.
+    ///
+    /// Wherever this stops, the next one has all that this one had.
+    pub fn begin(&mut self, stay: bool, key: impl Fn(&Range<u64>) -> String) -> Result<(), String> {
+        // Parts that were on the list and didn't get their names any more.
+        let dir = &self.dir;
+        self.manifest.parts.retain(|name, k| {
+            let to = dir.join(name);
+            if stamp(&to) != Some(k.file) {
+                let _ = std::fs::rename(dir.join(unnamed(name)), &to);
+                may_stop();
+            }
+            stamp(&to) == Some(k.file)
+        });
+        let making = std::mem::take(&mut self.manifest.making);
+        let mut unnamed_yet = Vec::new();
+        for (file, start) in unfinished(&self.dir) {
+            let stem = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(UNFINISHED))
+                .unwrap_or_default();
+            let end = match making.get(stem) {
+                Some(m) if m.frames.start == start && key(&m.frames) == m.key => {
+                    m.frames.end.min(start + whole_frames(&file))
+                }
+                _ => start,
+            };
+            let name = format!("{stem}.ts");
+            let frames = start..end;
+            if frames.is_empty() || self.has(&name, &frames, &key) {
+                continue;
+            }
+            let Some(written) = on_the_disk(&file) else { continue };
+            let key = key(&frames);
+            let kept = Kept {
+                frames,
+                key,
+                file: written,
+            };
+            self.manifest.parts.insert(name.clone(), kept);
+            unnamed_yet.push((file, name));
+        }
+        self.manifest.stay |= stay;
+        // On the list before they have their names, as all parts are: the
+        // next one gives them theirs, if this one doesn't get there.
+        self.write()?;
+        for (file, name) in unnamed_yet {
+            let to = self.dir.join(name);
+            std::fs::rename(&file, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+            may_stop();
+        }
+        // (By its name alone, a file is no part.)
+        remove_parts(&self.dir, |n| !self.manifest.parts.contains_key(n));
+        // (The first part that is made is on the list at once.)
+        self.written = None;
+        Ok(())
+    }
+
+    /// Whether the part `name` on the list has the frames `frames`, which an
+    /// export stopped in the middle of making once more: it is as it was
+    /// written, shows what rendering it now would, and can be read to its
+    /// end.
+    fn has(&self, name: &str, frames: &Range<u64>, key: impl Fn(&Range<u64>) -> String) -> bool {
+        self.manifest.parts.get(name).is_some_and(|k| {
+            let there = || crate::ts::units(open_part(&self.dir.join(name))?);
+            k.frames.start == frames.start
+                && k.frames.end >= frames.end
+                && key(&k.frames) == k.key
+                && there().is_ok_and(|n| n == k.frames.end - k.frames.start)
+        })
+    }
+
+    /// The part `stem` is being made: `frames`, or the first of them. `key`
+    /// is theirs.
+    pub fn start(&mut self, stem: &str, frames: Range<u64>, key: String) -> Result<(), String> {
+        self.manifest.making.insert(stem.to_string(), Making { frames, key });
+        self.started.insert(stem.to_string(), Instant::now());
+        self.changed = true;
+        self.save(Self::HOLD)
+    }
+
+    /// Whether the parts of a finished export stay.
+    pub fn stays(&self) -> bool {
+        self.manifest.stay
+    }
+
+    /// The parts of the output's frames `span`, among those `of` picks by
+    /// their frames and names, that show what rendering them now would, in
+    /// order, none overlapping.
+    pub fn usable(
+        &self,
+        span: &Range<u64>,
+        of: impl Fn(&Range<u64>, &str) -> bool,
+        key: impl Fn(&Range<u64>) -> String,
+    ) -> Vec<Range<u64>> {
+        let mut found: Vec<&Range<u64>> = self
             .manifest
             .parts
             .iter()
             .filter(|(_, k)| !k.frames.is_empty() && k.frames.start >= span.start && k.frames.end <= span.end)
-            .filter(|(_, k)| key(&k.frames) == k.key)
-            .map(|(name, k)| (&k.frames, name))
+            .filter(|(name, k)| of(&k.frames, name) && key(&k.frames) == k.key)
+            .map(|(_, k)| &k.frames)
             .collect();
-        found.sort_by_key(|(f, _)| (f.start, f.end));
-        let mut out: Vec<(Range<u64>, String)> = Vec::new();
-        for (f, name) in found {
-            if out.last().is_none_or(|(l, _)| l.end <= f.start) {
-                out.push((f.clone(), name.clone()));
+        found.sort_by_key(|f| (f.start, f.end));
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for f in found {
+            if out.last().is_none_or(|l| l.end <= f.start) {
+                out.push(f.clone());
             }
         }
         out
     }
 
-    /// Records a finished part.
+    /// Records a part that is whole and on the disk, but doesn't have its
+    /// name yet: it gets that next. So one that has its name is never lost,
+    /// and one that is recorded is the very file it was recorded as, or none.
     pub fn put(&mut self, name: &str, frames: Range<u64>, key: String) -> Result<(), String> {
-        let file = stamp(&self.dir.join(name)).ok_or_else(|| format!("{name} is gone"))?;
+        let file = stamp(&self.dir.join(unnamed(name))).ok_or_else(|| format!("{name} is gone"))?;
         self.manifest.parts.insert(name.to_string(), Kept { frames, key, file });
+        let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+        self.manifest.making.remove(stem);
+        self.changed = true;
+        // (What took long to make is not left to chance.)
+        let quick = self.started.remove(stem).is_some_and(|t| t.elapsed() < Self::HOLD);
+        self.save(if quick { Self::HOLD } else { Duration::ZERO })
+    }
+
+    /// Writes the list, if it has changed and was not written for `age`.
+    pub fn save(&mut self, age: Duration) -> Result<(), String> {
+        if !self.changed || self.written.is_some_and(|w| w.elapsed() < age) {
+            return Ok(());
+        }
         self.write()
+    }
+
+    /// Takes the part `name` away: it isn't what it was recorded as.
+    pub fn forget(&mut self, name: &str) {
+        self.manifest.parts.remove(name);
+        let _ = std::fs::remove_file(self.dir.join(name));
+        let _ = self.write();
     }
 
     /// Takes away the parts that aren't among `names`, recorded or not (an
@@ -313,6 +678,7 @@ impl Shelf {
     pub fn keep_only(&mut self, names: &HashSet<String>) -> Result<(), String> {
         remove_parts(&self.dir, |n| !names.contains(n));
         self.manifest.parts.retain(|n, _| names.contains(n));
+        self.manifest.making.clear();
         self.write()
     }
 
@@ -325,12 +691,26 @@ impl Shelf {
             .sum()
     }
 
-    fn write(&self) -> Result<(), String> {
+    fn write(&mut self) -> Result<(), String> {
+        (self.written, self.changed) = (Some(Instant::now()), false);
         let path = self.dir.join(Self::LIST);
         let new = self.dir.join("parts.json.new");
-        std::fs::write(&new, serde_json::to_vec_pretty(&self.manifest).unwrap_or_default())
-            .and_then(|()| std::fs::rename(&new, &path))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        let text = serde_json::to_vec_pretty(&self.manifest).unwrap_or_default();
+        // (On the disk before it takes the other's place: a machine that
+        // stops has one or the other.)
+        may_stop();
+        std::fs::File::create(&new)
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, &text)?;
+                f.sync_data()
+            })
+            .and_then(|()| {
+                may_stop();
+                std::fs::rename(&new, &path)
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        may_stop();
+        Ok(())
     }
 }
 
@@ -345,6 +725,7 @@ pub fn remove_parts(dir: &Path, gone: impl Fn(&str) -> bool) {
             .is_some_and(|n| n.as_bytes().first().is_some_and(u8::is_ascii_digit));
         if part && gone(&name) {
             let _ = std::fs::remove_file(f.path());
+            may_stop();
         }
     }
 }
@@ -388,7 +769,7 @@ mod tests {
 
     fn key(d: &Document, from: f64, to: f64) -> String {
         let t = Settings::default().resolve(None, &d.format).unwrap();
-        Keys::new(d, Path::new("/nowhere"), &t, "gpu").part(from, to)
+        Keys::new(Cow::Borrowed(d), Path::new("/nowhere"), &t, "gpu").part(from, to)
     }
 
     #[test]
@@ -415,7 +796,7 @@ mod tests {
                 .unwrap()
                 .resolve(None, &a.format)
                 .unwrap();
-            Keys::new(&a, Path::new("/nowhere"), &t, "gpu").part(0.0, 5.0)
+            Keys::new(Cow::Borrowed(&a), Path::new("/nowhere"), &t, "gpu").part(0.0, 5.0)
         };
         assert_ne!(k("{}"), k(r#"{"bitrate": "9M"}"#));
         assert_eq!(
@@ -573,6 +954,130 @@ mod tests {
         assert_eq!(kept, [(false, only_the_hat), (true, only_the_hat)]);
     }
 
+    /// Shots of a sequence, as `(id, color, start, transition)`, in a film of
+    /// 30 s.
+    fn shots(items: &[(&str, &str, f64, &str)]) -> Document {
+        let mut nodes = serde_json::json!({});
+        let mut list = Vec::new();
+        for (id, color, start, transition) in items {
+            nodes[format!("look-{id}")] = serde_json::json!({"op": "solid", "params": {"color": color}});
+            list.push(
+                serde_json::json!({"id": id, "source": format!("look-{id}"), "start": start,
+                "transition": transition, "transition_time": 1}),
+            );
+        }
+        nodes["film"] = serde_json::json!({"op": "sequence", "items": list});
+        let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30},
+            "output": "film", "nodes": nodes});
+        Document::from_json(&d.to_string()).unwrap().with_shots().doc
+    }
+
+    /// Parts that differ between two films, of those of 5 s each.
+    fn other_parts(a: &Document, b: &Document) -> Vec<usize> {
+        let frame = 1.0 / 30.0;
+        (0..6)
+            .filter(|i| {
+                let (from, to) = (5.0 * *i as f64, 5.0 * (*i + 1) as f64 - frame);
+                key(a, from, to) != key(b, from, to)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_that_moves_changes_the_parts_at_it_alone() {
+        let film = |one: f64, two: f64| {
+            shots(&[
+                ("a", "#ff0000", 0.0, "cut"),
+                ("b", "#00ff00", one, "cut"),
+                ("c", "#0000ff", two, "cut"),
+            ])
+        };
+        // A shot's clock starts with it, so all of the one that starts there
+        // is another. The one before it and the one after it stay.
+        assert_eq!(other_parts(&film(10.0, 20.0), &film(12.0, 20.0)), [2, 3]);
+        // A long shot stays up to the part its end is in.
+        assert_eq!(other_parts(&film(5.0, 20.0), &film(5.0, 22.0)), [4, 5]);
+        assert!(other_parts(&film(5.0, 22.0), &film(5.0, 22.0)).is_empty());
+    }
+
+    #[test]
+    fn a_shot_put_in_between_changes_the_parts_it_is_in_alone() {
+        let a = shots(&[("a", "#ff0000", 0.0, "cut"), ("c", "#0000ff", 20.0, "cut")]);
+        let b = shots(&[
+            ("a", "#ff0000", 0.0, "cut"),
+            ("b", "#00ff00", 10.0, "cut"),
+            ("c", "#0000ff", 20.0, "cut"),
+        ]);
+        // (And the last shot's: what is under it is another's.)
+        let other = other_parts(&a, &b);
+        assert_eq!(other[..2], [2, 3], "{other:?}");
+        assert!(!other.contains(&0) && !other.contains(&1), "{other:?}");
+    }
+
+    #[test]
+    fn a_shot_past_a_transition_changes_its_own_parts_alone() {
+        let film = |last: &str| {
+            shots(&[
+                ("a", "#ff0000", 0.0, "cut"),
+                ("b", "#00ff00", 10.0, "crossfade"),
+                ("c", last, 20.0, "crossfade"),
+            ])
+        };
+        // It fades in from 20 s on.
+        assert_eq!(other_parts(&film("#0000ff"), &film("#0000fe")), [4, 5]);
+        // The one it comes from is under it until the fade is over (21 s).
+        let film = |middle: &str| {
+            shots(&[
+                ("a", "#ff0000", 0.0, "cut"),
+                ("b", middle, 10.0, "crossfade"),
+                ("c", "#0000ff", 20.0, "crossfade"),
+            ])
+        };
+        assert_eq!(other_parts(&film("#00ff00"), &film("#00fe00")), [2, 3, 4]);
+    }
+
+    /// Where layers may be drawn in another way when others come and go, they
+    /// all count.
+    #[test]
+    fn windows_count_where_shots_share_layers() {
+        let film = |cut: f64| {
+            let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30}, "output": "film",
+            "nodes": {
+                "paper": {"op": "solid", "params": {"color": "#202020"}},
+                "red": {"op": "solid", "params": {"color": "#ff0000"}},
+                "one": {"op": "over", "inputs": {"fg": "red", "bg": "paper"}, "timing": {"in": 0, "out": cut}},
+                "film": {"op": "over", "inputs": {"fg": "red", "bg": "one"}, "timing": {"in": cut, "out": 30}}
+            }});
+            Document::from_json(&d.to_string()).unwrap()
+        };
+        assert_eq!(other_parts(&film(10.0), &film(12.0)), [0, 1, 2, 3, 4, 5]);
+        // So they do for a shot with a layer that much of it reads, but not
+        // for the others.
+        let film = |cut: f64, readers: usize| {
+            let mut nodes = serde_json::json!({"ball": {"op": "path", "params": {"kind": "circle", "radius": 5, "center": [10, 10]}},
+                "other": {"op": "solid", "params": {"color": "#ff0000"}}, "last": {"op": "solid", "params": {"color": "#0000ff"}}});
+            let ids: Vec<String> = (0..3).map(|i| format!("t{i}")).collect();
+            for (i, id) in ids.iter().enumerate() {
+                let source = if i < readers {
+                    "ball".to_string()
+                } else {
+                    format!("ball{i}")
+                };
+                nodes[&source] = nodes["ball"].clone();
+                nodes[id] =
+                    serde_json::json!({"op": "transform", "inputs": {"source": source}, "params": {"scale": 1 + i}});
+            }
+            nodes["all"] = serde_json::json!({"op": "over", "inputs": ids});
+            nodes["film"] = serde_json::json!({"op": "sequence", "items": [{"source": "all"}, {"source": "other", "start": cut},
+                {"source": "last", "start": 20}]});
+            let d = serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 30},
+                "output": "film", "nodes": nodes});
+            Document::from_json(&d.to_string()).unwrap().with_shots().doc
+        };
+        assert_eq!(other_parts(&film(10.0, 3), &film(12.0, 3)), [0, 1, 2, 3]);
+        assert_eq!(other_parts(&film(10.0, 2), &film(12.0, 2)), [2, 3]);
+    }
+
     #[test]
     fn a_list_of_layers_shows_its_bottom_one_outside_its_window() {
         let film = |top: &str, bottom: &str| {
@@ -605,7 +1110,7 @@ mod tests {
         let image: Node = serde_json::from_str(r#"{"op":"image","params":{"src":"a.png"}}"#).unwrap();
         d.nodes.insert("red".into(), image);
         let t = Settings::default().resolve(None, &d.format).unwrap();
-        let k = |from, to| Keys::new(&d, &dir, &t, "gpu").part(from, to);
+        let k = |from, to| Keys::new(Cow::Borrowed(&d), &dir, &t, "gpu").part(from, to);
         let (one, two) = (k(0.0, 5.0), k(12.0, 18.0));
         std::fs::write(dir.join("a.png"), "another").unwrap();
         assert_ne!(k(0.0, 5.0), one);
@@ -624,6 +1129,440 @@ mod tests {
         assert_ne!(key(&d, 25.0, 30.0), before);
     }
 
+    /// What an export was in the middle of when it stopped is a part of its
+    /// own, if its frames still hold.
+    #[test]
+    fn an_unfinished_part_is_used_up_to_its_last_whole_frame() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-unfinished-{}", std::process::id()));
+        let left_by_one_that_stopped = || {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = Shelf::open(&dir);
+            s.begin(false, |_| String::new()).unwrap();
+            for (start, frames) in [(500u64, 40u64), (1000, 7)] {
+                let stem = format!("part{start:07}");
+                s.start(&stem, start..start + 500, "as it was".into()).unwrap();
+                let file = std::fs::File::create(dir.join(stem + UNFINISHED)).unwrap();
+                let mut w = crate::ts::TsWriter::new(file, crate::ts::Stream::H264);
+                for i in 0..frames {
+                    w.write(&[7; 500], 90_000 + i * 1500, 90_000 + i * 1500, i == 0)
+                        .unwrap();
+                }
+            }
+            s.save(Duration::ZERO).unwrap();
+            // One that was never begun as a part of this film.
+            std::fs::write(dir.join(format!("part0002000{UNFINISHED}")), "what").unwrap();
+        };
+        left_by_one_that_stopped();
+        assert!(left(&dir));
+        assert_eq!(unfinished_frames(&dir), 39 + 6, "the last of each may be cut off");
+        let mut s = Shelf::open(&dir);
+        s.begin(false, |_| "as it was".into()).unwrap();
+        let all = |_: &Range<u64>, _: &str| true;
+        assert_eq!(
+            s.usable(&(0..3000), all, |_| "as it was".into()),
+            [500..539, 1000..1006]
+        );
+        assert_eq!(unfinished_frames(&dir), 0);
+        assert!(!dir.join(format!("part0002000{UNFINISHED}")).exists());
+        // One of them shows something else now.
+        left_by_one_that_stopped();
+        let mut s = Shelf::open(&dir);
+        let key = |f: &Range<u64>| match f.start {
+            1000 => "as it was".to_string(),
+            _ => "another".to_string(),
+        };
+        s.begin(false, key).unwrap();
+        assert_eq!(s.usable(&(0..3000), all, key), vec![1000..1006]);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 2, "its list and one part: {files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part as it is made: `frames` of a stream, under the name it has until
+    /// it is on the list.
+    fn written(dir: &Path, name: &str, frames: u64, byte: u8) {
+        let file = std::fs::File::create(dir.join(unnamed(name))).unwrap();
+        let mut w = crate::ts::TsWriter::new(file, crate::ts::Stream::H264);
+        for i in 0..frames {
+            w.write(&[byte; 500], 90_000 + i * 1500, 90_000 + i * 1500, i == 0)
+                .unwrap();
+        }
+    }
+
+    fn named(dir: &Path, name: &str) {
+        std::fs::rename(dir.join(unnamed(name)), dir.join(name)).unwrap();
+    }
+
+    /// The files of parts in `dir`, by name.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = (std::fs::read_dir(dir).unwrap().flatten())
+            .map(|f| f.file_name().into_string().unwrap())
+            .filter(|n| n.strip_prefix("part").is_some_and(|n| n.starts_with(char::is_numeric)))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What an export finds that comes after one that stopped, of the frames
+    /// 0 to 600, with every part's key `key` now.
+    fn gone_on(dir: &Path, key: &str) -> Vec<Range<u64>> {
+        let had = left(dir);
+        let mut s = Shelf::open(dir);
+        s.begin(false, |_| key.into()).unwrap();
+        let used = s.usable(&(0..600), |_, _| true, |_| key.into());
+        assert!(had || used.is_empty(), "{used:?} where nothing was left");
+        // All it has are whole files by their names.
+        assert!(files(dir).iter().all(|n| !n.contains("partial")), "{:?}", files(dir));
+        assert_eq!(files(dir).len(), s.manifest.parts.len());
+        used
+    }
+
+    /// Wherever an export stops while it makes a part, the part is used from
+    /// when it is on the list on, and is the new one, not the one that was
+    /// there before. (One that is made in less than [`Shelf::HOLD`] may not
+    /// be on the list yet, and is made again then.)
+    #[test]
+    fn a_part_is_not_lost_wherever_an_export_stops() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-steps-{}", std::process::id()));
+        for (name, older, quick) in [
+            ("part0.ts", false, false),
+            ("part0.ts", true, false),
+            ("part0.ts", false, true),
+            ("part0.ts", true, true),
+            ("part0.mp4", false, false),
+            ("part0.mp4", true, false),
+        ] {
+            let stream = name.ends_with(".ts");
+            // Stopped before the first step, after it, and so on.
+            for steps in 0..=5 {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut s = Shelf::open(&dir);
+                s.begin(false, |_| String::new()).unwrap();
+                if older {
+                    written(&dir, name, 60, 1);
+                    s.put(name, 0..60, "old".into()).unwrap();
+                    named(&dir, name);
+                }
+                // (Exactly as many bytes as the one before it.)
+                let step: [&dyn Fn(&mut Shelf); 5] = [
+                    &|s: &mut Shelf| {
+                        if stream {
+                            s.start("part0", 0..60, "new".into()).unwrap();
+                            s.save(Duration::ZERO).unwrap();
+                        }
+                    },
+                    &|_| written(&dir, name, 30, 2),
+                    &|_| written(&dir, name, 60, 2),
+                    &|s: &mut Shelf| {
+                        if !quick {
+                            let since = Instant::now().checked_sub(Shelf::HOLD).unwrap();
+                            s.started.insert("part0".into(), since);
+                        }
+                        s.put(name, 0..60, "new".into()).unwrap()
+                    },
+                    &|_| named(&dir, name),
+                ];
+                for step in &step[..steps] {
+                    step(&mut s);
+                }
+                drop(s);
+                let want = match steps {
+                    0 | 1 => 0,
+                    // (Of a stream, what can be read of it is used.)
+                    2 if stream => 29,
+                    3 if stream => 59,
+                    2 | 3 => 0,
+                    4 if quick => 59,
+                    5 if quick => 0,
+                    _ => 60,
+                };
+                let told = format!("{name}, older {older}, quick {quick}, stopped after {steps} steps");
+                let used = gone_on(&dir, "new");
+                let frames: u64 = used.iter().map(|f| f.end - f.start).sum();
+                assert_eq!(frames, want, "{told}");
+                if want > 0 {
+                    let bytes = std::fs::read(dir.join(name)).unwrap();
+                    let has = |byte: u8| bytes.windows(99).any(|w| w == [byte; 99]);
+                    assert!(has(2) && !has(1), "{told}");
+                }
+                // The one before it is there until another takes its name.
+                let kept = older && (steps <= 1 || (!stream && steps <= 3));
+                if kept {
+                    assert_eq!(gone_on(&dir, "old"), vec![0..60], "{told}");
+                } else {
+                    assert!(gone_on(&dir, "old").is_empty(), "{told}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part that is on the list, but isn't there, or isn't what was listed,
+    /// isn't used: whether it has its name or had yet to get it.
+    #[test]
+    fn a_part_on_the_list_that_is_not_whole_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-listed-{}", std::process::id()));
+        // (One that is another is as long, and written a moment later.)
+        let gone = |f: &Path| std::fs::remove_file(f).unwrap();
+        let short = |f: &Path| {
+            let bytes = std::fs::read(f).unwrap();
+            let was = f.metadata().unwrap().modified().unwrap();
+            std::fs::write(f, &bytes[..bytes.len() / 2]).unwrap();
+            let f = std::fs::File::options().write(true).open(f).unwrap();
+            f.set_modified(was).unwrap();
+        };
+        let empty = |f: &Path| std::fs::write(f, "").unwrap();
+        let another = |f: &Path| {
+            let was = f.metadata().unwrap().modified().unwrap();
+            let f = std::fs::File::options().write(true).open(f).unwrap();
+            f.set_modified(was + Duration::from_millis(1)).unwrap();
+        };
+        let damage: [(&str, &dyn Fn(&Path)); 4] = [
+            ("gone", &gone),
+            ("short", &short),
+            ("empty", &empty),
+            ("another", &another),
+        ];
+        for name in ["part60.ts", "part60.mp4"] {
+            for has_its_name in [false, true] {
+                // (Its name is free, or that of the one before it.)
+                for older in [false, true] {
+                    for (what, damage) in damage {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let mut s = Shelf::open(&dir);
+                        s.begin(false, |_| String::new()).unwrap();
+                        let other = name.replace("60", "0");
+                        written(&dir, &other, 60, 3);
+                        s.put(&other, 0..60, "k".into()).unwrap();
+                        if older {
+                            written(&dir, name, 60, 1);
+                            s.put(name, 60..120, "k".into()).unwrap();
+                            named(&dir, name);
+                        }
+                        written(&dir, name, 60, 2);
+                        s.put(name, 60..120, "k".into()).unwrap();
+                        if has_its_name {
+                            named(&dir, name);
+                        }
+                        drop(s);
+                        let told = format!("{name} {what}, named {has_its_name}, older {older}");
+                        damage(&dir.join(match has_its_name {
+                            true => name.to_string(),
+                            false => unnamed(name),
+                        }));
+                        assert_eq!(gone_on(&dir, "k"), vec![0..60], "{told}");
+                        assert_eq!(files(&dir), [other], "{told}");
+                    }
+                }
+            }
+        }
+        // One that is whole takes the place of any other file by its name.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Shelf::open(&dir);
+        written(&dir, "part0.ts", 60, 2);
+        s.put("part0.ts", 0..60, "k".into()).unwrap();
+        std::fs::write(dir.join("part0.ts"), "something").unwrap();
+        // And by its name alone, a file is no part.
+        std::fs::write(dir.join("part120.ts"), "something").unwrap();
+        std::fs::write(dir.join("party.ts"), "something").unwrap();
+        assert_eq!(gone_on(&dir, "k"), vec![0..60]);
+        assert!(std::fs::read(dir.join("part0.ts")).unwrap().len() > 60 * 500);
+        assert!(!dir.join("part120.ts").exists() && dir.join("party.ts").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    thread_local! {
+        /// How many steps an export that starts takes before it is stopped
+        /// (None: it isn't).
+        static STEPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    const STOPPED: &str = "stopped here";
+
+    pub fn may_stop() {
+        STEPS.with(|s| match s.get() {
+            Some(0) => std::panic::panic_any(STOPPED),
+            n => s.set(n.map(|n| n - 1)),
+        });
+    }
+
+    /// Starts an export and stops it after so many steps. Whether it was done
+    /// before.
+    fn begin_and_stop(dir: &Path, key: &str, steps: u32) -> bool {
+        STEPS.with(|s| s.set(Some(steps)));
+        let done = std::panic::catch_unwind(|| Shelf::open(dir).begin(false, |_| key.into()).unwrap());
+        STEPS.with(|s| s.set(None));
+        match done {
+            Ok(()) => true,
+            Err(e) if e.downcast_ref() == Some(&STOPPED) => false,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    /// A part that was whole may be made once more (by a worker that takes
+    /// over another's), and the export stop in the middle of that. The whole
+    /// one stays then, unless the film has changed, it can't be read to its
+    /// end, or there is less of it: more frames alone don't win. Wherever the
+    /// next export stops while it chooses, neither is lost.
+    #[test]
+    fn a_whole_part_is_not_lost_to_the_start_of_another() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-again-{}", std::process::id()));
+        let fine = |_: &Path| {};
+        // As long and as old as it was, and 512 bytes of it are others (or
+        // one is: where a packet starts, the first of a unit or the last).
+        let change = |f: &Path, from: usize, to: usize| {
+            let was = f.metadata().unwrap().modified().unwrap();
+            let mut bytes = std::fs::read(f).unwrap();
+            bytes[from..to].fill(0);
+            std::fs::write(f, bytes).unwrap();
+            let f = std::fs::File::options().write(true).open(f).unwrap();
+            f.set_modified(was).unwrap();
+        };
+        let len = |f: &Path| f.metadata().unwrap().len() as usize;
+        let hole = |f: &Path| change(f, len(f) / 2, len(f) / 2 + 512);
+        let start = |f: &Path| change(f, 2 * 188, 2 * 188 + 1);
+        let end = |f: &Path| change(f, len(f) - 188, len(f) - 187);
+        type Damage<'a> = &'a dyn Fn(&Path);
+        // How many frames the whole one has, how many it should have, its key;
+        // what happens to it; the units of the one begun again, and its key.
+        // Then which of them is used, and its frames.
+        let cases: [(&str, u64, u64, &str, Damage, u64, &str, u8, u64); 13] = [
+            ("as it was", 60, 60, "k", &fine, 40, "k", 1, 60),
+            ("all but its last frame made again", 60, 60, "k", &fine, 60, "k", 1, 60),
+            ("nothing made again", 60, 60, "k", &fine, 1, "k", 1, 60),
+            ("made again for another film", 60, 60, "k", &fine, 40, "old", 1, 60),
+            ("of another film", 60, 60, "old", &fine, 40, "k", 2, 39),
+            ("a hole in it", 60, 60, "k", &hole, 40, "k", 2, 39),
+            ("damaged at its start", 60, 60, "k", &start, 40, "k", 2, 39),
+            ("damaged at its end", 60, 60, "k", &end, 40, "k", 2, 39),
+            ("shorter than the list says", 45, 60, "k", &fine, 40, "k", 2, 39),
+            ("longer than the list says", 60, 45, "k", &fine, 40, "k", 2, 39),
+            ("there is less of it", 30, 30, "k", &fine, 40, "k", 2, 39),
+            ("there is as much of it", 39, 39, "k", &fine, 40, "k", 1, 39),
+            ("of another film, and less of it", 30, 30, "old", &fine, 40, "k", 2, 39),
+        ];
+        for (what, whole, listed, key, damage, again, again_key, used, frames) in cases {
+            let name = "part0000100.ts";
+            let leave = || {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut s = Shelf::open(&dir);
+                s.begin(false, |_| String::new()).unwrap();
+                // Beside it: a part with its name, one that is yet to get it,
+                // and one that was being made.
+                written(&dir, "part0000000.ts", 60, 3);
+                s.put("part0000000.ts", 0..60, "k".into()).unwrap();
+                named(&dir, "part0000000.ts");
+                written(&dir, "part0000060.ts", 40, 4);
+                s.put("part0000060.ts", 60..100, "k".into()).unwrap();
+                written(&dir, "part0000300.ts", 10, 5);
+                s.start("part0000300", 300..400, "k".into()).unwrap();
+                written(&dir, name, whole, 1);
+                s.put(name, 100..100 + listed, key.into()).unwrap();
+                named(&dir, name);
+                damage(&dir.join(name));
+                s.start("part0000100", 100..160, again_key.into()).unwrap();
+                written(&dir, name, again, 2);
+                s.save(Duration::ZERO).unwrap();
+            };
+            let mut steps = 0;
+            loop {
+                leave();
+                let done = begin_and_stop(&dir, "k", steps);
+                let told = format!("{what}, stopped after {steps} steps");
+                let now = gone_on(&dir, "k");
+                assert_eq!(now, [0..60, 60..100, 100..100 + frames, 300..309], "{told}");
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                let has = |byte: u8| bytes.windows(99).any(|w| w == [byte; 99]);
+                assert!(has(used) && !has(3 - used), "{told}");
+                if done {
+                    break;
+                }
+                steps += 1;
+            }
+            // (A part gets its name that was on the list; the list is begun,
+            // is there, and takes its place; the part at 300 gets its name,
+            // and the one begun again does or is taken away.)
+            assert_eq!(steps, 6, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list that can't be read, or is of parts that are gone, is none.
+    #[test]
+    fn a_list_alone_is_nothing() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-nolist-{}", std::process::id()));
+        for list in [None, Some(""), Some("{\"parts\": {\"part0"), Some("[]")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = Shelf::open(&dir);
+            s.begin(false, |_| String::new()).unwrap();
+            written(&dir, "part0.ts", 60, 2);
+            s.put("part0.ts", 0..60, "k".into()).unwrap();
+            let before = std::fs::read(dir.join(Shelf::LIST)).unwrap();
+            drop(s);
+            match list {
+                // Half a new one beside it, as a machine that stops may leave.
+                None => {
+                    std::fs::write(dir.join("parts.json.new"), &before[..before.len() / 2]).unwrap();
+                    assert_eq!(gone_on(&dir, "k"), vec![0..60]);
+                    continue;
+                }
+                Some(text) => std::fs::write(dir.join(Shelf::LIST), text).unwrap(),
+            }
+            assert!(gone_on(&dir, "k").is_empty(), "{list:?}");
+            assert!(files(&dir).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However quickly parts are made, the list waits for the disk now and
+    /// then; what took long to make is on it at once.
+    #[test]
+    fn the_list_is_written_now_and_then() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Shelf::open(&dir);
+        s.begin(false, |_| String::new()).unwrap();
+        let make = |s: &mut Shelf, n: u64, took: Duration| {
+            let (name, frames) = (format!("part{n}.ts"), n * 100..n * 100 + 100);
+            s.start(&format!("part{n}"), frames.clone(), "k".into()).unwrap();
+            let since = Instant::now().checked_sub(took).unwrap();
+            s.started.insert(format!("part{n}"), since);
+            std::fs::write(dir.join(unnamed(&name)), "frames").unwrap();
+            s.put(&name, frames, "k".into()).unwrap();
+            named(&dir, &name);
+        };
+        // (Just written: as if for an hour.)
+        s.written = Instant::now().checked_add(Duration::from_secs(3600));
+        let listed = || Shelf::open(&dir).frames();
+        for n in 0..3 {
+            make(&mut s, n, Duration::ZERO);
+        }
+        assert_eq!((s.frames(), listed()), (300, 0));
+        s.save(Shelf::HOLD).unwrap();
+        assert_eq!(listed(), 0);
+        s.save(Duration::ZERO).unwrap();
+        assert_eq!(listed(), 300);
+        s.written = Instant::now().checked_add(Duration::from_secs(3600));
+        make(&mut s, 3, Duration::ZERO);
+        assert_eq!(listed(), 300);
+        make(&mut s, 4, Shelf::HOLD);
+        assert_eq!(listed(), 500);
+        // Or when it was written long enough ago.
+        make(&mut s, 5, Duration::ZERO);
+        assert_eq!(listed(), 500);
+        s.written = Instant::now().checked_sub(Shelf::HOLD);
+        s.save(Shelf::HOLD).unwrap();
+        assert_eq!(listed(), 600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parts_are_kept_while_their_files_and_keys_hold() {
         let dir = std::env::temp_dir().join(format!("ultrafast-shelf-{}", std::process::id()));
@@ -635,21 +1574,24 @@ mod tests {
             ("part100.mp4", 100..160),
             ("part160.mp4", 160..200),
         ] {
-            std::fs::write(dir.join(name), "frames").unwrap();
+            std::fs::write(dir.join(unnamed(name)), "frames").unwrap();
             s.put(name, frames, "k".into()).unwrap();
+            named(&dir, name);
         }
         // One cut short since, one with another key.
         std::fs::write(dir.join("part0.mp4"), "fr").unwrap();
         let s = Shelf::open(&dir);
-        let usable = |key: &dyn Fn(&Range<u64>) -> String, span| -> Vec<Range<u64>> {
-            s.usable(&span, key).into_iter().map(|(f, _)| f).collect()
-        };
+        let usable = |key: &dyn Fn(&Range<u64>) -> String, span: Range<u64>| s.usable(&span, |_, _| true, key);
         assert_eq!(usable(&|_| "k".into(), 0..300), [100..160, 160..200]);
         assert_eq!(
             usable(&|f| if f.start == 100 { "other".into() } else { "k".into() }, 0..300),
             [160..200]
         );
         assert_eq!(usable(&|_| "k".into(), 120..300), [160..200]);
+        assert_eq!(
+            s.usable(&(0..300), |_, name| name == "part100.mp4", |_| "k".into()),
+            [100..160]
+        );
         assert_eq!(gaps(&(0..300), &[100..160, 160..200]), [0..100, 200..300]);
         assert_eq!(gaps(&(0..10), &[]), [0..10]);
         assert!(gaps(&(0..10), &[0..10]).is_empty());
@@ -660,7 +1602,10 @@ mod tests {
             .open(dir.join("part100.mp4"))
             .unwrap();
         f.set_modified(again).unwrap();
-        assert_eq!(Shelf::open(&dir).usable(&(0..300), |_| "k".into()).len(), 1);
+        assert_eq!(
+            Shelf::open(&dir).usable(&(0..300), |_, _| true, |_| "k".into()).len(),
+            1
+        );
         let mut s = Shelf::open(&dir);
         for other in ["part300.partial.mp4", "party.mp4"] {
             std::fs::write(dir.join(other), "").unwrap();

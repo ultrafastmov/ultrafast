@@ -20,9 +20,11 @@ ultrafast-graph.workspace = true
 ultrafast-gpu.workspace = true
 ultrafast-render.workspace = true
 ultrafast-media.workspace = true
+ultrafast-shaderc.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 png.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 blake3 = "1"
 winit = { version = "0.30", optional = true }
 

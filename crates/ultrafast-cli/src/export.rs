@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use ultrafast_gpu::{Device, human_bytes};
 use ultrafast_live::export::{
-    CANCELLED, ExportOptions, ExportReport, Keep, Workers, export_parallel, export_target, prewarm,
+    CANCELLED, ExportOptions, ExportReport, Keep, Workers, export_parallel, export_target, forget, prewarm,
 };
 use ultrafast_render::Renderer;
 
@@ -205,10 +205,18 @@ fn clock() -> String {
     )
 }
 
-pub fn run(path: &Path, out: &Path, flag: &dyn Fn(&str) -> Option<String>, has: &dyn Fn(&str) -> bool) -> Result<()> {
+/// Exports `path` to `out`; `args` is the command (an export's, or a
+/// preview's).
+pub fn run(
+    path: &Path,
+    out: &Path,
+    args: &[String],
+    flag: &dyn Fn(&str) -> Option<String>,
+    has: &dyn Fn(&str) -> bool,
+) -> Result<()> {
     let voice = Voice::new(flag("--log").as_deref().map(Path::new))?;
     stop_on_signals();
-    let done = export(path, out, flag, has, &voice);
+    let done = export(path, out, args, flag, has, &voice);
     match done {
         Err(e) if e.to_string() == CANCELLED => {
             let why = WHY.load(Ordering::SeqCst);
@@ -217,27 +225,53 @@ pub fn run(path: &Path, out: &Path, flag: &dyn Fn(&str) -> Option<String>, has: 
                 _ => "export stopped".to_string(),
             });
             voice.finish();
+            crate::jobs::end(128 + why);
             std::process::exit(128 + why);
         }
         Err(e) => {
             // The log has it too; the process says it as it exits.
             voice.err(format!("Error: {e:#}"));
             voice.finish();
+            crate::jobs::end(1);
             std::process::exit(1);
         }
-        Ok(()) => voice.finish(),
+        Ok(()) => {
+            voice.finish();
+            crate::jobs::end(0);
+        }
     }
     Ok(())
+}
+
+/// What a preview is, where it isn't asked for otherwise: small and quick,
+/// but the whole film, with its sound.
+fn small(name: &str, f: &ultrafast_graph::Format, sized: bool) -> Option<String> {
+    match name {
+        "--quality" => Some("draft".into()),
+        "--size" if !sized && f.width.min(f.height) > 540 => Some("540p".into()),
+        // (Every other frame: cuts stay where they are.)
+        "--fps" if f.fps >= 48.0 => Some((f.fps / 2.0).to_string()),
+        "--workers" => Some("auto".into()),
+        _ => None,
+    }
 }
 
 fn export(
     path: &Path,
     out: &Path,
+    args: &[String],
     flag: &dyn Fn(&str) -> Option<String>,
     has: &dyn Fn(&str) -> bool,
     voice: &Voice,
 ) -> Result<()> {
     let doc = crate::load(path)?;
+    let format = doc.format;
+    let preview = args.first().is_some_and(|a| a == "preview");
+    let sized = flag("--size").or_else(|| flag("--scale")).is_some();
+    let flag = &|name: &str| {
+        let unless = || preview.then(|| small(name, &format, sized)).flatten();
+        flag(name).or_else(unless)
+    };
     crate::warn_params(&doc);
     // With a shot, times count from its start, and it ends where it ends.
     let shot = crate::named_shot(flag, path, &doc)?;
@@ -251,10 +285,10 @@ fn export(
         deadline: None,
         cancel: Some(&STOP),
         memory_wait: crate::memory_wait(),
-        keep: match (has("--keep-parts"), has("--resume")) {
-            (true, _) => Keep::Always,
-            (false, true) => Keep::Unfinished,
-            (false, false) => Keep::Nothing,
+        // (--resume once asked for what is now always so.)
+        keep: match has("--keep-parts") {
+            true => Keep::Always,
+            false => Keep::Unfinished,
         },
         tell: Some(tell),
     };
@@ -263,10 +297,14 @@ fn export(
         .settings
         .resolve(Some(out), &doc.format)
         .map_err(anyhow::Error::msg)?;
+    let mut watched = crate::jobs::Watched::new(args, path, out)?;
     // The encoder's driver starts while the GPU does.
     prewarm(&target);
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
+    }
+    if has("--fresh") {
+        forget(out).map_err(anyhow::Error::msg)?;
     }
     let workers: Workers = flag("--workers")
         .map(|s| s.parse())
@@ -277,10 +315,10 @@ fn export(
     let mut tick = |done: u64, total: u64| {
         if last.elapsed().as_secs_f64() > 1.0 || done == total {
             last = Instant::now();
-            voice.progress(format!("  {done}/{total} frames"));
+            voice.progress(format!("  {}", watched.progress(done, total).text()));
         }
     };
-    if workers != Workers::Exactly(1) || opts.keep != Keep::Nothing {
+    if workers != Workers::Exactly(1) || opts.keep == Keep::Always {
         // A queue for each worker's fork, besides this handle's own.
         let device = Device::with_lanes(match workers {
             Workers::Exactly(n) => n + 1,
@@ -381,4 +419,31 @@ fn summary(rep: &ExportReport) -> String {
         rep.seconds,
         rep.fps
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_small_unless_asked_otherwise() {
+        let f = |w, h, fps| ultrafast_graph::Format {
+            width: w,
+            height: h,
+            fps,
+            duration: 1.0,
+            motion_blur: None,
+        };
+        let of = |name, f: &ultrafast_graph::Format| small(name, f, false);
+        let uhd = f(3840, 2160, 60.0);
+        assert_eq!(of("--size", &uhd).as_deref(), Some("540p"));
+        assert_eq!(of("--fps", &uhd).as_deref(), Some("30"));
+        assert_eq!(of("--quality", &uhd).as_deref(), Some("draft"));
+        assert_eq!(small("--size", &uhd, true), None);
+        assert_eq!(of("--fps", &f(1080, 1920, 59.94)).as_deref(), Some("29.97"));
+        // One that is small is as it is.
+        let sd = f(640, 360, 24.0);
+        assert_eq!((of("--size", &sd), of("--fps", &sd)), (None, None));
+        assert_eq!(of("--codec", &uhd), None);
+    }
 }

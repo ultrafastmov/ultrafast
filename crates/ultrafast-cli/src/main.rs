@@ -10,6 +10,8 @@ use ultrafast_render::{Mode, Renderer};
 
 mod export;
 mod gpulock;
+mod jobs;
+mod look;
 mod mcp;
 mod pack;
 mod serve;
@@ -79,6 +81,15 @@ usage:
                                              one frame as a PNG, drawn sharp at any size, as the export
                                              shows it (black where nothing is drawn); --alpha keeps
                                              transparency
+  ultrafast look   <doc.json> [--shot NAME[,NAME]] [--at T,T,...] [--count N] [--motion [T[,SECONDS]]] [--changed]
+               [--part X,Y,W,H] [--size 720p|1080p|4k|WxH] [--out look.png]
+                                             check the film and see it, in one go: a frame of every shot on
+                                             labeled sheets, or of one shot from its start to its end (times
+                                             count from there), or at moments, or a movement frame by frame
+                                             cut to what moves, or a part of the frame close up; --changed:
+                                             only what looks different than at the last look, as it was and
+                                             as it is. Frames are the export's own, and one that would come
+                                             out as before isn't drawn again. Doesn't wait behind exports
   ultrafast sheet  <doc.json> [--at T,T,...] [--count N] [--columns C] [--out sheet.png]
                                              labeled contact sheet of frames, to review motion at a glance
                                              (render, sheet and export take --shot NAME: one shot of a
@@ -105,20 +116,25 @@ usage:
   ultrafast export <doc.json> <out> [--quality draft|standard|high|master] [--size 720p|1080p|4k|WxH | --scale S]
                [--fps N] [--format F] [--codec h264|hevc|av1|vp9|prores] [--prores-profile P] [--alpha]
                [--crf N | --bitrate 8M] [--max-bitrate 8M] [--audio-codec C] [--audio-bitrate 192k] [--no-audio] [--loops N]
-               [--from S] [--to S] [--workers N|auto] [--log FILE] [--resume | --keep-parts]
+               [--from S] [--to S] [--workers N|auto] [--log FILE] [--keep-parts] [--fresh]
                                              encode the composition; the format follows <out>: .mp4 .mov .mkv
                                              .webm .gif, a folder/ or frames/{frame:05}.png|.exr for a
                                              sequence, .wav .mp3 .m4a .flac .opus for sound alone. H.264 and
                                              HEVC hardware-encode with zero readback. --workers auto adds
                                              workers while GPU memory has room and they make it faster.
                                              --bitrate is an average; --max-bitrate holds the film to
-                                             it. <out> appears when it is whole: a failed, interrupted or
-                                             unread export (its output closed) leaves nothing. --log
-                                             appends what it says to FILE, and lets its output close.
-                                             --resume keeps the finished parts of an export that stops
-                                             (in <out>'s .parts folder) and goes on from them the next
-                                             time, rendering only what is missing or has changed since;
-                                             --keep-parts keeps a finished export's too
+                                             it. <out> appears when it is whole. --log appends what it
+                                             says to FILE, and lets its output close.
+                                             An export that stops before it is done, however it does (a
+                                             crash, Ctrl-C, kill), keeps its frames in <out>'s .parts
+                                             folder, and the same command goes on from them, rendering
+                                             only what is missing or has changed since. --fresh starts
+                                             over. --keep-parts keeps a finished export's frames too: after
+                                             an edit, the same command renders only what changed
+  ultrafast preview <doc.json> [film.preview.mp4] [export flags]
+                                             the whole film to watch, with its sound, small and quick: 540p,
+                                             half the frames of a 60 fps film, no motion blur. After an edit,
+                                             only the shots that changed are rendered again, and named
   ultrafast serve  [--port 8080] [--host ::]
                                              the self-hosted render service on this machine: the
                                              v1 HTTP API (render, uploads, frames, sheets, check,
@@ -171,9 +187,16 @@ usage:
                                              send one request to a live session
                                              (reads requests from stdin if none given)
 
+A command that takes a while runs on its own with --background, and leaves its terminal (or an agent) free:
+  ultrafast wait  [job|film.mp4]... [--for 200] says how far a job is, and returns when it is done, or after 200 s
+                                             (exit code 75: still running). Without a job: the newest that runs
+  ultrafast stop  <job|film.mp4>...          stops it; an export keeps its frames, and the same command goes on from them
+  ultrafast jobs                             what runs, how far it is, and what ran lately (exports of more than a
+                                             moment are listed wherever they run)
+
 Several jobs on one GPU: --wait on a rendering command (or ULTRAFAST_GPU_LOCK=path, for every one)
 runs them one at a time, in the order they came, sharing the lock with scripts that use `flock path`.
-A frame that other programs left no memory for waits for them, ULTRAFAST_GPU_WAIT seconds (60).";
+A frame that other programs left no memory (or no video encoder) for waits for them, ULTRAFAST_GPU_WAIT seconds (60).";
 
 /// The usage of `cmd` (each of its forms, with their notes), or all of it
 /// when `cmd` is not a command.
@@ -262,12 +285,21 @@ fn main() -> Result<()> {
             "--resume",
             "--keep-parts",
             "--replace",
+            "--fresh",
+            "--background",
+            "--changed",
         ];
         let mut v = Vec::new();
         let mut i = 0;
         while i < args.len() {
             if args[i].starts_with("--") && args[i].len() > 2 {
-                i += if BOOL_FLAGS.contains(&args[i].as_str()) { 1 } else { 2 };
+                // (`look --motion` takes a time, or none.)
+                let alone = args[i] == "--motion" && look::motion(&args, i).is_none();
+                i += if alone || BOOL_FLAGS.contains(&args[i].as_str()) {
+                    1
+                } else {
+                    2
+                };
             } else {
                 v.push(args[i].clone());
                 i += 1;
@@ -290,6 +322,7 @@ fn main() -> Result<()> {
         "estimate",
         "bench",
         "export",
+        "preview",
         "batch",
         "warm",
         "extract",
@@ -301,11 +334,29 @@ fn main() -> Result<()> {
         "reconstruct",
         "layers",
     ];
-    let draws = JOBS.contains(&cmd.as_str()) || (cmd == "pack" && pos.get(1).is_some_and(|s| s == "sheet"));
+    let renders = JOBS.contains(&cmd.as_str());
+    let draws = renders || (cmd == "pack" && pos.get(1).is_some_and(|s| s == "sheet"));
+    if let Some(folder) = flag("--job") {
+        jobs::be(Path::new(&folder));
+    } else if has("--background") {
+        if !renders {
+            bail!("--background is for commands that render ({})", JOBS.join(", "));
+        }
+        let out = match cmd.as_str() {
+            "export" => flag("--out").or_else(|| pos.get(2).cloned()),
+            "preview" => Some(preview_of(&doc_path()?, &pos, &flag).to_string_lossy().into_owned()),
+            _ => flag("--out"),
+        };
+        let files: Vec<PathBuf> = pos.iter().skip(1).chain(&out).map(PathBuf::from).collect();
+        std::process::exit(jobs::background(&args, &files, out.as_deref().map(Path::new))?);
+    }
     let _gpu = match gpulock::path(has("--wait")) {
         Some(path) if draws => Some(
-            gpulock::take(&path, |text| say(&format!("ultrafast: {text}")))
-                .with_context(|| format!("the GPU lock {}", path.display()))?,
+            gpulock::take(&path, |text| {
+                say(&format!("ultrafast: {text}"));
+                jobs::note(text);
+            })
+            .with_context(|| format!("the GPU lock {}", path.display()))?,
         ),
         _ => None,
     };
@@ -317,6 +368,17 @@ fn main() -> Result<()> {
             flag: &flag,
             has: &has,
         })?,
+        "keep-job" => jobs::keep(Path::new(pos.get(1).context("missing the job's folder")?))?,
+        "wait" => {
+            let most = flag("--for")
+                .map(|s| s.parse())
+                .transpose()
+                .context("--for takes seconds")?;
+            let most = most.map_or(Ok(jobs::WAIT), std::time::Duration::try_from_secs_f64)?;
+            std::process::exit(jobs::wait(&pos[1..], most)?);
+        }
+        "stop" => std::process::exit(jobs::stop(&pos[1..])?),
+        "jobs" => jobs::list(),
         "new" => {
             let name = pos
                 .get(1)
@@ -576,6 +638,10 @@ fn main() -> Result<()> {
                 total.as_secs_f64() * 1000.0,
             );
             report_diagnostics(&r);
+        }
+        "look" => {
+            let path = doc_path()?;
+            look::run(&path, &args, &flag, &has)?;
         }
         "sheet" => {
             let path = doc_path()?;
@@ -864,7 +930,11 @@ fn main() -> Result<()> {
                     .or_else(|| pos.get(2).cloned())
                     .context("missing output path")?,
             );
-            export::run(&path, &out, &flag, &has)?;
+            export::run(&path, &out, &args, &flag, &has)?;
+        }
+        "preview" => {
+            let path = doc_path()?;
+            export::run(&path, &preview_of(&path, &pos, &flag), &args, &flag, &has)?;
         }
         "serve" if pos.get(1).is_some_and(|p| p == "key") => serve::new_key(),
         "serve" => {
@@ -1386,6 +1456,12 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Where the preview of the film at `path` goes.
+fn preview_of(path: &Path, pos: &[String], flag: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let asked = flag("--out").or_else(|| pos.get(2).cloned());
+    asked.map_or_else(|| path.with_extension("preview.mp4"), PathBuf::from)
+}
+
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), windows))]
 fn run_window(
     session: ultrafast_live::Session,
@@ -1492,7 +1568,7 @@ fn renderer(doc_path: &Path) -> Result<Renderer> {
     Ok(r)
 }
 
-/// How long a frame waits for other programs to free GPU memory:
+/// How long a frame waits for other programs to free GPU memory or an encoder:
 /// ULTRAFAST_GPU_WAIT seconds (default 60; 0: not at all).
 fn memory_wait() -> std::time::Duration {
     let seconds = std::env::var("ULTRAFAST_GPU_WAIT").ok().and_then(|v| v.parse().ok());

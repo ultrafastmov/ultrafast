@@ -34,23 +34,46 @@ fn encode(e: &mut Encoder) -> usize {
     bytes
 }
 
-/// Opens an encoder ("+a"), uses and closes it ("-a"), or waits (".").
+/// Encodes three frames with `e`, which then starts anew: they all come out,
+/// numbered from `first` on, the first of them a key frame.
+fn start_anew(e: &mut Encoder, first: u64) {
+    let mut got = Vec::new();
+    let mut out = |p: ultrafast_media::nvenc::Packet| {
+        got.push((p.frame, p.key));
+        Ok(())
+    };
+    for i in 0..3 {
+        e.encode(i, &mut out).unwrap();
+    }
+    e.restart(&mut |waited| waited < Duration::from_secs(5), &mut out)
+        .unwrap();
+    assert_eq!(got, [(first, true), (first + 1, false), (first + 2, false)]);
+}
+
+/// Opens an encoder ("+a"), starts it anew after a few frames ("*a") with a
+/// session opened ahead (">a"), uses and closes it ("-a"), or waits (".").
 fn follow(steps: &str) -> Result<(), String> {
     let device = Device::new().map_err(|e| e.to_string())?;
     let mut encoders = std::collections::HashMap::new();
     for step in steps.split(' ') {
         match step.split_at(1) {
             ("+", name) => {
-                encoders.insert(name, open(&device)?);
+                encoders.insert(name, (open(&device)?, 0));
             }
+            ("*", name) => {
+                let (e, frames) = encoders.get_mut(name).unwrap();
+                start_anew(e, *frames);
+                *frames += 3;
+            }
+            (">", name) => encoders.get_mut(name).unwrap().0.prepare(),
             ("-", name) => {
-                let mut e = encoders.remove(name).unwrap();
+                let (mut e, _) = encoders.remove(name).unwrap();
                 assert!(encode(&mut e) > 100);
             }
             _ => std::thread::sleep(TICK),
         }
     }
-    for mut e in encoders.into_values() {
+    for (mut e, _) in encoders.into_values() {
         assert!(encode(&mut e) > 100);
     }
     Ok(())
@@ -67,16 +90,8 @@ fn child() {
     }
 }
 
-#[test]
-fn encoders_close_in_any_order() {
-    let cases = [
-        // The first one first (a worker that is done before the other).
-        "+a +b -a . -b",
-        // And a new one before the last is closed (a worker's next part).
-        "+a +b -a +c -b . -c",
-        // Again once none was left.
-        "+a +b -a -b +c +d -c . -d",
-    ];
+/// Follows each of `cases` in a process of its own, all at the same time.
+fn all_hold(cases: &[&str]) {
     std::thread::scope(|scope| {
         for steps in cases {
             scope.spawn(move || {
@@ -103,4 +118,42 @@ fn encoders_close_in_any_order() {
             });
         }
     });
+}
+
+#[test]
+fn encoders_close_in_any_order() {
+    all_hold(&[
+        // The first one first (a worker that is done before the other).
+        "+a +b -a . -b",
+        // And a new one before the last is closed (a worker's next part).
+        "+a +b -a +c -b . -c",
+        // Again once none was left.
+        "+a +b -a -b +c +d -c . -d",
+    ]);
+}
+
+/// An encoder that starts anew closes a session and opens another.
+#[test]
+fn encoders_start_anew_in_any_order() {
+    all_hold(&[
+        // The only one.
+        "+a *a . *a *a . *a -a",
+        // The first of two.
+        "+a +b *a *a . *a -a . -b",
+        // The second of two, then both in turn.
+        "+a +b *b . *a *b *a *b . -a *b -b",
+    ]);
+}
+
+/// One that has the next session open before it closes the one it has.
+#[test]
+fn sessions_are_opened_ahead_in_any_order() {
+    all_hold(&[
+        // The only one: its first session stays until it is done.
+        "+a >a *a . >a *a >a *a . -a",
+        // Opened for nothing, and again once none was left.
+        "+a >a . -a +b >b *b >b -b . +c >c *c -c",
+        // The first of two, then the second, then both.
+        "+a +b >a *a . >b *b *b >a >b *a *b . -a >b *b . -b",
+    ]);
 }

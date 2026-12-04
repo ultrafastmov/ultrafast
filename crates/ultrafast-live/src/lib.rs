@@ -31,20 +31,31 @@
 //! | `stats` | | timings, transfers, kernels, diagnostics |
 //! | `quit` | | stops the session |
 
+#[cfg(any(target_os = "linux", windows))]
+mod ahead;
 pub mod audio_mix;
 pub mod estimate;
 pub mod export;
 pub mod ffmpeg;
+pub mod label;
+pub mod look;
 pub mod master;
 pub mod memory;
+pub mod mp4;
+#[cfg(any(target_os = "linux", windows))]
+mod mux;
 pub mod output;
 pub mod parts;
+pub mod pieces;
 #[cfg(all(feature = "audio", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
 pub mod preview_audio;
 pub mod record;
 pub mod resume;
+pub mod scenes;
 pub mod server;
+pub mod store;
 pub mod ts;
+pub mod turns;
 #[cfg(all(feature = "window", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
 pub mod window;
 
@@ -56,6 +67,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 use ultrafast_graph::{Document, Edit};
 use ultrafast_render::{Mode, Renderer, ops};
+
+/// A folder of ultrafast's cache (`ULTRAFAST_CACHE_DIR`, or the platform's
+/// own place), there or not yet.
+pub fn cache_dir(name: &str) -> Option<PathBuf> {
+    ultrafast_shaderc::cache_root().map(|root| root.join(name))
+}
 
 pub struct Session {
     pub doc: Document,
@@ -859,9 +876,6 @@ fn issues_json(doc: &Document, only: Option<&[String]>) -> Vec<Value> {
         .collect()
 }
 
-/// The op vocabulary agents can use: names, image ports, and form.
-/// Draws `text` (digits, '.', 's', '-') with a 3x5 pixel font scaled 3x, on
-/// a dark box, into an RGBA8 image `w` pixels wide.
 /// Renders exact frames of `doc` at `times` into a labeled grid (RGBA8,
 /// `cols` thumbnails across, each at most 480 px wide): a whole film's
 /// motion in one image. Leaves the renderer in the mode it was in.
@@ -917,7 +931,7 @@ pub fn contact_sheet(
         }
         for (i, &t) in times.iter().enumerate() {
             let (ox, oy) = (gap + (i % cols) * (thumb_w + gap), gap + (i / cols) * (thumb_h + gap));
-            draw_label(&mut sheet, w, ox + 6, oy + 6, &format!("{t:.2}s"));
+            label::draw(&mut sheet, w, 4, ox + 6, oy + 6, &format!("{t:.2}s"));
         }
         Ok((w as u32, h as u32, sheet))
     })();
@@ -925,54 +939,7 @@ pub fn contact_sheet(
     r
 }
 
-fn draw_label(img: &mut [u8], w: usize, x: usize, y: usize, text: &str) {
-    const GLYPHS: &[(char, [u8; 5])] = &[
-        ('0', [7, 5, 5, 5, 7]),
-        ('1', [2, 6, 2, 2, 7]),
-        ('2', [7, 1, 7, 4, 7]),
-        ('3', [7, 1, 7, 1, 7]),
-        ('4', [5, 5, 7, 1, 1]),
-        ('5', [7, 4, 7, 1, 7]),
-        ('6', [7, 4, 7, 5, 7]),
-        ('7', [7, 1, 2, 2, 2]),
-        ('8', [7, 5, 7, 5, 7]),
-        ('9', [7, 5, 7, 1, 7]),
-        ('.', [0, 0, 0, 0, 2]),
-        ('s', [0, 3, 6, 1, 6]),
-        ('-', [0, 0, 7, 0, 0]),
-    ];
-    let k = 3;
-    let h = img.len() / 4 / w;
-    let (bw, bh) = (text.len() * 4 * k + 2 * k, 5 * k + 2 * k);
-    let mut put = |px: usize, py: usize, c: [u8; 3]| {
-        if px < w && py < h {
-            let d = (py * w + px) * 4;
-            img[d..d + 3].copy_from_slice(&c);
-        }
-    };
-    for yy in 0..bh {
-        for xx in 0..bw {
-            put(x + xx, y + yy, [10, 10, 10]);
-        }
-    }
-    for (ci, ch) in text.chars().enumerate() {
-        let Some((_, rows)) = GLYPHS.iter().find(|g| g.0 == ch) else {
-            continue;
-        };
-        for (ry, bits) in rows.iter().enumerate() {
-            for rx in 0..3 {
-                if bits & (4 >> rx) != 0 {
-                    for sy in 0..k {
-                        for sx in 0..k {
-                            put(x + k + (ci * 4 + rx) * k + sx, y + k + ry * k + sy, [255, 230, 90]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
+/// The op vocabulary agents can use: names, image ports, and form.
 pub fn ops_vocabulary() -> Vec<Value> {
     let mut seen = std::collections::BTreeMap::new();
     for d in ops::OPS {

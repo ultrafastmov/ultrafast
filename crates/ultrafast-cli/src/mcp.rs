@@ -9,11 +9,13 @@
 //! serves the ultrafast skill (`ultrafast_mcp::skills`) unless
 //! `ULTRAFAST_MCP_SKILL=0`, which the plugins that ship the skill set.
 
+use crate::jobs::{self, State};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use ultrafast_graph::Document;
 use ultrafast_graph::pack::{self, Store};
 use ultrafast_live::{Session, memory};
@@ -39,9 +41,9 @@ struct Local {
 /// to the document's folder instead.)
 fn path_keys(tool: &str) -> &'static [&'static str] {
     match tool {
-        "ultrafast_new" | "ultrafast_check" | "ultrafast_frame" | "ultrafast_sheet" | "ultrafast_review"
-        | "ultrafast_inspect" | "ultrafast_profile" | "ultrafast_estimate" | "ultrafast_batch" | "ultrafast_edit"
-        | "ultrafast_beats" => &["path"],
+        "ultrafast_new" | "ultrafast_check" | "ultrafast_frame" | "ultrafast_look" | "ultrafast_sheet"
+        | "ultrafast_review" | "ultrafast_inspect" | "ultrafast_profile" | "ultrafast_estimate" | "ultrafast_batch"
+        | "ultrafast_edit" | "ultrafast_beats" => &["path"],
         "ultrafast_export" => &["path", "out"],
         "ultrafast_decompose" => &["video", "out_dir"],
         "ultrafast_match_font" => &["path", "video"],
@@ -223,6 +225,7 @@ impl Toolbox for Local {
         // agent: say it in the results of the tools that render.
         let renders = [
             "ultrafast_frame",
+            "ultrafast_look",
             "ultrafast_sheet",
             "ultrafast_review",
             "ultrafast_export",
@@ -240,7 +243,104 @@ impl Toolbox for Local {
     }
 }
 
+/// The command an `ultrafast_export` call is.
+fn export_command(a: &Value, doc: &Path, out: &Path) -> Vec<String> {
+    let command = match a.get("preview") {
+        Some(Value::Bool(true)) => "preview",
+        _ => "export",
+    };
+    let mut args: Vec<String> = [command, &doc.to_string_lossy(), &out.to_string_lossy()]
+        .map(String::from)
+        .to_vec();
+    for key in core::EXPORT_KEYS.iter().chain(&["from", "to"]) {
+        let flag = format!("--{}", key.replace('_', "-"));
+        match a.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(on)) => match (*key, on) {
+                ("audio", false) => args.push("--no-audio".into()),
+                ("alpha", true) => args.push(flag),
+                _ => {}
+            },
+            Some(Value::String(s)) => args.extend([flag, s.clone()]),
+            Some(v) => args.extend([flag, v.to_string()]),
+        }
+    }
+    args
+}
+
 impl Local {
+    /// Exports in a process of its own, so that a film that takes long holds
+    /// up neither the agent nor the server: returns when it is done, or
+    /// after a while with how far it is. Called again, it goes on waiting.
+    fn export(&mut self, a: &Value) -> Result<Value, String> {
+        let out = self.resolve(arg(a, "out")?)?;
+        let p = self.path(a)?;
+        let whole = |e: anyhow::Error| format!("{e:#}");
+        let command = export_command(a, &p, &out);
+        let last = jobs::last_to(&out).map(|job| (job.wait(Duration::ZERO, |_| ()), job));
+        let running = matches!(&last, Some((State::Running(_), _)));
+        if a.get("stop") == Some(&Value::Bool(true)) {
+            let Some((_, job)) = last.filter(|_| running) else {
+                return Ok(text(format!("no export is writing {}", out.display())));
+            };
+            let state = job.stop().map_err(whole)?;
+            return Ok(text(job.report(&state).0));
+        }
+        let wait = a
+            .get("wait")
+            .and_then(Value::as_f64)
+            .unwrap_or(jobs::WAIT.as_secs_f64());
+        let wait = Duration::from_secs_f64(wait.clamp(0.0, 3600.0));
+        let mut note = None;
+        let job = match last {
+            Some((state, job)) if running && !job.runs(&command) => {
+                return Err(format!(
+                    "{} is being written with other settings. Wait for it, or stop it (`stop: true`).\n{}",
+                    out.display(),
+                    job.report_with(&state, "").0
+                ));
+            }
+            // (One that ended between two calls is what the second asks for.)
+            Some((_, job)) if running || (job.runs(&command) && !job.is_told()) => {
+                note = job.is_older_than(&p).then_some(
+                    "The document has changed since this export started: call this again when it is done (or stopped) to export what is there now.",
+                );
+                job
+            }
+            _ => {
+                // Every combination is checked before anything renders.
+                let doc = ultrafast_live::read_doc(&p)?;
+                core::export_settings(a)?.resolve(Some(&out), &doc.format)?;
+                // The GPU is for the export now.
+                let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.renderer.release_gpu();
+                }
+                jobs::start(&command, &[p.clone(), out.clone()], Some(&out)).map_err(whole)?
+            }
+        };
+        let state = job.wait(wait, |_| ());
+        let more = "Still rendering: call this again, with the same arguments, to go on waiting; `stop: true` stops it \
+                    and keeps its frames.";
+        let (mut said, code) = job.report_with(&state, more);
+        if let Some(note) = note {
+            said = format!("{said}\n{note}");
+        }
+        match code {
+            0 | jobs::STILL_RUNNING => Ok(text(said)),
+            _ => Err(said),
+        }
+    }
+
+    /// Looks at the document `a` names, as `ask` asks to.
+    fn look(&mut self, a: &Value, ask: &Value) -> Result<Value, String> {
+        let p = self.path(a)?;
+        let s = self.session(&p)?;
+        let ask = ultrafast_mcp::look::ask(ask, &s.doc)?;
+        let album = ultrafast_live::look::album_of(&p);
+        ultrafast_mcp::look::call(&mut s.renderer, &s.doc, &ask, album.as_deref())
+    }
+
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         match name {
             "ultrafast_ops" => Ok(core::ops(a, &self.packs(None))),
@@ -255,6 +355,7 @@ impl Local {
             }
             "ultrafast_check" => self.with(a, |r, d, _| Ok(core::check(r, d))),
             "ultrafast_frame" => self.with(a, core::frame),
+            "ultrafast_look" => self.look(a, a),
             "ultrafast_sheet" => self.with(a, core::sheet),
             "ultrafast_review" => self.with(a, core::review),
             "ultrafast_inspect" => self.with(a, core::inspect),
@@ -311,42 +412,20 @@ impl Local {
                 doc.load_packs(self.packs(p.parent()));
                 let (doc, report) = core::edit(doc, a)?;
                 std::fs::write(&p, doc.to_json()).map_err(|e| e.to_string())?;
-                Ok(json_text(&report))
-            }
-            "ultrafast_export" => {
-                let out = self.resolve(arg(a, "out")?)?;
-                let opts = core::export_options(a)?;
-                let p = self.path(a)?;
-                let s = self.session(&p)?;
-                let doc = s.doc.clone();
-                // Every combination is checked before anything renders.
-                let target = opts.settings.resolve(Some(&out), &doc.format)?;
-                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let mut out = json_text(&report);
+                let seen = match a.get("look") {
+                    Some(Value::Bool(true)) => self.look(a, &json!({ "changed": true })),
+                    Some(look @ Value::Object(_)) => self.look(a, look),
+                    _ => return Ok(out),
+                };
+                // (The edit is made, whatever there is to see of it.)
+                let seen = seen.unwrap_or_else(|e| text(format!("It can't be drawn: {e}")));
+                if let (Some(all), Some(seen)) = (out["content"].as_array_mut(), seen["content"].as_array()) {
+                    all.extend(seen.iter().cloned());
                 }
-                let rep = ultrafast_live::export::export_target(&mut s.renderer, &doc, &out, target, opts, |_, _| {})?;
-                let t = rep.target;
-                Ok(text(if t.video.is_none() {
-                    format!(
-                        "exported {} sound in {:.2} s -> {}",
-                        t.label(),
-                        rep.seconds,
-                        out.display()
-                    )
-                } else {
-                    format!(
-                        "exported {} frames ({}x{} @ {} fps, {}) in {:.2} s ({:.0} fps) -> {}",
-                        rep.frames,
-                        t.width,
-                        t.height,
-                        (t.fps * 1000.0).round() / 1000.0,
-                        t.label(),
-                        rep.seconds,
-                        rep.fps,
-                        out.display()
-                    )
-                }))
+                Ok(out)
             }
+            "ultrafast_export" => self.export(a),
             "ultrafast_decompose" => {
                 let video = self.resolve(arg(a, "video")?)?;
                 let dir = self.resolve(arg(a, "out_dir")?)?;
@@ -496,6 +575,27 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the export tool is asked for, as the command line asks for it.
+    #[test]
+    fn an_export_call_is_a_command() {
+        let a = json!({ "path": "f.json", "out": "f.mp4", "size": "4k", "crf": 16, "audio": false, "alpha": false,
+            "max_bitrate": "12M", "from": 1.5, "wait": 5, "codec": null });
+        assert_eq!(
+            export_command(&a, Path::new("/p/f.json"), Path::new("/p/f.mp4")).join(" "),
+            "export /p/f.json /p/f.mp4 --crf 16 --max-bitrate 12M --size 4k --no-audio --from 1.5"
+        );
+        let a = json!({ "preview": true });
+        assert_eq!(
+            export_command(&a, Path::new("a"), Path::new("b.mp4")).join(" "),
+            "preview a b.mp4"
+        );
+        let a = json!({ "alpha": true, "audio": true, "codec": "prores" });
+        assert_eq!(
+            export_command(&a, Path::new("a"), Path::new("b.mov")).join(" "),
+            "export a b.mov --codec prores --alpha"
+        );
+    }
 
     /// Every argument that names a file is resolved against the project
     /// folder, and only those are.

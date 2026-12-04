@@ -16,6 +16,7 @@
 
 pub mod core;
 pub mod http;
+pub mod look;
 pub mod remote;
 pub mod rpc;
 pub mod skills;

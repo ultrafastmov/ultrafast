@@ -17,16 +17,26 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
    film in three shots), or copy one of `examples/films/*.json`.
 2. **Learn the vocabulary**: `ultrafast ops` (JSON: every op, its ports, params,
    types, defaults; built-in looks included). Human-readable: [OPS.md](OPS.md).
-3. **Check**: `ultrafast check film.json` reports unknown ops, misspelled params
-   (with suggestions), wrongly shaped values, broken shaders and missing files,
-   and things that should touch and don't (`man.hand_near` misses `cup.handle`
-   by up to 14 px from 2.1 to 2.6 s). `--no-gpu` leaves out what needs a GPU.
+3. **Look**: `ultrafast look film.json` checks the film (unknown ops,
+   misspelled params, wrong values, broken shaders, missing files, and things
+   that should touch and don't: `man.hand_near` misses `cup.handle` by up to
+   14 px from 2.1 to 2.6 s) and draws a frame of every shot on labeled sheets.
    Say what should touch in a `touch` list, or let a `snap` list keep it so.
-4. **Look**: `ultrafast sheet film.json --count 10` renders a labeled contact
-   sheet: the fastest way to review motion in one image. `ultrafast render
-   film.json --t 2.5 --out f.png` for one exact frame. `ultrafast inspect
-   film.json --at 2.5` lists what is on screen then (the node to edit,
-   its bounds, its words): the way to find what to change at a moment.
+   Then closer:
+   - `--shot NAME` one shot from its start to its end, `--at 1.2,3` moments of
+     it, `--part X,Y,W,H` a part of the frame close up;
+   - `--motion 1.2,0.5` half a second frame by frame, cut to what moves, with
+     when it moves most and when nothing does;
+   - `--changed` **after every edit**: the shots that look different now, as
+     they were and as they are side by side, with the place that changed.
+
+   One command does what took a check, a render for each frame and a sheet.
+   The frames are the export's own. One that would come out as before is not
+   drawn again, and a warning you have seen is only counted. `ultrafast check
+   film.json` checks without drawing; `--no-gpu` leaves out what needs a GPU.
+4. **Find**: `ultrafast inspect film.json --at 2.5` lists what is on screen then
+   (the node to edit, its bounds, its words): the way to find what to change
+   at a moment.
 5. **Iterate live**: `ultrafast live film.json` opens the player and listens on
    a socket; send edits (`ultrafast send '{"cmd":"edit", ...}'`, see
    [LIVE.md](LIVE.md)). Param edits apply on the next frame with no
@@ -39,12 +49,16 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
    the safe margin (`--safe social` for the caption and button areas of
    vertical apps), collides with other text or is too small; and flashing
    faster than 3 per second. Fix what it reports, then:
-7. **Export**: `ultrafast export film.json out.mp4` (hardware encode, audio
+7. **Watch it whole**: `ultrafast preview film.json` makes a small, quick film
+   with its sound. Show it to whoever asked for the film, and fix what they
+   say. After an edit it renders only the shots that changed.
+8. **Export, once**: `ultrafast export film.json out.mp4` (hardware encode, audio
    mixed, motion blur if the format asks for it). The extension picks the
    format (`.mov`, `.webm`, `.gif`, `frames/` for PNGs, `.wav`), and
    `--quality draft|standard|high|master`, `--size 720p|1080p|4k`, `--fps`,
-   `--codec h264|hevc|av1|vp9|prores` and `--alpha` cover the rest; a draft
-   is the quickest way to watch the motion. Long films: see
+   `--codec h264|hevc|av1|vp9|prores` and `--alpha` cover the rest. Don't
+   render the final film to find out what is wrong with it: looks and the
+   preview show the same frames for a fraction of the time. Long films: see
    [Long exports](#long-exports).
 
 ## Making it look good
@@ -187,18 +201,41 @@ backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
 ## Long exports
 
     ultrafast estimate film.json --size 4k --memory
-    ultrafast export film.json film.mp4 --size 4k --workers auto --resume --log film.log
+    ultrafast export film.json film.mp4 --size 4k --workers auto --background
+    ultrafast wait film.mp4
 
-- `film.mp4` appears when it is whole. An export that fails or is stopped
-  (Ctrl-C, TERM) leaves the file that was there before, or none.
-- `--resume` keeps the finished parts of an export that stops, in
-  `film.parts`; the same command goes on from them. A part is used again only
-  if its frames would come out the same: editing one shot renders that shot's
-  parts again and keeps the rest. The sound is always mixed afresh.
-  `--keep-parts` keeps a finished export's parts too, so the next one renders
-  only what changed (it takes as much disk again as the film; delete
-  `film.parts` when you are done). An export with neither flag leaves those
-  parts alone.
+- `--background` starts it apart from your terminal and returns at once.
+  `ultrafast wait film.mp4` returns when it is done, or after 200 seconds with
+  how far it is (exit code 75: still running; `--for SECONDS` waits that
+  long). `ultrafast stop film.mp4` stops it, `ultrafast jobs` lists what runs.
+  An export in the background that crashes is started again, and goes on
+  from the frames it had. `--background` works with every command that
+  renders.
+- Looks don't wait behind an export, and it lets them go first: a frame comes
+  back nearly as fast while a film renders.
+- `film.mp4` appears when it is whole. Until then the file that was there
+  before stays, or there is none.
+- An export that stops before it is done keeps its frames in `film.parts`,
+  however it stopped: a crash, `kill`, Ctrl-C, a full disk. Run the same
+  command again and it goes on from there. Hardware-encoded H.264 and HEVC
+  lose about the last second; other codecs lose the parts they were in the
+  middle of. (An export that rendered for less than 10 seconds may keep
+  nothing; waiting for an encoder doesn't count.) The film looks the same as
+  one exported in one go. Of hardware-encoded H.264 and HEVC, the data is the
+  same too, but for the rest of the pieces it stopped in (a piece is a shot,
+  or about 250 frames of a long one; shots under two seconds share one).
+- Edit the film and run the same command again: only what changed is
+  rendered. A frame is used again only if rendering it would give the same
+  picture, so change one shot, and only that shot is rendered. The export says
+  which shots it renders. Nothing is kept twice: what hasn't changed is taken
+  out of the film that is there (hardware-encoded MP4 and MOV at constant
+  quality, whose export took more than 10 seconds). The sound is always mixed
+  afresh. The film looks the same as one exported in one go, but its data may
+  not be identical.
+- `--fresh` renders everything (measure an export's speed with it).
+- `--keep-parts` is for the other formats and for `--bitrate`: it keeps the
+  frames of a finished export in `film.parts`. They take as much disk again
+  as the film; delete the folder when you are done.
 - `--log FILE` keeps what the export says. Without it, an export whose output
   is closed (`| head -1`, a script that was killed) stops; one whose output
   nobody reads goes on and never waits for a reader.
@@ -245,4 +282,9 @@ and they run one at a time in the order they came; `flock path command` in
 your own scripts shares the same lock. `check` and `plan` need next to no GPU
 memory and never wait. Without the lock, a frame that other programs left no
 room for frees what its process holds and waits for them, up to
-`ULTRAFAST_GPU_WAIT` seconds (60; 0 fails at once).
+`ULTRAFAST_GPU_WAIT` seconds (60; 0 fails at once). So does an export that
+needs a video encoder when all are in use (a GeForce has 12, for all programs
+together; an export with two or more workers holds one more than it has
+workers). If none comes free it stops and says so, and the same command goes
+on from what it has; one that had no frames yet is encoded by ffmpeg instead,
+which is slower.
