@@ -237,6 +237,11 @@ impl Device {
         Ok(self.clone())
     }
 
+    /// The most bytes of one buffer a kernel can read (every Mac has more).
+    pub fn max_buffer(&self) -> u64 {
+        256 << 20
+    }
+
     /// GPU memory this device has allocated.
     pub fn memory_in_use(&self) -> u64 {
         self.inner.device.currentAllocatedSize() as u64
@@ -787,6 +792,8 @@ impl Drop for CommandList {
 /// frame's arena (per-frame data such as dynamic geometry).
 pub enum BufferBinding<'a> {
     Buffer(&'a Buffer),
+    /// A buffer from a byte on (a multiple of 256).
+    From(&'a Buffer, usize),
     Data(&'a [u8]),
 }
 
@@ -820,6 +827,9 @@ impl CommandList {
         for (i, binding) in b.buffers.iter().enumerate() {
             match binding {
                 BufferBinding::Buffer(buf) => unsafe { self.enc.setBuffer_offset_atIndex(Some(&buf.raw), 0, i + 1) },
+                BufferBinding::From(buf, offset) => unsafe {
+                    self.enc.setBuffer_offset_atIndex(Some(&buf.raw), *offset, i + 1)
+                },
                 BufferBinding::Data(data) => {
                     let offset = self.arena_write(data);
                     unsafe { self.enc.setBuffer_offset_atIndex(Some(&self.arena), offset, i + 1) };
@@ -964,6 +974,7 @@ impl CommandList {
             // Vertices: a persistent buffer, or per-frame data in the arena.
             let (vbuf, voff) = match &d.vertices {
                 BufferBinding::Buffer(b) => ((*b.raw).clone(), 0),
+                BufferBinding::From(b, offset) => ((*b.raw).clone(), *offset),
                 BufferBinding::Data(data) => {
                     let o = self.arena_write(data);
                     Counters::add(&self.device.inner.counters.uploads, 1);

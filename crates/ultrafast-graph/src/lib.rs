@@ -279,7 +279,27 @@ impl Param {
             } => curve::sample_vals(keys, repeated(keys, *repeat, t), *interp, *space),
             Param::Text(_) | Param::Bool(_) => None,
             Param::Computed(c) => Some(c.eval(t)),
+            Param::Expr { expr } => Some(expr.eval_vals(t)),
             other => other.eval(t).map(Vals::Heap),
+        }
+    }
+
+    /// Puts its values at `t` into `out`, as many as fit, and says how many
+    /// there are: like [`Param::eval`], for reading a few numbers often.
+    pub fn eval_to(&self, t: f64, out: &mut [f64]) -> Option<usize> {
+        match self {
+            Param::Number(n) => Some(vals::put(&[*n], out)),
+            Param::Vector(v) => Some(vals::put(v, out)),
+            Param::Animated {
+                keys,
+                repeat,
+                interp,
+                space,
+            } => curve::sample_to(keys, repeated(keys, *repeat, t), *interp, *space, out),
+            Param::Expr { expr } => Some(expr.eval_to(t, out)),
+            Param::Computed(c) => Some(c.eval_to(t, out)),
+            Param::Text(_) | Param::Bool(_) => None,
+            other => other.eval(t).map(|v| vals::put(&v, out)),
         }
     }
 
@@ -299,6 +319,41 @@ impl Param {
             Param::Expr { expr } => Some(expr.eval(t)),
             Param::Computed(c) => Some(c.eval(t).to_vec()),
             Param::Text(_) | Param::Bool(_) => None,
+        }
+    }
+}
+
+/// A param read as `N` numbers at many times, found by its name once: one
+/// number stands for all of them, and what is missing is 0.
+pub enum Nums<'a, const N: usize> {
+    /// The same at any time.
+    Always([f64; N]),
+    /// The param, and what there is when it has no numbers.
+    Over(&'a Param, [f64; N]),
+}
+
+impl<'a, const N: usize> Nums<'a, N> {
+    /// `node`'s `name`; `default` when it has none.
+    pub fn of(node: &'a Node, name: &str, default: [f64; N]) -> Self {
+        match node.params.get(name) {
+            None => Nums::Always(default),
+            Some(p) if p.is_animated() => Nums::Over(p, default),
+            Some(p) => Nums::Always(Nums::Over(p, default).at(0.0)),
+        }
+    }
+
+    /// At local time `t`.
+    pub fn at(&self, t: f64) -> [f64; N] {
+        match self {
+            Nums::Always(v) => *v,
+            Nums::Over(p, default) => {
+                let mut v = [0.0; N];
+                match p.eval_to(t, &mut v) {
+                    None => *default,
+                    Some(1) => [v[0]; N],
+                    Some(_) => v,
+                }
+            }
         }
     }
 }
@@ -1168,6 +1223,56 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three ways to read a value give the same numbers, bit for bit.
+    #[test]
+    fn values_read_the_same_every_way() {
+        let many: Vec<String> = (0..20).map(|i| format!("{i}.5")).collect();
+        let params = [
+            "3.25".to_string(),
+            "[1, -2, 3.5]".into(),
+            "[]".into(),
+            format!("[{}]", many.join(",")),
+            r#""words""#.into(),
+            "true".into(),
+            r#"{"keys": [[0, 1], [1, 5], [2, -3]]}"#.into(),
+            r#"{"keys": [[0, [1, 2]], [1, [5, 6, 7]], [2, [0, -1]]], "interp": "smooth"}"#.into(),
+            r#"{"keys": [[0, 1], [1, 100]], "space": "log", "repeat": "mirror"}"#.into(),
+            r#"{"keys": [[0.5, [4, 5]]]}"#.into(),
+            r#"{"wiggle": {"frequency": 2, "amplitude": [3, 4], "seed": 7}}"#.into(),
+            r#"{"oscillate": {"frequency": 0.5, "amplitude": 12}}"#.into(),
+            r#"{"expr": "1 + wiggle(3, 2, 4) * sin(t)"}"#.into(),
+            r#"{"expr": ["t * 2", "min(t, 1, 0.5)", "sin("]}"#.into(),
+        ];
+        let mut read = 0;
+        for text in params {
+            let Ok(p) = serde_json::from_str::<Param>(&text) else {
+                continue;
+            };
+            read += 1;
+            for t in [-1.0, 0.0, 0.3, 0.5, 1.0, 1.7, 2.0, 2.6, 41.234] {
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                let all = p.eval(t);
+                assert_eq!(
+                    p.eval_vals(t).as_deref().map(bits),
+                    all.as_deref().map(bits),
+                    "{text} at {t}"
+                );
+                for room in [0, 1, 2, 3, 8, 32] {
+                    let mut out = vec![7.0; room];
+                    let n = p.eval_to(t, &mut out);
+                    assert_eq!(n, all.as_ref().map(|v| v.len()), "{text} at {t}");
+                    // (What it has no value for stays as it was.)
+                    let mut want = vec![7.0; room];
+                    for (w, v) in want.iter_mut().zip(all.iter().flatten()) {
+                        *w = *v;
+                    }
+                    assert_eq!(bits(&out), bits(&want), "{text} at {t}");
+                }
+            }
+        }
+        assert!(read >= 12, "only {read} of the params load");
+    }
 
     #[test]
     fn a_bad_key_is_named() {

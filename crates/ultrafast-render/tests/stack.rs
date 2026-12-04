@@ -1,0 +1,787 @@
+//! Stacks: shapes drawn in one go look as they did drawn one by one.
+
+use serde_json::{Value, json};
+use ultrafast_gpu::Device;
+use ultrafast_graph::{Document, Edit};
+use ultrafast_render::plan::GroupKind;
+use ultrafast_render::{FrameReport, Renderer};
+
+const W: u32 = 320;
+const H: u32 = 180;
+
+/// A document of `nodes` (a map) whose picture is `out`, with motion blur.
+fn doc(nodes: &Value, out: &str) -> Document {
+    Document::from_json(
+        &json!({"version": 1, "output": out, "nodes": nodes,
+            "format": {"width": W, "height": H, "fps": 30, "duration": 2,
+                "motion_blur": {"samples": 4, "shutter": 0.5, "max_samples": 16}}})
+        .to_string(),
+    )
+    .unwrap()
+}
+
+/// `layers` (node ids) over one another, the first at the bottom.
+fn pile(nodes: &mut Value, layers: &[String]) -> String {
+    let mut below = "bg".to_string();
+    nodes["bg"] = json!({"op": "solid", "params": {"color": "#c8b890"}});
+    for (i, l) in layers.iter().enumerate() {
+        let id = format!("over{i}");
+        nodes[&id] = json!({"op": "over", "inputs": {"fg": l, "bg": below}});
+        below = id;
+    }
+    below
+}
+
+fn renderer(stacks: bool) -> Renderer {
+    let mut r = Renderer::new_on_demand(Device::new().unwrap()).unwrap();
+    r.set_stacks(stacks);
+    r
+}
+
+fn stacks(r: &Renderer) -> usize {
+    let groups = &r.plan().unwrap().groups;
+    groups.iter().filter(|g| g.kind == GroupKind::Stack).count()
+}
+
+/// Draws `d` at `t` in stacks and, to compare, exactly: every layer alone, all
+/// of them at every blur step. Returns the worst difference (levels), how many
+/// channels are off by more than `over`, and the stack's report.
+fn both(d: &Document, t: f64, over: u8) -> (u8, usize, FrameReport) {
+    let mut new = renderer(true);
+    let (a, report) = new.render_rgba8(d, t).unwrap();
+    assert!(stacks(&new) > 0, "no stack in the plan");
+    let mut old = renderer(false);
+    let (still, before) = old.render_rgba8(d, t).unwrap();
+    assert_eq!(stacks(&old), 0);
+    assert_eq!(report.mb_samples, before.mb_samples, "blur steps at t={t}");
+    let b = match report.mb_samples {
+        1 => still,
+        _ => {
+            old.set_full_motion_blur(true);
+            old.render_rgba8(d, t).unwrap().0
+        }
+    };
+    let diff = |(x, y): (&u8, &u8)| x.abs_diff(*y);
+    let worst = a.iter().zip(&b).map(diff).max().unwrap();
+    let off = a.iter().zip(&b).map(diff).filter(|d| *d > over).count();
+    (worst, off, report)
+}
+
+/// Numbers that look random, the same every time.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn of(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.roll()
+    }
+}
+
+fn color(d: &mut Dice) -> String {
+    let c = [0, 1, 2].map(|_| d.of(20.0, 235.0) as u8);
+    // One in three is see-through.
+    let a = if d.roll() < 0.33 { d.of(40.0, 220.0) as u8 } else { 255 };
+    format!("#{:02x}{:02x}{:02x}{a:02x}", c[0], c[1], c[2])
+}
+
+/// A polygon of `n` corners around (x, y), which may cross itself.
+fn polygon(d: &mut Dice, n: usize, x: f64, y: f64, size: f64) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        let (px, py) = (x + d.of(-size, size), y + d.of(-size, size));
+        s += &format!("{}{px:.2} {py:.2}", if i == 0 { "M" } else { "L" });
+    }
+    s + "Z"
+}
+
+/// `n` polygons all over the frame and past its edges, some of them moving.
+fn polygons(seed: u64, n: usize, moving: bool) -> Document {
+    let mut d = Dice(seed);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..n {
+        let size = [3.0, 12.0, 40.0, 200.0, 900.0][(d.roll() * 5.0) as usize % 5];
+        let (x, y) = (d.of(-40.0, W as f64 + 40.0), d.of(-30.0, H as f64 + 30.0));
+        let sides = 3 + (d.roll() * 9.0) as usize;
+        let mut p = json!({"d": polygon(&mut d, sides, 0.0, 0.0, size), "color": color(&mut d), "position": [x, y]});
+        if d.roll() < 0.4 {
+            p["fill_rule"] = json!("evenodd");
+        }
+        if d.roll() < 0.5 {
+            p["rotation"] = json!(d.of(0.0, 360.0));
+        }
+        if d.roll() < 0.3 {
+            p["scale"] = json!([d.of(-2.0, 2.0), d.of(0.2, 3.0)]);
+        }
+        if moving && d.roll() < 0.5 {
+            let to = [x + d.of(-300.0, 300.0), y + d.of(-200.0, 200.0)];
+            p["position"] = json!({"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": to}]});
+        }
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let out = pile(&mut nodes, &layers);
+    doc(&nodes, &out)
+}
+
+/// Straight-edged shapes: nothing is rounded differently but the last bit.
+#[test]
+fn polygons_match_those_drawn_one_by_one() {
+    for seed in 1..7 {
+        let d = polygons(seed * 7919, 60, false);
+        let (worst, off, report) = both(&d, 0.5, 1);
+        assert_eq!(report.mb_samples, 1);
+        assert!(
+            worst <= 2 && off < 40,
+            "still, seed {seed}: worst {worst}, {off} off by more than 1"
+        );
+        let d = polygons(seed * 104729, 60, true);
+        let (worst, off, report) = both(&d, 0.5, 1);
+        assert!(report.mb_samples > 1);
+        assert!(
+            worst <= 2 && off < 40,
+            "moving, seed {seed}: worst {worst}, {off} off by more than 1"
+        );
+    }
+}
+
+/// Edges on the lines between tiles, and along them.
+#[test]
+fn edges_on_tile_borders_match() {
+    let rect = |x: i32, y: i32, w: i32, h: i32| format!("M{x} {y}h{w}v{h}h{}Z", -w);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    let shapes = [
+        rect(16, 16, 16, 16),
+        rect(32, 16, 48, 32),
+        rect(0, 0, 16, 180),
+        rect(304, 0, 16, 180),
+        rect(-16, 64, 352, 16),
+        rect(-100, -100, 116, 116),
+        rect(160, 160, 400, 400),
+        // Corners that meet at tile corners, from every side.
+        "M64 64L128 128L64 128Z".into(),
+        "M128 64L192 64L128 128Z".into(),
+        "M192 64L256 64L256 128Z".into(),
+        "M256 128L192 128L192 64Z".into(),
+        // Crossing tile corners exactly.
+        "M0 0L160 160L176 160L16 0Z".into(),
+        "M320 0L160 160L176 160L320 16Z".into(),
+        // A hole, and the same outline wound twice.
+        "M100 20h80v80h-80Z M120 40v40h40v-40Z".into(),
+        "M200 100h60v60h-60Z M200 100h60v60h-60Z".into(),
+        // Thin, along and across the borders.
+        rect(47, 10, 1, 150),
+        rect(48, 10, 1, 150),
+        rect(10, 79, 300, 1),
+        rect(10, 80, 300, 1),
+        "M15.99 100L16.01 100L16.01 170L15.99 170Z".into(),
+    ];
+    let mut dice = Dice(99);
+    for (i, s) in shapes.iter().enumerate() {
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": {"d": s, "color": color(&mut dice)}});
+        layers.push(id);
+    }
+    let out = pile(&mut nodes, &layers);
+    let (worst, off, _) = both(&doc(&nodes, &out), 0.5, 1);
+    assert!(worst <= 2 && off < 20, "worst {worst}, {off} off by more than 1");
+}
+
+/// Curves, strokes and outlines that change, under a camera that turns and
+/// zooms: cut into lines a little differently, so edges may differ a little.
+#[test]
+fn curves_under_a_camera_match_closely() {
+    let mut d = Dice(5);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..24 {
+        let (x, y) = (d.of(0.0, 320.0), d.of(0.0, 180.0));
+        let r = d.of(8.0, 50.0);
+        let mut p = json!({"d": format!("M{x} {y}c{r} {} {r} {r} 0 {r}s{} {} {} {}Z", -r, -r, -r, -r, -r), "color": color(&mut d)});
+        match i % 6 {
+            1 => {
+                p["stroke"] = json!(5);
+                p["join"] = json!("round");
+                p["cap"] = json!("round");
+            }
+            2 => {
+                p["stroke"] = json!(4);
+                p["trim_end"] = json!({"keys": [{"t": 0, "v": 0.2, "ease": "linear"}, {"t": 1, "v": 1}]});
+            }
+            3 => {
+                p["to"] = json!(format!("M{x} {y}l{r} {r}l{} {r}Z", -2.0 * r));
+                p["morph"] = json!({"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": 1}]});
+            }
+            4 => p["rough"] = json!([2.0, 9.0]),
+            _ => {}
+        }
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let pile = pile(&mut nodes, &layers);
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": {
+        "position": {"keys": [{"t": 0, "v": [60, 60], "ease": "linear"}, {"t": 1, "v": [260, 120]}]},
+        "rotation": {"keys": [{"t": 0, "v": -20, "ease": "linear"}, {"t": 1, "v": 30}]},
+        "scale": {"keys": [{"t": 0, "v": [0.6], "ease": "linear"}, {"t": 1, "v": [2.6]}]}}});
+    nodes["sky"] = json!({"op": "solid", "params": {"color": "#304050"}});
+    nodes["all"] = json!({"op": "over", "inputs": {"fg": "cam", "bg": "sky"}});
+    let d = doc(&nodes, "all");
+    for t in [0.2, 0.5, 0.8] {
+        let (worst, off, report) = both(&d, t, 4);
+        assert!(report.mb_samples > 1);
+        // (Outlines are cut within a tenth of a texel: at most that much of
+        // an edge's contrast.)
+        assert!(
+            worst <= 26 && off < 900,
+            "t={t}: worst {worst}, {off} off by more than 4"
+        );
+    }
+}
+
+/// One camera over many shapes is worked out once: for all of them, also
+/// while the shape it is worked out for is hidden.
+#[test]
+fn a_camera_blurs_all_it_moves_whichever_shapes_show() {
+    let mut d = Dice(29);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..14 {
+        let (x, y) = (d.of(-100.0, 100.0), d.of(-60.0, 60.0));
+        let p = json!({"d": polygon(&mut d, 5, x, y, 40.0), "color": color(&mut d)});
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let pile = pile(&mut nodes, &layers);
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": {
+        "position": {"keys": [{"t": 0, "v": [20, 90], "ease": "linear"}, {"t": 1, "v": [300, 90]}]}}});
+    // Hidden: faded out, or not in its window.
+    let mut faded = nodes.clone();
+    faded["p0"]["params"]["opacity"] = json!(0);
+    let mut later = nodes.clone();
+    later["over0"]["timing"] = json!({"in": 1.5});
+    let mut most = nodes.clone();
+    for i in 0..13 {
+        most[format!("over{i}")]["timing"] = json!({"in": 1.5});
+    }
+    for nodes in [nodes, faded, later, most] {
+        let (worst, off, report) = both(&doc(&nodes, "cam"), 0.5, 1);
+        assert!(report.mb_samples > 1);
+        assert!(worst <= 2 && off < 40, "worst {worst}, {off} off by more than 1");
+    }
+}
+
+/// Layers faded and masked together, pictures among the shapes, windows.
+#[test]
+fn fades_masks_pictures_and_windows_match() {
+    let mut d = Dice(17);
+    let mut nodes = json!({});
+    let mut shape = |nodes: &mut Value, id: &str, x: f64, y: f64, size: f64, moves: bool| {
+        let mut p = json!({"d": polygon(&mut d, 6, 0.0, 0.0, size), "color": color(&mut d), "position": [x, y]});
+        if moves {
+            p["position"] =
+                json!({"keys": [{"t": 0, "v": [x - 60.0, y], "ease": "linear"}, {"t": 1, "v": [x + 60.0, y]}]});
+        }
+        nodes[id] = json!({"op": "path", "params": p});
+    };
+    for (i, moves) in [
+        false, true, true, false, true, false, true, false, true, true, true, false,
+    ]
+    .iter()
+    .enumerate()
+    {
+        shape(
+            &mut nodes,
+            &format!("s{i}"),
+            30.0 + 24.0 * i as f64,
+            60.0 + 7.0 * i as f64,
+            60.0,
+            *moves,
+        );
+    }
+    let over = |a: &str, b: &str| json!({"op": "over", "inputs": {"fg": a, "bg": b}});
+    let fade = |from: f64, to: f64| json!({"keys": [{"t": 0, "v": from, "ease": "linear"}, {"t": 1, "v": to}]});
+    nodes["bg"] = json!({"op": "gradient", "params": {"kind": "linear", "a": "#203040", "b": "#a08060", "start": [0, 0], "end": [320, 180]}});
+    // A group at half strength, a group that fades, one lone layer that does.
+    nodes["g1"] = over("s1", "s0");
+    nodes["half"] = json!({"op": "opacity", "params": {"opacity": 0.5}, "inputs": {"source": "g1"}});
+    nodes["g2"] = over("s3", "s2");
+    nodes["fading"] = json!({"op": "opacity", "params": {"opacity": fade(1.0, 0.1)}, "inputs": {"source": "g2"}});
+    nodes["o1"] = over("half", "bg");
+    nodes["o2"] = over("fading", "o1");
+    nodes["o3"] = json!({"op": "over", "params": {"opacity": fade(0.2, 0.9)}, "inputs": {"fg": "s4", "bg": "o2"}});
+    // A group in a group, both faded.
+    nodes["g3"] = over("s6", "s5");
+    nodes["in"] = json!({"op": "opacity", "params": {"opacity": 0.7}, "inputs": {"source": "g3"}});
+    nodes["g4"] = over("s7", "in");
+    nodes["o4"] = json!({"op": "over", "params": {"opacity": 0.6}, "inputs": {"fg": "g4", "bg": "o3"}});
+    // Masks: a matte that moves, and what it leaves out.
+    nodes["m1"] = json!({"op": "mask", "inputs": {"source": "s8", "matte": "s9"}});
+    nodes["m2"] =
+        json!({"op": "mask", "params": {"mode": "alpha_inverted"}, "inputs": {"source": "s10", "matte": "s11"}});
+    nodes["o5"] = over("m1", "o4");
+    nodes["o6"] = over("m2", "o5");
+    // A picture among the shapes, faded.
+    nodes["glow"] = json!({"op": "gradient", "params": {"kind": "radial", "a": "#ffe0a0c0", "b": "#ffe0a000", "center": [220, 90], "radius": 80}});
+    nodes["o7"] = json!({"op": "over", "params": {"opacity": 0.8}, "inputs": {"fg": "glow", "bg": "o6"}});
+    // Windows: one open, one shut.
+    shape(&mut nodes, "w0", 80.0, 120.0, 40.0, true);
+    shape(&mut nodes, "w1", 240.0, 120.0, 40.0, true);
+    nodes["o8"] = over("w0", "o7");
+    nodes["o8"]["timing"] = json!({"in": 0.2, "out": 1.5});
+    nodes["o9"] = over("w1", "o8");
+    nodes["o9"]["timing"] = json!({"in": 1.5});
+    let d = doc(&nodes, "o9");
+    for t in [0.3, 0.6] {
+        let (worst, off, report) = both(&d, t, 1);
+        assert!(report.mb_samples > 1);
+        assert!(
+            worst <= 3 && off < 200,
+            "t={t}: worst {worst}, {off} off by more than 1"
+        );
+    }
+}
+
+/// More layers than one list holds, in one tile.
+#[test]
+fn thousands_of_layers_match() {
+    let mut d = Dice(3);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..4700 {
+        let (x, y) = (d.of(60.0, 110.0), d.of(60.0, 110.0));
+        let p = json!({"d": polygon(&mut d, 3, x, y, 3.0), "color": color(&mut d)});
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    nodes["p4699"]["params"]["position"] =
+        json!({"keys": [{"t": 0, "v": [0, 0], "ease": "linear"}, {"t": 1, "v": [300, 0]}]});
+    let out = pile(&mut nodes, &layers);
+    let d = doc(&nodes, &out);
+    let mut new = renderer(true);
+    let (a, _) = new.render_rgba8(&d, 0.5).unwrap();
+    // (Drawn one by one it would take minutes on a CPU: checked in halves,
+    // each within one list.)
+    let half = |range: std::ops::Range<usize>| {
+        let mut n = nodes.clone();
+        let out = pile(&mut n, &layers[range]);
+        renderer(true).render_rgba8(&doc(&n, &out), 0.5).unwrap().0
+    };
+    let top = half(4096..4700);
+    let mut same = 0;
+    for (x, y) in a.chunks(4).zip(top.chunks(4)) {
+        same += (x.iter().zip(y).all(|(a, b)| a.abs_diff(*b) <= 1)) as usize;
+    }
+    // Where the top layers hide the rest it is theirs.
+    assert!(
+        same > (W * H) as usize * 9 / 10,
+        "{same} texels as the top 604 layers leave them"
+    );
+    let bottom = half(0..4096);
+    assert_ne!(a, bottom, "the layers past the first list are drawn");
+}
+
+/// What an edit changes shows in the next frame: the same renderer draws the
+/// edited document as a new one does.
+#[test]
+fn edits_show() {
+    let mut d = Dice(37);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..12 {
+        let (x, y) = (d.of(0.0, 320.0), d.of(0.0, 180.0));
+        let p = json!({"d": polygon(&mut d, 6, 0.0, 0.0, 70.0), "color": color(&mut d),
+            "position": {"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": [x + 90.0, y]}]}});
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    // (The layers the edits are of, in sight of the mask.)
+    for (i, y) in [(3, 70), (9, 80), (10, 90), (11, 100)] {
+        nodes[format!("p{i}")]["params"]["position"] =
+            json!({"keys": [{"t": 0, "v": [60 + 10 * i, y], "ease": "linear"}, {"t": 1, "v": [150 + 10 * i, y]}]});
+    }
+    let matte = json!({"d": "M40 20h220v120h-220Z", "color": "#808080c0"});
+    nodes["matte"] = json!({"op": "path", "params": matte});
+    let out = pile(&mut nodes, &layers);
+    nodes["m"] = json!({"op": "mask", "inputs": {"source": out, "matte": "matte"}});
+    nodes["ground"] = json!({"op": "solid", "params": {"color": "#204060"}});
+    nodes["all"] = json!({"op": "over", "inputs": {"fg": "m", "bg": "ground"}});
+    let mut d = doc(&nodes, "all");
+    let mut r = renderer(true);
+    let mut before = r.render_rgba8(&d, 0.5).unwrap().0;
+    let edits = [
+        json!({"edit": "set_param", "node": "p11", "param": "color", "value": "#ff2030"}),
+        json!({"edit": "set_param", "node": "p11", "param": "d", "value": "M-30 -20h60v40h-60Z"}),
+        json!({"edit": "set_param", "node": "p11", "param": "texture", "value": "paper"}),
+        json!({"edit": "set_param", "node": "over10", "param": "opacity", "value": 0.4}),
+        json!({"edit": "set_param", "node": "over9", "param": "space", "value": "srgb"}),
+        json!({"edit": "set_param", "node": "m", "param": "mode", "value": "luma"}),
+        json!({"edit": "set_param", "node": "m", "param": "mode", "value": "alpha_inverted"}),
+        json!({"edit": "set_param", "node": "p3", "param": "position", "value": [160, 90]}),
+    ];
+    for e in edits {
+        d.apply(&[serde_json::from_value::<Edit>(e.clone()).unwrap()]).unwrap();
+        let after = r.render_rgba8(&d, 0.5).unwrap().0;
+        let fresh = renderer(true).render_rgba8(&d, 0.5).unwrap().0;
+        assert!(after == fresh, "after {e}");
+        assert!(after != before, "{e} shows nothing");
+        before = after;
+    }
+}
+
+/// A frame takes the blur steps it took: a turned shape is measured on its own
+/// box, not on a box around its box, and one that changes while the shutter is
+/// open as it is at the frame's time.
+#[test]
+fn a_frame_takes_as_many_blur_steps_as_before() {
+    let turn = |from: f64, to: f64| json!({"keys": [{"t": 0, "v": from, "ease": "linear"}, {"t": 1, "v": to}]});
+    let fast = [
+        // A square stood on a corner, lying flat at 0.5.
+        (
+            "turned",
+            json!({"d": "M0 -60L60 0L0 60L-60 0Z", "rotation": turn(-315.0, 405.0)}),
+        ),
+        // Many times its size by the time the shutter shuts.
+        (
+            "growing",
+            json!({"d": "M-10 -10h20v20h-20Z", "to": "M-70 -70h140v140h-140Z", "rotation": turn(0.0, 720.0),
+                "morph": {"keys": [{"t": 0.49, "v": 0, "ease": "linear"}, {"t": 0.51, "v": 1}]}}),
+        ),
+    ];
+    for (what, mut p) in fast {
+        let mut d = Dice(61);
+        let mut nodes = json!({});
+        let mut layers = Vec::new();
+        for i in 0..10 {
+            let (x, y) = (d.of(0.0, 320.0), d.of(0.0, 180.0));
+            let still = json!({"d": polygon(&mut d, 5, x, y, 20.0), "color": color(&mut d)});
+            let id = format!("p{i}");
+            nodes[&id] = json!({"op": "path", "params": still});
+            layers.push(id);
+        }
+        p["position"] = json!([160, 90]);
+        p["color"] = json!("#c04030");
+        nodes["fast"] = json!({"op": "path", "params": p});
+        layers.push("fast".into());
+        let out = pile(&mut nodes, &layers);
+        let (worst, off, report) = both(&doc(&nodes, &out), 0.5, 4);
+        // Between the fewest and the most: the count is the movement's.
+        assert!(
+            (5..16).contains(&report.mb_samples),
+            "{what}: {} steps",
+            report.mb_samples
+        );
+        assert!(
+            worst <= 26 && off < 900,
+            "{what}: worst {worst}, {off} off by more than 4"
+        );
+    }
+}
+
+/// What is under the pointer, and where it is, is told the same whichever way
+/// the shapes are drawn.
+#[test]
+fn pointing_finds_the_shape_that_is_drawn_there() {
+    let mut d = Dice(53);
+    let mut nodes = json!({});
+    let mut layers = vec!["under".to_string(), "wall".to_string()];
+    let line = |from: Value, to: Value| json!({"keys": [{"t": 0, "v": from, "ease": "linear"}, {"t": 1, "v": to}]});
+    for i in 0..16 {
+        let (x, y) = (d.of(-70.0, 70.0), d.of(-40.0, 40.0));
+        let mut p = json!({"d": polygon(&mut d, 5, 0.0, 0.0, 16.0), "color": "#c04030", "position": [x, y]});
+        match i % 4 {
+            1 => p["rotation"] = json!(d.of(20.0, 70.0)),
+            2 => p["scale"] = json!([d.of(0.4, 2.0), d.of(0.4, 2.0)]),
+            3 => p["position"] = line(json!([x, y]), json!([x + 100.0, y + 12.0])),
+            _ => {}
+        }
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let path = |d: &str, at: [f64; 2]| json!({"op": "path", "params": {"d": d, "position": at, "color": "#2040c0"}});
+    // A square stood on a corner, turned until it lies flat.
+    nodes["mark"] = path("M0 -10L10 0L0 10L-10 0Z", [30.0, -20.0]);
+    nodes["mark"]["params"]["rotation"] = json!(45);
+    // Not to be seen: under the wall, see-through, not yet there, past the edge.
+    nodes["under"] = path("M-30 -30h60v60h-60Z", [0.0, 0.0]);
+    nodes["wall"] = json!({"op": "solid", "params": {"color": "#8090a0"}});
+    nodes["gone"] = path("M-30 -30h60v60h-60Z", [0.0, 0.0]);
+    nodes["gone"]["params"]["opacity"] = json!(0);
+    nodes["late"] = path("M-30 -30h60v60h-60Z", [0.0, 0.0]);
+    nodes["off"] = path("M-30 -30h60v60h-60Z", [900.0, 0.0]);
+    let hidden = ["under", "gone", "late", "off"];
+    layers.extend(["mark", "gone", "late", "off"].map(String::from));
+    let pile = pile(&mut nodes, &layers);
+    let late = layers.iter().position(|l| l == "late").unwrap();
+    nodes[format!("over{late}")]["timing"] = json!({"in": 1.8});
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": {
+        "anchor": [0, 0],
+        "position": line(json!([100, 90]), json!([160, 90])),
+        "rotation": line(json!(-12), json!(0)),
+        "scale": line(json!([1.6]), json!([2.0]))}});
+    let d = doc(&nodes, "cam");
+    let told = |new: bool, t: f64| {
+        let mut r = renderer(new);
+        let (_, report) = r.render_rgba8(&d, t).unwrap();
+        assert_eq!(stacks(&r) > 0, new);
+        let mut seen: Vec<_> = r.visible(&d, t).into_iter().map(|v| v.element).collect();
+        seen.sort_by(|a, b| a.part.cmp(&b.part));
+        (r, report, seen)
+    };
+    // Moving (a shape is told where it is within the shutter), and at rest.
+    for (t, moving, close) in [(0.5, true, 3.5), (1.5, false, 0.15)] {
+        let (new, report, seen) = told(true, t);
+        let (old, _, before) = told(false, t);
+        assert_eq!(report.mb_samples > 1, moving, "t={t}");
+        let parts: Vec<&str> = seen.iter().map(|e| e.part.as_str()).collect();
+        assert_eq!(
+            parts,
+            before.iter().map(|e| e.part.as_str()).collect::<Vec<_>>(),
+            "t={t}"
+        );
+        for h in hidden {
+            assert!(!parts.contains(&h), "t={t}: {h} is not on screen");
+        }
+        for (a, b) in seen.iter().zip(&before) {
+            let off = a
+                .bounds
+                .iter()
+                .zip(b.bounds)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(off <= close, "t={t}: {a:?}, {b:?} one by one");
+        }
+        if moving {
+            continue;
+        }
+        let mark = seen.iter().find(|e| e.part == "mark").unwrap().bounds;
+        for (got, want) in mark.iter().zip([205.86f32, 35.86, 234.14, 64.14]) {
+            assert!((got - want).abs() < 0.2, "{mark:?}");
+        }
+        let mut found = std::collections::BTreeSet::new();
+        for y in (3..H).step_by(8) {
+            for x in (3..W).step_by(8) {
+                let (x, y) = (x as f32 + 0.37, y as f32 + 0.41);
+                // (On an edge the last bit decides.)
+                let edge = |e: &ultrafast_render::Picked| {
+                    let b = e.bounds;
+                    [x - b[0], x - b[2], y - b[1], y - b[3]].iter().any(|v| v.abs() < 0.2)
+                };
+                if seen.iter().any(edge) {
+                    continue;
+                }
+                let at = |r: &Renderer| r.pick(&d, t, x, y).map(|p| p.part);
+                let part = at(&new);
+                assert_eq!(part, at(&old), "at {x}, {y}");
+                found.extend(part);
+            }
+        }
+        assert!(found.len() >= 8, "{found:?}");
+    }
+}
+
+/// Little memory means bands; they look the same to the last bit.
+#[test]
+fn bands_are_the_same_picture() {
+    let d = polygons(31, 80, true);
+    let mut whole = renderer(true);
+    let (a, _) = whole.render_rgba8(&d, 0.5).unwrap();
+    let mut bands = renderer(true);
+    bands.set_stack_scratch(200_000);
+    let (b, _) = bands.render_rgba8(&d, 0.5).unwrap();
+    assert_eq!(a, b);
+}
+
+/// A frame of a stack is the same whichever frames were drawn before.
+#[test]
+fn a_stack_does_not_depend_on_the_frames_before() {
+    let mut d = Dice(11);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..20 {
+        let (x, y) = (d.of(0.0, 320.0), d.of(0.0, 180.0));
+        let r = d.of(8.0, 60.0);
+        let p = json!({"d": format!("M{x} {y}c{r} {} {r} {r} 0 {r}Z", -r), "color": color(&mut d)});
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let pile = pile(&mut nodes, &layers);
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": {
+        "scale": {"keys": [{"t": 0, "v": [3.0], "ease": "linear"}, {"t": 1, "v": [0.5]}]}}});
+    let d = doc(&nodes, "cam");
+    let (alone, _) = renderer(true).render_rgba8(&d, 0.5).unwrap();
+    let mut going = renderer(true);
+    for k in 0..8 {
+        going.render_rgba8(&d, 0.1 + 0.05 * k as f64).unwrap();
+    }
+    let (after, _) = going.render_rgba8(&d, 0.5).unwrap();
+    assert_eq!(alone, after);
+}
+
+/// A stack that reads something blurred step by step is drawn step by step
+/// with it.
+#[test]
+fn a_moving_picture_in_a_stack_matches() {
+    let mut d = Dice(23);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..12 {
+        let (x, y) = (d.of(0.0, 320.0), d.of(0.0, 180.0));
+        let p = json!({"d": polygon(&mut d, 5, 0.0, 0.0, 50.0), "color": color(&mut d),
+            "position": {"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": [x + 200.0, y]}]}});
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    nodes["words"] = json!({"op": "text", "params": {"text": "winter", "size": 50, "color": "#ffffff",
+        "position": {"keys": [{"t": 0, "v": [20, 90], "ease": "linear"}, {"t": 1, "v": [300, 90]}]}}});
+    layers.insert(6, "words".into());
+    let out = pile(&mut nodes, &layers);
+    let d = doc(&nodes, &out);
+    let (worst, off, report) = both(&d, 0.5, 2);
+    assert!(report.mb_samples > 1);
+    assert!(worst <= 4 && off < 200, "worst {worst}, {off} off by more than 2");
+}
+
+/// Outlines that change all the time: another one at every blur step, and
+/// more steps than outlines are kept for.
+#[test]
+fn outlines_that_change_at_every_step_match() {
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    let mut dice = Dice(53);
+    for i in 0..9 {
+        let (y, wide, color) = (20 + 16 * i, 300 + 20 * i, color(&mut dice));
+        let p = json!({"d": format!("M30 {y}L290 {}", y + 10), "color": color,
+            "stroke": {"keys": [{"t": 0, "v": [1], "ease": "linear"}, {"t": 1, "v": [wide]}]}});
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let out = pile(&mut nodes, &layers);
+    let mut d = doc(&nodes, &out);
+    let mb = d.format.motion_blur.as_mut().unwrap();
+    (mb.samples, mb.max_samples) = (128, None);
+    let (worst, _, report) = both(&d, 0.2, 2);
+    assert_eq!(report.mb_samples, 128);
+    // (Layers drawn one by one add up their steps in 16-bit floats: at 128
+    // that alone is off by 4, the more steps the more.)
+    assert!(worst <= 5, "worst {worst}");
+}
+
+/// Shapes far off the frame, huge, or scaled to nothing cost and show nothing
+/// wrong.
+#[test]
+fn far_huge_and_vanishing_shapes_match() {
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    let mut d = Dice(41);
+    let shapes = [
+        ("M-100000 -100000H100000V100000H-100000Z", json!({})),
+        ("M0 0L200000 100000L0 100000Z", json!({})),
+        ("M-5000 90L5000 91L5000 95L-5000 94Z", json!({})),
+        ("M400 10h50v50h-50Z", json!({})),
+        ("M-90 10h50v50h-50Z", json!({})),
+        ("M0 0h50v50h-50Z", json!({"position": [100, 400]})),
+        ("M0 0h50v50h-50Z", json!({"position": [100, 60], "scale": [0, 1]})),
+        ("M0 0h50v50h-50Z", json!({"position": [100, 60], "scale": [0, 0]})),
+        ("M0 0h50v50h-50Z", json!({"position": [160, 60], "scale": [1e-7, 1e-7]})),
+        (
+            "M0 0h0.02v0.02h-0.02Z",
+            json!({"position": [160, 60], "scale": [4000, 2000]}),
+        ),
+        ("M10 10", json!({})),
+        ("M10 10L20 20", json!({})),
+    ];
+    for (i, (path, more)) in shapes.iter().enumerate() {
+        let mut p = more.clone();
+        p["d"] = json!(path);
+        p["color"] = json!(color(&mut d));
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let out = pile(&mut nodes, &layers);
+    let (worst, off, _) = both(&doc(&nodes, &out), 0.5, 1);
+    assert!(worst <= 2 && off < 60, "worst {worst}, {off} off by more than 1");
+}
+
+/// Big curves, and thin strokes of them, under a camera that turns (36 degrees
+/// in a second) at `size`.
+fn turning(size: f64) -> Document {
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..6 {
+        let (x, y) = (20.0 + 50.0 * i as f64, 30.0 + 22.0 * i as f64);
+        let r = 34.0 + 6.0 * i as f64;
+        let color = ["#2b2b30", "#a04a3a", "#30506a"][i % 3];
+        let d = format!("M{x} {y}c{r} {} {r} {r} 0 {r}s{} {} {} {}Z", -r, -r, -r, -r, -r);
+        let mut p = json!({"d": d, "color": color});
+        if i % 2 == 1 {
+            p["stroke"] = json!(1.5);
+            p["color"] = json!("#101014");
+        }
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let pile = pile(&mut nodes, &layers);
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": {
+        "anchor": [160, 90], "position": [160, 90], "scale": size,
+        "rotation": {"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": 36}]}}});
+    nodes["sky"] = json!({"op": "solid", "params": {"color": "#d9cf9a"}});
+    nodes["all"] = json!({"op": "over", "inputs": {"fg": "cam", "bg": "sky"}});
+    doc(&nodes, "all")
+}
+
+/// A stack that only turns is drawn at 1, 0.5, 2 and the like as at a size
+/// next to it, at every angle.
+#[test]
+fn a_stack_that_turns_is_drawn_as_at_a_hair_less() {
+    for size in [1.0, 0.5, 2.0, 2f64.sqrt()] {
+        let (a, b) = (turning(size), turning(size * (1.0 - 1e-7)));
+        let (mut r, mut s) = (renderer(true), renderer(true));
+        for k in 0..12 {
+            let t = 0.04 + 0.075 * k as f64;
+            let (x, report) = r.render_rgba8(&a, t).unwrap();
+            let (y, _) = s.render_rgba8(&b, t).unwrap();
+            assert!(report.mb_samples > 1, "no blur at t={t}");
+            let worst = x.iter().zip(&y).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+            assert!(
+                worst <= 2,
+                "size {size}, t={t}: {worst} levels from a hair's difference"
+            );
+        }
+    }
+}
+
+/// Sizes a hundred-thousandth apart, across every size where lines are added or
+/// taken away, look the same.
+#[test]
+fn nothing_jumps_as_a_stack_changes_its_size() {
+    let mut r = renderer(true);
+    for around in [0.5, 2f64.sqrt() / 2.0, 1.0, 2f64.sqrt(), 2.0, 1.1, 1.37] {
+        let mut before: Option<Vec<u8>> = None;
+        for i in -12..=12 {
+            let (now, _) = r.render_rgba8(&turning(around * (1.0 + i as f64 * 1e-5)), 0.5).unwrap();
+            if let Some(b) = &before {
+                let worst = now.iter().zip(b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                assert!(worst <= 2, "around {around}, step {i}: {worst} levels");
+            }
+            before = Some(now);
+        }
+    }
+}

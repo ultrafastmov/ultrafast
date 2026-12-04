@@ -9,7 +9,7 @@
 //! | 1..=16  | input sampled images (T0..T15)   | texture(1..)     |
 //! | 17      | sampler (bilinear, clamp-to-zero)| sampler(0)       |
 //! | 18      | params storage buffer (arena)    | buffer(0)        |
-//! | 19..    | extra storage buffers (B1, B2)   | buffer(1..)      |
+//! | 19..    | extra storage buffers (B1..B5)   | buffer(1..)      |
 //!
 //! Images live in GENERAL layout for their whole life. Command lists track
 //! what each command reads and writes and put a memory barrier only before a
@@ -56,7 +56,20 @@ enum Dedicated {
 const MAX_INPUTS: u32 = 16;
 const BINDING_SAMPLER: u32 = 17;
 const BINDING_PARAMS: u32 = 18;
-const EXTRA_BUFFERS: u32 = 2;
+const EXTRA_BUFFERS: u32 = 5;
+/// Commands recorded before the GPU gets them. It starts on a long frame
+/// while the rest is being recorded; and handing over a very long one at
+/// once, the driver waits until the GPU has worked through most of it.
+const PIECE: usize = 1024;
+/// The same for a driver that runs on the CPU: it keeps what each command
+/// needs until it has run them all.
+const CPU_PIECE: usize = 512;
+/// And while what is drawn may be told to stop: what it draws in takes its
+/// memory only once it is worked off.
+const MINDED_PIECE: usize = 16;
+/// Pieces a list is handed over in at most (but for those it is minded with),
+/// and how many of them have their time taken.
+const MAX_PIECES: u32 = 256;
 
 fn err(e: impl std::fmt::Display) -> GpuError {
     GpuError::Execution(e.to_string())
@@ -148,6 +161,28 @@ fn hash128(parts: &[&[u8]]) -> u128 {
     ((half(0x9e37_79b9) as u128) << 64) | half(0x7f4a_7c15) as u128
 }
 
+/// Which bindings pipelines are made for (one list per set), for the keys of
+/// their stored binaries. A driver can use one made for other bindings no
+/// better than none at all, and would compile the pipeline in every run: the
+/// key said that it is stored.
+fn bindings_key(sets: &[&[vk::DescriptorSetLayoutBinding]]) -> u128 {
+    let bytes = |set: &[vk::DescriptorSetLayoutBinding]| -> Vec<u8> {
+        set.iter()
+            .flat_map(|b| {
+                [
+                    b.binding,
+                    b.descriptor_type.as_raw() as u32,
+                    b.descriptor_count,
+                    b.stage_flags.as_raw(),
+                ]
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    };
+    let sets: Vec<Vec<u8>> = sets.iter().map(|s| bytes(s)).collect();
+    hash128(&sets.iter().map(|s| &s[..]).collect::<Vec<_>>())
+}
+
 /// Creates a pipeline through its own stored driver binary: a pipeline
 /// built before (by any process, for this driver) loads in place of a
 /// driver compile; a new one is compiled and its binary written next to
@@ -220,9 +255,10 @@ struct RawBuffer {
 struct Slot {
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
-    /// Further buffers of long lists (see [`CommandList::next_buffer_if_long`]).
+    /// For the later pieces of long lists.
     more: Vec<vk::CommandBuffer>,
     fence: vk::Fence,
+    /// When each piece started and ended.
     queries: vk::QueryPool,
     arena: RawBuffer,
     generation: u64,
@@ -270,6 +306,8 @@ struct Inner {
     pipeline_layout: vk::PipelineLayout,
     draw_set_layout: vk::DescriptorSetLayout,
     draw_layout: vk::PipelineLayout,
+    /// [`bindings_key`] of both.
+    bindings: u128,
     sampler: vk::Sampler,
     oneshot: Mutex<(vk::CommandPool, vk::CommandBuffer, vk::Fence)>,
     counters: Counters,
@@ -289,6 +327,8 @@ struct Inner {
     /// Device memory to count as other programs' ([`Device::pretend_others`]).
     others: std::sync::atomic::AtomicU64,
     timestamp_period: f64,
+    /// The most bytes of a buffer a kernel can read.
+    max_buffer: u64,
     queue_family: u32,
     name: String,
     /// The driver does the work on the CPU (llvmpipe, SwiftShader).
@@ -612,6 +652,14 @@ fn vk_format(f: PixelFormat) -> vk::Format {
     }
 }
 
+fn new_command_buffer(device: &ash::Device, pool: vk::CommandPool) -> Result<vk::CommandBuffer, vk::Result> {
+    let info = vk::CommandBufferAllocateInfo::default()
+        .command_pool(pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    Ok(unsafe { device.allocate_command_buffers(&info)? }[0])
+}
+
 /// A command pool with one primary command buffer and a signaled fence.
 fn new_pool(
     device: &ash::Device,
@@ -624,15 +672,7 @@ fn new_pool(
         )
     }
     .map_err(err)?;
-    let cb = unsafe {
-        device.allocate_command_buffers(
-            &vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1),
-        )
-    }
-    .map_err(err)?[0];
+    let cb = new_command_buffer(device, pool).map_err(err)?;
     let fence = unsafe {
         device.create_fence(
             &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -652,7 +692,7 @@ impl Inner {
             self.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2),
+                    .query_count(2 * MAX_PIECES),
                 None,
             )
         }
@@ -1220,6 +1260,7 @@ impl Device {
             pipeline_layout,
             draw_set_layout,
             draw_layout,
+            bindings: bindings_key(&[&bindings, &draw_bindings]),
             sampler,
             oneshot: Mutex::new(new_pool(&device, queue_family)?),
             counters: Counters::default(),
@@ -1235,6 +1276,7 @@ impl Device {
             ),
             others: Default::default(),
             timestamp_period: props.limits.timestamp_period as f64,
+            max_buffer: props.limits.max_storage_buffer_range as u64,
             queue_family,
             name,
             cpu,
@@ -1271,6 +1313,11 @@ impl Device {
 
     pub fn backend(&self) -> &'static str {
         "vulkan"
+    }
+
+    /// The most bytes of one buffer a kernel can read.
+    pub fn max_buffer(&self) -> u64 {
+        self.inner.max_buffer
     }
 
     /// Device-local memory this process uses (driver-reported with
@@ -1755,9 +1802,6 @@ impl Device {
             failed: None,
             setup: Vec::new(),
             cb,
-            full: Vec::new(),
-            worked: 0,
-            recorded: 0,
             arena_ptr,
             arena_buf,
             arena_used: 0,
@@ -1765,6 +1809,9 @@ impl Device {
             written: Default::default(),
             read: Default::default(),
             queries,
+            commands: 0,
+            handed: 0,
+            pieces: 0,
             submitted: false,
             retained: Vec::new(),
             #[cfg(windows)]
@@ -1973,6 +2020,7 @@ impl Device {
             .layout(inner.draw_layout)
             .push_next(&mut rendering)];
         let key = hash128(&[
+            &inner.bindings.to_le_bytes(),
             &library.inner.hash.to_le_bytes(),
             vertex.as_bytes(),
             fragment.as_bytes(),
@@ -2188,7 +2236,11 @@ impl Library {
             .stage(stage)
             .layout(self.inner.device.pipeline_layout)];
         let dev = &self.inner.device;
-        let key = hash128(&[&self.inner.hash.to_le_bytes(), cname.as_bytes()]);
+        let key = hash128(&[
+            &dev.bindings.to_le_bytes(),
+            &self.inner.hash.to_le_bytes(),
+            cname.as_bytes(),
+        ]);
         let pipeline = cached_pipeline(dev, key, |cache| {
             unsafe { dev.device.create_compute_pipelines(cache, &info, None) }
                 .map(|p| p[0])
@@ -2210,6 +2262,8 @@ impl Library {
 /// frame's arena (per-frame data such as dynamic geometry).
 pub enum BufferBinding<'a> {
     Buffer(&'a Buffer),
+    /// A buffer from a byte on (a multiple of 256).
+    From(&'a Buffer, usize),
     Data(&'a [u8]),
 }
 
@@ -2223,24 +2277,12 @@ pub struct Bindings<'a> {
     pub threadgroup: Option<(u32, u32)>,
 }
 
-/// The most commands a driver that runs on the CPU gets in one buffer: it
-/// keeps what each of them needs until it has run them all.
-const MOST_RECORDED: usize = 512;
-/// The most it gets before it has worked them off, while what is drawn may be
-/// told to stop: what it draws in takes its memory only then.
-const MOST_MINDED: usize = 16;
-
-/// Records dispatches for one frame into one command buffer (or several, if
-/// the driver runs on the CPU).
+/// Records one frame's commands. A long frame's are handed to the GPU in
+/// pieces as they are recorded ([`PIECE`]).
 pub struct CommandList {
     device: Device,
     slot: usize,
     cb: vk::CommandBuffer,
-    /// Buffers of this list that are full, how many of them the driver has
-    /// worked off, and the commands in `cb`.
-    full: Vec<vk::CommandBuffer>,
-    worked: usize,
-    recorded: usize,
     arena_ptr: *mut u8,
     arena_buf: vk::Buffer,
     arena_used: usize,
@@ -2251,9 +2293,15 @@ pub struct CommandList {
     written: std::collections::HashSet<u64>,
     read: std::collections::HashSet<u64>,
     queries: vk::QueryPool,
+    /// Commands recorded since the GPU was last handed some, how many pieces
+    /// it was handed, and how many of them had their time taken.
+    commands: usize,
+    handed: usize,
+    pieces: u32,
     submitted: bool,
     /// What recording ran into (no room for a frame's data): the list is
-    /// not executed, and waiting for it gives this.
+    /// not executed (what is left of it, when the GPU was handed pieces),
+    /// and waiting for it gives this.
     failed: Option<GpuError>,
     /// Texture setup this list does (layouts, uploads).
     setup: Vec<Pending>,
@@ -2267,71 +2315,6 @@ pub struct CommandList {
 }
 
 impl CommandList {
-    /// Goes on in another buffer once this one is long, if the driver runs
-    /// on the CPU. (Barriers order commands across the buffers of a list.)
-    fn next_buffer_if_long(&mut self) {
-        self.recorded += 1;
-        let minded = crate::host::minded();
-        let most = if minded { MOST_MINDED } else { MOST_RECORDED };
-        if !self.device.inner.cpu || self.recorded <= most {
-            return;
-        }
-        let inner = self.device.inner.clone();
-        let lane = self.device.lane.clone();
-        let mut ring = lane.ring.lock().unwrap();
-        let s = &mut ring.1[self.slot];
-        let k = self.full.len();
-        unsafe {
-            let d = &inner.device;
-            if k == s.more.len() {
-                let info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(s.pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                let Ok(made) = d.allocate_command_buffers(&info) else { return };
-                s.more.push(made[0]);
-            }
-            let next = s.more[k];
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            if d.begin_command_buffer(next, &begin).is_err() || d.end_command_buffer(self.cb).is_err() {
-                return;
-            }
-            self.full.push(std::mem::replace(&mut self.cb, next));
-        }
-        drop(ring);
-        self.recorded = 1;
-        if minded {
-            self.work_off();
-        }
-    }
-
-    /// Has the driver work off the full buffers, and asks whether to go on.
-    fn work_off(&mut self) {
-        if self.failed.is_some() {
-            return;
-        }
-        let inner = self.device.inner.clone();
-        let lane = self.device.lane.clone();
-        let fence = lane.ring.lock().unwrap().1[self.slot].fence;
-        let cbs = [vk::SubmitInfo::default().command_buffers(&self.full[self.worked..])];
-        let d = &inner.device;
-        let worked = unsafe {
-            d.reset_fences(&[fence])
-                .and_then(|()| {
-                    let q = inner.queues[lane.queue].lock().unwrap();
-                    d.queue_submit(*q, &cbs, fence)
-                })
-                .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX))
-        };
-        self.worked = self.full.len();
-        let setup = std::mem::take(&mut self.setup);
-        self.retained.extend(setup.into_iter().map(Retained::Setup));
-        let go_on = worked
-            .map_err(|e| vk_err(&inner, "drawing part of a frame", e))
-            .and_then(|()| crate::host::may_go_on());
-        self.failed = go_on.err();
-    }
-
     /// Puts a barrier before the next command if it reads or overwrites
     /// something written since the last barrier, or writes something read
     /// since then; then records its accesses.
@@ -2346,6 +2329,80 @@ impl CommandList {
         }
         self.read.extend(reads);
         self.written.extend(writes);
+    }
+
+    /// Counts a command about to be recorded, and hands the GPU those
+    /// before it when they are many. (What comes after waits for them where
+    /// it needs to: a barrier reaches back over all that was submitted.) A
+    /// driver on the CPU that draws what may be told to stop works them off
+    /// first, and is asked whether to go on.
+    fn count(&mut self) {
+        self.commands += 1;
+        let cpu = self.device.inner.cpu;
+        let minded = cpu && crate::host::minded();
+        let most = match (cpu, minded) {
+            (_, true) => MINDED_PIECE,
+            (true, false) => CPU_PIECE,
+            (false, false) => PIECE,
+        };
+        let timed = self.pieces + 1 < MAX_PIECES;
+        if self.commands <= most || !(timed || minded) || self.failed.is_some() {
+            return;
+        }
+        self.commands = 0;
+        let inner = self.device.inner.clone();
+        let lane = self.device.lane.clone();
+        let d = &inner.device;
+        // Without memory for another command buffer this one goes on.
+        let (next, fence) = {
+            let mut ring = lane.ring.lock().unwrap();
+            let s = &mut ring.1[self.slot];
+            if s.more.len() <= self.handed {
+                match new_command_buffer(d, s.pool) {
+                    Ok(cb) => s.more.push(cb),
+                    Err(_) => return,
+                }
+            }
+            (s.more[self.handed], s.fence)
+        };
+        let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        if unsafe { d.begin_command_buffer(next, &once) }.is_err() {
+            return;
+        }
+        let handed = unsafe {
+            if timed {
+                let (done, start) = (self.pieces * 2 + 1, self.pieces * 2 + 2);
+                d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
+                d.cmd_reset_query_pool(next, self.queries, start, 2);
+                d.cmd_write_timestamp(next, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, start);
+            }
+            let cbs = [self.cb];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            let hand = |fence| {
+                let q = inner.queues[lane.queue].lock().unwrap();
+                d.queue_submit(*q, &submit, fence)
+            };
+            d.end_command_buffer(self.cb).and_then(|()| match minded {
+                false => hand(vk::Fence::null()),
+                true => d
+                    .reset_fences(&[fence])
+                    .and_then(|()| hand(fence))
+                    .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX)),
+            })
+        };
+        self.cb = next;
+        match handed {
+            Ok(()) => {
+                self.handed += 1;
+                self.pieces += timed as u32;
+                let setup = std::mem::take(&mut self.setup);
+                self.retained.extend(setup.into_iter().map(Retained::Setup));
+                if minded {
+                    self.failed = crate::host::may_go_on().err();
+                }
+            }
+            Err(e) => self.failed = Some(vk_err(&inner, "submitting part of a frame", e)),
+        }
     }
 
     /// Records setup and uploads of textures created since the last
@@ -2406,7 +2463,7 @@ impl CommandList {
     }
 
     pub fn dispatch_ex(&mut self, kernel: &Kernel, out: &Texture, inputs: &[&Texture], params: &[f32], b: Bindings) {
-        self.next_buffer_if_long();
+        self.count();
         self.flush_pending();
         #[cfg(windows)]
         self.prepare_drawable(out);
@@ -2437,6 +2494,10 @@ impl CommandList {
                 BufferBinding::Buffer(buf) => [vk::DescriptorBufferInfo::default()
                     .buffer(buf.inner.raw.buffer)
                     .offset(0)
+                    .range(vk::WHOLE_SIZE)],
+                BufferBinding::From(buf, offset) => [vk::DescriptorBufferInfo::default()
+                    .buffer(buf.inner.raw.buffer)
+                    .offset(*offset as u64)
                     .range(vk::WHOLE_SIZE)],
                 BufferBinding::Data(data) => {
                     let (b, o, l) = self.arena_write(data);
@@ -2488,7 +2549,7 @@ impl CommandList {
             self.retained.push(Retained::Texture(t.inner.clone()));
         }
         for binding in b.buffers {
-            if let BufferBinding::Buffer(buf) = binding {
+            if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
                 self.retained.push(Retained::Buffer(buf.inner.clone()));
             }
         }
@@ -2507,7 +2568,7 @@ impl CommandList {
         let mut reads: Vec<u64> = inputs.iter().map(|t| t.inner.image.as_raw()).collect();
         let mut writes = vec![out.inner.image.as_raw()];
         for binding in b.buffers {
-            if let BufferBinding::Buffer(buf) = binding {
+            if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
                 reads.push(buf.inner.raw.buffer.as_raw());
                 writes.push(buf.inner.raw.buffer.as_raw());
             }
@@ -2523,7 +2584,8 @@ impl CommandList {
 
     /// Runs a 3D pass: clears, draws, and resolves into `target.resolve`.
     pub fn draw_pass(&mut self, target: DrawTarget, draws: &[Draw]) {
-        self.next_buffer_if_long();
+        self.count();
+        self.commands += draws.len();
         self.flush_pending();
         self.barrier_all();
         let inner = self.device.inner.clone();
@@ -2602,6 +2664,13 @@ impl CommandList {
                     vk::DescriptorBufferInfo::default()
                         .buffer(b.inner.raw.buffer)
                         .offset(0)
+                        .range(vk::WHOLE_SIZE)
+                }
+                BufferBinding::From(b, offset) => {
+                    self.retained.push(Retained::Buffer(b.inner.clone()));
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(b.inner.raw.buffer)
+                        .offset(*offset as u64)
                         .range(vk::WHOLE_SIZE)
                 }
                 BufferBinding::Data(data) => {
@@ -2683,6 +2752,7 @@ impl CommandList {
         if len == 0 {
             return;
         }
+        self.count();
         self.flush_pending();
         self.retained.push(Retained::Buffer(buf.inner.clone()));
         self.hazard(&[], &[buf.inner.raw.buffer.as_raw()]);
@@ -2711,6 +2781,7 @@ impl CommandList {
                 height: d.height,
                 depth: 1,
             })];
+        self.count();
         self.flush_pending();
         self.retained.push(Retained::Texture(src.inner.clone()));
         self.retained.push(Retained::Texture(dst.inner.clone()));
@@ -2749,8 +2820,9 @@ impl CommandList {
         let s = &mut ring.1[self.slot];
         let submitted = unsafe {
             let d = &inner.device;
-            d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 1);
-            let cbs: Vec<vk::CommandBuffer> = self.full[self.worked..].iter().copied().chain([self.cb]).collect();
+            let done = self.pieces * 2 + 1;
+            d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
+            let cbs = [self.cb];
             #[cfg(windows)]
             let signals = surface::signals(&self.presents);
             #[cfg(not(windows))]
@@ -2786,6 +2858,7 @@ impl CommandList {
             generation: s.generation,
             fence: s.fence,
             queries: s.queries,
+            pieces: self.pieces + 1,
             failed: None,
         }
     }
@@ -2803,6 +2876,7 @@ impl CommandList {
             generation,
             fence,
             queries: self.queries,
+            pieces: 0,
             failed: self.failed.take(),
         }
         // Dropped here: its slot's fence is signaled again.
@@ -2825,6 +2899,10 @@ impl Drop for CommandList {
         let mut ring = lane.ring.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut ring.1[self.slot];
         s.recording = false;
+        // What the GPU was handed already goes on using it.
+        if self.handed > 0 {
+            s.retained = std::mem::take(&mut self.retained);
+        }
         unsafe {
             let d = &inner.device;
             let _ = d.end_command_buffer(self.cb);
@@ -2835,6 +2913,18 @@ impl Drop for CommandList {
     }
 }
 
+/// How long the GPU worked on pieces that started and ended at `spans`: they
+/// may overlap, and it may have waited between them for the next.
+fn busy(mut spans: Vec<[u64; 2]>) -> u64 {
+    spans.sort_unstable();
+    let (mut sum, mut until) = (0, 0);
+    for [start, end] in spans {
+        sum += end.saturating_sub(start.max(until));
+        until = until.max(end);
+    }
+    sum
+}
+
 pub struct Submitted {
     device: Arc<Inner>,
     lane: Arc<Lane>,
@@ -2842,6 +2932,7 @@ pub struct Submitted {
     generation: u64,
     fence: vk::Fence,
     queries: vk::QueryPool,
+    pieces: u32,
     /// It never executed, and why.
     failed: Option<GpuError>,
 }
@@ -2852,15 +2943,18 @@ impl Submitted {
         if ring.1[self.slot].generation != self.generation {
             return GpuTiming::default();
         }
-        let mut ts = [0u64; 2];
+        let mut ts = vec![[0u64; 2]; self.pieces as usize];
         let ok = unsafe {
-            self.device
-                .device
-                .get_query_pool_results(self.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64)
+            self.device.device.get_query_pool_results(
+                self.queries,
+                0,
+                ts.as_flattened_mut(),
+                vk::QueryResultFlags::TYPE_64,
+            )
         };
         match ok {
             Ok(()) => GpuTiming {
-                gpu_ms: ts[1].saturating_sub(ts[0]) as f64 * self.device.timestamp_period / 1e6,
+                gpu_ms: busy(ts) as f64 * self.device.timestamp_period / 1e6,
             },
             Err(_) => GpuTiming::default(),
         }
@@ -2891,5 +2985,46 @@ impl Submitted {
         unsafe { self.device.device.wait_for_fences(&[self.fence], true, u64::MAX) }
             .map_err(|e| vk_err(&self.device, "waiting for a frame", e))?;
         Ok(self.timing())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bindings_key, busy, vk};
+
+    #[test]
+    fn stored_pipelines_are_of_their_bindings() {
+        let list = |buffers: u32, kind: vk::DescriptorType| -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
+            let of = |b| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(kind)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            };
+            (0..buffers).map(of).collect()
+        };
+        let (two, five) = (
+            list(2, vk::DescriptorType::STORAGE_BUFFER),
+            list(5, vk::DescriptorType::STORAGE_BUFFER),
+        );
+        let images = list(2, vk::DescriptorType::SAMPLED_IMAGE);
+        let key = bindings_key(&[&two, &five]);
+        assert_eq!(key, bindings_key(&[&two.clone(), &five.clone()]));
+        assert_ne!(key, bindings_key(&[&five, &two]));
+        assert_ne!(key, bindings_key(&[&five, &five]));
+        assert_ne!(key, bindings_key(&[&images, &five]));
+        assert_ne!(key, bindings_key(&[&two]));
+    }
+
+    #[test]
+    fn gpu_time_is_the_time_it_worked() {
+        assert_eq!(busy(vec![]), 0);
+        assert_eq!(busy(vec![[10, 20]]), 10);
+        // Overlaps count once, waits between pieces not at all.
+        assert_eq!(busy(vec![[10, 20], [15, 30], [40, 50]]), 30);
+        assert_eq!(busy(vec![[40, 50], [10, 45], [20, 30]]), 40);
+        // Clocks that go backwards.
+        assert_eq!(busy(vec![[20, 10]]), 0);
     }
 }

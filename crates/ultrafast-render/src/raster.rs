@@ -106,7 +106,7 @@ impl Renderer {
         // large its curves are drawn.)
         let own = self.geometry.get(name).map_or(0, |(_, g)| g.count());
         let most = match doc.holds_packs() {
-            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own)),
+            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own) + self.stacks.lines()),
             false => usize::MAX,
         };
         let now = self.frame_no;

@@ -186,6 +186,42 @@ fn a_layer_passed_through_is_seen_past_the_frame() {
     }
 }
 
+/// A move at zero scale reads nothing of its layer, and out of its window it
+/// passes the layer through as it is (it is worked out once for all that
+/// depends on it).
+#[test]
+fn a_move_at_zero_scale_or_out_of_its_window_matches() {
+    let at = |extra: Value| {
+        let mut p = json!({"anchor": [160, 90], "position": [170, 80]});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let keys = |a: [f64; 2], b: [f64; 2]| json!({"scale": {"keys": [{"t": 0, "v": a}, {"t": 1, "v": b}]}});
+    for (name, params, timing) in [
+        ("grows from nothing", at(keys([0.0, 0.0], [1.5, 1.5])), json!({})),
+        ("is flat", at(json!({"scale": [0.0, 1.0]})), json!({})),
+        ("turns over", at(keys([-1.0, 1.0], [1.0, 1.0])), json!({})),
+        ("is late", at(json!({"scale": [0.5, 0.5]})), json!({"in": 1.0})),
+        ("is over early", at(json!({"scale": [0.5, 0.5]})), json!({"out": 0.4})),
+    ] {
+        for mb in [false, true] {
+            let d = doc(
+                json!({
+                    "look": {"op": "transform", "inputs": {"source": "s2"}, "params": params.clone(), "timing": timing.clone()},
+                    "soft": {"op": "blur", "inputs": {"source": "look"}, "params": {"radius": 6}},
+                    "lit": {"op": "blend", "inputs": {"fg": "soft", "bg": "s3"}, "params": {"mode": "add"}},
+                }),
+                "lit",
+                mb,
+            );
+            let (worst, _, _) = compare(&d, &[0.0, 0.02, 0.39, 0.41, 0.5, 0.51, 1.0, 1.2]);
+            assert!(worst <= 1, "{name}, motion blur {mb}: frames differ by {worst}");
+        }
+    }
+}
+
 /// Two cameras over one world: each draws the world's layers through its
 /// own move, as sharp and as small as a camera with the world to itself.
 #[test]

@@ -54,6 +54,8 @@ pub mod scene3d;
 mod sim;
 pub mod snap;
 mod specialize;
+pub mod stack;
+mod stack_draw;
 pub mod svg;
 pub mod swarm;
 pub mod tables;
@@ -221,6 +223,9 @@ pub struct FrameReport {
     pub retried: bool,
     pub cpu_encode_ms: f64,
     pub plan_ms: f64,
+    /// Handing the frame's commands to the GPU (a long list waits there for
+    /// the GPU to take it in).
+    pub submit_ms: f64,
 }
 
 /// A problem tied to a node that does not stop rendering (bad shader code,
@@ -530,6 +535,8 @@ struct MbFrame {
     /// The shutter's span (seconds): particles drawn once blur themselves
     /// along their paths over it.
     span: f64,
+    /// Per node, whether it moves ([`Renderer::moving_nodes`]).
+    moving: Arc<Vec<bool>>,
 }
 
 /// One sampled group's average across a frame's samples.
@@ -554,6 +561,83 @@ impl Default for MbAccum {
             origin: [0.0, 0.0],
         }
     }
+}
+
+/// What is known of every plan node for as long as the document stays as it
+/// is: looked up once, not by name in every frame.
+#[derive(Default)]
+struct Facts {
+    /// The document and plan they are of.
+    seen: Option<(u64, u64, u64)>,
+    fades: Vec<Fades>,
+    /// The opacities that change.
+    opacities: Vec<ultrafast_graph::Param>,
+    /// A param of it that can move what it draws is animated.
+    moves: Vec<bool>,
+}
+
+/// When a node's `opacity` is 0, so that nothing of it shows.
+#[derive(Clone, Copy)]
+enum Fades {
+    Never,
+    Always,
+    /// When this one of [`Facts::opacities`] is.
+    While(u32),
+}
+
+impl Facts {
+    fn of(plan: &Plan, doc: &Document, seen: Option<(u64, u64, u64)>) -> Self {
+        let mut f = Facts {
+            seen,
+            fades: Vec::with_capacity(plan.nodes.len()),
+            opacities: Vec::new(),
+            moves: Vec::with_capacity(plan.nodes.len()),
+        };
+        for pn in &plan.nodes {
+            let node = doc.nodes.get(&pn.id);
+            let opacity = match pn.def.name {
+                "over" | "blend" | "opacity" | "path" | "text" => node.and_then(|n| n.params.get("opacity")),
+                _ => None,
+            };
+            f.fades.push(match opacity {
+                Some(p) if p.is_animated() => {
+                    f.opacities.push(p.clone());
+                    Fades::While(f.opacities.len() as u32 - 1)
+                }
+                Some(p) if is_zero(p, 0.0) => Fades::Always,
+                _ => Fades::Never,
+            });
+            let mut params = node.into_iter().flat_map(|n| &n.params);
+            f.moves.push(params.any(|(k, p)| p.is_animated() && can_move(pn, k)));
+        }
+        f
+    }
+
+    /// Whether node `i` hides itself at the frame's time `t` and at all of
+    /// `times`. None: it does not at `t`, whatever it does at the others.
+    fn hides(&self, plan: &Plan, i: usize, t: f64, times: &[f64]) -> Option<bool> {
+        match self.fades[i] {
+            Fades::Never => None,
+            Fades::Always => Some(true),
+            Fades::While(k) => {
+                let p = &self.opacities[k as usize];
+                let none = |at: f64| is_zero(p, local_time(&plan.nodes[i], At { t: at, frame: t }).0);
+                none(t).then(|| times.iter().all(|&at| none(at)))
+            }
+        }
+    }
+}
+
+/// Whether a change of its param `k` can move what a node draws. (A counter's
+/// number or decoding text changes glyphs, not position.)
+fn can_move(pn: &plan::PlanNode, k: &str) -> bool {
+    k != "number" && k != "scramble" && !schema::moves_nothing(pn.def.name, k)
+}
+
+/// Whether the first number of a param is 0 at local time `t`.
+fn is_zero(p: &ultrafast_graph::Param, t: f64) -> bool {
+    let mut v = [1.0];
+    p.eval_to(t, &mut v).is_some_and(|n| n > 0) && v[0] == 0.0
 }
 
 /// Which groups a pass over the plan runs, and what it returns.
@@ -649,6 +733,9 @@ pub struct Renderer {
     sims: HashMap<NodeId, sim::SimState>,
     /// What laying documents out keeps.
     kept: expand::Kept,
+    /// What is kept for stacks of shapes.
+    stacks: stack_draw::Stacks,
+    facts: Arc<Facts>,
     /// The frame being rendered (motion-blur samples share it).
     frame_t: f64,
     /// While rendering motion-blur samples: (sample, samples, frame time,
@@ -812,6 +899,8 @@ impl Renderer {
             frame_no: 0,
             sims: HashMap::new(),
             kept: Default::default(),
+            stacks: stack_draw::Stacks::new(),
+            facts: Default::default(),
             frame_t: 0.0,
             mb_sample: None,
             mb_full: std::env::var("ULTRAFAST_MB_FULL").is_ok(),
@@ -967,6 +1056,9 @@ impl Renderer {
         self.retained.clear();
         self.sims.clear();
         self.kept = Default::default();
+        self.stacks.release();
+        self.stacks.forget();
+        self.facts = Default::default();
         self.diagnostics.clear();
     }
 
@@ -1332,6 +1424,9 @@ impl Renderer {
             if let Some(rc) = &g.raster {
                 root_of[rc.node] = g.root;
             }
+            for rc in g.stack.iter().flat_map(|t| &t.shapes) {
+                root_of[rc.node] = rc.transforms.last().copied().unwrap_or(rc.node);
+            }
         }
         let mut out = Vec::new();
         for (i, pn) in plan.nodes.iter().enumerate() {
@@ -1455,7 +1550,7 @@ impl Renderer {
             }
             return Ok(false);
         }
-        let plan = plan::compile(doc, chains)?;
+        let plan = plan::compile_with(doc, chains, self.stacks.wanted)?;
         // Per-node caches of nodes that no longer exist are dropped.
         self.geometry.retain(|id, _| doc.nodes.contains_key(id));
         self.lines = self.geometry.values().map(|(.., g)| g.count()).sum();
@@ -1475,6 +1570,14 @@ impl Renderer {
             .iter()
             .filter(|g| g.kind == GroupKind::Fused || (g.kind == GroupKind::Sim && !g.key.is_empty()))
             .map(|g| (g.key.clone(), g.body.clone()))
+            .chain(
+                plan.groups
+                    .iter()
+                    .any(|g| g.kind == GroupKind::Stack)
+                    .then(stack_draw::kernels)
+                    .into_iter()
+                    .flatten(),
+            )
             .collect();
         self.kernels.request(jobs);
         for g in &plan.groups {
@@ -1651,7 +1754,10 @@ impl Renderer {
         report.cpu_encode_ms = start.elapsed().as_secs_f64() * 1000.0;
         report.media_pending = self.media_pending;
         self.images.end_frame();
-        Ok((list.submit(), report))
+        let handing = Instant::now();
+        let submitted = list.submit();
+        report.submit_ms = handing.elapsed().as_secs_f64() * 1000.0;
+        Ok((submitted, report))
     }
 
     /// Plans `doc` (see [`Renderer::plan`]) without drawing a frame of it.
@@ -1839,6 +1945,7 @@ impl Renderer {
         }
         self.accum = None;
         self.acc = None;
+        self.stacks.release();
         self.pool.clear();
     }
 
@@ -1985,13 +2092,14 @@ impl Renderer {
         let held: u64 = layers.iter().map(|l| l.1).sum();
         let m = self.device.memory_state();
         eprintln!(
-            "mem: frame {} t={t:.3}: peak {} MiB, slots+rasters {} MiB in {} (budget {} MiB), pool {} MiB, acc {} MiB, sims {}, images {} MiB, allocated {}/{} MiB, device {} MiB, free {} MiB, rss {} MiB",
+            "mem: frame {} t={t:.3}: peak {} MiB, slots+rasters {} MiB in {} (budget {} MiB), pool {} MiB, stacks {} MiB, acc {} MiB, sims {}, images {} MiB, allocated {}/{} MiB, device {} MiB, free {} MiB, rss {} MiB",
             self.frame_no,
             peak >> 20,
             held >> 20,
             layers.len(),
             self.slot_budget >> 20,
             self.pool.free_bytes >> 20,
+            self.stacks.bytes() >> 20,
             self.acc.as_ref().map_or(0, |b| b.len()) >> 20,
             self.sims.len(),
             self.images.bytes() >> 20,
@@ -2215,19 +2323,32 @@ impl Renderer {
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
         let span = mb.shutter / doc.format.fps;
-        let moving = if self.mb_full {
-            vec![true; active.plan.nodes.len()]
-        } else {
-            self.moving_nodes(&active.plan, doc, t - span / 2.0, t + span / 2.0)
+        let (t0, t1) = (t - span / 2.0, t + span / 2.0);
+        self.learn(&active.plan, doc);
+        let facts = self.facts.clone();
+        // What shows, nodes and groups.
+        let (nodes, shown, hidden) = match self.no_skip {
+            true => {
+                let (nodes, shown) = live_unless(&active.plan, t.into(), &output_nodes(&active.plan), |_| false);
+                (nodes, shown, Vec::new())
+            }
+            false => live_shown_nodes(&active.plan, &facts, t, &[t0, t1]),
+        };
+        let moving = match self.mb_full {
+            true => vec![true; active.plan.nodes.len()],
+            false => {
+                self.keep_stacks(&active.plan, doc, &shown)?;
+                self.moving_nodes(&active.plan, doc, &nodes, t0, t1)
+            }
         };
         let n = match mb.max_samples {
             Some(max) if max > mb.samples => {
+                self.place_moving(&active.plan, doc, &moving, &shown, t)?;
                 // Motion measured in device texels: a larger view takes more
                 // samples for the same move, so it blurs as smoothly.
-                mb.samples_for(
-                    self.motion_extent_px(&active.plan, doc, &moving, t - span / 2.0, t + span / 2.0)
-                        / self.view.px as f64,
-                )
+                let stacks = self.stacks_motion(&active.plan, doc, &moving, &shown, [t0, t, t1])?;
+                let rest = self.motion_extent_px(&active.plan, doc, &moving, &shown, t0, t1);
+                mb.samples_for(stacks.max(rest / self.view.px as f64))
             }
             _ => mb.samples,
         };
@@ -2240,7 +2361,10 @@ impl Renderer {
             .collect();
         let live = match self.no_skip {
             true => live_groups(plan, t),
-            false => live_shown(plan, doc, t, &at),
+            // (The same as before, unless one that hides itself now does not
+            // at all of them, or does at these only.)
+            false if hidden.iter().all(|&(i, all)| facts.hides(plan, i, t, &at) == Some(all)) => shown,
+            false => live_shown(plan, &facts, t, &at),
         };
         let mut here: Vec<bool> = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| moving[m])).collect();
         // A composite of several moving layers (a camera move pushed down
@@ -2306,8 +2430,11 @@ impl Renderer {
             // (Particles blur themselves, whatever else moves.)
             let drawn = |g: usize| plan.groups[g].kind == GroupKind::Particles && live[g];
             if (0..ng).any(drawn) {
-                let crosses = vec![false; ng];
-                self.mb_frame = Some(MbFrame { crosses, span });
+                self.mb_frame = Some(MbFrame {
+                    crosses: vec![false; ng],
+                    span,
+                    moving: Arc::new(moving),
+                });
             }
             let done = self.encode_groups(active, doc, t, list, report);
             self.mb_frame = None;
@@ -2337,7 +2464,7 @@ impl Renderer {
         let writes_slot = |k: usize| {
             matches!(
                 plan.groups[k].kind,
-                GroupKind::Fused | GroupKind::Render3D | GroupKind::Sim
+                GroupKind::Fused | GroupKind::Stack | GroupKind::Render3D | GroupKind::Sim
             )
         };
         let pinned: Vec<usize> = (0..ng)
@@ -2346,7 +2473,7 @@ impl Renderer {
                 !sampled[g]
                     && crosses[g]
                     && live[g]
-                    && gr.kind == GroupKind::Fused
+                    && matches!(gr.kind, GroupKind::Fused | GroupKind::Stack)
                     && !gr.is_static
                     && (0..ng).any(|k| {
                         k != g
@@ -2386,7 +2513,11 @@ impl Renderer {
                 scale: active.view.px,
             });
         }
-        self.mb_frame = Some(MbFrame { crosses, span });
+        self.mb_frame = Some(MbFrame {
+            crosses,
+            span,
+            moving: Arc::new(moving),
+        });
         let mut installed = Vec::new();
         let out = self.motion_blur_phases(active, doc, t, n, span, &phase, &live, &mut installed, list, report);
         self.mb_frame = None;
@@ -2442,9 +2573,27 @@ impl Renderer {
                     self.mb_acc[g] = Some(MbAccum::default());
                 }
             }
-            let only: Vec<bool> = (0..ng).map(|g| phase[g] == p && live[g]).collect();
+            let mut only: Vec<bool> = (0..ng).map(|g| phase[g] == p && live[g]).collect();
+            // A stack that nothing else in the wave reads, or is read by,
+            // draws all its samples at once.
+            let times = sample_times(t, span, n);
+            for g in (0..ng).rev() {
+                if !only[g] || active.plan.groups[g].kind != GroupKind::Stack {
+                    continue;
+                }
+                let reads = |a: usize, b: usize| active.plan.groups[a].textures.contains(&TexSource::Group(b));
+                if (0..ng).any(|k| only[k] && (reads(g, k) || reads(k, g))) {
+                    continue;
+                }
+                only[g] = false;
+                self.mb_acc[g] = None;
+                self.blur_stack(active, g, doc, &times, list, report, installed)?;
+            }
+            if !only.iter().any(|o| *o) {
+                continue;
+            }
             for s in 0..n {
-                let ts = t - span / 2.0 + span * (s as f64 + 0.5) / n as f64;
+                let ts = times[s as usize];
                 self.mb_sample = Some((s, n, t, span));
                 let pass = Pass {
                     only: Some(&only),
@@ -2463,6 +2612,60 @@ impl Renderer {
             }
         }
         Ok(placed_output(active, ng - 1))
+    }
+
+    /// Draws stack `gi` averaged over `times`, in a texture that is the
+    /// frame's only.
+    #[allow(clippy::too_many_arguments)]
+    fn blur_stack(
+        &mut self,
+        active: &mut Active,
+        gi: usize,
+        doc: &Document,
+        times: &[f64],
+        list: &mut CommandList,
+        report: &mut FrameReport,
+        installed: &mut Vec<usize>,
+    ) -> Result<(), RenderError> {
+        self.encoding = Some(gi);
+        active.group_used[gi] = self.frame_no;
+        let px = self.view.px;
+        let inputs: Vec<Placed> = active.plan.groups[gi]
+            .textures
+            .iter()
+            .map(|ts| match ts {
+                TexSource::Group(s) if active.group_used[*s] == self.frame_no => placed_output(active, *s),
+                _ => Placed {
+                    tex: self.placeholder.clone(),
+                    origin: [0.0, 0.0],
+                    scale: px,
+                },
+            })
+            .collect();
+        let last = gi + 1 == active.plan.groups.len();
+        let region = self.needs.region(gi).filter(|_| !last).map(|r| Region::on_grid(r, px));
+        let tex = self
+            .pool
+            .lease(&self.device, region.map_or(active.slot_desc, |r| r.desc()))?;
+        let bounds = self.encode_stack(
+            &active.plan,
+            gi,
+            &inputs,
+            &active.bounds,
+            region,
+            doc,
+            stack_draw::Run::All(times),
+            &tex,
+            list,
+        )?;
+        report.kernels_run += 1;
+        let placed = Placed {
+            tex,
+            origin: region.map_or([0.0, 0.0], |r| r.origin(px)),
+            scale: px,
+        };
+        self.install(active, gi, placed, bounds, installed);
+        self.time_group(&active.plan, gi, list)
     }
 
     /// Adds the output of sampled group `gi` (as its readers see it now) to
@@ -2619,6 +2822,19 @@ impl Renderer {
             // Not shown during the samples: nothing to average.
             return Ok(());
         };
+        self.install(active, g, placed, acc.bounds, installed);
+        Ok(())
+    }
+
+    /// Makes `placed` the output of group `g` for the rest of the frame.
+    fn install(
+        &mut self,
+        active: &mut Active,
+        g: usize,
+        placed: Placed,
+        bounds: ops::Rect,
+        installed: &mut Vec<usize>,
+    ) {
         let borrowed = std::mem::replace(&mut active.borrowed[g], false);
         if let Some(old) = active.raster[g].replace(placed)
             && !borrowed
@@ -2628,13 +2844,43 @@ impl Renderer {
         active.drawn[g] = 0;
         installed.push(g);
         active.alias[g] = None;
-        active.bounds[g] = acc.bounds;
+        active.bounds[g] = bounds;
+    }
+
+    /// Finds where every vector layer that moves is at the frame's own time
+    /// `t`, for [`Renderer::motion_extent_px`]: a frame takes the samples it
+    /// needs whichever frame was drawn before it, or none.
+    fn place_moving(
+        &mut self,
+        plan: &Plan,
+        doc: &Document,
+        moving: &[bool],
+        shown: &[bool],
+        t: f64,
+    ) -> Result<(), RenderError> {
+        let when = self.at(t);
+        let d = 1.0 / self.view.px as f64;
+        for (gi, g) in plan.groups.iter().enumerate() {
+            let Some(rc) = g.raster.as_ref().filter(|_| g.kind == GroupKind::Raster && shown[gi]) else {
+                continue;
+            };
+            let rn = &plan.nodes[rc.node];
+            let (lt, on) = local_time(rn, when);
+            if !on || !(moving[rc.node] || rc.transforms.iter().any(|&ti| moving[ti])) {
+                continue;
+            }
+            let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
+            let key = geom::geometry_key(&doc.nodes[&rn.id], lt, &outer);
+            self.encoding = Some(gi);
+            self.geometry(&rn.id, doc, lt, outer, key, self.view.px)?;
+        }
         Ok(())
     }
 
     /// How far (px) the fastest moving layer travels over the shutter
     /// [t0, t1], which sets how many samples an adaptive motion blur takes.
-    /// A vector layer is measured on its bounds as last drawn under its own
+    /// A vector layer (of a group `shown` now) is measured on its bounds at
+    /// the frame's time ([`Renderer::place_moving`]) under its own
     /// placement and the transforms it absorbs; any other moving transform
     /// on the corners of what it moves (its source's bounds); both mapped
     /// into the frame by the transforms after them, and only while on
@@ -2642,7 +2888,7 @@ impl Renderer {
     /// frame's corners, shapes and waves by their own measures. What it
     /// cannot measure (shaders, glyph animation) adds nothing: those take
     /// the format's `samples`.
-    fn motion_extent_px(&self, plan: &Plan, doc: &Document, moving: &[bool], t0: f64, t1: f64) -> f64 {
+    fn motion_extent_px(&self, plan: &Plan, doc: &Document, moving: &[bool], shown: &[bool], t0: f64, t1: f64) -> f64 {
         let (w, h) = (doc.format.width as f64, doc.format.height as f64);
         let tm = (t0 + t1) / 2.0;
         let n = plan.nodes.len();
@@ -2650,6 +2896,19 @@ impl Renderer {
             let pn = &plan.nodes[i];
             ops::transform_affine(&doc.nodes[&pn.id], &doc.format, local_time(pn, self.at(t)).0)
         };
+        // (Stacks measure their own shapes; with nothing else that moves,
+        // there is nothing to measure.)
+        let drawn = |g: &plan::Group| {
+            g.raster
+                .as_ref()
+                .is_some_and(|rc| rc.transforms.iter().any(|&t| moving[t]) || moving[rc.node])
+        };
+        let measured = |i: usize| {
+            moving[i] && !plan.stacked[i] && matches!(plan.nodes[i].def.name, "transform" | "shape" | "wave")
+        };
+        if !plan.groups.iter().any(drawn) && !(0..n).any(measured) {
+            return 0.0;
+        }
         // Where each node's output lands in the frame: the transforms after
         // it (along its last consumer), at the frame's time.
         let mut down: Vec<Option<ops::Affine>> = vec![None; n];
@@ -2659,7 +2918,7 @@ impl Renderer {
         for i in (0..n).rev() {
             let Some(d) = down[i] else { continue };
             let pn = &plan.nodes[i];
-            let d = if pn.def.name == "transform" && local_time(pn, tm).1 {
+            let d = if pn.def.name == "transform" && !plan.stacked[i] && local_time(pn, tm).1 {
                 d.mul(affine_of(i, tm))
             } else {
                 d
@@ -2689,12 +2948,12 @@ impl Renderer {
         };
         let mut chained = vec![false; n];
         let mut most = 0.0f64;
-        for g in &plan.groups {
+        for (gi, g) in plan.groups.iter().enumerate() {
             let Some(rc) = g.raster.as_ref() else { continue };
             for &ti in &rc.transforms {
                 chained[ti] = true;
             }
-            if !moving[rc.node] && !rc.transforms.iter().any(|&ti| moving[ti]) {
+            if !shown[gi] || !moving[rc.node] && !rc.transforms.iter().any(|&ti| moving[ti]) {
                 continue;
             }
             let rn = &plan.nodes[rc.node];
@@ -2727,7 +2986,14 @@ impl Renderer {
         }
         // Bounds of each node's output in its own space, at the frame's time.
         let mut local = vec![ops::EMPTY; n];
+        if !(0..n).any(|i| measured(i) && !chained[i]) {
+            return most;
+        }
         for (i, pn) in plan.nodes.iter().enumerate() {
+            if plan.stacked[i] {
+                local[i] = ops::UNBOUNDED;
+                continue;
+            }
             let ins: Vec<ops::Rect> = pn.inputs.iter().map(|&c| local[c]).collect();
             let (lt, on) = local_time(pn, tm);
             local[i] = if on {
@@ -2739,7 +3005,7 @@ impl Renderer {
             };
         }
         for (i, pn) in plan.nodes.iter().enumerate() {
-            if !moving[i] || chained[i] || !matches!(pn.def.name, "transform" | "shape" | "wave") {
+            if !measured(i) || chained[i] {
                 continue;
             }
             let [l0, lm, l1] = [t0, tm, t1].map(|t| local_time(pn, self.at(t)).0);
@@ -2782,7 +3048,7 @@ impl Renderer {
     /// (colors, opacities, grades; a transform moving content less than
     /// half a pixel; a 3D scene moving less than 0.75 px). Overlay textures
     /// (grain) count as still.
-    fn moving_nodes(&self, plan: &Plan, doc: &Document, t0: f64, t1: f64) -> Vec<bool> {
+    fn moving_nodes(&self, plan: &Plan, doc: &Document, shown: &[bool], t0: f64, t1: f64) -> Vec<bool> {
         let mut moving = vec![false; plan.nodes.len()];
         // A camera over particles is in the blur each draws of itself.
         let mut carried = vec![false; plan.nodes.len()];
@@ -2794,6 +3060,11 @@ impl Renderer {
         }
         for (i, pn) in plan.nodes.iter().enumerate() {
             if pn.is_static || plan.overlay[i] || carried[i] {
+                continue;
+            }
+            // A stack is sampled for the shapes it shows; a transform copied
+            // onto many of them is looked at once.
+            if plan.stacked[i] && !self.stacks.looked_at(i, shown[i]) {
                 continue;
             }
             // Simulations step on the first sample (as seeks replay them),
@@ -2816,14 +3087,19 @@ impl Renderer {
             if matches!(pn.def.name, "particles" | "instances") {
                 continue;
             }
+            // (A shader can change with the clock alone.)
+            if !self.facts.moves[i] && pn.def.name != "shader" {
+                continue;
+            }
             let node = &doc.nodes[&pn.id];
             // Also the middle of the shutter: what turns back within it (a
             // key at the frame's time) ends where it began.
             let lm = local_time(pn, self.at((t0 + t1) / 2.0)).0;
             let varies = |p: &ultrafast_graph::Param| {
                 p.is_animated() && {
-                    let v0 = p.eval(l0);
-                    v0 != p.eval(l1) || v0 != p.eval(lm)
+                    let v0 = p.eval_vals(l0);
+                    let same = |at: f64| v0.as_deref() == p.eval_vals(at).as_deref();
+                    !same(l1) || !same(lm)
                 }
             };
             // A shader is an effect: held at the frame's time (its clock and
@@ -2834,29 +3110,40 @@ impl Renderer {
                     ops::samples_motion(node) && (ops::time_varying(pn.def, node) || node.params.values().any(varies));
                 continue;
             }
-            // A counter's number or decoding text changes glyphs, not position.
-            let changed: Vec<&str> = node
+            // (Names are looked up only for what is animated.)
+            let mut changed = node
                 .params
                 .iter()
-                .filter(|(k, p)| {
-                    *k != "number" && *k != "scramble" && !schema::moves_nothing(pn.def.name, k) && varies(p)
-                })
-                .map(|(k, _)| k.as_str())
-                .collect();
+                .filter(|(k, p)| p.is_animated() && can_move(pn, k) && varies(p))
+                .map(|(k, _)| k.as_str());
             // Moving less than 1.5 px over the shutter blurs nothing anyone
             // can see (a 3D scene renders once per 1.5 px too).
             // The most it moves between the shutter's ends and its middle.
             let most = |f: &dyn Fn(f64, f64) -> f64| f(l0, l1).max(f(l0, lm)).max(f(lm, l1));
             moving[i] = match pn.def.name {
-                _ if changed.is_empty() => false,
-                "transform" => most(&|a, b| transform_motion_px(node, &doc.format, a, b)) >= 1.5,
-                "shape" if changed.iter().all(|k| ops::SHAPE_PLACEMENT.contains(k)) => {
-                    most(&|a, b| ops::shape_motion_px(node, &doc.format, a, b)) >= 1.5
+                "transform" => {
+                    let m = ops::Transform::of(node, &doc.format);
+                    let [a0, am, a1] = [l0, lm, l1].map(|t| m.at(t));
+                    let far = |a: &ops::Affine, b: &ops::Affine| affine_motion_px(&doc.format, a, b);
+                    let most = far(&a0, &a1).max(far(&a0, &am)).max(far(&am, &a1));
+                    // (What cannot be measured, at zero scale, moves if
+                    // anything about it changes.)
+                    most >= 1.5 && (most.is_finite() || changed.next().is_some())
                 }
-                "wave" if changed.iter().all(|k| matches!(*k, "amplitude" | "phase")) => {
-                    most(&|a, b| ops::wave_motion_px(node, a, b)) >= 1.5
+                "shape" | "wave" => {
+                    let changed: Vec<&str> = changed.collect();
+                    match pn.def.name {
+                        _ if changed.is_empty() => false,
+                        "shape" if changed.iter().all(|k| ops::SHAPE_PLACEMENT.contains(k)) => {
+                            most(&|a, b| ops::shape_motion_px(node, &doc.format, a, b)) >= 1.5
+                        }
+                        "wave" if changed.iter().all(|k| matches!(*k, "amplitude" | "phase")) => {
+                            most(&|a, b| ops::wave_motion_px(node, a, b)) >= 1.5
+                        }
+                        _ => true,
+                    }
                 }
-                _ => true,
+                _ => changed.next().is_some(),
             };
         }
         for g in &plan.groups {
@@ -2881,6 +3168,29 @@ impl Renderer {
             }
         }
         moving
+    }
+
+    /// Makes sure [`Renderer::facts`] are of this document.
+    fn learn(&mut self, plan: &Plan, doc: &Document) {
+        let seen = Some((doc.instance, doc.revision, plan.signature));
+        if self.facts.seen == seen && self.facts.fades.len() == plan.nodes.len() {
+            return;
+        }
+        self.facts = Arc::new(Facts::of(plan, doc, seen));
+    }
+
+    /// Whether shapes are drawn in stacks (default), or each into a texture
+    /// of its own: a reference for checking the two draw the same.
+    pub fn set_stacks(&mut self, on: bool) {
+        self.stacks.wanted = on;
+        self.active = None;
+        self.seen_revision = None;
+    }
+
+    /// The GPU memory one pass over a stack may use (bytes): what needs more
+    /// is drawn in bands, which look the same.
+    pub fn set_stack_scratch(&mut self, bytes: u64) {
+        self.stacks.scratch = bytes;
     }
 
     /// Encodes every group; returns the placed output of the last one.
@@ -2943,7 +3253,10 @@ impl Renderer {
         let live = match only {
             Some(m) => m.to_vec(),
             None if self.no_skip => live_groups(plan, when),
-            None => live_shown(plan, doc, when.frame, &[when.t]),
+            None => {
+                self.learn(plan, doc);
+                live_shown(plan, &self.facts, when.frame, &[when.t])
+            }
         };
         let last = target.unwrap_or(plan.groups.len() - 1);
         // Live groups' slots get textures before anything reads them.
@@ -3068,6 +3381,7 @@ impl Renderer {
                     };
                     Some(Region::on_grid(r, px))
                 }
+                Some(r) if g.kind == GroupKind::Stack && gi != last => Some(Region::on_grid(r, px)),
                 _ => None,
             };
 
@@ -3196,6 +3510,7 @@ impl Renderer {
                     content[gi] = raster[gi].as_ref().map_or(ops::EMPTY, extent);
                 }
                 GroupKind::Render3D | GroupKind::Sim => content[gi] = frame_rect,
+                GroupKind::Stack => content[gi] = region.map_or(frame_rect, |r| r.rect(px)),
                 _ => {}
             }
 
@@ -3329,6 +3644,9 @@ impl Renderer {
                 }
                 if g.kind == GroupKind::Render3D {
                     ids.push(scene_key(plan, g, doc, when) as usize);
+                }
+                if g.kind == GroupKind::Stack {
+                    ids.extend([doc.instance as usize, doc.revision as usize]);
                 }
                 let upstream_ran = g
                     .textures
@@ -3563,10 +3881,10 @@ impl Renderer {
                         content[gi] = src_bounds;
                     }
                 }
-                GroupKind::Fused => {
-                    // A fused group pinned for this frame (motion blur), or
-                    // drawn elsewhere than the frame, renders into its own
-                    // texture instead of its shared slot.
+                GroupKind::Fused | GroupKind::Stack => 'draw: {
+                    // A group pinned for this frame (motion blur), or drawn
+                    // elsewhere than the frame, renders into its own texture
+                    // instead of its shared slot.
                     let held = raster[gi].take();
                     let keep = match region {
                         Some(r) => held.as_ref().is_some_and(|p| p.tex.desc() == r.desc()),
@@ -3595,6 +3913,20 @@ impl Renderer {
                         Some(p) => p.tex.clone(),
                         None => slots[g.output].clone(),
                     };
+                    if g.kind == GroupKind::Stack {
+                        let times = match self.mb_sample {
+                            Some((_, n, tc, span)) => sample_times(tc, span, n),
+                            None => vec![t],
+                        };
+                        let run = match self.mb_sample {
+                            Some((s, ..)) => stack_draw::Run::One(&times, s as usize),
+                            None => stack_draw::Run::All(&times),
+                        };
+                        let b = self.encode_stack(plan, gi, &inputs, &content[..], region, doc, run, out, list)?;
+                        content[gi] = intersect(b, content[gi]);
+                        report.kernels_run += 1;
+                        break 'draw;
+                    }
                     let state = self.fused_state(plan, gi);
                     let scale = g.coarse.and_then(|n| ops::render_scale(&doc.nodes[&plan.nodes[n].id]));
                     match state {
@@ -3637,24 +3969,7 @@ impl Renderer {
                 }
             }
             self.ran[gi] = true;
-            if self.profile.is_some() {
-                let ids: Vec<&str> = g.nodes.iter().map(|&n| plan.nodes[n].id.as_str()).collect();
-                let names = if ids.len() > 4 {
-                    format!("{} +{}", ids[..3].join(" "), ids.len() - 3)
-                } else {
-                    ids.join(" ")
-                };
-                let label = format!("g{gi} {:?} [{names}]", g.kind);
-                let sub = std::mem::replace(list, self.device.begin()?).submit();
-                // Timed now: a backend may reuse the submission's slot (and
-                // its timestamps) before a later read.
-                let ms = sub.wait()?.gpu_ms;
-                if let Some(p) = &mut self.profile {
-                    let e = p.totals.entry(label).or_insert((0.0, 0));
-                    e.0 += ms;
-                    e.1 += 1;
-                }
-            }
+            self.time_group(plan, gi, list)?;
         }
         let gl = plan.groups.len();
         if collect && gl > 0 && live[gl - 1] && self.mb_acc[gl - 1].is_some() {
@@ -3663,6 +3978,32 @@ impl Renderer {
             self.mb_collect(gl - 1, out, content[gl - 1], doc, list)?;
         }
         Ok(placed_of(raster, alias, last))
+    }
+
+    /// While profiling, runs what is recorded (group `gi`) and adds up how
+    /// long the GPU took.
+    fn time_group(&mut self, plan: &Plan, gi: usize, list: &mut CommandList) -> Result<(), RenderError> {
+        if self.profile.is_none() {
+            return Ok(());
+        }
+        let g = &plan.groups[gi];
+        let ids: Vec<&str> = g.nodes.iter().map(|&n| plan.nodes[n].id.as_str()).collect();
+        let names = if ids.len() > 4 {
+            format!("{} +{}", ids[..3].join(" "), ids.len() - 3)
+        } else {
+            ids.join(" ")
+        };
+        let label = format!("g{gi} {:?} [{names}]", g.kind);
+        let sub = std::mem::replace(list, self.device.begin()?).submit();
+        // Timed now: a backend may reuse the submission's slot (and its
+        // timestamps) before a later read.
+        let ms = sub.wait()?.gpu_ms;
+        if let Some(p) = &mut self.profile {
+            let e = p.totals.entry(label).or_insert((0.0, 0));
+            e.0 += ms;
+            e.1 += 1;
+        }
+        Ok(())
     }
 
     /// Under motion blur a shader's clock reads the frame's time, not the
@@ -4183,9 +4524,11 @@ fn live_groups(plan: &Plan, t: impl Into<At>) -> Vec<bool> {
 /// more". Document nodes: a vector layer alone, whatever was pushed down
 /// onto it, and a copy by what it is a copy of.
 fn group_label(plan: &Plan, g: &plan::Group) -> String {
-    let nodes = match &g.raster {
-        Some(rc) => std::slice::from_ref(&rc.node),
-        None => &g.nodes[..],
+    let nodes = match (&g.raster, &g.stack) {
+        (Some(rc), _) => std::slice::from_ref(&rc.node),
+        // (A stack can hold thousands: its first few say which it is.)
+        (_, Some(_)) => &g.nodes[..g.nodes.len().min(64)],
+        _ => &g.nodes[..],
     };
     let mut ids: Vec<String> = Vec::new();
     for &n in nodes {
@@ -4205,57 +4548,72 @@ fn group_label(plan: &Plan, g: &plan::Group) -> String {
 
 /// Groups needed to evaluate `roots` (node indices) at time `t`.
 fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize]) -> Vec<bool> {
-    live_unless(plan, t.into(), roots, |_| false)
+    live_unless(plan, t.into(), roots, |_| false).1
+}
+
+/// The node the picture is.
+fn output_nodes(plan: &Plan) -> Vec<usize> {
+    plan.nodes.len().checked_sub(1).into_iter().collect()
+}
+
+/// The instants of a motion-blurred frame's samples.
+fn sample_times(t: f64, span: f64, n: u32) -> Vec<f64> {
+    (0..n)
+        .map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64)
+        .collect()
 }
 
 /// Like [`live_groups`], without the layers faded out entirely: what an
 /// `over`, a `blend` or an `opacity` shows at opacity 0, and vector layers
 /// whose own opacity is 0, over the whole shutter (`times`, with `t`). Films
 /// that run simulations keep them all: a simulation goes on unseen.
-fn live_shown(plan: &Plan, doc: &Document, t: f64, times: &[f64]) -> Vec<bool> {
-    let simulated = plan.groups.iter().any(|g| g.kind == GroupKind::Sim);
-    let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
-    live_unless(plan, t.into(), &roots, |i| {
-        if simulated {
-            return false;
-        }
-        let pn = &plan.nodes[i];
-        if !matches!(pn.def.name, "over" | "blend" | "opacity" | "path" | "text") {
-            return false;
-        }
-        let Some(opacity) = doc.nodes.get(&pn.id).and_then(|n| n.params.get("opacity")) else {
-            return false;
-        };
-        let none = |at: f64| {
-            let (lt, _) = local_time(pn, At { t: at, frame: t });
-            opacity
-                .eval(lt)
-                .and_then(|v| v.first().copied())
-                .is_some_and(|v| v == 0.0)
-        };
-        none(t) && times.iter().all(|&at| none(at))
-    })
+fn live_shown(plan: &Plan, facts: &Facts, t: f64, times: &[f64]) -> Vec<bool> {
+    live_shown_nodes(plan, facts, t, times).1
 }
 
-/// Groups needed to evaluate `roots`, where a node that is `faded` shows
-/// nothing of its own (a composite shows its background).
-fn live_unless(plan: &Plan, t: At, roots: &[usize], faded: impl Fn(usize) -> bool) -> Vec<bool> {
+/// The same, with the nodes that show, and those that hide themselves at the
+/// frame's time (whether they do at all of `times`).
+#[allow(clippy::type_complexity)]
+fn live_shown_nodes(plan: &Plan, facts: &Facts, t: f64, times: &[f64]) -> (Vec<bool>, Vec<bool>, Vec<(usize, bool)>) {
+    let simulated = plan.groups.iter().any(|g| g.kind == GroupKind::Sim);
+    let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
+    let mut hidden = Vec::new();
+    let (nodes, groups) = live_unless(plan, t.into(), &roots, |i| match facts.fades[i] {
+        _ if simulated => false,
+        Fades::Never => false,
+        Fades::Always => true,
+        Fades::While(_) => match facts.hides(plan, i, t, times) {
+            None => false,
+            Some(all) => {
+                hidden.push((i, all));
+                all
+            }
+        },
+    });
+    (nodes, groups, hidden)
+}
+
+/// Nodes and groups needed to evaluate `roots`, where a node that is `faded`
+/// shows nothing of its own (a composite shows its background).
+fn live_unless(plan: &Plan, t: At, roots: &[usize], mut faded: impl FnMut(usize) -> bool) -> (Vec<bool>, Vec<bool>) {
     let n = plan.nodes.len();
     let mut live = vec![false; n];
-    let mut stack: Vec<usize> = roots.to_vec();
+    let mut stack: Vec<u32> = roots.iter().map(|&r| r as u32).collect();
     while let Some(i) = stack.pop() {
+        let i = i as usize;
         if live[i] {
             continue;
         }
-        let pn = &plan.nodes[i];
-        if pn.gated && !local_time(pn, t).1 {
+        if plan.links.gated[i] && !local_time(&plan.nodes[i], t).1 {
             live[i] = true;
+            let pn = &plan.nodes[i];
             if let Some(k) = ops::passthrough(pn.def, pn.inputs.len()) {
-                stack.push(pn.inputs[k]);
+                stack.push(pn.inputs[k] as u32);
             }
             continue;
         }
         if faded(i) {
+            let pn = &plan.nodes[i];
             match pn.def.name {
                 // A vector layer: nothing to draw at all (unless it is what
                 // was asked for).
@@ -4266,7 +4624,7 @@ fn live_unless(plan: &Plan, t: At, roots: &[usize], faded: impl Fn(usize) -> boo
                 // Its foreground doesn't show; the background does.
                 "over" | "blend" if pn.inputs.len() == 2 => {
                     live[i] = true;
-                    stack.push(pn.inputs[1]);
+                    stack.push(pn.inputs[1] as u32);
                     continue;
                 }
                 "opacity" => {
@@ -4277,16 +4635,17 @@ fn live_unless(plan: &Plan, t: At, roots: &[usize], faded: impl Fn(usize) -> boo
             }
         }
         live[i] = true;
-        stack.extend(pn.inputs.iter().copied());
+        stack.extend_from_slice(plan.links.inputs(i));
     }
-    plan.groups.iter().map(|g| g.nodes.iter().any(|&m| live[m])).collect()
+    let groups = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| live[m])).collect();
+    (live, groups)
 }
 
 /// Per blur group, and per vector group that several nodes read, the fused
 /// groups reading it when every reader samples its inputs where it needs them
 /// (fused groups outside their loops, which read layer textures texel for
-/// texel, and blurs): such a blur can stay at the reduced resolution it is
-/// computed at, such a layer be drawn finer. Never the output.
+/// texel, blurs and stacks): such a blur can stay at the reduced resolution it
+/// is computed at, such a layer be drawn finer. Never the output.
 fn low_readers(plan: &Plan) -> Vec<Option<Vec<usize>>> {
     let ng = plan.groups.len();
     (0..ng)
@@ -4308,7 +4667,7 @@ fn low_readers(plan: &Plan) -> Vec<Option<Vec<usize>>> {
                     continue;
                 }
                 match gr.kind {
-                    GroupKind::Blur => {}
+                    GroupKind::Blur | GroupKind::Stack => {}
                     GroupKind::Fused
                         if !gr.runs.iter().any(|r| {
                             r.layers
@@ -4344,8 +4703,13 @@ fn placed_output(active: &Active, mut gi: usize) -> Placed {
 /// How far (frame px) a `transform` node moves what it shows between local
 /// times l0 and l1: the largest shift of any point of the frame.
 fn transform_motion_px(node: &ultrafast_graph::Node, fmt: &ultrafast_graph::Format, l0: f64, l1: f64) -> f64 {
-    let a0 = ops::transform_affine(node, fmt, l0);
-    let a1 = ops::transform_affine(node, fmt, l1);
+    let [a0, a1] = [l0, l1].map(|t| ops::transform_affine(node, fmt, t));
+    affine_motion_px(fmt, &a0, &a1)
+}
+
+/// How far (frame px) any point of the frame goes from under `a0` to under
+/// `a1`, at most.
+fn affine_motion_px(fmt: &ultrafast_graph::Format, a0: &ops::Affine, a1: &ops::Affine) -> f64 {
     let Some(back) = a0.inverse() else {
         return f64::INFINITY;
     };

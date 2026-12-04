@@ -17,6 +17,7 @@ use crate::codegen::{self, Child, SpecNode};
 use crate::light;
 use crate::ops::{self, Form, OpDef};
 use crate::pushdown;
+use crate::stack;
 use std::collections::HashMap;
 use std::sync::Arc;
 use ultrafast_graph::{Document, NodeId, Timing};
@@ -98,6 +99,8 @@ pub enum GroupKind {
     Blur,
     /// GPU coverage rasterization of vector geometry (path, text).
     Raster,
+    /// Many shapes over one another, drawn in one go ([`crate::stack`]).
+    Stack,
     /// 3D pass: meshes, lights and a camera rendered with depth and MSAA.
     Render3D,
     /// Particle sprites, drawn into a texture sized to their bounds.
@@ -165,6 +168,8 @@ pub struct Group {
     /// Generated Slang for the kernel body (entry named by `codegen::ENTRY`).
     pub body: String,
     pub raster: Option<RasterChain>,
+    /// What a stack draws.
+    pub stack: Option<Arc<stack::Tree>>,
     /// A shader here that renders at a reduced resolution: the whole group
     /// (it and the transforms over it) does.
     pub coarse: Option<usize>,
@@ -174,11 +179,17 @@ pub struct Group {
 pub struct Plan {
     pub signature: u64,
     pub nodes: Vec<PlanNode>,
+    pub links: Links,
     pub groups: Vec<Group>,
     /// For each node, the group it is the root of (usize::MAX if inlined).
     pub group_of: Vec<usize>,
     /// For each node, how many inputs it feeds.
     pub readers: Vec<usize>,
+    /// Per node: a shape of a stack, or a transform on one.
+    pub stacked: Vec<bool>,
+    /// The nodes that are not inside a stack (its top is not), in order:
+    /// nothing else is read on its own.
+    pub open: Vec<usize>,
     /// For each node, the one group it is part of ([`SHARED`] when several
     /// groups evaluate it, usize::MAX when none): an O(1) membership test.
     pub owner: Vec<usize>,
@@ -199,6 +210,39 @@ pub struct Plan {
     pub eliminated: Vec<NodeId>,
 }
 
+/// The graph alone, close together: walking over all of it every frame, the
+/// nodes themselves are far apart.
+#[derive(Debug, Clone)]
+pub struct Links {
+    /// Where each node's inputs start, and where the last one's end.
+    first: Vec<u32>,
+    inputs: Vec<u32>,
+    /// [`PlanNode::gated`].
+    pub gated: Vec<bool>,
+}
+
+impl Links {
+    fn of(nodes: &[PlanNode]) -> Self {
+        let mut first = Vec::with_capacity(nodes.len() + 1);
+        let mut inputs = Vec::new();
+        for pn in nodes {
+            first.push(inputs.len() as u32);
+            inputs.extend(pn.inputs.iter().map(|&i| i as u32));
+        }
+        first.push(inputs.len() as u32);
+        Links {
+            first,
+            inputs,
+            gated: nodes.iter().map(|pn| pn.gated).collect(),
+        }
+    }
+
+    /// [`PlanNode::inputs`].
+    pub fn inputs(&self, i: usize) -> &[u32] {
+        &self.inputs[self.first[i] as usize..self.first[i + 1] as usize]
+    }
+}
+
 /// Hash of everything that shapes the plan. Cheap enough to compute after
 /// every edit batch.
 /// Timing chains of flattened nodes (see [`ultrafast_graph::Flat`]).
@@ -216,7 +260,8 @@ pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
     doc.output.hash(&mut h);
     doc.holds_packs().hash(&mut h);
     (doc.format.width, doc.format.height).hash(&mut h);
-    doc.format.motion_blur.is_some_and(|m| m.samples > 1).hash(&mut h);
+    let blurred = doc.format.motion_blur.is_some_and(|m| m.samples > 1);
+    blurred.hash(&mut h);
     for (id, n) in &doc.nodes {
         id.hash(&mut h);
         n.op.hash(&mut h);
@@ -238,11 +283,20 @@ pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
         ops::render_scale(n).is_some().hash(&mut h);
         gated(chains, id).hash(&mut h);
         light::signature(n, &mut h);
+        if blurred {
+            stack::signature(n, &mut h);
+        }
     }
     h.finish()
 }
 
 pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderError> {
+    compile_with(doc, chains, stack::wanted())
+}
+
+/// Compiles the plan of `doc`, its shapes in stacks where that is worth it or
+/// (`stacks` false) each in a texture of its own.
+pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Result<Plan, RenderError> {
     let order = schedule(doc, &doc.reachable_topo_order()?);
     let index: HashMap<&str, usize> = order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
 
@@ -348,6 +402,22 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             ),
         });
     }
+    // Motion blur: materialize the image every moving layer reaches, so the
+    // finishing looks after it can run once on the blurred result.
+    let blurred = doc.format.motion_blur.is_some_and(|m| m.samples > 1);
+    let split = match blurred {
+        true => finishing_split(&nodes).filter(|&x| !in_chain[x] && chain_head[x] == usize::MAX),
+        false => None,
+    };
+    // What motion blur draws again and again: its shapes go into stacks.
+    let stacks = match blurred && stacks {
+        true => stack::find(doc, &nodes, &consumers, &chain_head, &in_chain, split),
+        false => stack::Found::none(n),
+    };
+    let mut stacked: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in (0..n).filter(|&i| stacks.holds(i)) {
+        stacked.entry(stacks.root[i]).or_default().push(i);
+    }
     let mut materialize = vec![false; n];
     // Evaluated where a warp after it, in the same kernel, reads it: drawn
     // into a texture of its own instead, what the frame cuts off there
@@ -357,8 +427,16 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
         if let [c] = consumers[i][..] {
             warped[i] = matches!(nodes[c].def.form, Form::Warp | Form::Displace) || (!materialize[c] && warped[c]);
         }
+        if stacks.holds(i) {
+            materialize[i] = stacks.is_root(i);
+            continue;
+        }
         materialize[i] = materialize[i]
             || 'own: {
+                // A stack reads pictures.
+                if matches!(consumers[i][..], [c] if stacks.holds(c)) {
+                    break 'own true;
+                }
                 // Scene objects are data, never textures; 3D passes always are.
                 match nodes[i].def.form {
                     Form::Object => break 'own false,
@@ -403,13 +481,6 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             };
     }
 
-    // Motion blur: materialize the image every moving layer reaches, so the
-    // finishing looks after it can run once on the blurred result.
-    let split = if doc.format.motion_blur.is_some_and(|m| m.samples > 1) {
-        finishing_split(&nodes).filter(|&x| !in_chain[x] && chain_head[x] == usize::MAX)
-    } else {
-        None
-    };
     if let Some(x) = split {
         materialize[x] = true;
     }
@@ -419,6 +490,10 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
     let longest = if doc.holds_packs() { LONGEST } else { usize::MAX };
     let mut code = vec![0usize; n];
     for i in 0..n {
+        // (What a stack holds is in no kernel.)
+        if stacks.holds(i) {
+            continue;
+        }
         let inlined = |c: usize, m: &[bool]| !m[c] && !in_chain[c] && nodes[c].def.form != Form::Object;
         let mut sum = code_of(nodes[i].def);
         sum += nodes[i].inputs.iter().filter(|&&c| inlined(c, &materialize)).map(|&c| code[c]).sum::<usize>();
@@ -438,7 +513,8 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
     let budget = MAX_TEXTURES - 1;
     let mut contrib = vec![0usize; n];
     for i in 0..n {
-        if nodes[i].def.form == Form::Object {
+        // (A stack counts its own pictures.)
+        if nodes[i].def.form == Form::Object || stacks.holds(i) {
             continue;
         }
         let resource = ops::uses_resource(nodes[i].def) as usize;
@@ -467,6 +543,9 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
     // is cut into several.
     let mut deep = vec![0usize; n];
     for i in 0..n {
+        if stacks.holds(i) {
+            continue;
+        }
         for &c in &nodes[i].inputs {
             if !materialize[c] && deep[c] >= DEEPEST && !in_chain[c] && nodes[c].def.form != Form::Object {
                 materialize[c] = true;
@@ -494,8 +573,26 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
             }
             (r, transforms)
         });
-        let group = if let Some((r, transforms)) = chain.clone().filter(|(r, _)| nodes[*r].def.form == Form::Particles)
-        {
+        let group = if let Some(members) = stacked.remove(&root) {
+            let (tree, pictures) = stack::tree(&nodes, &stacks, &chain_head, root);
+            Group {
+                kind: GroupKind::Stack,
+                root,
+                is_static: members.iter().all(|&m| nodes[m].is_static),
+                nodes: members,
+                textures: pictures.iter().map(|&s| TexSource::Group(group_of[s])).collect(),
+                params: Vec::new(),
+                pad_textures: false,
+                runs: Vec::new(),
+                param_len: 4,
+                output: usize::MAX,
+                key: String::new(),
+                body: String::new(),
+                raster: None,
+                stack: Some(Arc::new(tree)),
+                coarse: None,
+            }
+        } else if let Some((r, transforms)) = chain.clone().filter(|(r, _)| nodes[*r].def.form == Form::Particles) {
             let mut members = vec![r];
             members.extend(&transforms);
             Group {
@@ -512,6 +609,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: Some(RasterChain { node: r, transforms }),
+                stack: None,
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Sim {
@@ -539,6 +637,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key,
                 body,
                 raster: None,
+                stack: None,
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Render3D {
@@ -578,6 +677,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: None,
+                stack: None,
                 coarse: None,
             }
         } else if let Some((r, transforms)) = chain {
@@ -597,6 +697,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: Some(RasterChain { node: r, transforms }),
+                stack: None,
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Blur {
@@ -615,6 +716,7 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
                 key: String::new(),
                 body: String::new(),
                 raster: None,
+                stack: None,
                 coarse: None,
             }
         } else {
@@ -706,10 +808,15 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
     }
     Ok(Plan {
         signature: signature(doc, chains),
+        links: Links::of(&nodes),
         nodes,
         groups,
         group_of,
         readers: consumers.iter().map(Vec::len).collect(),
+        stacked: (0..n)
+            .map(|i| stacks.holds(i) && (in_chain[i] || chain_head[i] != usize::MAX))
+            .collect(),
+        open: (0..n).filter(|&i| !stacks.holds(i) || stacks.is_root(i)).collect(),
         owner,
         slot_count,
         output_slot,
@@ -946,6 +1053,7 @@ fn build_fused(
         key: k.key,
         body: k.body,
         raster: None,
+        stack: None,
         coarse: None,
     })
 }
@@ -1060,6 +1168,7 @@ impl Plan {
                     GroupKind::Fused => "fused",
                     GroupKind::Blur => "blur",
                     GroupKind::Raster => "raster",
+                    GroupKind::Stack => "stack",
                     GroupKind::Render3D => "3d",
                     GroupKind::Particles => "particles",
                     GroupKind::Sim => "sim",
