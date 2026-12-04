@@ -68,11 +68,22 @@ fn mixed(a: f64, b: f64, u: f64) -> f64 {
     a + toward(a, b) * u
 }
 
-/// From one turn of an arm to another as a shoulder goes: never through
-/// `behind`, the turn that has it up and back.
-fn swung(a: f64, b: f64, u: f64, behind: f64) -> f64 {
-    let own = |x: f64| (x - behind).rem_euclid(std::f64::consts::TAU);
-    a + (own(b) - own(a)) * u
+/// An arm's turn as a shoulder goes: from `behind`, the turn that has it up
+/// and back, all the way round to it again.
+fn shoulder(a: f64, behind: f64) -> f64 {
+    (a - behind).rem_euclid(std::f64::consts::TAU)
+}
+
+/// From an arm's turn as a shoulder goes (`was`) towards one that brings its
+/// hand where it goes: `way` (a turn) to there, and `off`, how far its elbow
+/// turns the arm from that. Never through `behind`; but an elbow folded far
+/// takes the arm up and back past it as long as its hand is not behind it, so
+/// that a shoulder that goes by its hand doesn't turn the arm round at once.
+fn swung(was: f64, way: f64, off: f64, u: f64, behind: f64) -> f64 {
+    const FOLD: f64 = std::f64::consts::FRAC_PI_4;
+    let some = off.clamp(-FOLD, FOLD);
+    let to = shoulder(way + some, behind) + off - some;
+    was + (to - was) * u
 }
 
 /// How it steps.
@@ -1299,13 +1310,19 @@ impl Rig {
             // (A neck or a tail that reaches goes the short way.)
             let hangs = std::f64::consts::FRAC_PI_2 - angle(sub(knee, bone.pivot));
             let arm = self.parts.arms.contains(&Some(b)) && (-1.2..2.0).contains(&hangs);
+            // (An arm's turn as its shoulder goes, once something brings it
+            // there: one after another, it goes on from the last.)
+            let mut swing: Option<f64> = None;
             let mut bring = |slot: usize, point: P, to: P, w: f64| {
                 use std::f64::consts::{FRAC_PI_2, PI};
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
-                let (top, bottom) = two_bones(at, to, length(u), length(l), bend);
+                let (way, top, bottom) = two_bones(at, to, length(u), length(l), bend);
                 if arm {
                     let behind = base - body.tipped - 0.75 * PI - angle(u);
-                    out[b].turn = swung(out[b].turn, top - angle(u), w, behind);
+                    let was = *swing.get_or_insert_with(|| shoulder(out[b].turn, behind));
+                    let now = swung(was, way - angle(u), top - way, w, behind);
+                    out[b].turn += now - was;
+                    swing = Some(now);
                     let side = bend.signum() * FRAC_PI_2;
                     let fold = side + toward(side, bottom - top);
                     folds[low][slot] = Some((fold - toward(angle(u), angle(l)), w));
@@ -1392,12 +1409,16 @@ fn hash(a: f64, b: f64) -> f64 {
     h as f64 / u32::MAX as f64
 }
 
-/// The directions of two bones of lengths `a` and `b`, from `from`, whose end
-/// comes as near to `to` as it can. `bend`: the middle joint goes forward
-/// (+1) or back.
-fn two_bones(from: P, to: P, a: f64, b: f64, bend: f64) -> (f64, f64) {
+/// The way from `from` to `to`, and the directions of two bones of lengths `a`
+/// and `b` from `from` whose end comes as near to `to` as it can. `bend`: the
+/// middle joint goes forward (+1) or back.
+fn two_bones(from: P, to: P, a: f64, b: f64, bend: f64) -> (f64, f64, f64) {
     let d = sub(to, from);
     let far = length(d).clamp((a - b).abs() + 1e-6, (a + b) * 0.9999).max(1e-6);
+    // Nearer than the end can come, the way turns to straight down: a point
+    // that goes by the joint takes the limb round with it, not across at once.
+    let near = (a - b).abs() - length(d);
+    let d = if near > 0.0 { add(d, [0.0, near]) } else { d };
     let way = if length(d) > 1e-9 {
         angle(d)
     } else {
@@ -1408,7 +1429,7 @@ fn two_bones(from: P, to: P, a: f64, b: f64, bend: f64) -> (f64, f64) {
     let top = way - bend * cos.acos();
     let joint = [from[0] + top.cos() * a, from[1] + top.sin() * a];
     let end = [from[0] + way.cos() * far, from[1] + way.sin() * far];
-    (top, angle(sub(end, joint)))
+    (way, top, angle(sub(end, joint)))
 }
 
 #[derive(Debug, Clone, Copy, Default)]

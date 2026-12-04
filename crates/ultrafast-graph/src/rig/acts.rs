@@ -471,7 +471,7 @@ impl Rig {
         let foot = body.ends[leg].map_or(stands[leg]?.to, |e| e.to);
         let (hip, _) = self.joint(leg, body, 0.0, [0.0; 2]);
         let bend = self.bones[leg].bend.unwrap_or(1.0);
-        let (upper, lower) = two_bones(hip, foot, thigh, shin, bend);
+        let (_, upper, lower) = two_bones(hip, foot, thigh, shin, bend);
         let way = |a: f64| [a.cos(), a.sin()];
         let knee = add(hip, [way(upper)[0] * thigh, way(upper)[1] * thigh]);
         let over = 0.8 * self.rump();
@@ -1590,6 +1590,23 @@ mod tests {
                 }
             }
             flows(&r, 0.2, 7.0, 3.0);
+        }
+    }
+
+    /// A hand held still where the body goes by its shoulder: the arm goes
+    /// round as it must, but never turns over at once.
+    #[test]
+    fn an_arm_goes_round_with_a_shoulder_that_passes_its_hand() {
+        for below in [5.0, 1.0, 12.0] {
+            let r = does(
+                &format!(
+                    r#""position":{{"keys":[[0,[-30,0]],[2,[30,0]]]}},"reach_arm":[0,{}],"reach_mix_arm":{{"keys":[[0,0],[1.5,1]]}}"#,
+                    -150.0 + below
+                ),
+                r#"{"do":"crouch","at":9}"#,
+            );
+            assert_eq!(jumps(&r, 0.0, 2.0), Vec::new(), "{below}");
+            close(near(&r, 1.8), [0.0, -150.0 + below], 0.5);
         }
     }
 
