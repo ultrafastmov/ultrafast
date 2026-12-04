@@ -130,7 +130,18 @@ fn an_agent_waits_for_an_export_a_while_at_a_time() {
     let (said, _, failed) = m.call("ultrafast_export", stop);
     assert!(!failed && said.contains("stopped"), "{said}");
     assert!(!s.path("out.mp4").exists());
-    let (said, _, failed) = m.call("ultrafast_export", ask(120.0));
-    assert!(!failed && said.contains("exported 1800 frames"), "{said}");
+    // A while at a time, as an agent waits: on a driver that runs on the CPU
+    // (CI's runners) the rest takes more than one wait.
+    let mut waits = 0;
+    let said = loop {
+        let (said, _, failed) = m.call("ultrafast_export", ask(60.0));
+        assert!(!failed, "{said}");
+        waits += 1;
+        if !said.contains("Still rendering") || waits == 10 {
+            break said;
+        }
+        assert!(said.contains("/1800 frames"), "{said}");
+    };
+    assert!(said.contains("exported 1800 frames"), "after {waits} waits: {said}");
     assert!(s.path("out.mp4").exists());
 }
