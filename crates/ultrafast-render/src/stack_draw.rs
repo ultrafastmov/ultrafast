@@ -6,11 +6,11 @@
 //! into tiles, coverage and compositing happen there
 //! (`shaders/stack*.slang`).
 //!
-//! Outlines are cut into lines once, in their own space, and kept on the
-//! GPU: fine enough for the size they are drawn at, in steps of half an
-//! octave ([`level`]). So a shape that moves, turns or zooms is the same
-//! lines under another matrix, and its picture does not depend on which
-//! frames were drawn before.
+//! Outlines are cut into lines in their own space, and kept on the GPU: one
+//! without curves once, one with curves fine enough for the size it is drawn
+//! at, in small steps ([`level`]) between which nothing shows. So a shape that
+//! moves or turns, or zooms a little, is the same lines under another matrix,
+//! and its picture does not depend on which frames were drawn before.
 
 use super::*;
 use crate::ops::Affine;
@@ -123,14 +123,19 @@ impl Cut {
 }
 
 /// Which lines an outline drawn at `stretch` device texels per unit is cut
-/// into: in steps of half an octave, never coarser than it needs.
+/// into: those of the step of sizes it is in. (Pure in the stretch, and
+/// nothing to be seen between two steps.)
 fn level(stretch: f64) -> i32 {
-    ((2.0 * stretch.log2() - 1e-9).ceil() as i32).clamp(-24, 28)
+    geom::size_step(stretch)
 }
 
 fn level_scale(level: i32) -> f64 {
-    2f64.powf(level as f64 / 2.0)
+    geom::size_of(level)
 }
+
+/// The cuts of an outline that never changes, kept from frame to frame: the
+/// sizes it was seen at last.
+const STILL_CUTS: usize = 4;
 
 // --------------------------------------------------- what outlasts a frame
 
@@ -147,10 +152,22 @@ struct KeptShape {
     /// Its outline never changes.
     still: bool,
     stroked: bool,
-    /// Its outline last made: which it is, for which level.
+    /// Its outline last made: which it is, for which half octave of sizes
+    /// (a stroke's, which are as fine as they need to be).
     outline: Option<(u64, i32, Arc<BezPath>)>,
     /// Cuts of its outline: which it is, level.
     cuts: Vec<(u64, i32, Arc<Cut>)>,
+}
+
+impl KeptShape {
+    /// Which of its outlines is drawn at a level: a stroke's are as fine as
+    /// they need to be, and change only every half octave.
+    fn outline_for(&self, level: i32) -> i32 {
+        match self.stroked {
+            true => geom::strike_step(level),
+            false => 0,
+        }
+    }
 }
 
 /// A stack's shapes and transforms.
@@ -269,8 +286,11 @@ struct Wanted {
 
 impl Kept {
     fn cut(&self, shape: usize, key: u64, level: i32) -> Option<&Arc<Cut>> {
-        let cuts = &self.shapes[shape].cuts;
-        cuts.iter().find(|c| c.0 == key && c.1 == level).map(|c| &c.2)
+        let k = &self.shapes[shape];
+        // (One without curves is the same at every level.)
+        let made_for =
+            |c: &(u64, i32, Arc<Cut>)| c.1 == level || c.2.lines.straight && k.outline_for(c.1) == k.outline_for(level);
+        k.cuts.iter().find(|c| c.0 == key && made_for(c)).map(|c| &c.2)
     }
 
     /// Cuts the outlines that are not cut yet, on several threads when there
@@ -288,10 +308,8 @@ impl Kept {
         let shapes = &self.shapes;
         let one = |w: &Wanted| -> Made {
             let k = &shapes[w.shape];
-            // (Only a stroke's outline depends on the size.)
-            let for_level = if k.stroked { w.level } else { 0 };
             let outline = match &k.outline {
-                Some((key, l, o)) if *key == w.key && *l == for_level => o.clone(),
+                Some((key, l, o)) if *key == w.key && *l == k.outline_for(w.level) => o.clone(),
                 _ => {
                     let pn = &plan.nodes[tree.shapes[w.shape].node];
                     let node = &doc.nodes[&pn.id];
@@ -300,11 +318,11 @@ impl Kept {
                         node,
                         &doc.format,
                         w.time,
-                        level_scale(w.level),
+                        geom::strike_size(geom::strike_step(w.level)),
                     )?)
                 }
             };
-            let cut = Cut::new(geom::cut(&outline, level_scale(w.level)));
+            let cut = Cut::new(geom::cut(&outline, level_scale(w.level), usize::MAX));
             Ok((outline, cut))
         };
         let threads = match wanted.len() {
@@ -330,10 +348,20 @@ impl Kept {
         for (w, m) in wanted.iter().zip(made) {
             let (outline, cut) = m?;
             let k = &mut self.shapes[w.shape];
-            k.outline = Some((w.key, if k.stroked { w.level } else { 0 }, outline));
+            // (It is cut again only if it has curves.)
+            k.outline = match cut.lines.straight {
+                true => None,
+                false => Some((w.key, k.outline_for(w.level), outline)),
+            };
             k.cuts.push((w.key, w.level, cut));
-            if k.cuts.len() == CUTS + 1 {
-                self.full.push(w.shape);
+            match k.still {
+                // (It is cut again for each size it is seen at.)
+                true if k.cuts.len() > STILL_CUTS => {
+                    k.cuts.remove(0);
+                }
+                true => {}
+                false if k.cuts.len() == CUTS + 1 => self.full.push(w.shape),
+                false => {}
             }
         }
         Ok(())

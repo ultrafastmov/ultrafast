@@ -718,3 +718,70 @@ fn far_huge_and_vanishing_shapes_match() {
     let (worst, off, _) = both(&doc(&nodes, &out), 0.5, 1);
     assert!(worst <= 2 && off < 60, "worst {worst}, {off} off by more than 1");
 }
+
+/// Big curves, and thin strokes of them, under a camera that turns (36 degrees
+/// in a second) at `size`.
+fn turning(size: f64) -> Document {
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..6 {
+        let (x, y) = (20.0 + 50.0 * i as f64, 30.0 + 22.0 * i as f64);
+        let r = 34.0 + 6.0 * i as f64;
+        let color = ["#2b2b30", "#a04a3a", "#30506a"][i % 3];
+        let d = format!("M{x} {y}c{r} {} {r} {r} 0 {r}s{} {} {} {}Z", -r, -r, -r, -r, -r);
+        let mut p = json!({"d": d, "color": color});
+        if i % 2 == 1 {
+            p["stroke"] = json!(1.5);
+            p["color"] = json!("#101014");
+        }
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let pile = pile(&mut nodes, &layers);
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": pile}, "params": {
+        "anchor": [160, 90], "position": [160, 90], "scale": size,
+        "rotation": {"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 1, "v": 36}]}}});
+    nodes["sky"] = json!({"op": "solid", "params": {"color": "#d9cf9a"}});
+    nodes["all"] = json!({"op": "over", "inputs": {"fg": "cam", "bg": "sky"}});
+    doc(&nodes, "all")
+}
+
+/// A stack that only turns is drawn at 1, 0.5, 2 and the like as at a size
+/// next to it, at every angle.
+#[test]
+fn a_stack_that_turns_is_drawn_as_at_a_hair_less() {
+    for size in [1.0, 0.5, 2.0, 2f64.sqrt()] {
+        let (a, b) = (turning(size), turning(size * (1.0 - 1e-7)));
+        let (mut r, mut s) = (renderer(true), renderer(true));
+        for k in 0..12 {
+            let t = 0.04 + 0.075 * k as f64;
+            let (x, report) = r.render_rgba8(&a, t).unwrap();
+            let (y, _) = s.render_rgba8(&b, t).unwrap();
+            assert!(report.mb_samples > 1, "no blur at t={t}");
+            let worst = x.iter().zip(&y).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+            assert!(
+                worst <= 2,
+                "size {size}, t={t}: {worst} levels from a hair's difference"
+            );
+        }
+    }
+}
+
+/// Sizes a hundred-thousandth apart, across every size where lines are added or
+/// taken away, look the same.
+#[test]
+fn nothing_jumps_as_a_stack_changes_its_size() {
+    let mut r = renderer(true);
+    for around in [0.5, 2f64.sqrt() / 2.0, 1.0, 2f64.sqrt(), 2.0, 1.1, 1.37] {
+        let mut before: Option<Vec<u8>> = None;
+        for i in -12..=12 {
+            let (now, _) = r.render_rgba8(&turning(around * (1.0 + i as f64 * 1e-5)), 0.5).unwrap();
+            if let Some(b) = &before {
+                let worst = now.iter().zip(b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                assert!(worst <= 2, "around {around}, step {i}: {worst} levels");
+            }
+            before = Some(now);
+        }
+    }
+}
