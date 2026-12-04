@@ -148,11 +148,15 @@ fn an_export_stops_when_its_reader_goes() {
     }
     let s = Scratch::new("closed", [1920, 1080], 120.0);
     let mut child = s.export(&["--no-audio"]).stderr(Stdio::piped()).spawn().unwrap();
+    // Its first progress (on a driver that runs on the CPU, a note comes first).
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut first = String::new();
-    BufReader::new(child.stderr.take().unwrap())
-        .read_line(&mut first)
-        .unwrap();
+    while stderr.read_line(&mut first).unwrap() > 0 && !first.contains("frames") {
+        assert!(first.starts_with("ultrafast: "), "{first}");
+        first.clear();
+    }
     assert!(first.contains("frames"), "{first}");
+    drop(stderr);
     // Its stderr is closed now (`2>&1 | head -1`).
     let status = within(&mut child, 20);
     assert_eq!(status.code(), Some(141), "{status:?}");

@@ -65,6 +65,25 @@ pub fn cpu_device_warning(device: &str) -> String {
     )
 }
 
+/// Where a device's notes go (the warning above): stderr, or what
+/// [`notes_to`] names.
+static NOTES: std::sync::Mutex<Option<fn(&str)>> = std::sync::Mutex::new(None);
+
+/// Sends a device's notes to `say` instead of stderr (`None`: to stderr
+/// again). An export does: writing to a pipe nobody reads would hold it up.
+pub fn notes_to(say: Option<fn(&str)>) {
+    *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = say;
+}
+
+/// Says a device's note: on stderr after `ultrafast: `, or to [`notes_to`]'s.
+pub fn note(text: &str) {
+    let say = *NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    match say {
+        Some(say) => say(text),
+        None => eprintln!("ultrafast: {text}"),
+    }
+}
+
 #[cfg(backend_metal)]
 pub const BACKEND: &str = "metal";
 #[cfg(backend_vulkan)]

@@ -142,6 +142,8 @@ impl Voice {
         if let Ok(mut notes) = NOTES.lock() {
             *notes = Some(tx.clone());
         }
+        // (The GPU's notes too: one on a driver that runs on the CPU.)
+        ultrafast_gpu::notes_to(Some(tell));
         Ok(Voice { tx: Some(tx), over })
     }
 
@@ -173,6 +175,7 @@ impl Voice {
     /// Lets what was said reach its reader, if it reads.
     fn finish(mut self) {
         drop(self.tx.take());
+        ultrafast_gpu::notes_to(None);
         if let Ok(mut notes) = NOTES.lock() {
             *notes = None;
         }

@@ -1076,7 +1076,7 @@ impl Device {
         // server opens one per session.
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if cpu && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("ultrafast: {}", crate::cpu_device_warning(&name));
+            crate::note(&crate::cpu_device_warning(&name));
         }
 
         let dev_exts = listed("device extensions", || unsafe {
