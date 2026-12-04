@@ -16,6 +16,12 @@ use std::time::Instant;
 use ultrafast_gpu::{Device, Kernel};
 use ultrafast_shaderc::{Compiler, Target};
 
+/// The stack of each compiling thread. The shader compiler goes deep over a
+/// large kernel, and a thread that runs out of stack ends the whole process:
+/// with the default 2 MB, a tree of 600 plain fills in one kernel did. (Only
+/// what is used is ever held.)
+const COMPILE_STACK: usize = 64 << 20;
+
 #[derive(Clone)]
 pub enum KernelState {
     Pending,
@@ -158,6 +164,7 @@ impl Kernels {
             let worker_device = device.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("ultrafast-compile-{i}"))
+                .stack_size(COMPILE_STACK)
                 .spawn(move || {
                     let mut compiler = Compiler::new();
                     loop {

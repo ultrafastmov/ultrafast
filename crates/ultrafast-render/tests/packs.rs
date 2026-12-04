@@ -169,9 +169,10 @@ fn what_is_not_the_pack_it_was_made_with_is_not_drawn() {
     assert!(Pack::open(&p.0.join("toys/1.0.0")).unwrap().print().is_none());
 }
 
-/// What is too long for one kernel is drawn in several, and looks as it does
-/// in one (as the frozen film draws it): also where a camera goes close, and
-/// where a warp moves it.
+/// What is too long for one kernel is drawn in several, and looks as the
+/// frozen film draws it (cut too, as any film's kernels are, though not
+/// always in the same places): also where a camera goes close, and where a
+/// warp moves it.
 #[test]
 fn a_part_too_long_for_one_kernel_stays_sharp() {
     let p = Packs::new("long");
@@ -207,12 +208,21 @@ fn a_part_too_long_for_one_kernel_stays_sharp() {
         let mut alone = Document::from_json(&frozen.to_json()).unwrap();
         alone.load_packs(Arc::new(Store::new(Vec::new())));
         assert!(doc.holds_packs() && !alone.holds_packs());
+        // The most shapes any one kernel draws.
+        let most = |r: &Renderer| {
+            let p = r.plan().unwrap();
+            let shapes = p
+                .groups
+                .iter()
+                .map(|g| g.nodes.iter().filter(|&&i| p.nodes[i].def.name == "shape").count());
+            shapes.max().unwrap_or(0)
+        };
         let a = r.render_rgba8(&doc, 1.5).unwrap().0;
         r.prepare(&doc).unwrap();
-        let kernels = r.plan().unwrap().groups.len();
+        let packed = most(&r);
         let b = r.render_rgba8(&alone, 1.5).unwrap().0;
         r.prepare(&alone).unwrap();
-        assert!(kernels > r.plan().unwrap().groups.len() || part == "waving", "{part}: it was not cut");
+        assert!(packed < 280 && most(&r) < 280, "{part}: it was not cut");
         let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(off <= 2, "{part} under {how}: {off}");
         // (It shows something.)

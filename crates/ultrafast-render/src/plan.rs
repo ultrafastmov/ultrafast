@@ -31,8 +31,16 @@ const DEEPEST: usize = 1000;
 /// How much one kernel draws point by point, at most, in a film that uses
 /// packs (see [`code_of`]). Drivers take far longer, and far more memory, over
 /// one long kernel than over several, and a pack may ask for a very long one.
-/// What films draw themselves is as long as they like.
+/// What films draw themselves is held only by [`BIGGEST`].
 const LONGEST: usize = 256;
+/// How much one kernel holds, at most, in any film (see [`size_of`]). The
+/// shader compiler takes time and memory that grow with the square of it, in
+/// the process that draws: in one kernel, 400 overs took 3.6 GB and 20 s to
+/// compile, 1,000 tints some 19 GB, and a tree of 600 plain fills overflowed
+/// the compiling thread's stack. At this size the worst take some 300 MB. The
+/// largest kernel of the films we have holds 150 (a shot of a long film); the
+/// stress example of many layers, 391, is cut once.
+const BIGGEST: usize = 256;
 
 /// What a node that is drawn point by point adds to its kernel: a plain fill
 /// or shape counts 1.
@@ -42,6 +50,19 @@ fn code_of(def: &OpDef) -> usize {
         (Form::Gen, "solid" | "shape" | "checker") => 1,
         (Form::Gen, _) => 3,
         _ => 0,
+    }
+}
+
+/// What a node adds to the size of its kernel (see [`BIGGEST`]): a composite
+/// or a colour step counts 2 (each brings branches that the compiler goes
+/// over again for every other one), a fill or other generator nothing (each
+/// more than one in a kernel comes with a composite), anything else drawn
+/// point by point 1.
+fn size_of(def: &OpDef) -> usize {
+    match def.form {
+        Form::Object | Form::Gen => 0,
+        Form::Map if def.name != "opacity" => 2,
+        _ => 1,
     }
 }
 
@@ -422,14 +443,57 @@ pub fn compile(doc: &Document, chains: Option<&Chains>) -> Result<Plan, RenderEr
     for i in 0..n {
         let inlined = |c: usize, m: &[bool]| !m[c] && !in_chain[c] && nodes[c].def.form != Form::Object;
         let mut sum = code_of(nodes[i].def);
-        sum += nodes[i].inputs.iter().filter(|&&c| inlined(c, &materialize)).map(|&c| code[c]).sum::<usize>();
+        sum += nodes[i]
+            .inputs
+            .iter()
+            .filter(|&&c| inlined(c, &materialize))
+            .map(|&c| code[c])
+            .sum::<usize>();
         while sum > longest {
-            let apart = nodes[i].inputs.iter().copied().filter(|&c| inlined(c, &materialize) && !warped[c]);
-            let Some(c) = apart.max_by_key(|&c| code[c]).filter(|&c| code[c] > 0) else { break };
+            let apart = nodes[i]
+                .inputs
+                .iter()
+                .copied()
+                .filter(|&c| inlined(c, &materialize) && !warped[c]);
+            let Some(c) = apart.max_by_key(|&c| code[c]).filter(|&c| code[c] > 0) else {
+                break;
+            };
             sum -= code[c];
             materialize[c] = true;
         }
         code[i] = sum;
+    }
+
+    // Nor does any kernel grow without end, in any film: the largest of what
+    // one would take in is drawn apart. What a warp moves only when nothing
+    // else is left: it may turn soft, but no film we know comes near.
+    // (Before the textures are counted: each piece drawn apart is one more.)
+    let mut size = vec![0usize; n];
+    for i in 0..n {
+        let inlined = |c: usize, m: &[bool]| !m[c] && !in_chain[c] && nodes[c].def.form != Form::Object;
+        let mut sum = size_of(nodes[i].def);
+        sum += nodes[i]
+            .inputs
+            .iter()
+            .filter(|&&c| inlined(c, &materialize))
+            .map(|&c| size[c])
+            .sum::<usize>();
+        while sum > BIGGEST {
+            let largest = |soft: bool| {
+                let apart = nodes[i]
+                    .inputs
+                    .iter()
+                    .copied()
+                    .filter(|&c| inlined(c, &materialize) && (soft || !warped[c]));
+                apart.max_by_key(|&c| size[c]).filter(|&c| size[c] > 0)
+            };
+            let Some(c) = largest(false).or_else(|| largest(true)) else {
+                break;
+            };
+            sum -= size[c];
+            materialize[c] = true;
+        }
+        size[i] = sum;
     }
 
     // Kernels bind at most 16 textures. Walking in dependency order, count
@@ -1133,36 +1197,131 @@ mod tests {
         assert_eq!(plan.slot_count, 1);
     }
 
+    /// `n` layers of `op` (no params), each over the ones before.
+    fn stacked(op: &str, n: usize) -> Document {
+        let mut nodes = format!(r#""s0": {{"op":"{op}"}}"#);
+        for i in 1..n {
+            let under = if i == 1 {
+                "s0".to_string()
+            } else {
+                format!("o{}", i - 1)
+            };
+            nodes +=
+                &format!(r#","s{i}": {{"op":"{op}"}},"o{i}": {{"op":"over","inputs":{{"fg":"s{i}","bg":"{under}"}}}}"#);
+        }
+        Document::from_json(&format!(
+            r#"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":1}},"output":"o{}","nodes":{{{nodes}}}}}"#,
+            n - 1
+        ))
+        .unwrap()
+    }
+
+    fn with_packs(mut d: Document) -> Document {
+        d.packs.insert("toys".into(), "1.0.0".into());
+        d.load_packs(Arc::new(ultrafast_graph::pack::Store::new(Vec::new())));
+        d
+    }
+
+    /// Each node is drawn once, and no kernel holds more than `code` of what
+    /// films with packs draw, nor more than any film may hold (nor reads more
+    /// than `read` pieces drawn apart).
+    fn within(plan: &Plan, code: usize, read: usize) {
+        for g in &plan.groups {
+            let drawn: usize = g.nodes.iter().map(|&i| code_of(plan.nodes[i].def)).sum();
+            let size: usize = g.nodes.iter().map(|&i| size_of(plan.nodes[i].def)).sum();
+            assert!(
+                drawn <= code && size <= BIGGEST && g.textures.len() <= read,
+                "{drawn} {size}\n{}",
+                plan.describe()
+            );
+        }
+        assert_eq!(
+            plan.groups.iter().map(|g| g.nodes.len()).sum::<usize>(),
+            plan.nodes.len()
+        );
+    }
+
     #[test]
     fn a_kernel_grows_only_so_long_in_films_with_packs() {
-        // What a film draws itself is as long as it likes.
-        assert_eq!(compile(&layered(300, true), None).unwrap().groups.len(), 1);
-        let packed = |shapes: usize| {
-            let mut d = layered(shapes, true);
-            d.packs.insert("toys".into(), "1.0.0".into());
-            d.load_packs(Arc::new(ultrafast_graph::pack::Store::new(Vec::new())));
-            d
-        };
+        let packed = |shapes: usize| with_packs(layered(shapes, true));
         assert_ne!(signature(&packed(3), None), signature(&layered(3, true), None));
-        // As many as fit in one, and one more.
-        assert_eq!(compile(&packed(LONGEST), None).unwrap().groups.len(), 1);
-        for (shapes, kernels) in [(LONGEST + 1, 2), (3 * LONGEST, 3), (3000, 12)] {
-            let plan = compile(&packed(shapes), None).unwrap();
-            assert_eq!(plan.groups.len(), kernels, "{shapes}");
-            for g in &plan.groups {
-                let drawn: usize = g.nodes.iter().map(|&i| code_of(plan.nodes[i].def)).sum();
-                assert!(drawn <= LONGEST && g.textures.len() <= 1, "{drawn}");
-            }
-            // Each shape is drawn once.
-            assert_eq!(plan.groups.iter().map(|g| g.nodes.len()).sum::<usize>(), plan.nodes.len());
+        // Gradients count 3 here, and nothing towards what any film may
+        // hold: as many as fit in one, and one more.
+        let most = LONGEST / 3;
+        assert_eq!(
+            compile(&with_packs(stacked("gradient", most)), None)
+                .unwrap()
+                .groups
+                .len(),
+            1
+        );
+        assert_eq!(compile(&stacked("gradient", most + 1), None).unwrap().groups.len(), 1);
+        let plan = compile(&with_packs(stacked("gradient", most + 1)), None).unwrap();
+        assert_eq!(plan.groups.len(), 2);
+        within(&plan, LONGEST, 1);
+        for shapes in [LONGEST + 1, 3 * LONGEST, 3000] {
+            within(&compile(&packed(shapes), None).unwrap(), LONGEST, 1);
         }
         // What a warp moves stays whole: cut off and stretched, it would be
         // soft.
-        let mut waved = packed(LONGEST + 40);
+        let mut waved = with_packs(stacked("gradient", most + 1));
         let wave = serde_json::json!({"op": "wave", "inputs": {"source": waved.output}});
         waved.nodes.insert("w".into(), serde_json::from_value(wave).unwrap());
         waved.output = "w".into();
         assert_eq!(compile(&waved, None).unwrap().groups.len(), 1);
+    }
+
+    #[test]
+    fn a_kernel_holds_only_so_much_in_any_film() {
+        // As many layers as fit in one, and one more (each over counts 2).
+        let most = BIGGEST / 2 + 1;
+        assert_eq!(compile(&layered(most, true), None).unwrap().groups.len(), 1);
+        assert_eq!(compile(&layered(most + 1, true), None).unwrap().groups.len(), 2);
+        // A long stack of layers, a chain of colour steps, a wide tree of
+        // fills: each is cut, every piece within the size. (The top of the
+        // tree reads the four pieces cut just under it.)
+        let tints = |n: usize| {
+            let mut nodes = r##""t0": {"op":"shape"}"##.to_string();
+            for i in 1..=n {
+                nodes += &format!(
+                    r##","t{i}": {{"op":"tint","params":{{"dark":"#010101"}},"inputs":{{"source":"t{}"}}}}"##,
+                    i - 1
+                );
+            }
+            Document::from_json(&format!(
+                r#"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":1}},"output":"t{n}","nodes":{{{nodes}}}}}"#
+            ))
+            .unwrap()
+        };
+        let tree = |n: usize| {
+            let mut nodes: Vec<String> = (0..n).map(|i| format!(r#""s{i}": {{"op":"solid"}}"#)).collect();
+            let mut layer: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+            let mut k = 0;
+            while layer.len() > 1 {
+                let mut next = Vec::new();
+                for pair in layer.chunks(2) {
+                    if let [a, b] = pair {
+                        nodes.push(format!(r#""o{k}": {{"op":"over","inputs":{{"fg":"{a}","bg":"{b}"}}}}"#));
+                        next.push(format!("o{k}"));
+                        k += 1;
+                    } else {
+                        next.push(pair[0].clone());
+                    }
+                }
+                layer = next;
+            }
+            Document::from_json(&format!(
+                r#"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":1}},"output":"{}","nodes":{{{}}}}}"#,
+                layer[0],
+                nodes.join(",")
+            ))
+            .unwrap()
+        };
+        for (doc, kernels, read) in [(layered(3000, true), 24, 1), (tints(1000), 8, 1), (tree(1000), 8, 4)] {
+            let plan = compile(&doc, None).unwrap();
+            assert!(plan.groups.len() >= kernels, "{}", plan.groups.len());
+            within(&plan, usize::MAX, read);
+        }
     }
 
     #[test]
