@@ -1553,6 +1553,82 @@ fn a_hand_reaches_a_cup_and_takes_it() {
     }
 }
 
+/// A hand that reaches somewhere by itself is taken from there and let go to
+/// there, and goes from one line to the next, without a jump: the place it goes
+/// to and the point of it that gets there change together.
+#[test]
+fn a_hand_changes_what_it_holds_without_a_jump() {
+    let nodes = |told: Json, lines: Json| {
+        let man = with(man(), json!({"params": with(json!({"position": [700, 900]}), told)}));
+        json!({"body": art(), "arm": art(), "hand": art(), "cup": art(), "man": man,
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [815, 640]}},
+            "out": over(&["man", "cup_at"]), "holds": snap(lines)})
+    };
+    let line = |more: Json| with(json!({"what": "man.hand_near", "to": "cup_at"}), more);
+    let once = json!([line(json!({"from": 2, "until": 3, "before": 1, "after": 1}))]);
+    let own = json!({"reach_arm_near": [790, 670]});
+    let elsewhere = json!({"reach_arm_near": [790, 670], "reach_at_arm_near": [66, -176]});
+    let fading = json!({"reach_arm_near": [760, 690], "reach_mix_arm_near": {"keys": [[0, 1], [0.8, 1], [1.4, 0], [3.2, 0], [3.8, 1]]}});
+    let turned = json!({"reach_arm_near": [790, 670], "turn_hand_near": {"keys": [[0, 0], [6, 40]]}});
+    // From one line to the next: another point, or another bone.
+    let two = |first: Json, second: Json| {
+        let first = line(with(json!({"until": 2, "after": 0.5}), first));
+        json!([first, line(with(json!({"from": 3, "before": 0.6}), second))])
+    };
+    let (plain, bent) = (json!({}), json!({"turn_hand_near": 70}));
+    let (palm_at, fore) = (
+        json!({"at": [66, -176]}),
+        json!({"what": "man.fore_near", "at": [58, -240]}),
+    );
+    for (told, lines) in [
+        (own.clone(), once.clone()),
+        (elsewhere, once.clone()),
+        (fading, once.clone()),
+        (turned, once.clone()),
+        (plain.clone(), once),
+        (plain.clone(), two(plain.clone(), palm_at)),
+        (bent.clone(), two(plain.clone(), fore.clone())),
+        (bent, two(fore, plain.clone())),
+        (own, two(plain, json!({"what": "man.fore_near"}))),
+    ] {
+        let flat = laid(&film(nodes(told.clone(), lines.clone()), json!({})));
+        for p in [[40.0, -200.0], [40.0, -190.0], [66.0, -176.0]] {
+            for k in 0..359 {
+                let hand = |f: f64| lands(&flat, "hand", p, (k as f64 + f) / 60.0);
+                let whole = far(hand(0.0), hand(1.0));
+                if whole < 1.0 {
+                    continue;
+                }
+                // (A jump stays as long when the time is shorter.)
+                let part = |f: i32| far(hand(f as f64 / 16.0), hand((f + 1) as f64 / 16.0));
+                let most = (0..16).map(part).fold(0.0, f64::max);
+                assert!(
+                    most < 0.4 * whole,
+                    "{told} {lines}: {most} of {whole} px at {}",
+                    k as f64 / 60.0
+                );
+            }
+        }
+        // Held, it is there.
+        for t in [2.0, 2.9] {
+            if lines[0]["from"] == json!(2) {
+                assert!(far(palm(&flat, t), [815.0, 640.0]) < 1e-6, "{told} at {t}");
+            }
+        }
+    }
+    // By itself, it brings what it is told to.
+    let wrist = |told: Json, t: f64, p: P| {
+        let lines = json!([line(json!({"from": 2, "until": 3}))]);
+        lands(&laid(&film(nodes(told, lines), json!({}))), "hand", p, t)
+    };
+    for t in [0.5, 3.5] {
+        let own = json!({"reach_arm_near": [790, 670]});
+        assert!(far(wrist(own.clone(), t, [40.0, -200.0]), [790.0, 670.0]) < 1e-6);
+        let told = with(own, json!({"reach_at_arm_near": [66, -176]}));
+        assert!(far(wrist(told, t, [66.0, -176.0]), [790.0, 670.0]) < 1e-6);
+    }
+}
+
 /// The same at a time between two frames, on a list whose clock is not the
 /// film's, with every sample of a blurred frame.
 #[test]

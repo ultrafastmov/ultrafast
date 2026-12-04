@@ -667,7 +667,7 @@ impl Rig {
 
     /// The end of the lower bone of an arm or leg whose top is `b`: that
     /// bone, and its end at rest.
-    fn lower(&self, b: usize) -> Option<(usize, P)> {
+    pub fn lower(&self, b: usize) -> Option<(usize, P)> {
         let low = self.child[b]?;
         let bone = &self.bones[low];
         let end = bone.tip.or_else(|| self.child[low].map(|c| self.bones[c].pivot));
