@@ -320,6 +320,7 @@ impl Expander<'_> {
         // opened, or a font fetched.
         self.fonts.set_own(doc.own_words().map(Arc::new));
         // Shots come first: everything after works inside them.
+        let written = doc;
         let shots;
         if doc.uses_shots() {
             let mut d = doc.clone();
@@ -365,7 +366,7 @@ impl Expander<'_> {
         }
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
-        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), self.inspect) {
+        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), written, self.inspect) {
             own = Some(next);
             holds = Some(h);
         }

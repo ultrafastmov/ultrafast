@@ -19,7 +19,7 @@ const ENDS: &[P] = &[
         "to",
         "text|number[]",
         "",
-        "what it is stuck to, named the same way, or a place [x, y] where it is drawn",
+        "what it is stuck to, named the same way (shown in more than one place: the one in the same picture, else the one on top), or a place [x, y] where it is drawn",
     ),
     ("to_at", "vec2", "", "where on that, when its name doesn't say"),
     ("from", "number", "", "from when, seconds or a word cue"),

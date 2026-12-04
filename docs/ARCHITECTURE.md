@@ -434,6 +434,14 @@ what a line says, and which line counts at a moment). It works in two steps
   it is stuck. Let go, it stays at the depth where it was left.
 - A bone is asked for by itself (`Rig::bone_at`): a cup in one hand can be
   reached by the other. What waits for itself stops, and `check` names it.
+- A line goes into the shot or group of what it moves, and is on that clock. Its
+  other end may be there or further in; when it is around that, or in another,
+  `check` says where. A shot without that end, when another shows both, leaves
+  the line out.
+- Of two places its other end is shown in, the one in more of the same pictures
+  counts (layers laid over one another are one picture). Of those that share as
+  many it is one that is seen while the line counts, and of those the one drawn
+  on top. `check` says when there is another.
 - What a figure does goes with it into every shot. Where a shot has no such
   thing and another has, that is an error only if a frame shows the figure move
   for it (`snap/acts.rs` compares its poses with the thing in two places).

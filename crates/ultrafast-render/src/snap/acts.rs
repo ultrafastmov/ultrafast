@@ -75,24 +75,11 @@ pub(super) fn nowhere(scene: &Scene, g: usize) -> Vec<(usize, NodeId, Problem)> 
     out
 }
 
-/// The graph that what is in graph `g` was written in: shots and groups are
-/// made of what is around them.
-fn written(scene: &Scene, mut g: usize) -> usize {
-    let made = |g: usize| {
-        let of = scene.graphs[g].component.as_ref();
-        of.is_some_and(|c| c.starts_with("sequence:"))
-    };
-    while let Some((up, _)) = scene.graphs[g].of.as_ref().filter(|_| made(g)) {
-        g = *up;
-    }
-    g
-}
-
 /// Whether a name means something in another shot of the same film, or
 /// outside them all.
 fn elsewhere(scene: &Scene, g: usize, name: &str) -> bool {
-    let root = written(scene, g);
-    let found = |k: usize| k != g && written(scene, k) == root && scene.find(k, name).is_ok();
+    let root = scene.written(g);
+    let found = |k: usize| k != g && scene.written(k) == root && scene.find(k, name).is_ok();
     (0..scene.graphs.len()).any(found)
 }
 
@@ -131,17 +118,9 @@ fn goes(laid: &Laid, m: &Mover, key: &str, me: &str) -> Option<(u64, u64)> {
 
 /// The frames a node is seen in.
 fn shown(laid: &Laid, id: &str, fmt: Format) -> impl Iterator<Item = u64> {
-    let ways: Vec<_> = (0..laid.seen(id))
-        .map(|k| (laid.windows(id, k), laid.fades(id, k)))
-        .collect();
+    let ways: Vec<_> = (0..laid.seen(id)).map(|k| laid.shows(&[(id, k)])).collect();
     (0..fmt.frame_count()).filter(move |f| {
         let when = When::at(fmt.time_of(*f));
-        ways.iter().any(|(windows, fades)| {
-            let open = windows.iter().all(|c| ultrafast_graph::resolve_chain(c, when.frame).is_some());
-            open && fades.iter().all(|(p, clock)| {
-                let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
-                v.is_none_or(|v| v > 0.02)
-            })
-        })
+        ways.iter().any(|w| w.at(when))
     })
 }

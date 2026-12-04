@@ -543,6 +543,712 @@ fn wrong_lines_say_so() {
     }
 }
 
+/// A cup at (400, 300) and a table that moves, each shown as `more` says.
+fn two(more: Json) -> Json {
+    with(
+        json!({
+            "cup_art": art(), "table_art": art(), "sky": art(), "lamp": art(),
+            "cup": {"op": "transform", "inputs": {"source": "cup_art"}, "params": {"anchor": [0, 0], "position": [400, 300]}},
+            "table": {"op": "transform", "inputs": {"source": "table_art"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [900, 600]], [6, [1500, 400]]]}}}}),
+        more,
+    )
+}
+
+fn over(layers: &[&str]) -> Json {
+    json!({"op": "over", "inputs": layers})
+}
+
+/// `source` on a clock that is `late` seconds behind.
+fn group(source: &str, late: f64) -> Json {
+    json!({"op": "group", "inputs": {"source": source}, "timing": {"offset": late}})
+}
+
+/// Shots of three seconds, by their names and what each shows.
+fn shots(of: &[(&str, &str)]) -> Json {
+    let one = |(k, (id, source)): (usize, &(&str, &str))| json!({"id": id, "source": source, "start": 3 * k});
+    let items: Vec<Json> = of.iter().enumerate().map(one).collect();
+    json!({"op": "sequence", "items": items})
+}
+
+/// A line holds within a shot or a group. When its other end is around that,
+/// or in another, it says so, and what to do.
+#[test]
+fn what_is_around_a_shot_or_group_is_said_to_be() {
+    let so = "put both in one group, or name `g` itself (with `at`)";
+    let outside = format!("`table` is outside the group `g`, and the other end of the line is in it: {so}");
+    let in_h = format!("`table` is in the group `h`, and the other end of the line is in the group `g`: {so}");
+    let in_y = "`table` is in the shot `y`, and the other end of the line is in the shot `x`: put both in one shot";
+    for (more, why) in [
+        // Beside a group, whether that has a clock of its own or not.
+        (
+            json!({"g": group("cup", 0.3), "out": over(&["sky", "table", "g"])}),
+            outside.as_str(),
+        ),
+        (
+            json!({"g": {"op": "group", "inputs": {"source": "cup"}}, "out": over(&["sky", "table", "g"])}),
+            outside.as_str(),
+        ),
+        (
+            json!({"g": group("cup", 0.3), "h": group("table", 0.1), "out": over(&["sky", "h", "g"])}),
+            in_h.as_str(),
+        ),
+        // Over a shot, and in another.
+        (
+            json!({"one": over(&["sky", "cup"]), "seq": shots(&[("x", "one")]), "out": over(&["seq", "table"])}),
+            "`table` is outside the shot `x`, and the other end of the line is in it: put both in one shot",
+        ),
+        (
+            json!({"one": over(&["sky", "cup"]), "two": over(&["sky", "table"]), "out": shots(&[("x", "one"), ("y", "two")])}),
+            in_y,
+        ),
+        // In a shot as anywhere: it says where they part.
+        (
+            json!({"g": group("cup", 0.3), "one": over(&["table", "g"]), "out": shots(&[("x", "one"), ("y", "sky")])}),
+            outside.as_str(),
+        ),
+        (
+            json!({"g": group("cup", 0.3), "one": over(&["sky", "g"]), "out": shots(&[("x", "one"), ("y", "table")])}),
+            in_y,
+        ),
+        (
+            json!({"g": group("cup", 0.3), "h": group("table", 0.1), "one": over(&["h", "g"]),
+                "out": shots(&[("x", "one"), ("y", "sky")])}),
+            in_h.as_str(),
+        ),
+        // And in a group.
+        (
+            json!({"g": group("cup", 0.3), "both": over(&["table", "g"]), "all": group("both", 0.1),
+                "out": over(&["sky", "all"])}),
+            outside.as_str(),
+        ),
+        (
+            json!({"g": group("cup", 0.3), "h": group("table", 0.1), "both": over(&["h", "g"]), "all": group("both", 0.2),
+                "out": over(&["sky", "all"])}),
+            in_h.as_str(),
+        ),
+        // Whatever the shots are called.
+        (
+            json!({"one": over(&["sky", "cup"]), "two": over(&["sky", "table"]), "out": shots(&[("in", "one"), ("late", "two")])}),
+            "`table` is in the shot `late`, and the other end of the line is in the shot `in`: put both in one shot",
+        ),
+        (
+            json!({"out": {"op": "sequence", "items": [{"id": "x", "source": "table", "duration": 3},
+                {"id": "y", "source": "sky", "transition": "cover", "with": "cup"}]}}),
+            "`table` is in the shot `x`, and the other end of the line is in the cover of `y`: put both in one shot",
+        ),
+        // One of many.
+        (
+            json!({"g": group("cup", 0.3), "h": group("table", 0.1), "i": group("table", 0.2), "j": group("table", 0.4),
+                "out": over(&["h", "i", "j", "g"])}),
+            "`table` is in the group `h`, the group `i` and 1 more, and the other end of the line is in the group `g`",
+        ),
+        // Nowhere.
+        (
+            json!({"g": group("cup", 0.3), "out": over(&["sky", "g"])}),
+            "`table` is not in the picture: nothing shows it",
+        ),
+    ] {
+        for list in [snap, touch] {
+            let nodes = two(with(
+                more.clone(),
+                json!({"list": list(json!([{"what": "cup", "to": "table"}]))}),
+            ));
+            one(&said(nodes, json!({})), &[&format!("list#0: `to`: {why}")]);
+        }
+        // Drawn, it says the same.
+        let list = snap(json!([{"what": "cup", "to": "table"}]));
+        let (_, bad) = lay(&film(two(with(more.clone(), json!({"list": list}))), json!({})));
+        one(&bad, &[why]);
+    }
+    // In a part.
+    let part = two(
+        json!({"g": group("cup", 0.3), "h": group("table", 0.1), "all": over(&["h", "g"]),
+        "list": snap(json!([{"what": "cup", "to": "table"}]))}),
+    );
+    let nodes = json!({"part": {"op": "part"}, "sky": art(), "out": over(&["sky", "part"])});
+    let found = said(nodes, json!({"part": {"output": "all", "nodes": part}}));
+    one(&found, &["part/g/in/list#0: `to`: ", &in_h]);
+    // Where a camera looks is a line too.
+    let camera = json!({"world": {"op": "scene2d", "items": [{"source": "cup"}]}, "g": group("cam", 0.3),
+        "cam": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": "table"}}});
+    let found = said(two(with(camera, json!({"out": over(&["table", "g"])}))), json!({}));
+    one(&found, &[&format!("g/in/cam: `look`: {outside}")]);
+}
+
+/// What such a line is told to do works.
+#[test]
+fn a_group_can_be_named_itself() {
+    let nodes = |more: Json, line: Json| two(with(more, json!({"list": snap(json!([line]))})));
+    let beside = json!({"g": group("cup", 0.3), "h": group("table", 0.1), "out": over(&["sky", "h", "g"])});
+    let one = json!({"both": over(&["table", "cup"]), "g": group("both", 0.3), "out": over(&["sky", "g"])});
+    for (more, line, table) in [
+        (
+            beside,
+            json!({"what": "g", "at": [400, 300], "to": "table"}),
+            "h/in/table_art",
+        ),
+        (one, json!({"what": "cup", "to": "table"}), "g/in/table_art"),
+    ] {
+        let flat = laid(&film(nodes(more.clone(), line.clone()), json!({})));
+        assert_eq!(said(nodes(more, line), json!({})), Vec::<String>::new());
+        for t in [0.0, 2.5, 5.9] {
+            let (cup, table) = (
+                lands(&flat, "g/in/cup_art", [0.0, 0.0], t),
+                lands(&flat, table, [0.0, 0.0], t),
+            );
+            assert!(far(cup, table) < 1e-6, "at {t}: {cup:?} {table:?}");
+        }
+    }
+}
+
+/// Names that are wrong are told from all that could be meant, and what is
+/// shown more than once by where.
+#[test]
+fn names_around_shots_and_groups_are_known() {
+    let line = |what: &str, to: &str| json!({"list": snap(json!([{"what": what, "to": to}]))});
+    let grouped = json!({"g": group("cup", 0.3), "out": over(&["table", "g"])});
+    let say = |more: &Json, what: &str, to: &str| said(two(with(more.clone(), line(what, to))), json!({}));
+    one(
+        &say(&grouped, "cup", "tabel"),
+        &["`to`: there is no `tabel` (did you mean `table`?)"],
+    );
+    one(
+        &say(&grouped, "cupp", "table"),
+        &["`what`: there is no `cupp` (did you mean `cup`?)"],
+    );
+    let twice = json!({"one": over(&["sky", "table"]), "two": over(&["table", "lamp"]),
+        "seq": shots(&[("x", "one"), ("y", "two")]), "out": over(&["seq", "cup"])});
+    one(
+        &say(&twice, "cup", "table"),
+        &["`table` is shown 2 times, in the shot `x` and the shot `y`: put the other end of the line with one of them"],
+    );
+    let often = json!({"h": group("table", 0.1), "i": group("table", 0.2), "j": group("table", 0.4),
+        "out": over(&["h", "i", "j", "cup"])});
+    one(
+        &say(&often, "cup", "table"),
+        &["shown 3 times, in the group `h`, the group `i` and 1 more:"],
+    );
+}
+
+/// From outside, what a group shows is found wherever the group is: in a shot,
+/// in a part, in another group.
+#[test]
+fn what_groups_show_is_found_from_outside() {
+    let list = snap(json!([{"what": "cup", "to": "table"}]));
+    let touching = touch(json!([{"what": "cup", "to": "table"}]));
+    let check = |film_with: &dyn Fn(&Json) -> (Json, Json), cup: &str, table: &str, times: [f64; 2]| {
+        let (held, inside) = film_with(&list);
+        assert_eq!(said(held.clone(), inside.clone()), Vec::<String>::new(), "{table}");
+        let flat = laid(&film(held, inside));
+        for t in times {
+            let (cup, table) = (lands(&flat, cup, [0.0, 0.0], t), lands(&flat, table, [0.0, 0.0], t));
+            assert!(far(cup, table) < 1e-6, "{table:?} {cup:?} at {t}");
+        }
+        // Not held, the check sees where it is.
+        let (free, inside) = film_with(&touching);
+        one(&said(free, inside), &["list#0: `cup` misses `table` by up to "]);
+    };
+    let plain = |more: &Json, list: &Json| (two(with(more.clone(), json!({"list": list}))), json!({}));
+    // Over a film, to a group in one of its shots.
+    let more = json!({"h": group("table", 0.4), "one": over(&["sky", "h"]), "seq": shots(&[("x", "lamp"), ("y", "one")]),
+        "out": over(&["seq", "cup"])});
+    check(&|l| plain(&more, l), "cup_art", "seq/y/h/in/table_art", [3.2, 5.8]);
+    // In a shot, beside the group.
+    let more =
+        json!({"h": group("table", 0.4), "one": over(&["h", "cup"]), "out": shots(&[("x", "lamp"), ("y", "one")])});
+    check(
+        &|l| plain(&more, l),
+        "out/y/cup_art",
+        "out/y/h/in/table_art",
+        [3.2, 5.8],
+    );
+    // In a group, beside another.
+    let more = json!({"h": group("table", 0.4), "both": over(&["h", "cup"]), "all": group("both", 0.1),
+        "out": over(&["sky", "all"])});
+    check(
+        &|l| plain(&more, l),
+        "all/in/cup_art",
+        "all/in/h/in/table_art",
+        [0.2, 5.8],
+    );
+    // In a part.
+    let nodes = json!({"part": {"op": "part"}, "back": art(), "out": over(&["back", "part"])});
+    let in_part = |list: &Json| {
+        let part = two(json!({"h": group("table", 0.4), "all": over(&["h", "cup"]), "list": list}));
+        (nodes.clone(), json!({"part": {"output": "all", "nodes": part}}))
+    };
+    check(&in_part, "part/cup_art", "part/h/in/table_art", [0.2, 5.8]);
+    // A point a part has, on what a group in it shows.
+    let part = json!({"output": "all", "points": {"top": {"on": "table", "at": [3, -10]}},
+        "nodes": two(json!({"h": group("table", 0.4), "all": over(&["sky", "h"])}))});
+    let nodes = two(json!({"part": {"op": "part"}, "out": over(&["part", "cup"]),
+        "list": snap(json!([{"what": "cup", "to": "part.top"}]))}));
+    let flat = laid(&film(nodes, json!({"part": part})));
+    for t in [0.0, 5.5] {
+        let top = lands(&flat, "part/h/in/table_art", [3.0, -10.0], t);
+        assert!(far(lands(&flat, "cup_art", [0.0, 0.0], t), top) < 1e-6, "at {t}");
+    }
+}
+
+/// A line of a `touch` is looked at once, where its things are shown, and not
+/// where a shot or a group took them from.
+#[test]
+fn a_touch_is_looked_at_where_it_is_shown() {
+    let list = touch(json!([{"what": "cup", "to": "table"}]));
+    let held = snap(json!([{"what": "cup", "to": "table"}]));
+    let found = |more: Json| {
+        // (Held, it doesn't miss: that says nothing wherever it is.)
+        let said = |list: &Json| said(two(with(more.clone(), json!({"list": list}))), json!({}));
+        assert_eq!(said(&held), Vec::<String>::new(), "{more}");
+        said(&list)
+    };
+    let both = json!({"both": over(&["table", "cup"]), "g": group("both", 0.3), "pic": over(&["sky", "g"])});
+    let misses = "`cup` misses `table` by up to ";
+    // A group in a shot, and in a group.
+    let more = with(both.clone(), json!({"out": shots(&[("x", "pic"), ("y", "lamp")])}));
+    one(&found(more), &["out/x/g/in/list#0: ", misses]);
+    let more = with(
+        both.clone(),
+        json!({"all": group("pic", 0.1), "out": over(&["lamp", "all"])}),
+    );
+    one(&found(more), &["all/in/g/in/list#0: ", misses]);
+    // Shots in a shot.
+    let more = json!({"both": over(&["table", "cup"]), "scene": shots(&[("one", "both"), ("two", "lamp")]),
+        "out": shots(&[("x", "scene"), ("y", "lamp")])});
+    one(&found(more), &["out/x/scene/one/list#0: ", misses]);
+    // A group, and shots, in a part.
+    let nodes = json!({"part": {"op": "part"}, "back": art(), "out": over(&["back", "part"])});
+    let in_part = |more: Json| {
+        let said = |list: &Json| {
+            let part = two(with(more.clone(), json!({"list": list})));
+            said(nodes.clone(), json!({"part": {"output": "pic", "nodes": part}}))
+        };
+        assert_eq!(said(&held), Vec::<String>::new(), "{more}");
+        said(&list)
+    };
+    one(&in_part(both.clone()), &["part/g/in/list#0: ", misses]);
+    let more = json!({"both": over(&["table", "cup"]), "pic": shots(&[("x", "both"), ("y", "lamp")])});
+    one(&in_part(more), &["part/pic/x/list#0: ", misses]);
+    // Shown in two places, it is looked at in both.
+    let more = with(
+        both,
+        json!({"pic": over(&["table", "cup", "g"]), "out": shots(&[("x", "pic"), ("y", "lamp")])}),
+    );
+    let two_of = found(more);
+    assert!(
+        two_of.len() == 2 && two_of.iter().all(|s| s.contains(misses)),
+        "{two_of:?}"
+    );
+    // What nothing shows is still named.
+    let hidden = "list#0: `what`: `cup` is not in the picture: nothing shows it";
+    one(&found(json!({"out": over(&["sky", "table"])})), &[hidden]);
+    one(
+        &found(json!({"g": group("cup", 0.3), "out": over(&["sky", "table"])})),
+        &[hidden],
+    );
+}
+
+/// Messages call a line by its place in the list as it was written, though a
+/// shot has only some of its lines.
+#[test]
+fn lines_keep_their_places_in_shots() {
+    let lines = json!([
+        {"what": "lamp", "to": [10, 10], "until": 1}, {"what": "cup", "to": "table", "until": 1},
+        {"what": "lamp", "to": [20, 20], "from": 2}, {"what": "cup", "to": "table.nose", "from": 2},
+        {"id": "last", "what": "cup", "to": "table.ear", "from": 2.5}]);
+    let wrong = |at: &str| format!("{at}: `to`: `table_art` is a `path`: it has no ");
+    for list in [snap, touch] {
+        let more = json!({"one": over(&["sky", "lamp"]), "two": over(&["table", "cup"]), "list": list(lines.clone())});
+        let found = said(
+            two(with(more.clone(), json!({"out": shots(&[("x", "one"), ("y", "two")])}))),
+            json!({}),
+        );
+        for at in ["out/y/list#3", "out/y/list#last"] {
+            assert!(found.iter().any(|s| s.starts_with(&wrong(at))), "{at}: {found:?}");
+        }
+        assert!(
+            !found.iter().any(|s| s.starts_with(&wrong("out/y/list#1"))),
+            "{found:?}"
+        );
+        // With some in a group and some beside it, in a part.
+        let part = two(with(more, json!({"g": group("two", 0.2), "all": over(&["one", "g"])})));
+        let nodes = json!({"part": {"op": "part"}, "back": art(), "out": over(&["back", "part"])});
+        let found = said(nodes, json!({"part": {"output": "all", "nodes": part}}));
+        let at = wrong("part/g/in/list#3");
+        assert_eq!(found.iter().filter(|s| s.starts_with(&at)).count(), 1, "{found:?}");
+    }
+}
+
+/// What a part is given may be held by something around it, and the part
+/// itself by a line in it: what is stuck to those goes along.
+#[test]
+fn what_is_held_can_be_held_on_to_through_a_part() {
+    let cup = [0.0, 0.0];
+    let at_table = |flat: &Flat, id: &str, t: f64| {
+        let (at, table) = (lands(flat, id, cup, t), lands(flat, "table_art", [0.0, 0.0], t));
+        assert!(far(at, table) < 1e-6, "{id} at {t}: {at:?} {table:?}");
+    };
+    // The cup is on the table, the part's lamp on the cup it is given.
+    let part = json!({"output": "all", "inputs": ["thing"], "nodes": {
+        "lamp": art(), "lamp_at": {"op": "transform", "inputs": {"source": "lamp"}, "params": {"anchor": [0, 0], "position": [5, 9]}},
+        "all": over(&["$thing", "lamp_at"]), "list": snap(json!([{"what": "lamp_at", "to": "$thing"}]))}});
+    let nodes = two(
+        json!({"part": {"op": "part", "inputs": {"thing": "cup"}}, "out": over(&["table", "part"]),
+        "list": snap(json!([{"what": "cup", "to": "table"}]))}),
+    );
+    let flat = laid(&film(nodes.clone(), json!({"part": part})));
+    assert_eq!(said(nodes, json!({"part": part})), Vec::<String>::new());
+    for t in [0.0, 2.5, 5.9] {
+        at_table(&flat, "cup_art", t);
+        at_table(&flat, "part/lamp", t);
+    }
+    // A part sticks what it is given to its own table.
+    let part = json!({"output": "all", "inputs": ["thing"], "nodes": with(two(json!({})), json!({
+        "all": over(&["table", "$thing"]), "list": snap(json!([{"what": "$thing", "to": "table"}]))}))});
+    let nodes = two(json!({"part": {"op": "part", "inputs": {"thing": "cup"}}, "out": over(&["sky", "part"])}));
+    let flat = laid(&film(nodes.clone(), json!({"part": part})));
+    assert_eq!(said(nodes, json!({"part": part})), Vec::<String>::new());
+    for t in [0.0, 2.5, 5.9] {
+        let table = lands(&flat, "part/table_art", [0.0, 0.0], t);
+        assert!(far(lands(&flat, "cup_art", cup, t), table) < 1e-6, "at {t}");
+    }
+    // A part that moves itself, and a cup stuck to it, by itself or by a point.
+    for (to, points, off) in [
+        ("part", json!({}), [0.0, 0.0]),
+        ("part.top", json!({"top": [3, -10]}), [3.0, -10.0]),
+        (
+            "part.top",
+            json!({"top": {"on": "lamp_at", "at": [3, -10]}}),
+            [3.0, -10.0],
+        ),
+    ] {
+        let part = json!({"output": "lamp_at", "points": points, "nodes": {
+            "lamp": art(), "lamp_at": {"op": "transform", "inputs": {"source": "lamp"}, "params": {"anchor": [0, 0], "position": [5, 9]}},
+            "list": snap(json!([{"what": "lamp_at", "to": {"keys": [[0, [700, 500]], [6, [900, 400]]]}}]))}});
+        let nodes = two(json!({"part": {"op": "part"}, "out": over(&["part", "cup"]),
+            "list": snap(json!([{"what": "cup", "to": to}]))}));
+        let flat = laid(&film(nodes.clone(), json!({"part": part})));
+        assert_eq!(said(nodes, json!({"part": part})), Vec::<String>::new());
+        for t in [0.0, 3.0] {
+            let there = lands(&flat, "part/lamp", off, t);
+            let want = [700.0 + t / 6.0 * 200.0 + off[0], 500.0 - t / 6.0 * 100.0 + off[1]];
+            assert!(far(there, want) < 1e-6, "{to} at {t}: {there:?}");
+            assert!(far(lands(&flat, "cup_art", cup, t), there) < 1e-6, "{to} at {t}");
+        }
+    }
+}
+
+/// In a part, a line of a group or a shot may name what the part is given,
+/// wherever the part shows that.
+#[test]
+fn a_group_in_a_part_knows_what_the_part_is_given() {
+    let all = |layers: &[&str], more: Json| with(more, json!({"all": over(layers)}));
+    let alone = json!({"g": group("lamp_at", 0.3)});
+    for (shown, to, lamp) in [
+        // Beside it, by a point of it too.
+        (all(&["sky", "$thing", "g"], alone.clone()), "$thing", "part/g/in/lamp"),
+        (all(&["sky", "$thing", "g"], alone), "$thing.top", "part/g/in/lamp"),
+        // With it.
+        (
+            all(
+                &["sky", "g"],
+                json!({"pic": over(&["$thing", "lamp_at"]), "g": group("pic", 0.3)}),
+            ),
+            "$thing",
+            "part/g/in/lamp",
+        ),
+        // In a group in a group, and in a shot.
+        (
+            all(
+                &["$thing", "g"],
+                json!({"h": group("lamp_at", 0.3), "pic": over(&["sky", "h"]), "g": group("pic", 0.1)}),
+            ),
+            "$thing",
+            "part/g/in/h/in/lamp",
+        ),
+        (
+            all(
+                &["sky", "s"],
+                json!({"pic": over(&["$thing", "lamp_at"]), "s": shots(&[("x", "pic")])}),
+            ),
+            "$thing.top",
+            "part/s/x/lamp",
+        ),
+    ] {
+        let parts = |list: Json| {
+            let nodes = json!({"sky": art(), "lamp": art(), "lamp_at": {"op": "transform", "inputs": {"source": "lamp"},
+                "params": {"anchor": [0, 0], "position": [5, 9]}}, "list": list});
+            json!({"cups": {"output": "cup", "points": {"top": [0, -10]}, "nodes": two(json!({}))},
+                "part": {"output": "all", "inputs": ["thing"], "nodes": with(nodes, shown.clone())}})
+        };
+        let nodes = json!({"given": {"op": "cups"}, "stood": {"op": "transform", "inputs": {"source": "given"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [40, 20]], [6, [300, 60]]]}}},
+            "part": {"op": "part", "inputs": {"thing": "stood"}}, "back": art(), "out": over(&["back", "part"])});
+        let held = parts(snap(json!([{"what": "lamp_at", "to": to}])));
+        assert_eq!(said(nodes.clone(), held.clone()), Vec::<String>::new(), "{shown}");
+        let flat = laid(&film(nodes.clone(), held));
+        for t in [0.4, 2.9] {
+            let thing = match to {
+                "$thing" => lands(&flat, "given/cup", [0.0, 0.0], t),
+                _ => lands(&flat, "given/cup_art", [0.0, -10.0], t),
+            };
+            let at = lands(&flat, lamp, [0.0, 0.0], t);
+            assert!(far(at, thing) < 1e-6, "{shown} at {t}: {at:?} {thing:?}");
+        }
+        let free = said(nodes, parts(touch(json!([{"what": "lamp_at", "to": to}]))));
+        one(&free, &[&format!("`lamp_at` misses `{to}` by up to ")]);
+    }
+}
+
+/// What a thing is stuck to may be shown in more than one place: the one drawn
+/// on top counts, and the check says there is another.
+#[test]
+fn of_two_places_the_one_on_top_counts() {
+    let at = |x: f64| json!({"op": "transform", "inputs": {"source": "table"}, "params": {"anchor": [0, 0], "position": [x, 40]}});
+    let places = |more: Json| {
+        let list = snap(json!([{"what": "cup", "to": "table"}]));
+        with(two(json!({"left": at(-300.0), "right": at(300.0), "list": list})), more)
+    };
+    let camera = json!({"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 1}});
+    let twelve = [
+        "sky", "lamp", "left", "sky", "sky", "sky", "sky", "sky", "sky", "sky", "right", "cup",
+    ];
+    let layers: Vec<Json> = twelve.iter().map(|s| json!({"source": s})).collect();
+    for (more, on) in [
+        (
+            json!({"world": {"op": "scene2d", "items": layers}, "out": camera}),
+            "right",
+        ),
+        (json!({"out": over(&["sky", "left", "right", "cup"])}), "right"),
+        (json!({"out": over(&["sky", "right", "left", "cup"])}), "left"),
+        (json!({"out": over(&["cup", "right", "left"])}), "left"),
+        // The eleventh layer is over the third.
+        (json!({"out": over(&twelve)}), "right"),
+        (
+            json!({"both": {"op": "over", "inputs": {"fg": "left", "bg": "right"}}, "out": over(&["both", "cup"])}),
+            "left",
+        ),
+        // However deep they are, where they part counts.
+        (
+            json!({"low": over(&["sky", "right"]), "high": over(&["left", "lamp"]), "out": over(&["low", "cup", "high"])}),
+            "left",
+        ),
+        // The same, as a camera's layers, blended or not.
+        (
+            json!({"world": {"op": "scene2d", "items": [{"source": "cup"}, {"source": "right"}, {"source": "left"}]}, "out": camera}),
+            "left",
+        ),
+        (
+            json!({"world": {"op": "scene2d", "items": [
+                {"source": "cup"}, {"source": "right", "mode": "screen"}, {"source": "left"}, {"source": "sky", "mode": "multiply"}]}, "out": camera}),
+            "left",
+        ),
+        // Over its own shadow, in its own place.
+        (
+            json!({"soft": {"op": "blur", "inputs": {"source": "left"}}, "out": over(&["soft", "table", "cup"])}),
+            "",
+        ),
+    ] {
+        let flat = laid(&film(places(more.clone()), json!({})));
+        for t in [0.0, 2.5, 5.9] {
+            let cup = lands(&flat, "cup_art", [0.0, 0.0], t);
+            let table = match on {
+                "" => [900.0 + 100.0 * t, 600.0 - 100.0 / 3.0 * t],
+                on => lands_by(&flat, "table_art", on, [0.0, 0.0], t),
+            };
+            assert!(far(cup, table) < 1e-6, "{more} at {t}: {cup:?} {table:?}");
+        }
+        let twice = "list#0: `table` is shown in more than one place: `cup` goes by the one on top";
+        one(&said(places(more.clone()), json!({})), &[twice]);
+        let touching = touch(json!([{"what": "cup", "to": "table"}]));
+        let found = said(with(places(more), json!({"list": touching})), json!({}));
+        assert!(found.len() == 2 && found[0].contains(twice), "{found:?}");
+        assert!(found[1].contains("`cup` misses `table`"), "{found:?}");
+    }
+    // The one in the same picture counts, whatever is on top.
+    let more = json!({"room": over(&["cup", "right"]), "out": over(&["room", "left"])});
+    let flat = laid(&film(places(more.clone()), json!({})));
+    for t in [0.0, 5.9] {
+        let table = lands_by(&flat, "table_art", "right", [0.0, 0.0], t);
+        assert!(far(lands(&flat, "cup_art", [0.0, 0.0], t), table) < 1e-6, "at {t}");
+    }
+    assert_eq!(said(places(more), json!({})), Vec::<String>::new());
+    let more = json!({"room": over(&["cup", "right"]), "show": over(&["room", "left"]), "out": shots(&[("x", "show"), ("y", "lamp")])});
+    let flat = laid(&film(places(more.clone()), json!({})));
+    let table = lands_by(&flat, "out/x/table_art", "out/x/right", [0.0, 0.0], 1.0);
+    assert!(far(lands(&flat, "out/x/cup_art", [0.0, 0.0], 1.0), table) < 1e-6);
+    assert_eq!(said(places(more), json!({})), Vec::<String>::new());
+    // Where that is shown twice, each is beside its own.
+    let flip = json!({"op": "transform", "inputs": {"source": "both"}, "params": {"anchor": [0, 0], "position": [1900, 0], "scale": [-1, 1]}});
+    let plain = json!({"op": "opacity", "inputs": {"source": "both"}, "params": {"opacity": 0.9}});
+    for layers in [["flip", "plain"], ["plain", "flip"]] {
+        let more = json!({"both": over(&["table", "cup"]), "flip": flip, "plain": plain, "out": over(&layers)});
+        let flat = laid(&film(places(more.clone()), json!({})));
+        for (t, by) in [(0.0, "flip"), (0.0, "plain"), (5.9, "flip"), (5.9, "plain")] {
+            let of = |art: &str| lands_by(&flat, art, by, [0.0, 0.0], t);
+            assert!(far(of("cup_art"), of("table_art")) < 1e-6, "{layers:?} by {by} at {t}");
+        }
+        assert_eq!(said(places(more), json!({})), Vec::<String>::new());
+    }
+    // Seen twice at one place, where the other's place isn't known, or when the
+    // line doesn't count, there is nothing to say.
+    let soft = json!({"soft": {"op": "blur", "inputs": {"source": "table"}}, "out": over(&["soft", "table", "cup"])});
+    let still =
+        json!({"op": "transform", "inputs": {"source": "table"}, "params": {"anchor": [0, 0], "position": [2, 3]}});
+    let still = json!({"still": still, "out": over(&["still", "table", "cup"])});
+    let bent = json!({"bent": {"op": "twirl", "inputs": {"source": "left"}}, "out": over(&["bent", "right", "cup"])});
+    for more in [soft, still, bent] {
+        assert_eq!(said(places(more), json!({})), Vec::<String>::new());
+    }
+    let more = |from: f64| {
+        json!({"out": over(&["right", "late", "cup"]), "list": snap(json!([{"what": "cup", "to": "table", "until": 3, "then": "stay"}])),
+            "late": {"op": "opacity", "inputs": {"source": "left"}, "params": {"opacity": {"keys": [[0, 0, "hold"], [from, 1]]}}}})
+    };
+    // (One that isn't seen then is not on top.)
+    for (from, on) in [(4.0, "right"), (2.0, "left")] {
+        let flat = laid(&film(places(more(from)), json!({})));
+        let table = lands_by(&flat, "table_art", on, [0.0, 0.0], 1.0);
+        assert!(far(lands(&flat, "cup_art", [0.0, 0.0], 1.0), table) < 1e-6, "{on}");
+    }
+    assert_eq!(said(places(more(4.0)), json!({})), Vec::<String>::new());
+    // (Nor one that is seen only when what is stuck isn't.)
+    let gone = json!({"list": snap(json!([{"what": "cup", "to": "table"}])), "out": over(&["right", "late", "there"]),
+        "there": {"op": "opacity", "inputs": {"source": "cup"}, "params": {"opacity": {"keys": [[0, 1, "hold"], [3, 0]]}}}});
+    let gone = places(with(more(4.0), gone));
+    let flat = laid(&film(gone.clone(), json!({})));
+    let table = lands_by(&flat, "table_art", "right", [0.0, 0.0], 1.0);
+    assert!(far(lands(&flat, "cup_art", [0.0, 0.0], 1.0), table) < 1e-6);
+    assert_eq!(said(gone, json!({})), Vec::<String>::new());
+    one(
+        &said(places(more(2.0)), json!({})),
+        &["`table` is shown in more than one place"],
+    );
+}
+
+/// A label over two cameras, one after the other: a line for each time goes by
+/// the camera that is on then.
+#[test]
+fn a_label_goes_by_the_camera_that_is_on() {
+    let camera = |zoom: f64, timing: Json| json!({"op": "camera2d", "inputs": {"scene": "world"}, "timing": timing, "params": {"look": [1000, 700], "zoom": zoom}});
+    let nodes = |times: Json| {
+        let lines = times.as_array().unwrap().iter();
+        let lines: Vec<Json> = lines
+            .map(|t| with(json!({"what": "label", "to": "man.hand_near"}), t.clone()))
+            .collect();
+        let more = json!({
+            "sign": art(), "label": {"op": "transform", "inputs": {"source": "sign"}, "params": {"anchor": [0, 0], "position": [200, 200]}},
+            "wide": camera(1.0, json!({"out": 3})), "close": camera(2.5, json!({"in": 3})),
+            "out": over(&["wide", "close", "label"])});
+        scene(snap(json!(lines)), more)
+    };
+    let two = nodes(json!([{"until": 3}, {"from": 3}]));
+    let flat = laid(&film(two.clone(), json!({})));
+    for (t, on) in [(0.0, "wide/"), (2.9, "wide/"), (3.0, "close/"), (5.5, "close/")] {
+        let palm = lands_by(&flat, "hand", on, [40.0, -190.0], t);
+        assert!(far(lands(&flat, "sign", [0.0, 0.0], t), palm) < 1e-6, "{on} at {t}");
+    }
+    assert_eq!(said(two, json!({})), Vec::<String>::new());
+    one(
+        &said(nodes(json!([{}])), json!({})),
+        &["`man.hand_near` is shown in more than one place: `label` goes by the one on top"],
+    );
+}
+
+/// A camera follows what is on two of its layers by the one on top, of those
+/// that are seen.
+#[test]
+fn a_camera_follows_the_one_on_top() {
+    let layer = |id: &str, source: &str, depth: f64| json!({"id": id, "source": source, "parallax": depth});
+    let shade =
+        json!({"op": "transform", "inputs": {"source": "stood"}, "params": {"anchor": [0, 0], "position": [-300, 40]}});
+    let gone = json!({"op": "opacity", "inputs": {"source": "shade"}, "params": {"opacity": 0}});
+    for (bottom, top, by, other) in [
+        ("stood", "shade", "out/high", "out/low"),
+        ("shade", "stood", "out/high", "out/low"),
+        ("stood", "gone", "out/low", "out/high"),
+    ] {
+        let items = [layer("low", bottom, 1.0), layer("high", top, 1.4)];
+        let more = json!({"shade": shade, "gone": gone, "world": {"op": "scene2d", "items": items}});
+        let held = snap(json!([{"what": "out.look", "to": "man.hand_near"}]));
+        let flat = laid(&film(scene(held, more), json!({})));
+        for t in [0.0, 1.7, 4.0] {
+            let seen = |layer: &str| lands_by(&flat, "hand", layer, [40.0, -190.0], t);
+            assert!(far(seen(by), [960.0, 540.0]) < 1e-6, "{top} at {t}");
+            assert!(far(seen(other), [960.0, 540.0]) > 100.0, "{top} at {t}");
+        }
+    }
+}
+
+/// A list written once holds in each shot that shows both things of a line. In
+/// one that shows only what it moves, it counts for nothing.
+#[test]
+fn a_line_is_left_out_of_a_shot_without_its_other_end() {
+    let own = [400.0, 300.0];
+    let both = json!({"both": over(&["table", "cup"]), "alone": over(&["sky", "cup"]), "g": group("alone", 0.3)});
+    for second in ["alone", "g", "cup"] {
+        let nodes = |list: Json| {
+            let more = json!({"list": list, "out": shots(&[("x", "both"), ("y", second)])});
+            two(with(both.clone(), more))
+        };
+        let list = snap(json!([{"what": "cup", "to": "table"}]));
+        assert_eq!(said(nodes(list.clone()), json!({})), Vec::<String>::new(), "{second}");
+        let flat = laid(&film(nodes(list), json!({})));
+        for t in [0.0, 2.5] {
+            let table = lands(&flat, "out/x/table_art", [0.0, 0.0], t);
+            assert!(
+                far(lands(&flat, "out/x/cup_art", [0.0, 0.0], t), table) < 1e-6,
+                "{second} at {t}"
+            );
+        }
+        let inside = if second == "g" {
+            "out/y/g/in/cup_art"
+        } else {
+            "out/y/cup_art"
+        };
+        for t in [3.4, 5.5] {
+            assert!(far(lands(&flat, inside, [0.0, 0.0], t), own) < 1e-6, "{second} at {t}");
+        }
+        one(
+            &said(nodes(touch(json!([{"what": "cup", "to": "table"}]))), json!({})),
+            &["out/x/list#0: `cup` misses `table` by up to "],
+        );
+    }
+    // A param has nothing else to go by there.
+    let smoke = json!({"smoke": {"op": "smoke", "params": {"position": "table"}}, "both": over(&["table", "smoke"]),
+        "alone": over(&["sky", "smoke"]), "out": shots(&[("x", "both"), ("y", "alone")])});
+    let apart = "`table` is in the shot `x`, and the other end of the line is in the shot `y`";
+    one(&said(two(smoke), json!({})), &["out/y/smoke", "`position`: ", apart]);
+    // What is in the shot all the same, or around it, is said to be.
+    let list = snap(json!([{"what": "cup", "to": "table"}]));
+    let apart = json!({"h": group("cup", 0.3), "two": over(&["table", "h"]), "list": list,
+        "out": shots(&[("x", "both"), ("y", "two")])});
+    one(
+        &said(two(with(both.clone(), apart)), json!({})),
+        &["out/y/h/in/list#0: `to`: `table` is outside the group `h`"],
+    );
+    for (of, at) in [
+        ([("x", "alone"), ("y", "lamp")], "x"),
+        ([("x", "both"), ("y", "alone")], "y"),
+        ([("x", "lamp"), ("in", "alone")], "in"),
+    ] {
+        let around = json!({"seq": shots(&of), "out": over(&["seq", "table"]), "list": list});
+        let so = format!("seq/{at}/list#0: `to`: `table` is outside the shot `{at}`");
+        one(&said(two(with(both.clone(), around)), json!({})), &[so.as_str()]);
+    }
+    let beside = json!({"seq": shots(&[("x", "both"), ("y", "alone")]), "h": group("table", 0.3),
+        "out": over(&["seq", "h"]), "list": list});
+    one(
+        &said(two(with(both, beside)), json!({})),
+        &[
+            "seq/y/list#0: `to`: `table` is in ",
+            "the group `h`",
+            "the shot `x`",
+            "the other end of the line is in the shot `y`",
+        ],
+    );
+}
+
 /// What waits for itself stops, is named, and the rest goes on.
 #[test]
 fn a_ring_is_named_and_stops() {
