@@ -80,10 +80,15 @@ fn shoulder(a: f64, behind: f64) -> f64 {
 /// takes the arm up and back past it as long as its hand is not behind it, so
 /// that a shoulder that goes by its hand doesn't turn the arm round at once.
 fn swung(was: f64, way: f64, off: f64, u: f64, behind: f64) -> f64 {
+    let to = swing_to(way, off, behind);
+    was + (to - was) * u
+}
+
+/// Where [`swung`] takes an arm, all the way.
+fn swing_to(way: f64, off: f64, behind: f64) -> f64 {
     const FOLD: f64 = std::f64::consts::FRAC_PI_4;
     let some = off.clamp(-FOLD, FOLD);
-    let to = shoulder(way + some, behind) + off - some;
-    was + (to - was) * u
+    shoulder(way + some, behind) + off - some
 }
 
 /// How it steps.
@@ -1313,16 +1318,46 @@ impl Rig {
             // (An arm's turn as its shoulder goes, once something brings it
             // there: one after another, it goes on from the last.)
             let mut swing: Option<f64> = None;
+            // (A throw that swings it round while it takes or lets go of what
+            // it reaches: where that is counted, and how the throw points it.)
+            let round = match (&bone.reach, body.aims[b]) {
+                (Some((_, Some(mix))), Some(aim)) if arm && how.ends && aim.much > 0.0 => {
+                    let share = |x: f64| {
+                        mix.eval(x)
+                            .and_then(|v| v.first().copied())
+                            .map_or(1.0, |w| w.clamp(0.0, 1.0))
+                    };
+                    match reach {
+                        Some((_, w)) if w < 1.0 => self.round_turn(b, t, share).map(|k| (k, aim.upper)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            // (How far what it reaches with a line turns the arm.)
+            let mut lined = 0.0;
             let mut bring = |slot: usize, point: P, to: P, w: f64| {
-                use std::f64::consts::{FRAC_PI_2, PI};
+                use std::f64::consts::{FRAC_PI_2, PI, TAU};
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
                 let (way, top, bottom) = two_bones(at, to, length(u), length(l), bend);
                 if arm {
                     let behind = base - body.tipped - 0.75 * PI - angle(u);
                     let was = *swing.get_or_insert_with(|| shoulder(out[b].turn, behind));
-                    let now = swung(was, way - angle(u), top - way, w, behind);
+                    let (was, now) = match round.filter(|_| slot == 2) {
+                        // Counted on round with the throw, not from `behind`.
+                        Some((k, upper)) => {
+                            let a = upper + body.tipped + 0.75 * PI + angle(u);
+                            let was = a + toward(a, was);
+                            let to = swing_to(way - angle(u), top - way, behind) + TAU * k;
+                            (was, was + (to - was) * w)
+                        }
+                        None => (was, swung(was, way - angle(u), top - way, w, behind)),
+                    };
                     out[b].turn += now - was;
                     swing = Some(now);
+                    if slot == 2 {
+                        lined = now - was;
+                    }
                     let side = bend.signum() * FRAC_PI_2;
                     let fold = side + toward(side, bottom - top);
                     folds[low][slot] = Some((fold - toward(angle(u), angle(l)), w));
@@ -1364,6 +1399,15 @@ impl Rig {
             }
             if let (Some((a, w)), Some(foot)) = (pitch, self.child[low]) {
                 held[foot][1] = Some((a, w));
+            }
+            // An arm that is pointed keeps the bend it is pointed with at the
+            // elbow and wrist, however far what it reaches with a line turns it.
+            if arm && lined != 0.0 {
+                for k in [Some(low), self.child[low]].into_iter().flatten() {
+                    if let Some((a, _)) = held[k][0].as_mut() {
+                        *a += lined;
+                    }
+                }
             }
         }
         out
