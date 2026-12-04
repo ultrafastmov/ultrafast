@@ -106,6 +106,30 @@ struct Shared {
     /// Microseconds a request has been taking on the GPU (a moving
     /// average; 0 before the first), for how long the queue needs.
     work_us: AtomicU64,
+    /// What the bodies of open requests may take in memory, all together, in
+    /// bytes, and what they do.
+    bodies: u64,
+    taken: AtomicU64,
+}
+
+/// What a request's body takes in memory once it is read, for each of its
+/// bytes: `0,` becomes a value of 32.
+const A_BYTE: u64 = 16;
+
+/// What the bodies of open requests may take: an eighth of the memory, or one
+/// as large as they come.
+fn for_bodies(limit: usize) -> u64 {
+    let total = ultrafast_gpu::host_memory().map_or(8 << 30, |m| m.total);
+    (total / 8).max(A_BYTE * limit as u64)
+}
+
+/// A request's body has room for as long as this is held.
+struct Room(Arc<Shared>, u64);
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.0.taken.fetch_sub(self.1, Ordering::SeqCst);
+    }
 }
 
 /// The server as other code sees it: authenticate a token, run work on the
@@ -249,6 +273,27 @@ impl Shared {
             .with("limit", "queue")
             .with("max", self.cfg.queue)
             .with("retry_after_s", after)
+    }
+
+    /// Room for a body of so many bytes, or the 429 if others take it.
+    fn room_for(self: &Arc<Shared>, bytes: usize) -> Result<Room, ApiError> {
+        let takes = A_BYTE * bytes as u64;
+        let before = self.taken.fetch_add(takes, Ordering::SeqCst);
+        let room = Room(self.clone(), takes);
+        if before == 0 || before.saturating_add(takes) <= self.bodies {
+            return Ok(room);
+        }
+        let mb = |b: u64| b.div_ceil(1 << 20);
+        let message = format!(
+            "the requests that wait take {} MB of memory, and this one would take {} MB more, of {} MB there are for them. Retry in a few \
+             seconds, or send fewer or smaller ones at once",
+            mb(before),
+            mb(takes),
+            mb(self.bodies)
+        );
+        Err(ApiError::new(429, "busy", message)
+            .with("limit", "memory")
+            .with("retry_after_s", 2))
     }
 
     /// Runs `f` on the GPU thread and waits for it.
@@ -670,7 +715,10 @@ fn req_headers(req: &Request) -> Vec<(String, String)> {
         .collect()
 }
 
-fn read_body(req: &mut Request, limit: usize) -> Result<Vec<u8>, ApiError> {
+/// The body of a request, and its room: held until it is answered.
+fn read_body(s: &Arc<Shared>, req: &mut Request) -> Result<(Vec<u8>, Room), ApiError> {
+    let limit = s.cfg.limits.body_bytes;
+    let room = s.room_for(req.body_length().unwrap_or(limit).min(limit))?;
     let mut body = Vec::new();
     req.as_reader()
         .take(limit as u64 + 1)
@@ -681,7 +729,7 @@ fn read_body(req: &mut Request, limit: usize) -> Result<Vec<u8>, ApiError> {
             .with("limit", "body_bytes")
             .with("max", limit));
     }
-    Ok(body)
+    Ok((body, room))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
@@ -825,7 +873,7 @@ impl Handle {
         let m = method.as_str().to_ascii_uppercase();
         // Mounts first: they authenticate their own requests.
         if let Some(mount) = s.mounts.iter().find(|mt| mt.claims(&m, &path)).cloned() {
-            let body = match read_body(&mut req, s.cfg.limits.body_bytes) {
+            let (body, _room) = match read_body(&s, &mut req) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = req.respond(error(&e));
@@ -902,7 +950,7 @@ impl Handle {
         let out = |r: Body| (r.status_code().0, who.clone(), r);
         let base = base_url(&s.cfg, headers);
         let segs: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
-        let gpu_body = |req: &mut Request| read_body(req, s.cfg.limits.body_bytes);
+        let gpu_body = |req: &mut Request| read_body(&s, req);
         match (method, segs.as_slice()) {
             (Method::Get, ["v1", "me"]) => out(json(
                 200,
@@ -921,7 +969,7 @@ impl Handle {
             },
             (Method::Post, ["v1", "render"]) | (Method::Post, ["render"]) => {
                 let legacy = segs == ["render"];
-                let r = gpu_body(req).and_then(|body| {
+                let r = gpu_body(req).and_then(|(body, _room)| {
                     let mut rr: RenderRequest = if legacy {
                         // `ultrafast serve`'s old form: the document is the body.
                         let doc: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("document: {e}")))?;
@@ -1018,7 +1066,7 @@ impl Handle {
         f: impl FnOnce(&mut Engine, T, &crate::config::Grants) -> Result<Reply, ApiError> + Send + 'static,
     ) -> Result<Reply, ApiError> {
         let s = self.shared();
-        let body = read_body(req, s.cfg.limits.body_bytes)?;
+        let (body, _room) = read_body(s, req)?;
         let r: T = parse(&body)?;
         let grants = caller.grants.clone();
         s.on_gpu(move |e| f(e, r, &grants))?
@@ -1097,6 +1145,8 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
         mounts: opts.mounts,
         open: AtomicUsize::new(0),
         work_us: AtomicU64::new(0),
+        bodies: for_bodies(cfg.limits.body_bytes),
+        taken: AtomicU64::new(0),
         cfg,
     });
     SERVERS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shared));
@@ -1381,6 +1431,8 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a b.mp4\"\r\nContent-T
             mounts: Vec::new(),
             open: AtomicUsize::new(0),
             work_us: AtomicU64::new(0),
+            bodies: 1000 * A_BYTE,
+            taken: AtomicU64::new(0),
             cfg,
         };
         // Before anything has finished there is nothing to judge by.
@@ -1411,6 +1463,22 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a b.mp4\"\r\nContent-T
             .find(|h| h.field.equiv("Retry-After"))
             .map(|h| h.value.as_str().to_string());
         assert_eq!(after.as_deref(), Some("15"));
+        // Nor do open requests take more memory than there is for them, but
+        // one alone may, and what is answered makes room.
+        let shared = Arc::new(shared);
+        let (large, small) = (shared.room_for(900), shared.room_for(100));
+        assert!(large.is_ok() && small.is_ok());
+        let e = shared.room_for(1).err().expect("busy");
+        assert_eq!((e.status, e.code.as_str(), e.retry), (429, "busy", true));
+        assert_eq!(e.extra["limit"], "memory");
+        assert!(shared.room_for(0).is_ok(), "what it was refused was not kept");
+        drop(large);
+        assert!(shared.room_for(800).is_ok());
+        drop(small);
+        assert_eq!(shared.taken.load(Ordering::SeqCst), 0);
+        let alone = shared.room_for(5000);
+        assert!(alone.is_ok() && shared.room_for(1).is_err());
+        drop(alone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
