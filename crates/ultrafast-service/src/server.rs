@@ -51,6 +51,13 @@ pub trait Mount: Send + Sync {
 
 type Work = Box<dyn FnOnce(&mut Engine) + Send>;
 
+/// What the thread that draws may put on its stack, in bytes. A film's nodes
+/// may hang from one another as far as its document is long, and what draws
+/// them goes as far down (about 1 KB a node): with the 2 MB that a thread has
+/// by itself, one film of some 2,000 nodes in a line ended the server. (Only
+/// what is used of it is memory.)
+const STACK: usize = 256 << 20;
+
 /// The servers in this process, and whether it is about to end.
 static SERVERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 static ENDING: AtomicBool = AtomicBool::new(false);
@@ -1121,7 +1128,8 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
     // The GPU thread.
     {
         let shared = shared.clone();
-        std::thread::Builder::new().name("render".into()).spawn(move || {
+        let draws = std::thread::Builder::new().name("render".into()).stack_size(STACK);
+        draws.spawn(move || {
             let cfg = shared.cfg.clone();
             let init = (|| -> anyhow::Result<Engine> {
                 let device = ultrafast_gpu::Device::new()?;
