@@ -1,16 +1,14 @@
 //! What should touch and doesn't: told from the film laid out, with no GPU and
 //! no picture. Distances are what a viewer sees, px of the frame.
 
-use super::places::{self, Beside, Laid, P, Point, Spot, Step, When, apply, local, product};
-use super::solve::{self, Solved, Windows};
+use super::places::{self, Beside, Laid, MOMENTS, P, Point, Shows, Spot, Step, When, apply, local, moments, product};
+use super::solve::{self, Solved};
 use super::{Holds, Kind, Line, Mover, Problem};
 use crate::ops::Affine;
 use std::collections::BTreeSet;
 use ultrafast_graph::snap::{Hold, Name, Stand, To};
 use ultrafast_graph::{Flat, Format, Param, Timing};
 
-/// The most moments one line is looked at: a longer one skips some.
-const MOMENTS: usize = 2000;
 /// Stretches a message lists one by one.
 const LISTED: usize = 3;
 
@@ -20,28 +18,24 @@ struct Pair<'a> {
     /// The clock of its list.
     list: Vec<Timing>,
     fmt: Format,
-    /// The ways its thing is seen: what must be open and how faded it is, and
-    /// the same for what it is stuck to beside it.
+    /// The ways its thing is seen, with what it is stuck to beside it.
     ways: Vec<Way>,
+    /// Other places that what it is stuck to is shown in, by the way each is
+    /// beside.
+    others: Vec<(usize, Way)>,
     by: Point,
     to: Point,
 }
 
 struct Way {
     beside: Beside,
-    open: Windows,
-    fades: Vec<(Param, Vec<Timing>)>,
+    /// When both ends are on screen.
+    shows: Shows,
 }
 
 impl Way {
-    /// Whether both ends are on screen at a moment.
     fn seen(&self, when: When) -> bool {
-        let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
-        let shows = |(p, clock): &(Param, Vec<Timing>)| {
-            let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
-            v.is_none_or(|v| v > 0.02)
-        };
-        self.open.iter().flatten().all(open) && self.fades.iter().all(shows)
+        self.shows.at(when)
     }
 }
 
@@ -72,18 +66,24 @@ impl<'a> Pair<'a> {
             }
         };
         let mut ways: Vec<Way> = Vec::new();
+        let mut others: Vec<(usize, Way)> = Vec::new();
         for k in 0..laid.seen(&me) {
-            let beside = match &other {
-                Some(o) => laid.beside(&me, k, o),
-                None => Some(solve::here(laid.steps_over(&me, k, 0))),
+            let way = |beside: Beside| {
+                let mut both = vec![(me.as_str(), k)];
+                both.extend(other.as_ref().map(|o| (o.as_str(), beside.way)));
+                let shows = laid.shows(&both);
+                Way { beside, shows }
             };
-            let Some(beside) = beside else { continue };
-            let (mut open, mut fades) = (vec![laid.windows(&me, k)], laid.fades(&me, k));
-            if let Some(o) = &other {
-                open.push(laid.windows(o, beside.way));
-                fades.extend(laid.fades(o, beside.way));
-            }
-            ways.push(Way { beside, open, fades });
+            let when = || moments(&l.hold, clock, &scene.doc.format);
+            let all = match &other {
+                Some(o) => laid.all_beside(&me, k, o, &when),
+                None => vec![solve::here(laid.steps_over(&me, k, 0))],
+            };
+            let mut all = all.into_iter();
+            let Some(first) = all.next() else { continue };
+            let more = all.filter(|b| b.key() != first.key() && lost(&b.theirs).is_none());
+            others.extend(more.map(|b| (ways.len(), way(b))));
+            ways.push(way(first));
         }
         let all = |w: &Way| [&w.beside.mine, &w.beside.theirs].into_iter().find_map(|s| lost(s));
         if let Some(why) = ways.iter().find_map(all).or(lost(&by.steps)).or(lost(&to.steps)) {
@@ -94,8 +94,22 @@ impl<'a> Pair<'a> {
             list: clock.clone(),
             fmt: scene.doc.format,
             ways,
+            others,
             by,
             to,
+        })
+    }
+
+    /// Whether what it is stuck to is in another place too while it counts.
+    fn also_elsewhere(&self) -> bool {
+        if self.others.is_empty() {
+            return false;
+        }
+        moments(self.hold, &self.list, &self.fmt).into_iter().any(|when| {
+            self.others.iter().any(|(k, other)| {
+                let (here, there) = (self.by_way(&self.ways[*k], when).1, self.by_way(other, when).1);
+                other.seen(when) && (here[0] - there[0]).hypot(here[1] - there[1]) > near(&self.fmt)
+            })
         })
     }
 
@@ -335,9 +349,12 @@ fn warning(node: &str, message: String) -> Problem {
 }
 
 fn touch(laid: &Laid, l: &Line) -> Vec<Problem> {
-    // (Looked at where it is shown.)
-    let what = laid.scene.moved(l.graph, &l.hold.what);
-    if what.is_ok_and(|(g, n)| laid.seen(&laid.top(g, &n.node)) == 0) && laid.scene.is_spare(l.graph, &l.hold.what) {
+    // (It is looked at where its things are shown.)
+    let (scene, what) = (laid.scene, &l.hold.what);
+    let found = scene.moved(l.graph, what);
+    let hidden = found.is_ok_and(|(g, n)| laid.seen(&laid.top(g, &n.node)) == 0);
+    let left_out = |to: &To| matches!(to, To::Named(s) if scene.counts_elsewhere(l.graph, what, s));
+    if hidden && scene.is_spare(l.graph, what) || left_out(&l.hold.to) {
         return Vec::new();
     }
     let pair = match Pair::of(laid, l) {
@@ -352,29 +369,43 @@ fn touch(laid: &Laid, l: &Line) -> Vec<Problem> {
     };
     let fps = pair.fmt.fps;
     let frames = pair.frames();
+    let mut out: Vec<Problem> = twice(&pair).into_iter().collect();
     let apart: Vec<(u64, f64)> = frames
         .iter()
         .filter_map(|f| Some((*f, pair.apart(When::at(pair.fmt.time_of(*f)))?)))
         .collect();
     if apart.is_empty() {
-        return vec![warning(
+        out.push(warning(
             &l.hold.id,
             format!("`{}` and {} are never seen at once then", l.hold.what, pair.to_name()),
-        )];
+        ));
+        return out;
     }
     let off = stretches(&apart, l.hold.within.unwrap_or(near(&pair.fmt)), gap(&frames, fps));
-    let Some(px) = off.iter().map(|s| s.px).reduce(f64::max) else {
-        return Vec::new();
-    };
-    vec![warning(
-        &l.hold.id,
+    if let Some(px) = off.iter().map(|s| s.px).reduce(f64::max) {
+        out.push(warning(
+            &l.hold.id,
+            format!(
+                "`{}` misses {} by up to {px:.0} px {}",
+                l.hold.what,
+                pair.to_name(),
+                times(&off, fps)
+            ),
+        ));
+    }
+    out
+}
+
+/// That what a line goes to is in more than one place.
+fn twice(pair: &Pair) -> Option<Problem> {
+    let said = || {
         format!(
-            "`{}` misses {} by up to {px:.0} px {}",
-            l.hold.what,
+            "{} is shown in more than one place: `{}` goes by the one on top. To choose, give each time a line (`from`, `until`), or make it a part, use it twice and name one",
             pair.to_name(),
-            times(&off, fps)
-        ),
-    )]
+            pair.hold.what
+        )
+    };
+    pair.also_elsewhere().then(|| warning(&pair.hold.id, said()))
 }
 
 /// Misses this many frames apart are one miss.
@@ -398,7 +429,7 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     let Some(i) = solved.holds.iter().position(|h| h.hold.id == l.hold.id) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<Problem> = twice(&pair).into_iter().collect();
     let (fmt, fps) = (pair.fmt, pair.fmt.fps);
     let frames = pair.frames();
     let counts = |f: &u64| solved.holding(When::at(fmt.time_of(*f))) == Stand::On(i);
@@ -548,21 +579,13 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
     };
     let chain = scene.clock(g, id);
     let fmt = scene.doc.format;
-    let ways: Vec<(Vec<Step>, Vec<Vec<Timing>>, Vec<(Param, Vec<Timing>)>)> = (0..laid.seen(&top))
-        .map(|k| (laid.steps_over(&top, k, 0), laid.windows(&top, k), laid.fades(&top, k)))
+    let ways: Vec<(Vec<Step>, Shows)> = (0..laid.seen(&top))
+        .map(|k| (laid.steps_over(&top, k, 0), laid.shows(&[(&top, k)])))
         .collect();
-    let seen = |w: &&(Vec<Step>, Vec<Vec<Timing>>, Vec<(Param, Vec<Timing>)>), when: When| {
-        let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
-        let shows = |(p, clock): &(Param, Vec<Timing>)| {
-            let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
-            v.is_none_or(|v| v > 0.02)
-        };
-        w.1.iter().all(open) && w.2.iter().all(shows)
-    };
     let shown: Vec<u64> = (0..fmt.frame_count())
         .filter(|f| {
             let when = When::at(fmt.time_of(*f));
-            ways.iter().any(|w| seen(&w, when))
+            ways.iter().any(|w| w.1.at(when))
         })
         .collect();
     let every = shown.len().div_ceil(MOMENTS / 2).max(1);
@@ -570,7 +593,7 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
     let mut by_limb: std::collections::BTreeMap<usize, Vec<(u64, f64)>> = Default::default();
     for f in &frames {
         let when = When::at(fmt.time_of(*f));
-        let Some(w) = ways.iter().find(|w| seen(w, when)) else {
+        let Some(w) = ways.iter().find(|w| w.1.at(when)) else {
             continue;
         };
         let over: Affine = product(&w.0, &fmt, when);

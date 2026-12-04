@@ -5451,7 +5451,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "what it is stuck to, named the same way, or a place [x, y] where it is drawn"
+                      "description": "what it is stuck to, named the same way (shown in more than one place: the one in the same picture, else the one on top), or a place [x, y] where it is drawn"
                     },
                     "to_at": {
                       "anyOf": [
@@ -5636,7 +5636,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "what it is stuck to, named the same way, or a place [x, y] where it is drawn"
+                      "description": "what it is stuck to, named the same way (shown in more than one place: the one in the same picture, else the one on top), or a place [x, y] where it is drawn"
                     },
                     "to_at": {
                       "anyOf": [

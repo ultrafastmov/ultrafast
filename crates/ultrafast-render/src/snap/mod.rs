@@ -26,7 +26,7 @@ mod tests;
 
 use crate::looks::node;
 use crate::schema::{self, may_name};
-use places::{Beside, Laid, Point, Scene, Spot};
+use places::{Beside, Laid, Point, Scene, Spot, When};
 use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -210,8 +210,8 @@ struct Mover {
 #[derive(Clone)]
 struct Line {
     hold: Hold,
-    /// The key that says what it is stuck to.
-    key: String,
+    /// The param that names what it is stuck to (None: it is a list's).
+    key: Option<String>,
     graph: usize,
     /// What of the thing it moves.
     part: Part,
@@ -278,7 +278,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
     let mut movers: Vec<Mover> = Vec::new();
     let mut index: HashMap<(usize, NodeId, Kind), usize> = HashMap::new();
     let mut touches = Vec::new();
-    let mut lines: Vec<(bool, &str, usize, Hold, Result<(usize, Name), String>)> = Vec::new();
+    let mut lines: Vec<(bool, Option<&String>, usize, Hold, Result<(usize, Name), String>)> = Vec::new();
     for g in 0..scene.graphs.len() {
         let prefix = scene.graphs[g].prefix.clone();
         for (id, n) in scene.nodes(g) {
@@ -291,7 +291,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                 }));
                 for h in holds {
                     let what = scene.moved(g, &h.what);
-                    lines.push((n.op == "touch", "to", g, h, what));
+                    lines.push((n.op == "touch", None, g, h, what));
                 }
             }
             for (k, s) in named(n) {
@@ -308,7 +308,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                     node: id.clone(),
                     part: Part::Point(k.clone()),
                 };
-                lines.push((false, k.as_str(), graph, hold, Ok((g, what))));
+                lines.push((false, Some(k), graph, hold, Ok((g, what))));
             }
         }
     }
@@ -327,7 +327,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         };
         let line = Line {
             hold: hold.clone(),
-            key: key.to_string(),
+            key: key.cloned(),
             graph,
             part: name.part.clone(),
         };
@@ -703,17 +703,27 @@ fn reader(laid: &Laid, m: &Mover) -> NodeId {
     }
 }
 
-/// How `me` is seen beside `others` (those it is stuck to; none: to a place,
-/// which is beside itself), by each of its ways that isn't like another:
-/// what must be open for each, and how each of `others` is seen by it.
-fn ways(laid: &Laid, me: &str, others: &[Option<NodeId>]) -> (Vec<Windows>, Vec<Vec<Beside>>) {
+/// How `me` is seen beside `others` (those it is stuck to, by lines of a list
+/// on the clock `list`; none: to a place, which is beside itself), by each of
+/// its ways that isn't like another: what must be open for each, and how each
+/// of `others` is seen by it.
+fn ways(
+    laid: &Laid,
+    me: &str,
+    others: &[(Option<&NodeId>, &Hold)],
+    list: &[Timing],
+) -> (Vec<Windows>, Vec<Vec<Beside>>) {
     let mut keys: Vec<Vec<Vec<String>>> = Vec::new();
     let (mut windows, mut seen): (Vec<Windows>, Vec<Vec<Beside>>) = Default::default();
     for way in 0..laid.seen(me) {
         let by: Vec<Beside> = others
             .iter()
-            .map(|o| match o {
-                Some(id) => laid.beside(me, way, id).unwrap_or_else(|| solve::here(Vec::new())),
+            .map(|(o, hold)| match o {
+                Some(id) => {
+                    let when = || places::moments(hold, list, &laid.scene.doc.format);
+                    let beside = laid.beside(me, way, id, &when);
+                    beside.unwrap_or_else(|| solve::here(Vec::new()))
+                }
                 None => solve::here(laid.steps_over(me, way, 0)),
             })
             .collect();
@@ -797,7 +807,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                 let to = laid.point(g, &n.node, &n.part, spot(&l.hold.to_at))?;
                 let look = match m.kind {
                     Kind::Look => Some(
-                        look_at(laid, m, &top)
+                        look_at(laid, m, &top, &|| places::moments(&l.hold, clock, &scene.doc.format))
                             .ok_or_else(|| format!("`{}` is not on a layer `{}` moves over", n.node, m.id))?,
                     ),
                     _ => None,
@@ -805,13 +815,17 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                 Ok((to, Some(top), look))
             }),
         };
+        // (In a shot without what it goes to, a line of a list counts for
+        // nothing.)
+        let left_out = |to: &To| matches!(to, To::Named(s) if scene.counts_elsewhere(l.graph, &l.hold.what, s));
         match found {
             Ok((to, top, look)) => read.push((l.hold.clone(), by, to, top, look)),
-            Err(why) => bad(format!("`{}`: {why}", l.key)),
+            Err(_) if l.key.is_none() && left_out(&l.hold.to) => {}
+            Err(why) => bad(format!("`{}`: {why}", l.key.as_deref().unwrap_or("to"))),
         }
     }
-    let tops: Vec<Option<NodeId>> = read.iter().map(|r| r.3.clone()).collect();
-    let (ways, by_way) = ways(laid, me, &tops);
+    let ends: Vec<(Option<&NodeId>, &Hold)> = read.iter().map(|r| (r.3.as_ref(), &r.0)).collect();
+    let (ways, by_way) = ways(laid, me, &ends, &scene.graphs[list].chain);
     let mut holds: Vec<Held> = Vec::new();
     let mut depths: Vec<Option<Spot>> = Vec::new();
     for (k, (hold, by, to, _, look)) in read.into_iter().enumerate() {
@@ -914,27 +928,26 @@ fn by_limb(laid: &Laid, m: &Mover, l: &Line, at: Option<Spot>) -> Result<Point, 
     }
 }
 
-/// How a camera sees a thing: what is over the thing within its layer, and
-/// the layer's depth.
-fn look_at(laid: &Laid, m: &Mover, top: &str) -> Option<(Beside, Spot)> {
+/// How a camera sees a thing when a line counts: what is over the thing within
+/// its layer, and the layer's depth.
+fn look_at(laid: &Laid, m: &Mover, top: &str, when: &dyn Fn() -> Vec<When>) -> Option<(Beside, Spot)> {
     let layers: HashMap<NodeId, &ultrafast_graph::Item> = laid.scene.layers(m.graph, &m.id).into_iter().collect();
-    (0..laid.seen(top)).find_map(|k| {
-        let over = laid.over(top, k);
-        let i = over.iter().position(|id| layers.contains_key(*id))?;
-        let depth = layers[over[i]].params.get("parallax").cloned();
-        let clock = laid.scene.clock(m.graph, &m.id);
-        let mut shared = laid.steps_over(top, k, 0);
-        let theirs = laid.steps_over(top, k, i + 1);
-        shared.truncate(shared.len() - theirs.len());
-        Some((
-            Beside {
-                shared,
-                mine: Vec::new(),
-                depth: laid.depth(&theirs),
-                theirs,
-                way: k,
-            },
-            Spot::new(&depth.unwrap_or(Param::Number(1.0)), &clock),
-        ))
-    })
+    let layer = |k: usize| laid.over(top, k).iter().position(|id| layers.contains_key(*id));
+    let k = *laid.seen_first(top, &|k| layer(k).is_some(), when).first()?;
+    let i = layer(k)?;
+    let depth = layers[laid.over(top, k)[i]].params.get("parallax").cloned();
+    let clock = laid.scene.clock(m.graph, &m.id);
+    let mut shared = laid.steps_over(top, k, 0);
+    let theirs = laid.steps_over(top, k, i + 1);
+    shared.truncate(shared.len() - theirs.len());
+    Some((
+        Beside {
+            shared,
+            mine: Vec::new(),
+            depth: laid.depth(&theirs),
+            theirs,
+            way: k,
+        },
+        Spot::new(&depth.unwrap_or(Param::Number(1.0)), &clock),
+    ))
 }

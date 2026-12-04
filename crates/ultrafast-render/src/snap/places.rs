@@ -6,7 +6,7 @@ use crate::schema;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use ultrafast_graph::rig::Rig;
-use ultrafast_graph::snap::{Name, Part};
+use ultrafast_graph::snap::{Hold, Name, Part};
 use ultrafast_graph::{Document, Flat, Format, Item, Node, NodeId, Param, Timing};
 
 pub(crate) type P = [f64; 2];
@@ -231,7 +231,7 @@ impl Scene {
             1 => Ok(there.remove(0)),
             n => Err(format!(
                 "`{s}` is shown {n} times, in {}: put the other end of the line with one of them",
-                self.holders(g, &there)
+                listed(&self.holders(g, &there))
             )),
         }
     }
@@ -319,29 +319,67 @@ impl Scene {
         self.reads(g, id) && up.is_none_or(|(up, at)| self.shown(*up, at))
     }
 
+    /// Where a name that means nothing in graph `g` means something, going out
+    /// of the shots and groups it is in: that graph, the instance of it that
+    /// `g` is in, and what it could mean there.
+    fn parted(&self, g: usize, s: &str) -> Option<(usize, &str, Vec<(usize, Name)>)> {
+        let (up, id) = self.around(g)?;
+        match self.means(up, s) {
+            there if there.is_empty() => self.parted(up, s),
+            there => Some((up, id, there)),
+        }
+    }
+
     /// Why a name means nothing in graph `g`: there is no such thing, or it is
     /// around the shot or group this is.
     fn missing(&self, g: usize, s: &str) -> String {
-        let mut at = g;
-        while let Some((up, id)) = self.around(at) {
-            let there = self.means(up, s);
-            if let Some((k, Name { node, .. })) = there.first() {
-                let (mine, so) = self.called(up, id);
-                return match (*k == up, self.reads(up, node)) {
-                    (true, false) => format!("`{node}` is not in the picture: nothing shows it"),
-                    (true, true) => format!("`{node}` is outside {mine}, and the other end of the line is in it: {so}"),
-                    (false, _) => format!(
-                        "`{node}` is in {}, and the other end of the line is in {mine}: {so}",
-                        self.holders(up, &there)
-                    ),
-                };
-            }
-            at = up;
+        let Some((up, id, there)) = self.parted(g, s) else {
+            let first = s.split(['.', '#']).next().unwrap_or(s);
+            let mut names = BTreeSet::new();
+            self.names(self.written(g), &mut names);
+            return format!("there is no `{first}`{}", closest(first, names.into_iter()));
+        };
+        let (k, Name { node, .. }) = &there[0];
+        let mine = self.called(up, id);
+        match (*k == up, self.reads(up, node)) {
+            (true, false) => format!("`{node}` is not in the picture: nothing shows it"),
+            (true, true) => format!(
+                "`{node}` is outside {mine}, and the other end of the line is in it: {}",
+                mine.both()
+            ),
+            (false, _) => format!(
+                "`{node}` is in {}, and the other end of the line is in {mine}: {}",
+                listed(&self.holders(up, &there)),
+                mine.both()
+            ),
         }
-        let first = s.split(['.', '#']).next().unwrap_or(s);
-        let mut names = BTreeSet::new();
-        self.names(at, &mut names);
-        format!("there is no `{first}`{}", closest(first, names.into_iter()))
+    }
+
+    /// Whether a line read in graph `g` goes to nothing only because this is a
+    /// shot without that, and another shot shows both.
+    pub fn counts_elsewhere(&self, g: usize, what: &str, to: &str) -> bool {
+        if !self.means(g, to).is_empty() {
+            return false;
+        }
+        let Some((up, id, there)) = self.parted(g, to) else {
+            return false;
+        };
+        // (Another shot of the same film: what is around them all is on screen
+        // with this one.)
+        let mine = self.called(up, id);
+        let apart = |h: &Holder| h.of == mine.of && h.shot.is_some() && *h != mine;
+        let beside = there.iter().any(|(k, _)| *k == up);
+        if beside || !self.holders(up, &there).iter().all(apart) {
+            return false;
+        }
+        let counts = |k: usize| {
+            let (Ok((on, n)), Ok((at, m))) = (self.moved(k, what), self.find(k, to)) else {
+                return false;
+            };
+            on == k && self.shown(on, &n.node) && self.shown(at, &m.node)
+        };
+        let root = self.written(g);
+        (0..self.graphs.len()).any(|k| k != g && self.written(k) == root && counts(k))
     }
 
     /// The names in a graph and in its shots and groups (but those made for
@@ -351,50 +389,36 @@ impl Scene {
         self.shots(g).for_each(|k| self.names(k, out));
     }
 
-    /// The shots and groups of graph `g` that things are in, as messages list
-    /// them.
-    fn holders(&self, g: usize, things: &[(usize, Name)]) -> String {
-        let mut all: Vec<String> = Vec::new();
+    /// The shots and groups of graph `g` that things are in.
+    fn holders(&self, g: usize, things: &[(usize, Name)]) -> Vec<Holder<'_>> {
+        let mut all = Vec::new();
         for (k, _) in things {
             let mut at = *k;
             while let Some((up, id)) = self.around(at).filter(|_| at != g) {
                 if up == g {
-                    all.push(self.called(g, id).0);
+                    all.push(self.called(g, id));
                 }
                 at = up;
             }
         }
         all.dedup();
-        match all.as_slice() {
-            [a, b, more @ ..] if !more.is_empty() => format!("{a}, {b} and {} more", more.len()),
-            all => all.join(" and "),
-        }
+        all
     }
 
-    /// A shot or group (its instance in graph `g`), as messages name it, and
-    /// how something in it can be stuck to what isn't.
-    fn called(&self, g: usize, id: &str) -> (String, String) {
+    /// The shot or group that is an instance of graph `g`.
+    fn called<'a>(&self, g: usize, id: &'a str) -> Holder<'a> {
         let nodes = self.nodes(g);
-        let made = |(i, _): &(usize, &str)| nodes.contains_key(&format!("{}/empty", &id[..*i]));
-        let Some((i, _)) = id.match_indices('/').find(made) else {
-            return (format!("`{id}`"), "put both in one".to_string());
+        let Some((i, _)) = id.match_indices('/').find(|(i, _)| nodes.contains_key(&id[..*i])) else {
+            return Holder { of: id, shot: None };
         };
         let (of, name) = (&id[..i], &id[i + 1..]);
-        let over = |port: &str, what: &str| {
-            let source = nodes.get(of).and_then(|n| n.inputs.get(port));
-            source.is_some_and(|s| s.strip_prefix(of) == Some(what))
-        };
-        if name == "in" && over("fg", "/in") && over("bg", "/empty") {
-            return (
-                format!("the group `{of}`"),
-                format!("put both in one group, or name `{of}` itself (with `at`)"),
-            );
+        // (A group lies over an empty layer, a shot over the one before it.)
+        let under = nodes[of].inputs.get("bg").and_then(|s| nodes.get(s));
+        let group = name == "in" && under.is_some_and(|n| n.op == "solid");
+        Holder {
+            of,
+            shot: (!group).then_some(name),
         }
-        let shot = match name.strip_suffix("/__with") {
-            Some(name) => format!("the cover of `{name}`"),
-            None => format!("the shot `{name}`"),
-        };
-        (shot, "put both in one shot".to_string())
     }
 
     /// The transforms a camera moves its layers by, laid out, each with the
@@ -429,6 +453,42 @@ impl Scene {
             return Vec::new();
         };
         self.doc.components[c].points.keys().cloned().collect()
+    }
+}
+
+/// A shot or a group, as messages name it: the node that has it, and of a shot
+/// its name there.
+#[derive(PartialEq)]
+struct Holder<'a> {
+    of: &'a str,
+    shot: Option<&'a str>,
+}
+
+impl std::fmt::Display for Holder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.shot.map(|s| s.strip_suffix("/__with").ok_or(s)) {
+            None => write!(f, "the group `{}`", self.of),
+            Some(Ok(shot)) => write!(f, "the cover of `{shot}`"),
+            Some(Err(shot)) => write!(f, "the shot `{shot}`"),
+        }
+    }
+}
+
+impl Holder<'_> {
+    /// How something in it can be stuck to what isn't.
+    fn both(&self) -> String {
+        match self.shot {
+            None => format!("put both in one group, or name `{}` itself (with `at`)", self.of),
+            Some(_) => "put both in one shot".into(),
+        }
+    }
+}
+
+fn listed(all: &[Holder]) -> String {
+    let names: Vec<String> = all.iter().map(|h| h.to_string()).collect();
+    match names.as_slice() {
+        [a, b, more @ ..] if !more.is_empty() => format!("{a}, {b} and {} more", more.len()),
+        names => names.join(" and "),
     }
 }
 
@@ -628,6 +688,41 @@ struct Way {
 /// More ways to see one node than this are not told apart.
 const WAYS: usize = 64;
 
+/// The most moments one line is looked at: a longer one skips some.
+pub(crate) const MOMENTS: usize = 2000;
+
+/// The frames a line counts in (`list`: the clock of its list).
+pub(crate) fn moments(hold: &Hold, list: &[Timing], fmt: &Format) -> Vec<When> {
+    let of = |f: &u64| hold.when.holds(local(list, fmt.time_of(*f)));
+    let all: Vec<u64> = (0..fmt.frame_count()).filter(of).collect();
+    let every = all.len().div_ceil(MOMENTS).max(1);
+    let some = all.into_iter().step_by(every);
+    some.map(|f| When::at(fmt.time_of(f))).collect()
+}
+
+/// What must be open, and how faded it is, for something to be seen.
+#[derive(Default)]
+pub(crate) struct Shows {
+    open: Vec<Vec<Timing>>,
+    fades: Vec<(Param, Vec<Timing>)>,
+}
+
+impl Shows {
+    /// Whether it is on screen at a moment.
+    pub fn at(&self, when: When) -> bool {
+        let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
+        let shows = |(p, clock): &(Param, Vec<Timing>)| {
+            let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
+            v.is_none_or(|v| v > 0.02)
+        };
+        self.open.iter().all(open) && self.fades.iter().all(shows)
+    }
+
+    fn ever(&self, when: &[When]) -> bool {
+        when.iter().any(|t| self.at(*t))
+    }
+}
+
 /// How a thing is seen beside another: the transforms over each, from where
 /// they part (outermost first), and those they share.
 #[derive(Clone)]
@@ -756,8 +851,18 @@ impl<'a> Laid<'a> {
         over.chain(windowed(self.ids[i])).collect()
     }
 
+    /// When things are seen at once, each by one of its ways.
+    pub fn shows(&self, of: &[(&str, usize)]) -> Shows {
+        let mut all = Shows::default();
+        for (id, way) in of {
+            all.open.extend(self.windows(id, *way));
+            all.fades.extend(self.fades(id, *way));
+        }
+        all
+    }
+
     /// How faded a node is by one of its ways: opacities, and their clocks.
-    pub fn fades(&self, id: &str, way: usize) -> Vec<(Param, Vec<Timing>)> {
+    fn fades(&self, id: &str, way: usize) -> Vec<(Param, Vec<Timing>)> {
         let of = |r: &NodeId| {
             let n = &self.flat.doc.nodes[r];
             let p = n.params.get("opacity").filter(|p| !matches!(p, Param::Text(_)))?;
@@ -823,33 +928,102 @@ impl<'a> Laid<'a> {
         path.iter().filter_map(|(n, _)| self.step(*n)).collect()
     }
 
-    /// How `b` is seen beside `a`, by one of `a`'s ways: by the way of `b`
-    /// that shares the most of it.
-    pub fn beside(&self, a: &str, way: usize, b: &str) -> Option<Beside> {
-        let (&a, &b) = (self.index.get(a)?, self.index.get(b)?);
-        if self.ways[a].len() <= way {
-            return None;
+    /// How `b` is seen beside `a`, by one of `a`'s ways, when a line counts:
+    /// by the way of `b` that shares the most pictures with it, and of those
+    /// that are seen then by the one on top.
+    pub fn beside(&self, a: &str, way: usize, b: &str, when: &dyn Fn() -> Vec<When>) -> Option<Beside> {
+        self.all_beside(a, way, b, when).into_iter().next()
+    }
+
+    /// The same by every way of `b` that shares as much, that one first.
+    pub fn all_beside(&self, a: &str, way: usize, b: &str, when: &dyn Fn() -> Vec<When>) -> Vec<Beside> {
+        let (Some(&from), Some(&to)) = (self.index.get(a), self.index.get(b)) else {
+            return Vec::new();
+        };
+        if self.ways[from].len() <= way {
+            return Vec::new();
         }
-        let mine = self.path(a, way);
+        let mine = self.path(from, way);
         let up = &mine[..mine.len() - 1];
-        let mut best: Option<(usize, Vec<(usize, usize)>, usize)> = None;
-        for k in 0..self.ways[b].len() {
-            let mut theirs = self.path(b, k);
+        let by = |way: usize| {
+            let mut theirs = self.path(to, way);
             theirs.pop();
             let shared = up.iter().zip(&theirs).take_while(|(x, y)| x.0 == y.0).count();
-            if best.as_ref().is_none_or(|(s, ..)| shared > *s) {
-                best = Some((shared, theirs, k));
-            }
+            (self.pictures(&up[..shared]), shared, theirs, way)
+        };
+        let all: Vec<_> = self.top_first(b).into_iter().map(by).collect();
+        let most = all.iter().map(|w| w.0).max();
+        let mut best: Vec<_> = all.into_iter().filter(|w| Some(w.0) == most).collect();
+        if best.len() > 1 {
+            let when = when();
+            best.sort_by_cached_key(|w| !self.shows(&[(a, way), (b, w.3)]).ever(&when));
         }
-        let (shared, theirs, way) = best?;
-        let theirs = self.steps(&theirs[shared..]);
-        Some(Beside {
-            shared: self.steps(&up[..shared]),
-            mine: self.steps(&up[shared..]),
-            depth: self.depth(&theirs),
-            theirs,
-            way,
-        })
+        let beside = |(_, shared, theirs, way): (usize, usize, Vec<(usize, usize)>, usize)| {
+            let theirs = self.steps(&theirs[shared..]);
+            Beside {
+                shared: self.steps(&up[..shared]),
+                mine: self.steps(&up[shared..]),
+                depth: self.depth(&theirs),
+                theirs,
+                way,
+            }
+        };
+        best.into_iter().map(beside).collect()
+    }
+
+    /// How many pictures a path goes through. (Layers laid over one another are
+    /// one, however far down: the links of their chain are made for it.)
+    fn pictures(&self, path: &[(usize, usize)]) -> usize {
+        let mut count = 0;
+        let mut last: &str = "";
+        let mut under: Option<&NodeId> = None;
+        for (n, _) in path {
+            let id = self.ids[*n];
+            let node = &self.flat.doc.nodes[id];
+            let made = id.strip_prefix(last).is_some_and(|rest| rest.starts_with('/'));
+            let link = made && under == Some(id) && matches!(node.op.as_str(), "over" | "blend");
+            if !link {
+                count += 1;
+                last = id;
+            }
+            under = node.inputs.get("bg");
+        }
+        count
+    }
+
+    /// The ways a node is seen, the one drawn on top first.
+    fn top_first(&self, id: &str) -> Vec<usize> {
+        let Some(&i) = self.index.get(id) else {
+            return Vec::new();
+        };
+        let paths: Vec<Vec<(usize, usize)>> = (0..self.ways[i].len()).map(|k| self.path(i, k)).collect();
+        let mut ways: Vec<usize> = (0..paths.len()).collect();
+        ways.sort_by(|a, b| self.above(&paths[*b], &paths[*a]));
+        ways
+    }
+
+    /// Those that `keep`, and of them those that are seen at one of `when`
+    /// first.
+    pub fn seen_first(&self, id: &str, keep: &dyn Fn(usize) -> bool, when: &dyn Fn() -> Vec<When>) -> Vec<usize> {
+        let mut ways: Vec<usize> = self.top_first(id).into_iter().filter(|k| keep(*k)).collect();
+        if ways.len() > 1 {
+            let when = when();
+            ways.sort_by_cached_key(|k| !self.shows(&[(id, *k)]).ever(&when));
+        }
+        ways
+    }
+
+    /// Whether the way `p` to a node is drawn over the way `q`: by where they
+    /// part.
+    fn above(&self, p: &[(usize, usize)], q: &[(usize, usize)]) -> std::cmp::Ordering {
+        let parts = p.iter().zip(q).position(|(x, y)| x.0 != y.0);
+        let Some(i) = parts.filter(|i| *i > 0) else {
+            return std::cmp::Ordering::Equal;
+        };
+        let inputs = &self.flat.doc.nodes[self.ids[p[i - 1].0]].inputs;
+        // (What is on top is the last by name: `bg` and `fg`, `a` and `b`.)
+        let place = |n: usize| inputs.values().rposition(|s| s == self.ids[n]);
+        place(p[i].0).cmp(&place(q[i].0)).then(p[i].0.cmp(&q[i].0))
     }
 
     /// How many of `steps` go down to the last camera's layer.

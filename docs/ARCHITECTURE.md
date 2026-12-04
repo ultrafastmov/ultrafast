@@ -436,7 +436,12 @@ what a line says, and which line counts at a moment). It works in two steps
   reached by the other. What waits for itself stops, and `check` names it.
 - A line goes into the shot or group of what it moves, and is on that clock. Its
   other end may be there or further in; when it is around that, or in another,
-  `check` says where.
+  `check` says where. A shot without that end, when another shows both, leaves
+  the line out.
+- Of two places its other end is shown in, the one in more of the same pictures
+  counts (layers laid over one another are one picture). Of those that share as
+  many it is one that is seen while the line counts, and of those the one drawn
+  on top. `check` says when there is another.
 
 `check` works the same points out without a GPU (`snap/check.rs`): how far apart
 they are in px of the frame, for each frame they are seen in. A `touch` list
