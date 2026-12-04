@@ -1133,7 +1133,7 @@ mod tests {
     /// own, if its frames still hold.
     #[test]
     fn an_unfinished_part_is_used_up_to_its_last_whole_frame() {
-        let dir = std::env::temp_dir().join(format!("ultrafast-unfinished-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ultrafast-resume-unfinished-{}", std::process::id()));
         let left_by_one_that_stopped = || {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();

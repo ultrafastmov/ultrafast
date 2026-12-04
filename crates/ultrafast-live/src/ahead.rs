@@ -191,7 +191,13 @@ mod tests {
         let one = lock(&path).unwrap();
         assert!(lock(&path).is_none());
         drop(one);
-        assert!(lock(&path).is_some());
+        // A program another test is starting holds the open file, and with it
+        // the lock, until the program begins: give it that moment.
+        let t0 = Instant::now();
+        while lock(&path).is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the lock outlived its file");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = std::fs::remove_file(&path);
     }
 }
