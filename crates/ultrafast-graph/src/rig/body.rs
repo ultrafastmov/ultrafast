@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::computed;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// What a figure is told at a moment, before its arms and legs are solved.
 #[derive(Debug, Clone)]
@@ -37,27 +37,52 @@ pub(super) struct Body {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Bend {
     /// 0..1, leaning forward; below 0, back.
-    pub much: f64,
-    /// 0..1, how much of it is its knees' too.
-    pub knees: f64,
+    pub lean: f64,
+    /// 0..1, how far its knees let it down.
+    pub down: f64,
 }
 
 impl Bend {
-    /// The one of two that is more, as far down as either.
-    pub fn or(self, o: Bend) -> Bend {
-        let much = if o.much.abs() > self.much.abs() { o.much } else { self.much };
-        let down = |b: Bend| b.knees * b.much * b.much;
-        let most = down(self).max(down(o));
+    /// Leaning forward, `knees` (0..1) of it its knees' too.
+    pub fn fold(much: f64, knees: f64) -> Bend {
         Bend {
-            much,
-            knees: if much == 0.0 { self.knees } else { (most / (much * much)).min(1.0) },
+            lean: much,
+            down: knees * much.max(0.0).powi(2),
+        }
+    }
+
+    /// 0..1, how much it bends at all.
+    pub fn much(self) -> f64 {
+        self.lean.abs().max(self.down.sqrt())
+    }
+
+    /// 0..1, how much of it is its knees'.
+    pub fn stoops(self) -> f64 {
+        match self.down > 0.0 {
+            true => self.down / self.lean.max(self.down.sqrt()),
+            false => 0.0,
+        }
+    }
+
+    /// The one of two that is more, as far down as either. Pulled forward by
+    /// one and back by the other it gives way to both: nothing it does comes
+    /// in a step as the one gets to be more than the other.
+    pub fn or(self, o: Bend) -> Bend {
+        let lean = match self.lean * o.lean < 0.0 {
+            true => self.lean + o.lean,
+            false if o.lean.abs() > self.lean.abs() => o.lean,
+            false => self.lean,
+        };
+        Bend {
+            lean,
+            down: self.down.max(o.down),
         }
     }
 
     pub fn times(self, k: f64) -> Bend {
         Bend {
-            much: self.much * k,
-            ..self
+            lean: self.lean * k,
+            down: self.down * k * k,
         }
     }
 }
@@ -115,7 +140,36 @@ thread_local! {
     /// What arms reach for that is being asked where it is, so that the body
     /// knows how far to lean: which, when, and whether that asked where this
     /// body is.
-    static ASKED: RefCell<Vec<(usize, u64, bool)>> = const { RefCell::new(Vec::new()) };
+    static ASKED: RefCell<Vec<(usize, f64, bool)>> = const { RefCell::new(Vec::new()) };
+    /// A figure that is put a little aside, to see what goes along with it:
+    /// whose arm reaches so, when, and how far.
+    static ASIDE: Cell<Option<(usize, f64, f64)>> = const { Cell::new(None) };
+}
+
+/// While this is there, a figure is aside.
+struct Tried(Option<(usize, f64, f64)>);
+
+impl Tried {
+    fn aside(key: usize, t: f64, by: f64) -> Tried {
+        Tried(ASIDE.replace(Some((key, t, by))))
+    }
+}
+
+impl Drop for Tried {
+    fn drop(&mut self) {
+        ASIDE.set(self.0);
+    }
+}
+
+/// What tells numbers that are worked out from others.
+fn key(of: &std::sync::Arc<computed::Shared>) -> usize {
+    std::sync::Arc::as_ptr(of) as usize
+}
+
+/// Whether two moments are one. (A moment that is taken to another clock and
+/// back may not be the same to the last bit.)
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-7
 }
 
 impl Parts {
@@ -328,18 +382,25 @@ impl Rig {
         (add(at, body.shift[b]), base * (1.0 - bone.hang) + turn)
     }
 
-    /// How far it leans (radians) and where its hips go when it is bent so.
-    pub(super) fn bent(&self, bend: Bend, body: &Body) -> (f64, P) {
-        let u = bend.much;
-        if u < 0.0 {
-            return (BACK * u, [0.0; 2]);
-        }
-        let legs = match self.parts.legs.len() {
+    /// How far its legs can let it down: their length, when they hold it up.
+    fn legs_under(&self, body: &Body) -> f64 {
+        match self.parts.legs.len() {
             2 => self.parts.leg * (1.0 - body.held_up),
             _ => 0.0,
+        }
+    }
+
+    /// How far it leans (radians) and where its hips go when it is bent so.
+    pub(super) fn bent(&self, bend: Bend, body: &Body) -> (f64, P) {
+        let Bend { lean, down } = bend;
+        let legs = self.legs_under(body);
+        // Its hips go back as it leans, more so with its knees bent.
+        let back = match lean > 0.0 {
+            true => 0.4 * lean + 0.6 * (down / lean).min(lean),
+            false => 0.0,
         };
-        let back = BEHIND * (0.4 + 0.6 * bend.knees);
-        (FORWARD * u, [-back * legs * u, DOWN * bend.knees * legs * u * u])
+        let most = if lean < 0.0 { BACK } else { FORWARD };
+        (most * lean, [-BEHIND * back * legs, DOWN * down * legs])
     }
 
     /// How it must bend for the arm `a` to get to `to` (own px) with the
@@ -362,8 +423,23 @@ impl Rig {
         let hip = self.joint(torso, body, 0.0, [0.0; 2]).0;
         let d = sub(to, hip);
         // Its knees bend for what is below its hips.
-        let knees = smooth(d[1] / (0.65 * self.parts.leg.max(1.0)));
-        let of = |much: f64| Bend { much, knees };
+        let leg = self.parts.leg.max(1.0);
+        let knees = smooth(d[1] / (0.65 * leg));
+        // It gets down to what is beside or behind its legs as it stands:
+        // leaning would take its shoulder away from that at first.
+        let ahead = smooth((d[0] + (0.3 + 0.45 * knees) * long) / (0.6 * long.max(1e-9)));
+        let upright = (1.0 - ahead) * self.legs_under(body) / leg;
+        let squat = knees.max(smooth(d[1] / (0.3 * leg)));
+        let of = |much: f64| {
+            if much < 0.0 {
+                return Bend::fold(much, 0.0);
+            }
+            let Bend { lean, down } = Bend::fold(much, knees);
+            Bend {
+                lean: lean * (1.0 - upright),
+                down: down * (1.0 - upright) + squat * much * upright,
+            }
+        };
         let off = |u: f64| {
             let (lean, by) = self.bent(of(u), body);
             length(sub(to, self.joint(a, body, lean, by).0)) / long.max(1e-9)
@@ -378,44 +454,106 @@ impl Rig {
             }
         };
         // Toward it: ahead or below, unless it is well behind.
-        let beyond = |x: f64| smooth(x / (0.2 * long.max(1e-9)) + 0.5);
-        let back = beyond(-0.35 * long - d[0]) * beyond(0.5 * long - d[1]);
-        let ahead = if back < 1.0 { forth(1.0) } else { 0.0 };
+        let beyond = |x: f64, band: f64| smooth(x / (band * long.max(1e-9)) + 0.5);
+        let back = beyond(-0.35 * long - d[0], 0.2) * beyond(0.5 * long - d[1], 0.8);
+        let ahead = if back < 1.0 { of(forth(1.0)) } else { none };
         let behind = if back > 0.0 { forth(-1.0) } else { 0.0 };
-        of(ahead * (1.0 - back) - behind * back)
+        Bend {
+            lean: ahead.lean * (1.0 - back) - behind * back,
+            down: ahead.down * (1.0 - back),
+        }
     }
 
-    /// What arm `a` is told to reach (own px) and how much, when that doesn't
-    /// itself depend on where this body is.
+    /// The numbers arm `a` is told by, when they are worked out.
+    fn told_by(&self, a: usize) -> Option<&std::sync::Arc<computed::Shared>> {
+        fn of(p: &Param) -> Option<&std::sync::Arc<computed::Shared>> {
+            match p {
+                Param::Computed(c) => Some(&c.of),
+                _ => None,
+            }
+        }
+        let (p, mix) = self.bones[a].reach.as_ref()?;
+        of(p).or(mix.as_ref().and_then(of))
+    }
+
+    /// How far this figure is aside at `t`, while that is tried.
+    pub(super) fn aside(&self, t: f64) -> f64 {
+        let mine = |k: usize| {
+            let arms = self.parts.arms.iter().flatten();
+            arms.filter_map(|a| self.told_by(*a)).any(|of| key(of) == k)
+        };
+        match ASIDE.get() {
+            Some((k, when, by)) if same(when, t) && mine(k) => by,
+            _ => 0.0,
+        }
+    }
+
+    /// How much (0..1) of a place at `t` is on this figure itself, and goes
+    /// along with it: something an arm reaches, whose top is `arm`.
+    pub fn goes_along(&self, arm: usize, t: f64, place: impl Fn() -> Option<P>) -> f64 {
+        let Some(k) = self.told_by(arm).map(key) else {
+            return 0.0;
+        };
+        let at = |by: f64| {
+            let _tried = Tried::aside(k, t, by);
+            let (v, _) = computed::probe(|| computed::afresh(&place));
+            v.map(|to| to[0])
+        };
+        let goes = at(0.0).zip(at(1.0)).map_or(1.0, |(a, b)| b - a);
+        goes.clamp(0.0, 1.0)
+    }
+
+    /// What arm `a` is told to reach (own px), and how much the body is to
+    /// lean for it: as much as that counts, but not for what is on the body
+    /// itself and goes along. (A hand on its way to its own mouth needs less
+    /// and less of it.)
     fn reaches(&self, a: usize, t: f64) -> Option<(P, f64)> {
         let (p, mix) = self.bones[a].reach.as_ref()?;
-        let of = |p: &Param| match p {
-            Param::Computed(c) => Some(std::sync::Arc::as_ptr(&c.of) as usize),
-            _ => None,
+        let place = || {
+            let p = p.eval(t)?;
+            Some([*p.first()?, *p.get(1)?])
         };
-        let key = of(p).or(mix.as_ref().and_then(of));
-        if let Some(k) = key {
-            let bits = t.to_bits();
-            let asked = ASKED.with_borrow_mut(|all| {
-                let was = all.iter_mut().find(|x| (x.0, x.1) == (k, bits));
-                was.map(|x| x.2 = true).is_some()
-            });
-            if asked {
-                return None;
-            }
-            ASKED.with_borrow_mut(|all| all.push((k, bits, false)));
-        }
-        let (got, round) = computed::probe(|| {
-            let w = mix.as_ref().and_then(|m| m.eval(t)).map_or(1.0, |v| v[0]);
-            let w = w.clamp(0.0, 1.0);
-            if w <= 0.0 {
-                return None;
-            }
-            let v = p.eval(t)?;
-            Some((self.inward([*v.first()?, *v.get(1)?], t), w))
+        // (A hold says how much its body leans for it, too.)
+        let told = || {
+            let w = mix.as_ref().and_then(|m| m.eval(t));
+            let w = |k: usize| w.as_ref().and_then(|w| w.get(k).copied()).unwrap_or(1.0);
+            let much = w(0).clamp(0.0, 1.0) * w(1).clamp(0.0, 1.0);
+            (much > 0.0).then(place).flatten().map(|to| (to, much))
+        };
+        let Some(by) = self.told_by(a) else {
+            let (to, much) = told()?;
+            return Some((self.inward(to, t), much));
+        };
+        let k = key(by);
+        let asked = ASKED.with_borrow_mut(|all| {
+            let was = all.iter_mut().find(|x| x.0 == k && same(x.1, t));
+            was.map(|x| x.2 = true).is_some()
         });
-        let own = key.is_some() && ASKED.with_borrow_mut(|all| all.pop().is_some_and(|x| x.2));
-        got.filter(|_| !own && !round)
+        if asked {
+            return None;
+        }
+        ASKED.with_borrow_mut(|all| all.push((k, t, false)));
+        let along = by.beside(t, || {
+            // (What is known asks for nothing: whether it would is found out
+            // afresh.)
+            let (_, round) = match by.knows(t) {
+                true => computed::probe(|| computed::afresh(told)),
+                false => computed::probe(told),
+            };
+            let own = ASKED.with_borrow(|all| all.last().is_some_and(|x| x.2));
+            match (round, own) {
+                (true, _) => None,
+                (false, false) => Some(0.0),
+                // (While something is tried, it doesn't lean at all.)
+                (false, true) if ASIDE.get().is_some() => Some(1.0),
+                (false, true) => Some(self.goes_along(a, t, place)),
+            }
+        });
+        let (got, round) = computed::probe(told);
+        ASKED.with_borrow_mut(|all| all.pop());
+        let leans = 1.0 - along.filter(|_| !round)?;
+        let (to, much) = got.filter(|_| leans > 0.0)?;
+        Some((self.inward(to, t), much * leans))
     }
 
     /// Leans, and bends its knees, for what its hands reach and for what it
@@ -430,7 +568,7 @@ impl Rig {
                 }
             }
         }
-        if bend.much == 0.0 {
+        if bend == Bend::default() {
             return bend;
         }
         let (lean, by) = self.bent(bend, body);

@@ -5,7 +5,7 @@
 use crate::Vals;
 use crate::rig::Rig;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Something computed from time, whole: many numbers at once.
@@ -84,6 +84,32 @@ pub fn probe<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (v, round < depth)
 }
 
+/// What was worked out while nothing from before counts, by which motion and
+/// when: its numbers, and what is beside them.
+#[derive(Default)]
+struct Fresh {
+    kept: HashMap<(usize, u64), Arc<Vec<f64>>>,
+    beside: HashMap<(usize, u64), Option<f64>>,
+}
+
+thread_local! {
+    /// What is kept while nothing from before counts (see [`afresh`]).
+    static FRESH: RefCell<Option<Fresh>> = const { RefCell::new(None) };
+}
+
+/// Works out `f` as if nothing had been worked out before, and keeps nothing
+/// of it: for what holds only while something is tried.
+pub fn afresh<T>(f: impl FnOnce() -> T) -> T {
+    struct Ends(Option<Fresh>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            FRESH.set(self.0.take());
+        }
+    }
+    let _ends = Ends(FRESH.replace(Some(Fresh::default())));
+    f()
+}
+
 thread_local! {
     /// How often a number that isn't known yet was asked for.
     static GUESSES: Cell<u64> = const { Cell::new(0) };
@@ -112,6 +138,8 @@ pub struct Shared {
     motion: Box<dyn Motion>,
     name: Arc<str>,
     kept: Mutex<VecDeque<(u64, Arc<Vec<f64>>)>>,
+    /// And what [`Shared::beside`] keeps.
+    beside: Mutex<VecDeque<(u64, f64)>>,
     /// The motions it was found to wait for itself through.
     ring: Mutex<Option<Vec<String>>>,
 }
@@ -122,19 +150,20 @@ impl Shared {
             name: motion.name().into(),
             motion: Box::new(motion),
             kept: Mutex::new(VecDeque::new()),
+            beside: Mutex::new(VecDeque::new()),
             ring: Mutex::new(None),
         })
     }
 
     pub fn at(&self, t: f64) -> Arc<Vec<f64>> {
         let key = t.to_bits();
+        let me = std::ptr::from_ref(self);
         // (The lock is not held while it is worked out: that may ask other
         // motions, and those this one.)
         let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, v)) = kept().iter().rev().find(|(k, _)| *k == key) {
-            return v.clone();
+        if let Some(v) = self.known(key) {
+            return v;
         }
-        let me = std::ptr::from_ref(self);
         if let Some(from) = BUSY.with_borrow(|b| working(b, me, key)) {
             ROUND.set(ROUND.get().min(from));
             // (A probe finds that out, and does without.)
@@ -167,11 +196,58 @@ impl Shared {
         if GUESSES.get() != guesses {
             return v;
         }
+        let fresh = FRESH.with_borrow_mut(|f| f.as_mut().map(|f| f.kept.insert((me as usize, key), v.clone())));
+        if fresh.is_some() {
+            return v;
+        }
         let mut kept = kept();
         if kept.len() >= KEPT {
             kept.pop_front();
         }
         kept.push_back((key, v.clone()));
+        v
+    }
+
+    /// What it was found to be at a moment.
+    fn known(&self, key: u64) -> Option<Arc<Vec<f64>>> {
+        let me = std::ptr::from_ref(self) as usize;
+        let fresh = FRESH.with_borrow(|f| f.as_ref().map(|f| f.kept.get(&(me, key)).cloned()));
+        fresh.unwrap_or_else(|| {
+            let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        })
+    }
+
+    /// Whether what it is at `t` was worked out before: then asking for it
+    /// asks for nothing else.
+    pub fn knows(&self, t: f64) -> bool {
+        self.known(t.to_bits()).is_some()
+    }
+
+    /// A number that goes with what it is at `t`, worked out once (none: it
+    /// depends on who asks).
+    pub fn beside(&self, t: f64, work: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        let key = t.to_bits();
+        let me = (std::ptr::from_ref(self) as usize, key);
+        let kept = || self.beside.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, v)) = kept().iter().rev().find(|(k, _)| *k == key) {
+            return Some(*v);
+        }
+        if let Some(v) = FRESH.with_borrow(|f| f.as_ref()?.beside.get(&me).copied()) {
+            return v;
+        }
+        let guesses = GUESSES.get();
+        let v = work();
+        let fresh = FRESH.with_borrow_mut(|f| f.as_mut().map(|f| f.beside.insert(me, v)));
+        if let (None, Some(v)) = (fresh, v)
+            && GUESSES.get() == guesses
+        {
+            let mut kept = kept();
+            if kept.len() >= KEPT {
+                kept.pop_front();
+            }
+            kept.push_back((key, v));
+        }
         v
     }
 

@@ -305,6 +305,10 @@ pub(crate) struct Holds {
 /// Where a param's numbers start, and how many, in a mover's.
 const POINT: (usize, usize) = (0, 2);
 const MUCH: (usize, usize) = (2, 1);
+/// How much an arm or leg reaches, and how much its body leans for that; and
+/// where the points of its bones start.
+const REACHES: (usize, usize) = (2, 2);
+const BROUGHT: usize = 4;
 const ROTATION: (usize, usize) = (2, 1);
 const SKEW: (usize, usize) = (3, 1);
 const SCALE: (usize, usize) = (4, 2);
@@ -519,7 +523,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
                 bones.extend(rig.and_then(|r| r.last(*top)).map(|b| (b, Some(at))));
             }
             let own = told(name, "reach_").map(|p| (p, told(name, "reach_mix_")));
-            (own, vec![0.0; 3])
+            (own, vec![0.0; BROUGHT])
         }
         Kind::Param(k) => (told(k, "").map(|p| (p, None)), vec![0.0; 2]),
         Kind::Look => (told("look", "").map(|p| (p, None)), middle),
@@ -689,9 +693,9 @@ fn edit(d: &mut Document, scene: &Scene, m: &Mover) {
             let top = rig.name(*top);
             n.params.remove(&format!("reach_at_{top}"));
             n.params.insert(format!("reach_{top}"), numbers(POINT));
-            n.params.insert(format!("reach_mix_{top}"), numbers(MUCH));
+            n.params.insert(format!("reach_mix_{top}"), numbers(REACHES));
             for (k, (b, _)) in m.bones.iter().enumerate() {
-                let at = numbers((3 + 2 * k, 2));
+                let at = numbers((BROUGHT + 2 * k, 2));
                 n.params.insert(format!("reach_at_{}", rig.name(*b)), at);
             }
         }
@@ -939,8 +943,9 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     Some(Solved {
         moves: match &m.kind {
             Kind::Drawing => Moves::Drawing,
-            Kind::Limb(_) => Moves::Limb {
+            Kind::Limb(top) => Moves::Limb {
                 rig: scene.rig(m.graph, &m.id)?,
+                top: *top,
                 bones: m
                     .bones
                     .iter()

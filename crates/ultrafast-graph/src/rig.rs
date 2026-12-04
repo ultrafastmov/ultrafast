@@ -693,7 +693,7 @@ impl Rig {
             s[1] * x[1],
             s[0] * y[0],
             s[1] * y[1],
-            at[0] + s[0] * o[0],
+            at[0] + s[0] * o[0] + self.aside(t),
             at[1] + s[1] * o[1],
         ]
     }
@@ -702,7 +702,7 @@ impl Rig {
     /// [`Rig::bone_at`] says it.
     pub fn root_at(&self, t: f64) -> [f64; 6] {
         let (at, s) = self.root(t);
-        [s[0], 0.0, 0.0, s[1], at[0], at[1]]
+        [s[0], 0.0, 0.0, s[1], at[0] + self.aside(t), at[1]]
     }
 
     /// The arms and legs that reach for something at `t`.
@@ -1090,7 +1090,7 @@ impl Rig {
         for (b, stand) in stands.iter().enumerate() {
             let Some(stand) = stand else { continue };
             // (Legs that are joints hold on to the ground as it bends.)
-            let much = planted.max(smooth(bent.much.abs() / 0.04));
+            let much = planted.max(smooth(bent.much() / 0.04));
             let end = End {
                 to: stand.to,
                 much,

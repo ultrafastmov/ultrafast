@@ -334,7 +334,7 @@ impl Rig {
                 Does::Sit => self.sit(a, t, body, stands),
                 Does::Crouch => {
                     let much = 0.62 * a.size * soft(there) * (1.0 - soft(back));
-                    body.bends = body.bends.or(Bend { much, knees: 1.0 });
+                    body.bends = body.bends.or(Bend::fold(much, 1.0));
                 }
                 Does::PickUp | Does::PutDown | Does::Climb | Does::Throw => {}
             }
@@ -493,20 +493,24 @@ impl Rig {
         let (from, to) = (0.5, 1.55);
         const STEPS: usize = 21;
         let at = |k: usize| from + (to - from) * k as f64 / STEPS as f64;
-        let Some(k) = (0..=STEPS).find(|k| easy(at(*k)) >= 0.0) else {
-            return Some(on(to));
-        };
-        if k == 0 {
-            return Some(on(from));
+        // (All along the leg, each place as much as it is that far off: with
+        // one on the thigh and one on the shin, it goes from the one to the
+        // other as they get to be so, and doesn't jump. The thigh first.)
+        let soft = 0.08 * self.parts.arm.max(1e-9);
+        let off: Vec<(f64, f64)> = (0..=STEPS).map(|k| (at(k), easy(at(k)) / soft)).collect();
+        let least = off.iter().map(|o| o.1 * o.1).fold(f64::INFINITY, f64::min);
+        let (mut sum, mut all) = (0.0, 0.0);
+        for (s, e) in off {
+            let w = (least - e * e - 3.0 * (s - from)).exp();
+            sum += w * s;
+            all += w;
         }
-        let (a, b) = (easy(at(k - 1)), easy(at(k)));
-        let f = if b > a { -a / (b - a) } else { 1.0 };
-        Some(on(at(k - 1) + (at(k) - at(k - 1)) * f))
+        Some(on(sum / all))
     }
 
     /// Hands with nothing to do rest on its legs as it sits, or stoops low.
     fn rests(&self, t: f64, body: &mut Body, stands: &[Option<Stand>], bent: Bend) {
-        let mut much = smooth((bent.much * bent.knees - 0.4) / 0.35);
+        let mut much = smooth((bent.stoops() - 0.4) / 0.35);
         for a in self.acts.iter().filter(|a| a.does == Does::Sit) {
             let (there, back) = a.on_its_way(t);
             much = much.max(smooth((there - 0.45) / 0.5) * (1.0 - smooth((back - 0.3) / 0.35)));
@@ -1390,6 +1394,21 @@ mod tests {
         let moved: Vec<f64> = (1..400).map(|k| far(0.01 * k as f64, 0.01 * (k - 1) as f64)).collect();
         assert!(moved.iter().all(|d| *d < 2.0), "{moved:?}");
         assert!(far(0.0, 2.0) > 10.0, "{:?} {:?}", lean(0.0), lean(2.0));
+    }
+
+    /// One hand needs it to lean forward, the other back, and then the other
+    /// way round: it goes from the one to the other without a step.
+    #[test]
+    fn it_leans_smoothly_from_one_hand_to_the_other() {
+        let r = does(
+            r#""reach_arm":{"keys":[[0,[57,-152]],[4,[50,-152]]]},"reach_arm_f":{"keys":[[0,[-44,-150]],[4,[-64,-152]]]}"#,
+            r#"{"do":"crouch","at":9}"#,
+        );
+        assert_eq!(jumps(&r, 0.0, 4.0), Vec::new());
+        let lean = |t: f64| spot(&r, "torso", [0.0, -150.0], t)[0];
+        assert!(lean(0.1) > 2.0 && lean(3.9) < -2.0, "{} {}", lean(0.1), lean(3.9));
+        let moved: Vec<f64> = (1..400).map(|k| (lean(0.01 * k as f64) - lean(0.01 * (k - 1) as f64)).abs()).collect();
+        assert!(moved.iter().all(|d| *d < 0.4), "{moved:?}");
     }
 
     /// A mouth that is told nothing opens from how it was drawn, and shuts to

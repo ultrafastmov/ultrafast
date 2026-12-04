@@ -17,11 +17,12 @@ const LIMB: f64 = 0.3;
 pub(crate) enum Moves {
     /// A drawing: a transform over it. Numbers: x, y, rotation, skew, scale.
     Drawing,
-    /// An arm or leg. Numbers: where it reaches, how much, and on each bone
-    /// a line names the point that gets there (no number: that bone doesn't
-    /// count now).
+    /// An arm or leg. Numbers: where it reaches, how much, how much of that
+    /// its body leans for it, and on each bone a line names the point that
+    /// gets there (no number: that bone doesn't count now).
     Limb {
         rig: Arc<Rig>,
+        top: usize,
         bones: Vec<Touching>,
         chain: Vec<Timing>,
     },
@@ -48,7 +49,7 @@ impl Moves {
         match self {
             Moves::Drawing => numbers(Affine::IDENTITY),
             Moves::Limb { bones, .. } => {
-                let mut v = vec![0.0; 3];
+                let mut v = vec![0.0; 4];
                 v.extend(bones.iter().flat_map(|_| [f64::NAN; 2]));
                 v
             }
@@ -70,6 +71,8 @@ pub(crate) struct Held {
     pub by: Point,
     /// Where it has what it moves when it lets go.
     left: OnceLock<Affine>,
+    /// How much (0..1) a body leans for its hand there then.
+    leans: OnceLock<f64>,
     /// What is drawn at the size it had when it was taken: that size, over
     /// the size of where it is stuck then.
     size: OnceLock<f64>,
@@ -83,6 +86,7 @@ impl Held {
             to,
             by,
             left: OnceLock::new(),
+            leans: OnceLock::new(),
             size: OnceLock::new(),
         }
     }
@@ -453,7 +457,8 @@ impl Solved {
             Moves::Drawing => numbers(self.moved(now, when)),
             Moves::Limb { rig, bones, .. } => {
                 let (p, much, s) = self.reach(&now, when, t);
-                let mut v = vec![p[0], p[1], much];
+                let (from, to) = (self.leans(now.from), self.leans(now.to));
+                let mut v = vec![p[0], p[1], much, from + (to - from) * s];
                 for at in self.brought(rig, bones, &now, s, when, t) {
                     v.extend(at.unwrap_or([f64::NAN; 2]));
                 }
@@ -477,6 +482,19 @@ impl Solved {
                 let of = |k: usize| home[k] + (p[k] - home[k]) / if depth.abs() > 1e-6 { depth } else { 1.0 };
                 vec![of(0), of(1)]
             }
+        }
+    }
+
+    /// How much (0..1) its body leans for a hand that is there: for one that
+    /// let go, as much as it did then. (It doesn't begin to lean to where its
+    /// own knee was.)
+    fn leans(&self, s: Stand) -> f64 {
+        match (s, &self.moves) {
+            (Stand::Left(i), Moves::Limb { rig, top, chain, .. }) => kept(&self.holds[i].leans, || {
+                let end = self.end(i);
+                1.0 - rig.goes_along(*top, local(chain, end.t), || Some(self.spot(i, end)))
+            }),
+            _ => 1.0,
         }
     }
 

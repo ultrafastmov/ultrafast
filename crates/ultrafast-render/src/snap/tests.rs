@@ -1001,6 +1001,64 @@ fn a_group_in_a_part_knows_what_the_part_is_given() {
     }
 }
 
+/// A hand goes from a place its body leans to on to its own head: the body
+/// gets up as the hand goes, without a step, and there the hand is on the head.
+#[test]
+fn a_body_gets_up_as_its_hand_goes_to_its_own_head() {
+    let holds = json!([
+        {"what": "man#hand_near", "to": [930, 560], "until": 1.3},
+        {"what": "man#hand_near", "to": "man#head", "to_at": [60, -280], "from": 2.4, "before": 0.8, "until": 4}]);
+    // (On a clock that is not the film's, too.)
+    for timing in [json!({}), json!({"timing": {"offset": 0.7310585786300049}})] {
+        let t0 = if timing.get("timing").is_some() { 0.7310585786300049 } else { 0.0 };
+        let stood = json!({"op": "transform", "inputs": {"source": "man"}, "params": {"anchor": [0, 0], "position": [700, 900], "scale": 1.2}});
+        let nodes = json!({"body": art(), "arm": art(), "hand": art(), "man": with(man(), timing), "stood": stood,
+            "holds": snap(holds.clone()), "out": over(&["stood"])});
+        let flat = laid(&film(nodes, json!({})));
+        let torso = &flat.doc.nodes["man/torso"];
+        let chain = flat.chains.get("man/torso").map_or(&[][..], |c| c);
+        let lean = |t: f64| match ultrafast_graph::resolve_chain(chain, t) {
+            Some(l) => torso.params["rotation"].eval(l).unwrap()[0],
+            None => panic!("{t}"),
+        };
+        assert!(lean(1.0 + t0) > 8.0, "{}", lean(1.0 + t0));
+        let all: Vec<f64> = (0..960).map(|k| lean(t0 + 0.5 + k as f64 / 240.0)).collect();
+        let most = all.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+        assert!(most < 0.03 * lean(1.0 + t0), "{most}: {all:?}");
+        for t in [2.5 + t0, 3.2 + t0] {
+            assert!(lean(t).abs() < 0.2, "{}", lean(t));
+            let hand = lands_by(&flat, "hand", "man/hand_near", [40.0, -190.0], t);
+            let head = lands_by(&flat, "body", "man/head", [60.0, -280.0], t);
+            assert!(far(hand, head) < 0.5, "{t}: {hand:?} {head:?}");
+        }
+    }
+}
+
+/// A hand on its own body lets go: the body doesn't begin to lean to where that
+/// was. One that lets go of what it leaned to gets up.
+#[test]
+fn a_body_does_not_lean_to_where_its_own_hip_was() {
+    for (to, most) in [
+        // (Further from its shoulder than its arm is long.)
+        (json!({"to": "man#torso", "to_at": [0, -130]}), 0.0),
+        (json!({"to": [930, 560]}), 90.0),
+    ] {
+        let line = with(json!({"what": "man#hand_near", "from": 1, "until": 2, "after": 0.5}), to.clone());
+        let stood = json!({"op": "transform", "inputs": {"source": "man"}, "params": {
+            "anchor": [0, 0], "position": [700, 900], "scale": 1.2}});
+        let nodes = json!({"body": art(), "arm": art(), "hand": art(), "man": man(), "stood": stood,
+            "holds": snap(json!([line])), "out": over(&["stood"])});
+        let flat = laid(&film(nodes, json!({})));
+        let lean = |t: f64| flat.doc.nodes["man/torso"].params["rotation"].eval(t).unwrap()[0];
+        let all: Vec<f64> = (0..960).map(|k| lean(k as f64 / 240.0)).collect();
+        let big = all.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
+        let step = all.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+        assert!(big <= most + 1e-6 && step <= 0.05 * big + 1e-6, "{to}: {big} {step} {all:?}");
+        assert!(most == 0.0 || big > 8.0, "{to}: {big}");
+        assert!(lean(2.6).abs() < 1e-6, "{to}: {}", lean(2.6));
+    }
+}
+
 /// What a thing is stuck to may be shown in more than one place: the one drawn
 /// on top counts, and the check says there is another.
 #[test]
