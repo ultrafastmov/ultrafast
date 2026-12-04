@@ -556,10 +556,40 @@ pub enum PathTrouble {
 /// becomes curves as it is, as many as its radius asks for, and one of 1e48 is
 /// a hundred million of them.)
 pub fn read_path(d: &str) -> Result<BezPath, PathTrouble> {
-    if !(ultrafast_graph::path_text::largest_number(d) <= LARGEST) {
+    if too_large(d) {
         return Err(PathTrouble::Endless);
     }
     BezPath::from_svg(d).map_err(|e| PathTrouble::Invalid(e.to_string()))
+}
+
+/// Whether path data holds a number beyond [`LARGEST`]. A film reads the same
+/// path data again on every frame, so what has been looked at is remembered by
+/// a keyed hash of all of it: other data can't pass for it, as the key is new
+/// in every program.
+fn too_large(d: &str) -> bool {
+    use std::hash::BuildHasher;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+    /// Shorter data is as quick to look at as to look up.
+    const SHORT: usize = 256;
+    /// How much it remembers (a few MB at most), before it starts again.
+    const MOST: usize = 1 << 18;
+    type Seen = (std::hash::RandomState, Mutex<std::collections::HashMap<u64, bool>>);
+    static SEEN: LazyLock<Seen> = LazyLock::new(Default::default);
+    let look = || ultrafast_graph::path_text::beyond(d, LARGEST);
+    if d.len() < SHORT {
+        return look();
+    }
+    let key = SEEN.0.hash_one(d);
+    if let Some(&large) = SEEN.1.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return large;
+    }
+    let large = look();
+    let mut seen = SEEN.1.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.len() >= MOST {
+        seen.clear();
+    }
+    seen.insert(key, large);
+    large
 }
 
 /// How many lines a drawing made on this thread may come to.
@@ -3711,6 +3741,32 @@ mod tests {
 
     fn node(json: &str) -> Node {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// Path data that was looked at once is answered for again from memory, and
+    /// only for that data: the same data with one number made too large is
+    /// refused, however often the first was read.
+    #[test]
+    fn path_data_read_again_is_answered_alike() {
+        let long = |last: &str| {
+            let mut d = String::from("M0 0");
+            for i in 0..200 {
+                d.push_str(&format!(" L{i} {}", i % 7));
+            }
+            d + " L" + last + " 0Z"
+        };
+        let (fine, large) = (long("999999999"), long("1000000001"));
+        assert!(fine.len() >= 256 && fine.len() == large.len() - 1);
+        for _ in 0..3 {
+            assert!(read_path(&fine).is_ok());
+            assert!(matches!(read_path(&large), Err(PathTrouble::Endless)));
+        }
+        // the same text in another place
+        let elsewhere = fine.clone();
+        assert!(read_path(&elsewhere).is_ok());
+        // short data is looked at each time
+        assert!(matches!(read_path("M0 0L1e10 0"), Err(PathTrouble::Endless)));
+        assert!(read_path("M0 0L1e9 0").is_ok());
     }
 
     #[test]
