@@ -121,6 +121,11 @@ impl Geometry {
 /// Flattening tolerance in output pixels.
 const TOLERANCE: f64 = 0.1;
 
+/// How far from its curve a line of a [`Cut`] may be, about. (Curves are
+/// halved, so their lines are all about that far off, and all on one side:
+/// they come to as much as lines spread evenly at twice that.)
+const CUT: f64 = TOLERANCE * 0.5;
+
 /// The outline of a layer at no size and no place of its own. What it looks
 /// like at a size is [`Outline::cut`], and where that goes is
 /// [`Cut::placed`]: neither depends on what was drawn before.
@@ -292,7 +297,7 @@ pub fn strike_size(strike: i32) -> f64 {
     2f64.powf(strike as f64 / 2.0)
 }
 
-/// How often a curve is halved at most: one that bends around ten billion
+/// How often a curve is halved at most: one that bends around five billion
 /// pixels needs that.
 const MOST_HALVINGS: u32 = 18;
 
@@ -301,7 +306,7 @@ const MOST_HALVINGS: u32 = 18;
 /// the data closes it). Nothing jumps as the size changes: a curve is halved
 /// where it bends too much for a line, its halves again, and the point they
 /// meet at comes out of the middle of the line it splits, the closer to the
-/// curve the larger it is. The lines stay within about [`TOLERANCE`] of the
+/// curve the larger it is. The lines stay within about [`CUT`] of the
 /// curve. It ends once they are `most` or more; how many they are.
 fn cut_lines(path: &BezPath, size: f64, most: usize, line: &mut impl FnMut(Point, Point)) -> usize {
     let mut made = 0;
@@ -369,7 +374,7 @@ fn cut_curve(p: [Point; 4], quad: bool, size: f64, line: &mut impl FnMut([f64; 2
         p,
         quad,
         bend,
-        scale: size / (8.0 * TOLERANCE),
+        scale: size / (8.0 * CUT),
         line,
     };
     halves.cut(ends[0], ends[1], 0);
@@ -3720,7 +3725,7 @@ mod tests {
             for i in 0..=200 {
                 let t = i as f64 / 200.0;
                 let off = (walked(&v, t) - on(&p, t)).hypot() * size;
-                assert!(off <= 1.4 * TOLERANCE, "{off} px at {t} of {p:?} at size {size}");
+                assert!(off <= 1.4 * CUT, "{off} px at {t} of {p:?} at size {size}");
             }
         }
     }
@@ -3740,7 +3745,7 @@ mod tests {
             for i in 0..=1000 {
                 let t = i as f64 / 1000.0;
                 let off = (walked(&v, t) - on(&quarter, t)).hypot() * size;
-                assert!(off <= 1.4 * TOLERANCE, "{off} px at {t}, size {size}");
+                assert!(off <= 1.4 * CUT, "{off} px at {t}, size {size}");
             }
         }
         // Numbers that no film has end, too.
