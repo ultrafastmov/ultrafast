@@ -2357,7 +2357,7 @@ impl Renderer {
                 let rest = self.motion_extent_px(&active.plan, doc, &moving, &shown, t0, t1);
                 mb.samples_for(stacks.max(rest / self.view.px as f64))
             }
-            _ => mb.samples,
+            _ => mb.samples_for(0.0),
         };
         let plan = &active.plan;
         let ng = plan.groups.len();

@@ -152,6 +152,24 @@ fn layers_between_moving_layers_render_once() {
     }
 }
 
+/// However many samples a film asks for, a frame takes so many at most: the
+/// few thousand million that fit in the number filled the memory.
+#[test]
+fn a_frame_takes_only_so_many_samples() {
+    use ultrafast_graph::MotionBlur;
+    let blur = |samples: u32, max_samples: Option<u32>| MotionBlur {
+        samples,
+        shutter: 0.5,
+        max_samples,
+    };
+    for px in [0.0, 10.0, 1e6, f64::INFINITY, f64::NAN] {
+        assert_eq!(blur(u32::MAX, None).samples_for(px), MotionBlur::MOST);
+        assert!(blur(4, Some(u32::MAX)).samples_for(px) <= MotionBlur::MOST);
+        assert_eq!(blur(128, None).samples_for(px), 128);
+    }
+    assert_eq!(blur(4, Some(u32::MAX)).samples_for(1e9), MotionBlur::MOST);
+}
+
 /// With `max_samples`, fast motion takes more samples: a bar whipping
 /// 100 px across the shutter blurs into an even streak instead of eight
 /// separate copies, slow motion keeps the base count, and a small layer

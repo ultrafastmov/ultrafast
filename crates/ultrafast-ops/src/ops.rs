@@ -1056,7 +1056,7 @@ impl Packer<'_> {
                 vec![(0.0, [ca[0], ca[1], ca[2], ca[3]]), (1.0, [cb[0], cb[1], cb[2], cb[3]])]
             }
         };
-        stops.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        stops.sort_by(|x, y| x.0.total_cmp(&y.0));
         stops.truncate(8);
         let encoded = match text(self.node, "space").unwrap_or("linear") {
             "linear" => false,
@@ -1159,7 +1159,7 @@ pub fn homography(from: &[[f64; 2]; 4], to: &[[f64; 2]; 4]) -> Option<[f64; 9]> 
         m[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
     }
     for col in 0..8 {
-        let piv = (col..8).max_by(|&a, &b| m[a][col].abs().partial_cmp(&m[b][col].abs()).unwrap())?;
+        let piv = (col..8).max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))?;
         if m[piv][col].abs() < 1e-12 {
             return None;
         }
@@ -1202,6 +1202,15 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_number_that_is_none_is_no_panic() {
+        let nan = f64::NAN;
+        let square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let m = homography(&square, &[[1e300, 0.0], [1e308, -1e308], [1e308, 1e308], [nan, 1e308]]);
+        assert!(m.is_none_or(|m| m.iter().any(|v| !v.is_finite())));
+        assert!(homography(&square, &square).is_some_and(|m| m.iter().all(|v| v.is_finite())));
     }
 
     #[test]
