@@ -68,7 +68,8 @@ fn doubled(levels: usize) -> Document {
 
 /// The same with parts that hold one another.
 fn nested(levels: usize) -> Document {
-    let mut parts = r##""c0": {"nodes": {"y": {"op": "path", "params": {"d": "M0 0H9V9Z"}}}, "output": "y"}"##.to_string();
+    let mut parts =
+        r##""c0": {"nodes": {"y": {"op": "path", "params": {"d": "M0 0H9V9Z"}}}, "output": "y"}"##.to_string();
     for i in 1..=levels {
         let below = i - 1;
         parts += &format!(

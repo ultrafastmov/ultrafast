@@ -562,9 +562,19 @@ mod tests {
             .map(|lines| {
                 let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
                 for s in lines.chunks_exact(8) {
-                    b = [b[0].min(s[0]).min(s[2]), b[1].min(s[1]).min(s[3]), b[2].max(s[0]).max(s[2]), b[3].max(s[1]).max(s[3])];
+                    b = [
+                        b[0].min(s[0]).min(s[2]),
+                        b[1].min(s[1]).min(s[3]),
+                        b[2].max(s[0]).max(s[2]),
+                        b[3].max(s[1]).max(s[3]),
+                    ];
                 }
-                bounds = [bounds[0].min(b[0]), bounds[1].min(b[1]), bounds[2].max(b[2]), bounds[3].max(b[3])];
+                bounds = [
+                    bounds[0].min(b[0]),
+                    bounds[1].min(b[1]),
+                    bounds[2].max(b[2]),
+                    bounds[3].max(b[3]),
+                ];
                 b
             })
             .collect();
@@ -611,7 +621,10 @@ mod tests {
                 ..all.clone()
             };
             for _ in 0..8 {
-                let (x0, y0) = ((next() * 2.0 - 1.0) * wide as f64 * 3.0, (next() * 2.0 - 1.0) * wide as f64 * 3.0);
+                let (x0, y0) = (
+                    (next() * 2.0 - 1.0) * wide as f64 * 3.0,
+                    (next() * 2.0 - 1.0) * wide as f64 * 3.0,
+                );
                 let (w, h) = (1.0 + next() * wide as f64, 1.0 + next() * wide as f64);
                 let region = [x0 as i64, y0 as i64, (x0 + w) as i64 + 1, (y0 + h) as i64 + 1];
                 let (a, b) = (lines_in(&all, region), lines_in(&one_by_one, region));

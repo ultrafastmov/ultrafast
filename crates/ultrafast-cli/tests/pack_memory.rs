@@ -12,8 +12,14 @@ impl Dir {
         let d = std::env::temp_dir().join(format!("ultrafast-packmemory-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let d = Dir(d);
-        d.write("packs/toys/1.0.0/pack.json", r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "x", "license": "CC0-1.0"}"#);
-        d.write("packs/toys/1.0.0/parts/ball.json", r#"{"about": "a ball", "nodes": {"b": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}}, "output": "b"}"#);
+        d.write(
+            "packs/toys/1.0.0/pack.json",
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "x", "license": "CC0-1.0"}"#,
+        );
+        d.write(
+            "packs/toys/1.0.0/parts/ball.json",
+            r#"{"about": "a ball", "nodes": {"b": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}}, "output": "b"}"#,
+        );
         let film = |packs: &str, op: &str, own: &str| {
             format!(
                 r#"{{"version": 1, "format": {{"width": 64, "height": 64, "fps": 30, "duration": 1}}, "packs": {packs}, "components": {{{own}}},
@@ -21,7 +27,14 @@ impl Dir {
             )
         };
         d.write("packed.json", &film(r#"{"toys": "1.0.0"}"#, "toys:ball", ""));
-        d.write("plain.json", &film("{}", "ball", r#""ball": {"nodes": {"b": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}}, "output": "b"}"#));
+        d.write(
+            "plain.json",
+            &film(
+                "{}",
+                "ball",
+                r#""ball": {"nodes": {"b": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}}, "output": "b"}"#,
+            ),
+        );
         d
     }
 
@@ -38,8 +51,14 @@ impl Dir {
         let mut layers = Vec::new();
         for i in 0..20 {
             let (x, y) = (60 + i * 20, 40 + i * 7);
-            nodes += &format!(r##""s{i}": {{"op": "path", "params": {{"d": "M0 0H900V700H0Z", "position": [{x}, {y}], "color": "#{:06x}"}}}},"##, i * 791_907 % 0xffffff);
-            nodes += &format!(r#""b{i}": {{"op": "blur", "params": {{"radius": {}}}, "inputs": {{"source": "s{i}"}}}},"#, 12 + i);
+            nodes += &format!(
+                r##""s{i}": {{"op": "path", "params": {{"d": "M0 0H900V700H0Z", "position": [{x}, {y}], "color": "#{:06x}"}}}},"##,
+                i * 791_907 % 0xffffff
+            );
+            nodes += &format!(
+                r#""b{i}": {{"op": "blur", "params": {{"radius": {}}}, "inputs": {{"source": "s{i}"}}}},"#,
+                12 + i
+            );
             layers.push(format!("\"b{i}\""));
         }
         let part = format!(
@@ -93,7 +112,10 @@ impl Dir {
     /// What is in it, but for the program's own data.
     fn names(&self) -> Vec<String> {
         let all = std::fs::read_dir(&self.0).unwrap().flatten();
-        let mut names: Vec<String> = all.map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n != "data").collect();
+        let mut names: Vec<String> = all
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "data")
+            .collect();
         names.sort();
         names
     }
@@ -113,7 +135,10 @@ fn said(o: &Output) -> String {
 #[test]
 fn only_films_that_use_packs_are_held_to_a_limit() {
     let d = Dir::new("held");
-    d.write("edits.json", r#"[{"edit": "set_param", "node": "a", "param": "opacity", "value": 0.5}]"#);
+    d.write(
+        "edits.json",
+        r#"[{"edit": "set_param", "node": "a", "param": "opacity", "value": 0.5}]"#,
+    );
     d.write("steps.json", "[]");
     d.write("rows.json", r#"[{"a.opacity": 0.5}]"#);
     let held = |o: &Output| said(o).contains("stopped before the computer runs out of memory");
@@ -142,7 +167,12 @@ fn only_films_that_use_packs_are_held_to_a_limit() {
         let at = 1 + (args[0] == "pack") as usize;
         let with = |film: &'static str| -> Vec<&str> { [&args[..at], &[film], &args[at..]].concat() };
         let o = d.run(&with("packed.json"), "1");
-        assert!(held(&o) && o.status.code() == Some(1), "{args:?}: {:?} {}", o.status, said(&o));
+        assert!(
+            held(&o) && o.status.code() == Some(1),
+            "{args:?}: {:?} {}",
+            o.status,
+            said(&o)
+        );
         assert!(said(&o).contains("it may hold 0.0 GB") && said(&o).contains("ULTRAFAST_PACK_MEMORY_MB"));
         // The same limit, a film without packs. (A player would play on, and
         // `uf pack` works with packs whatever the film.)
@@ -163,7 +193,11 @@ fn only_films_that_use_packs_are_held_to_a_limit() {
     assert!(held(&o) && o.status.code() == Some(1), "{}", said(&o));
     // A film with packs that fits. Frozen, it is a film without packs.
     assert!(!held(&d.run(&["check", "packed.json"], "100000")));
-    assert!(d.run(&["pack", "freeze", "packed.json", "--out", "frozen.json"], "100000").status.success());
+    assert!(
+        d.run(&["pack", "freeze", "packed.json", "--out", "frozen.json"], "100000")
+            .status
+            .success()
+    );
     assert!(!held(&d.run(&["check", "frozen.json"], "1")));
 }
 
@@ -211,7 +245,10 @@ impl Agent {
 
     fn tool(&mut self, d: &Dir, tool: &str, film: &str, more: serde_json::Value) -> serde_json::Value {
         let mut arguments = serde_json::json!({"path": d.0.join(film)});
-        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
         self.ask("tools/call", serde_json::json!({"name": tool, "arguments": arguments}))
     }
 
@@ -228,8 +265,13 @@ impl Agent {
         let answer = self.tool(d, "ultrafast_frame", film, serde_json::json!({"at": 0.5}));
         assert!(!is_held(&answer), "{film}: {answer}");
         let of = |c: &serde_json::Value| c["data"].as_str().map(String::from);
-        let content = answer["result"]["content"].as_array().unwrap_or_else(|| panic!("{film}: {answer}"));
-        content.iter().find_map(of).unwrap_or_else(|| panic!("{film}: {answer}"))
+        let content = answer["result"]["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{film}: {answer}"));
+        content
+            .iter()
+            .find_map(of)
+            .unwrap_or_else(|| panic!("{film}: {answer}"))
     }
 }
 
@@ -250,7 +292,9 @@ impl Drop for Agent {
 }
 
 fn is_held(answer: &serde_json::Value) -> bool {
-    answer.to_string().contains("stopped before the computer runs out of memory")
+    answer
+        .to_string()
+        .contains("stopped before the computer runs out of memory")
 }
 
 /// An agent is told why its call failed, and the program goes on: with films
@@ -267,7 +311,10 @@ fn an_agents_call_fails_alone() {
         ("ultrafast_inspect", serde_json::json!({"at": 0.5})),
         ("ultrafast_profile", serde_json::json!({})),
         ("ultrafast_estimate", serde_json::json!({})),
-        ("ultrafast_edit", serde_json::json!({"edits": [{"edit": "set_param", "node": "a", "param": "scale", "value": 2}]})),
+        (
+            "ultrafast_edit",
+            serde_json::json!({"edits": [{"edit": "set_param", "node": "a", "param": "scale", "value": 2}]}),
+        ),
         ("ultrafast_export", serde_json::json!({"out": "x.mp4"})),
         ("ultrafast_batch", serde_json::json!({"rows": [{"a.scale": 1}]})),
     ];
@@ -278,9 +325,16 @@ fn an_agents_call_fails_alone() {
         assert_eq!(is_held(&answer), draws, "{tool}: {answer}");
         assert!(a.runs(), "{tool}");
         let answer = a.tool(&d, "ultrafast_frame", "plain.json", serde_json::json!({"at": 0.5}));
-        assert!(!is_held(&answer) && answer["error"].is_null() && answer["result"]["isError"] != true, "after {tool}: {answer}");
+        assert!(
+            !is_held(&answer) && answer["error"].is_null() && answer["result"]["isError"] != true,
+            "after {tool}: {answer}"
+        );
     }
-    assert!(d.names().iter().all(|n| !n.contains("mp4") && !n.contains("partial")), "{:?}", d.names());
+    assert!(
+        d.names().iter().all(|n| !n.contains("mp4") && !n.contains("partial")),
+        "{:?}",
+        d.names()
+    );
 }
 
 /// After a film with packs was worked on, and stays open, a large film without
@@ -315,7 +369,12 @@ fn a_film_without_packs_is_never_held() {
         assert!(a.runs());
         let most = held(&a.child, "VmHWM:");
         assert!(most > limit, "{most} of {limit} MB");
-        assert!(!is_held(&a.tool(&d, "ultrafast_frame", "plain.json", serde_json::json!({"at": 0.5}))));
+        assert!(!is_held(&a.tool(
+            &d,
+            "ultrafast_frame",
+            "plain.json",
+            serde_json::json!({"at": 0.5})
+        )));
     }
 }
 
@@ -335,7 +394,10 @@ fn an_agents_films_are_each_held_alone() {
     let mut a = Agent::new(&d, "100000").unwrap();
     let before = held(&a.child, "VmRSS:");
     let first = a.drawn(&d, &films[0]);
-    let (most, kept) = (held(&a.child, "VmHWM:"), held(&a.child, "VmRSS:").saturating_sub(before));
+    let (most, kept) = (
+        held(&a.child, "VmHWM:"),
+        held(&a.child, "VmRSS:").saturating_sub(before),
+    );
     drop(a);
     // A film fits, and two beside one another don't (on a driver that runs on
     // the CPU: a card has its pictures in memory of its own).
@@ -347,7 +409,11 @@ fn an_agents_films_are_each_held_alone() {
             let picture = a.drawn(&d, film);
             assert!(round == 0 || seen[k] == picture, "{film}");
             seen.push(picture);
-            assert!(held(&a.child, "VmRSS:") <= limit, "{film}: {} of {limit} MB, {kept} kept", held(&a.child, "VmRSS:"));
+            assert!(
+                held(&a.child, "VmRSS:") <= limit,
+                "{film}: {} of {limit} MB, {kept} kept",
+                held(&a.child, "VmRSS:")
+            );
         }
     }
     assert!(seen[0] == first && seen[0] != seen[1]);
@@ -374,7 +440,11 @@ struct Server {
 impl Server {
     /// (None: there is no GPU here, or a driver in its place.)
     fn new(d: &Dir, limit: &str) -> Option<Server> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let child = d
             .command(&["serve", "--host", "127.0.0.1", "--port", &port.to_string()], limit)
             .env("ULTRAFAST_AUTH", "none")
@@ -416,19 +486,26 @@ impl Server {
 
     /// Asks for something of a film.
     fn film(&self, d: &Dir, path: &str, film: &str, more: serde_json::Value) -> (u16, String) {
-        let document: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.0.join(film)).unwrap()).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.0.join(film)).unwrap()).unwrap();
         let mut body = serde_json::json!({"document": document});
         body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        self.ask("POST", path, &body.to_string()).unwrap_or_else(|| panic!("{path} {film}: no answer"))
+        self.ask("POST", path, &body.to_string())
+            .unwrap_or_else(|| panic!("{path} {film}: no answer"))
     }
 
     /// The same, as an agent asks for it.
     fn tool(&self, d: &Dir, tool: &str, film: &str, more: serde_json::Value) -> (u16, String) {
-        let document: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.0.join(film)).unwrap()).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.0.join(film)).unwrap()).unwrap();
         let mut arguments = serde_json::json!({"document": document});
-        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
         let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}});
-        self.ask("POST", "/mcp", &call.to_string()).unwrap_or_else(|| panic!("{tool} {film}: no answer"))
+        self.ask("POST", "/mcp", &call.to_string())
+            .unwrap_or_else(|| panic!("{tool} {film}: no answer"))
     }
 }
 
@@ -444,7 +521,10 @@ impl Drop for Server {
 #[test]
 fn a_servers_request_fails_alone() {
     let d = Dir::new("serve");
-    d.write("data/packs/toys/1.0.0/pack.json", &std::fs::read_to_string(d.0.join("packs/toys/1.0.0/pack.json")).unwrap());
+    d.write(
+        "data/packs/toys/1.0.0/pack.json",
+        &std::fs::read_to_string(d.0.join("packs/toys/1.0.0/pack.json")).unwrap(),
+    );
     d.write(
         "data/packs/toys/1.0.0/parts/ball.json",
         &std::fs::read_to_string(d.0.join("packs/toys/1.0.0/parts/ball.json")).unwrap(),
@@ -465,12 +545,18 @@ fn a_servers_request_fails_alone() {
         ("/v1/estimate", serde_json::json!({})),
     ] {
         let (status, said) = s.film(&d, path, "packed.json", more);
-        assert!(status == 413 && said.contains(held) && said.contains("pack_memory"), "{path}: {status} {said}");
+        assert!(
+            status == 413 && said.contains(held) && said.contains("pack_memory"),
+            "{path}: {status} {said}"
+        );
         fine();
     }
     // (A check says what is wrong with a film.)
     let (status, said) = s.film(&d, "/v1/check", "packed.json", serde_json::json!({}));
-    assert!(status == 200 && said.contains(held) && said.contains("\"ok\":false"), "{status} {said}");
+    assert!(
+        status == 200 && said.contains(held) && said.contains("\"ok\":false"),
+        "{status} {said}"
+    );
     for (tool, more) in [
         ("ultrafast_check", serde_json::json!({})),
         ("ultrafast_frame", serde_json::json!({"at": 0.5})),
@@ -494,12 +580,20 @@ fn a_servers_request_fails_alone() {
                 let packed = k % 2 == 0;
                 let film = if packed { "packed.json" } else { "plain.json" };
                 let (status, said) = s.film(d, "/v1/frame", film, serde_json::json!({"at": 0.5}));
-                assert_eq!((status, said.contains(held)), if packed { (413, true) } else { (200, false) });
+                assert_eq!(
+                    (status, said.contains(held)),
+                    if packed { (413, true) } else { (200, false) }
+                );
             });
         }
     });
     // And its other limits are as they were.
-    d.write("long.json", &std::fs::read_to_string(d.0.join("plain.json")).unwrap().replace("\"duration\": 1", "\"duration\": 1000000"));
+    d.write(
+        "long.json",
+        &std::fs::read_to_string(d.0.join("plain.json"))
+            .unwrap()
+            .replace("\"duration\": 1", "\"duration\": 1000000"),
+    );
     let (status, said) = s.film(&d, "/v1/render", "long.json", serde_json::json!({}));
     assert!(status == 413 && said.contains("duration_s"), "{status} {said}");
 }
@@ -525,11 +619,18 @@ fn a_servers_films_are_each_held_alone() {
     for _ in 0..2 {
         for film in &films {
             let (status, said) = s.film(&d, "/v1/frame", film, at.clone());
-            assert!(status == 200, "{film}: {status} {}", said.lines().last().unwrap_or_default());
+            assert!(
+                status == 200,
+                "{film}: {status} {}",
+                said.lines().last().unwrap_or_default()
+            );
             assert!(s.film(&d, "/v1/frame", "plain.json", at.clone()).0 == 200);
             // (A part of what it took: kernels, and what is kept for speed.)
             let now = held(&s.child, "VmRSS:");
-            assert!(now < before + (most - before) / 2 + 100, "{film}: {now} MB, {before} before, {most} at most");
+            assert!(
+                now < before + (most - before) / 2 + 100,
+                "{film}: {now} MB, {before} before, {most} at most"
+            );
         }
     }
 }
@@ -546,7 +647,10 @@ fn watched(c: &mut Command, d: &Dir) -> (bool, String, u64) {
     let mut most = 0;
     while child.try_wait().unwrap().is_none() {
         let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
-        let kb = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).map(|l| l.trim().trim_end_matches(" kB").trim().parse::<u64>().unwrap_or(0));
+        let kb = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .map(|l| l.trim().trim_end_matches(" kB").trim().parse::<u64>().unwrap_or(0));
         most = most.max(kb.unwrap_or(0) / 1024);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -587,12 +691,18 @@ fn an_exports_workers_make_room_for_each_other() {
     for limit in [(one + four) / 2, one * 3 / 2, one * 5 / 4] {
         let out = format!("near{limit}");
         let (ok, said, most) = export("4", &limit.to_string(), &out);
-        assert!(ok && !said.contains("stopped before"), "{limit} MB (one {one}, four {four}): {said}");
+        assert!(
+            ok && !said.contains("stopped before"),
+            "{limit} MB (one {one}, four {four}): {said}"
+        );
         assert!(most <= limit + 16, "held {most} MB of {limit}");
         assert_eq!(std::fs::read_dir(d.0.join(&out)).map_or(0, |f| f.count()), 12);
     }
     let (ok, said, _) = export("4", &(one / 2).to_string(), "small");
-    assert!(!ok && said.contains("stopped before the computer runs out of memory"), "{said}");
+    assert!(
+        !ok && said.contains("stopped before the computer runs out of memory"),
+        "{said}"
+    );
     // (No frame of it; the folder named for them may be left, empty.)
     assert_eq!(std::fs::read_dir(d.0.join("small")).map_or(0, |f| f.count()), 0);
 }
@@ -606,9 +716,12 @@ fn shots_no_longer_seen_make_room() {
     let d = Dir::new("shots");
     d.large_films(1);
     let k = 4;
-    let nodes: Vec<String> =
-        (0..k).map(|i| format!(r#""p{i}": {{"op": "toys:soft", "params": {{"turn": {}}}}}"#, i * 7)).collect();
-    let items: Vec<String> = (0..k).map(|i| format!(r#"{{"id": "s{i}", "source": "p{i}", "duration": 1}}"#)).collect();
+    let nodes: Vec<String> = (0..k)
+        .map(|i| format!(r#""p{i}": {{"op": "toys:soft", "params": {{"turn": {}}}}}"#, i * 7))
+        .collect();
+    let items: Vec<String> = (0..k)
+        .map(|i| format!(r#"{{"id": "s{i}", "source": "p{i}", "duration": 1}}"#))
+        .collect();
     d.write(
         "shots.json",
         &format!(
@@ -619,7 +732,10 @@ fn shots_no_longer_seen_make_room() {
         ),
     );
     let sheet = |at: &str, limit: &str, out: &str| {
-        watched(&mut d.command(&["sheet", "shots.json", "--at", at, "--out", out], limit), &d)
+        watched(
+            &mut d.command(&["sheet", "shots.json", "--at", at, "--out", out], limit),
+            &d,
+        )
     };
     let every = "0.5,1.5,2.5,3.5";
     // (Its kernels first, compiled and kept on disk.)
@@ -640,7 +756,10 @@ fn shots_no_longer_seen_make_room() {
     for limit in [(one + all) / 2, one * 3 / 2] {
         let out = format!("near{limit}.png");
         let (ok, said, most) = sheet(every, &limit.to_string(), &out);
-        assert!(ok && !said.contains("stopped before"), "{limit} MB (one {one}, all {all}): {said}");
+        assert!(
+            ok && !said.contains("stopped before"),
+            "{limit} MB (one {one}, all {all}): {said}"
+        );
         assert!(most <= limit + 16, "held {most} MB of {limit}");
         assert!(d.0.join(&out).exists());
     }

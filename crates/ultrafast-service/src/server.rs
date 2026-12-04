@@ -76,7 +76,13 @@ fn ending() -> Result<(), ApiError> {
 pub fn end_all(_why: &str) {
     ENDING.store(true, Ordering::SeqCst);
     let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-    let open = || servers.iter().filter_map(Weak::upgrade).map(|s| s.open.load(Ordering::SeqCst)).sum::<usize>();
+    let open = || {
+        servers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|s| s.open.load(Ordering::SeqCst))
+            .sum::<usize>()
+    };
     let until = Instant::now() + Duration::from_millis(500);
     while open() > 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
@@ -1190,7 +1196,10 @@ pub fn run(cfg: Config, opts: Options) -> anyhow::Result<()> {
         taken: AtomicU64::new(0),
         cfg,
     });
-    SERVERS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shared));
+    SERVERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::downgrade(&shared));
     let cfg = &shared.cfg;
     announce_key(cfg);
     log(serde_json::json!({

@@ -416,10 +416,12 @@ mod tests {
 
     #[test]
     fn layers_of_one_name_are_all_drawn() {
-        let order = drawn(json!({"a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"}, "d": {"op": "solid"},
+        let order = drawn(
+            json!({"a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"}, "d": {"op": "solid"},
             "world": scene(json!([{"id": "x", "source": "a"}, {"id": "x", "source": "b"}, {"source": "c"},
                 {"id": "2", "source": "d"}])),
-            "cam": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 2}}}));
+            "cam": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 2}}}),
+        );
         for art in ["a", "b", "c", "d", "cam/x", "cam/x~2", "cam/2", "cam/2~2"] {
             assert!(order.iter().any(|n| n == art), "{art} is not in {order:?}");
         }

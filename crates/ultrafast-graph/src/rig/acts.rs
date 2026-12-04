@@ -325,7 +325,10 @@ impl Climb {
     /// Where its hips are after `c` rounds: it pulls itself up in each.
     fn up(&self, c: f64, tall: f64) -> P {
         let pull = (2.0 * TAU * c).sin();
-        [self.hips[0] + 0.01 * tall * pull, self.hips[1] - self.each * (c - 0.05 * pull)]
+        [
+            self.hips[0] + 0.01 * tall * pull,
+            self.hips[1] - self.each * (c - 0.05 * pull),
+        ]
     }
 
     /// Where its hips are once it is up.
@@ -716,7 +719,13 @@ impl Rig {
         let does = |a: &&Act| a.arms[side] && matches!(a.does, Does::PickUp | Does::PutDown | Does::Throw);
         let mine: Vec<&Act> = self.acts.iter().filter(does).collect();
         let (lead, rest) = (
-            |a: &Act| if a.does == Does::Throw { a.before } else { 0.82 * a.before },
+            |a: &Act| {
+                if a.does == Does::Throw {
+                    a.before
+                } else {
+                    0.82 * a.before
+                }
+            },
             |a: &Act| match a.does {
                 Does::PickUp => a.after.min((a.until - a.at - GRAB).max(0.0)),
                 Does::PutDown => 0.7 * a.after,
@@ -1522,18 +1531,14 @@ mod tests {
                 let (a, b) = (places[a], places[b]);
                 let first = format!(r#"{{"do":"pick_up","at":1.6,"to":{a}}}"#);
                 all.push(format!(r#"{first},{{"do":"put_down","at":{at},"to":{b}}}"#));
-                all.push(format!(
-                    r#"{first},{{"do":"pick_up","arm":"far","at":{at},"to":{b}}}"#
-                ));
+                all.push(format!(r#"{first},{{"do":"pick_up","arm":"far","at":{at},"to":{b}}}"#));
             }
             all.push(format!(
                 r#"{{"do":"pick_up","at":1.6,"to":[45,-5]}},{{"do":"throw","at":{at}}}"#
             ));
             let then = format!(r#"{{"do":"pick_up","at":{at},"to":[35,-80]}}"#);
             all.push(format!(r#"{{"do":"startle","size":0.2,"at":1.6}},{then}"#));
-            all.push(format!(
-                r#"{{"do":"sit","at":0.5,"until":1.6,"to":[-24,-50]}},{then}"#
-            ));
+            all.push(format!(r#"{{"do":"sit","at":0.5,"until":1.6,"to":[-24,-50]}},{then}"#));
             all.push(format!(r#"{{"do":"throw","arm":"far","at":1.6}},{then}"#));
         }
         let mut bad = Vec::new();
@@ -1574,7 +1579,9 @@ mod tests {
         assert_eq!(jumps(&r, 0.0, 4.0), Vec::new());
         let lean = |t: f64| spot(&r, "torso", [0.0, -150.0], t)[0];
         assert!(lean(0.1) > 1.0 && lean(3.9) < -2.0, "{} {}", lean(0.1), lean(3.9));
-        let moved: Vec<f64> = (1..400).map(|k| (lean(0.01 * k as f64) - lean(0.01 * (k - 1) as f64)).abs()).collect();
+        let moved: Vec<f64> = (1..400)
+            .map(|k| (lean(0.01 * k as f64) - lean(0.01 * (k - 1) as f64)).abs())
+            .collect();
         assert!(moved.iter().all(|d| *d < 0.4), "{moved:?}");
     }
 
@@ -1583,14 +1590,21 @@ mod tests {
     /// lean, and the lean ends without a jolt.
     #[test]
     fn its_lean_only_lessens_as_what_it_reaches_comes_nearer() {
-        let r = does(r#""reach_arm":{"keys":[[0,[40,-20]],[4,[10,-112]]]}"#, r#"{"do":"crouch","at":9}"#);
+        let r = does(
+            r#""reach_arm":{"keys":[[0,[40,-20]],[4,[10,-112]]]}"#,
+            r#"{"do":"crouch","at":9}"#,
+        );
         let b = r.bone("torso").unwrap();
         let lean = |t: f64| r.at(t)[ROOT + PER_BONE * b + 2];
         let all: Vec<f64> = (0..=4000).map(|k| lean(k as f64 / 1000.0)).collect();
         assert!(all[0].abs() > 5.0 && all[4000].abs() < 1e-9, "{} {}", all[0], all[4000]);
         let steps: Vec<f64> = all.windows(2).map(|w| (w[1] - w[0]) * all[0].signum()).collect();
         let more = steps.iter().position(|d| *d > 1e-9);
-        assert!(more.is_none(), "it leans more again at {:?} s", more.map(|k| k as f64 / 1000.0));
+        assert!(
+            more.is_none(),
+            "it leans more again at {:?} s",
+            more.map(|k| k as f64 / 1000.0)
+        );
         // (A step in its pace stays as big however finely it is looked at.)
         let most = steps.iter().fold(0.0_f64, |m, d| m.max(d.abs()));
         let turns = steps.windows(2).fold(0.0_f64, |m, w| m.max((w[1] - w[0]).abs()));
@@ -1610,7 +1624,10 @@ mod tests {
             assert!(all.windows(2).all(|w| (w[1] - w[0]).abs() < 0.04), "{told}: {all:?}");
             let (least, big) = all.iter().fold((9.0_f64, 0.0_f64), |(a, b), x| (a.min(*x), b.max(*x)));
             assert!((least - rest).abs() < 1e-9 && big > most, "{told}: {least} {big}");
-            assert!((all[0] - rest).abs() < 1e-9 && (all[2399] - rest).abs() < 1e-9, "{told}");
+            assert!(
+                (all[0] - rest).abs() < 1e-9 && (all[2399] - rest).abs() < 1e-9,
+                "{told}"
+            );
         }
     }
 
@@ -1808,7 +1825,12 @@ mod tests {
             assert!((top(7.0) + 420.0).abs() < 12.0, "{rungs}: {}", top(7.0));
             // Its hips never go higher than the hands can hold them.
             let hips = |t: f64| spot(&on, "hips", [0.0, -100.0], t)[1];
-            assert!(hips(3.5) > top(3.5) && hips(7.0) > top(7.0), "{} {}", hips(3.5), hips(7.0));
+            assert!(
+                hips(3.5) > top(3.5) && hips(7.0) > top(7.0),
+                "{} {}",
+                hips(3.5),
+                hips(7.0)
+            );
             // While a hand holds on, it stays, also as the second climb starts.
             for k in 0..300 {
                 let t = 3.0 + 0.0095 * k as f64;

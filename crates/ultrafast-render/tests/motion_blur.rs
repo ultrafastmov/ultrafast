@@ -110,7 +110,10 @@ fn still_groups_render_once_and_match_full_sampling() {
         // apart, with 16-bit sums as with 32-bit ones, at other moments: what
         // stands still is drawn once here, averaged over the samples there.)
         let over = a.iter().zip(&b).filter(|p| apart(*p) > 1).count();
-        assert!(worst <= 2 && over <= 2, "t={t}: differs by {worst}, {over} values by more than 1");
+        assert!(
+            worst <= 2 && over <= 2,
+            "t={t}: differs by {worst}, {over} values by more than 1"
+        );
         assert_eq!(ra.mb_samples, 4);
         assert!(ra.mb_once > 0, "t={t}: nothing ran once");
     }

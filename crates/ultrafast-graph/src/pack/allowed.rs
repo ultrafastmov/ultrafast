@@ -33,7 +33,14 @@ pub enum Words {
     Nothing,
 }
 
-const FONTS: &[&str] = &["", "ultrafast:sans", "ultrafast:mono", "ultrafast:serif", "ultrafast:display", "ultrafast:wide"];
+const FONTS: &[&str] = &[
+    "",
+    "ultrafast:sans",
+    "ultrafast:mono",
+    "ultrafast:serif",
+    "ultrafast:display",
+    "ultrafast:wide",
+];
 
 impl Words {
     /// Whether `s` is such words.
@@ -43,7 +50,8 @@ impl Words {
             Words::Word => s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_ ,#+-".contains(c)),
             Words::Name => Words::Word.fit(s) || is_name_of_a_thing(s),
             Words::Path => {
-                s.chars().all(|c| "MmLlHhVvCcSsQqTtAaZz0123456789eE+-., \n\r\t".contains(c))
+                s.chars()
+                    .all(|c| "MmLlHhVvCcSsQqTtAaZz0123456789eE+-., \n\r\t".contains(c))
                     && crate::path_text::largest_number(s) <= super::rules::MOST_NUMBER
             }
             Words::Letters => s.chars().all(is_letter),
@@ -57,11 +65,15 @@ impl Words {
         match self {
             Words::Color => "it may hold colors (#aabbcc) and nothing else",
             Words::Word => "it may hold a plain word and nothing else",
-            Words::Name => "it may hold a plain word, or the name of a thing (log.grip, man#hand_near), and nothing else",
+            Words::Name => {
+                "it may hold a plain word, or the name of a thing (log.grip, man#hand_near), and nothing else"
+            }
             Words::Path => "it may hold a path's commands, with numbers up to 1,000,000, and nothing else",
             Words::Letters => "it may hold plain letters and nothing else (no styling, no emoji)",
-            Words::Font => "names a font that doesn't come with ultrafast: only those that do (ultrafast:sans, mono, serif, \
-                            display, wide) may be named, or a setting with no default, for the film to name one",
+            Words::Font => {
+                "names a font that doesn't come with ultrafast: only those that do (ultrafast:sans, mono, serif, \
+                            display, wide) may be named, or a setting with no default, for the film to name one"
+            }
             Words::FilmsOwn => "names a file: packs read none. Let a setting with no default name it",
             Words::Nothing => "may hold no words",
         }
@@ -84,7 +96,8 @@ fn is_color_at(s: &str) -> bool {
 /// `thing`, `thing.point` or `thing#bone`: plain names, with one `.` or `#`
 /// between two, and nothing that could be a file.
 fn is_name_of_a_thing(s: &str) -> bool {
-    let plain = |n: &str| !n.is_empty() && n.len() <= 48 && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+    let plain =
+        |n: &str| !n.is_empty() && n.len() <= 48 && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
     let parts: Vec<&str> = s.split(['.', '#']).collect();
     let last = parts.last().unwrap_or(&"").to_ascii_lowercase();
     let file = FILES.contains(&last.as_str());
@@ -93,8 +106,9 @@ fn is_name_of_a_thing(s: &str) -> bool {
 
 /// Endings of files: no point of a thing is called so.
 const FILES: &[&str] = &[
-    "ttf", "otf", "ttc", "otc", "woff", "woff2", "dfont", "json", "png", "jpg", "jpeg", "webp", "gif", "svg", "mp4", "mov", "webm", "mkv", "wav",
-    "mp3", "ogg", "flac", "aac", "m4a", "glb", "gltf", "obj", "cube", "srt", "vtt", "txt", "pdf", "exe", "dll", "so", "sh",
+    "ttf", "otf", "ttc", "otc", "woff", "woff2", "dfont", "json", "png", "jpg", "jpeg", "webp", "gif", "svg", "mp4",
+    "mov", "webm", "mkv", "wav", "mp3", "ogg", "flac", "aac", "m4a", "glb", "gltf", "obj", "cube", "srt", "vtt", "txt",
+    "pdf", "exe", "dll", "so", "sh",
 ];
 
 /// A letter that the fonts that come with ultrafast have, and that styles
@@ -120,7 +134,10 @@ pub const OPS: &[(&str, &str)] = &[
     ("adjust", ""),
     ("aurora", "color:C color_mid:C color_top:C"),
     ("blend", "mode:W space:W"),
-    ("block", "accent:C align:W author:T color:C colors:C cta:T display_font:F ink:C kicker:T kind:W label:T labels:T logo:X mono_font:F muted:C name:T number:T number_font:F prefix:T quote:T role:T subtitle:T suffix:T tagline:T text_font:F title:T title_font:F"),
+    (
+        "block",
+        "accent:C align:W author:T color:C colors:C cta:T display_font:F ink:C kicker:T kind:W label:T labels:T logo:X mono_font:F muted:C name:T number:T number_font:F prefix:T quote:T role:T subtitle:T suffix:T tagline:T text_font:F title:T title_font:F",
+    ),
     ("bloom", ""),
     ("blur", ""),
     ("breath", "color:C"),
@@ -168,8 +185,14 @@ pub const OPS: &[(&str, &str)] = &[
     ("noise", "a:C b:C"),
     ("opacity", ""),
     ("over", "space:W"),
-    ("particles", "blend:W color_end:C color_start:C emitter:P landing:W shape:W"),
-    ("path", "cap:W color:C d:P fill_rule:W join:W kind:W limb:W stroke_color:C texture:W texture_color:C to:P tones:C"),
+    (
+        "particles",
+        "blend:W color_end:C color_start:C emitter:P landing:W shape:W",
+    ),
+    (
+        "path",
+        "cap:W color:C d:P fill_rule:W join:W kind:W limb:W stroke_color:C texture:W texture_color:C to:P tones:C",
+    ),
     ("rain", "color:C"),
     ("relight", "color:C"),
     ("repeater", ""),
@@ -187,7 +210,10 @@ pub const OPS: &[(&str, &str)] = &[
     ("stars", ""),
     ("steam", "color:C warm_color:C"),
     ("stroke_outline", "color:C"),
-    ("text", "align:W cap:W color:C em_color:C em_font:F em_highlight:C em_style:W em_underline_color:C features:W fill_rule:W font:F join:W on_path:P prefix:T scramble_chars:T stagger_order:W style:W suffix:T text:T thousands:T valign:W variations:W"),
+    (
+        "text",
+        "align:W cap:W color:C em_color:C em_font:F em_highlight:C em_style:W em_underline_color:C features:W fill_rule:W font:F join:W on_path:P prefix:T scramble_chars:T stagger_order:W style:W suffix:T text:T thousands:T valign:W variations:W",
+    ),
     ("threshold", ""),
     ("tile", ""),
     ("tint", "dark:C light:C"),
@@ -269,17 +295,42 @@ mod tests {
         for p in PATHS.iter().filter(|p| !matches!(**p, "Inter" | "Noto Sans")) {
             assert!(!Words::Name.fit(p), "{p}");
         }
-        for not in ["..", ".", "a..b", "a.", ".a", "a/b", "a.b.c.d", "a.TTF", "a#b.otf", "~.x", "a.b c", "a:b", "a.b\n"] {
+        for not in [
+            "..", ".", "a..b", "a.", ".a", "a/b", "a.b.c.d", "a.TTF", "a#b.otf", "~.x", "a.b c", "a:b", "a.b\n",
+        ] {
             assert!(!Words::Name.fit(not), "{not:?}");
         }
-        for name in ["log", "log.grip", "man#hand_near", "stool.top", "cup#handle.rim", "wood-pile.top", "pick_up", ""] {
+        for name in [
+            "log",
+            "log.grip",
+            "man#hand_near",
+            "stool.top",
+            "cup#handle.rim",
+            "wood-pile.top",
+            "pick_up",
+            "",
+        ] {
             assert!(Words::Name.fit(name), "{name}");
         }
         // Numbers that no drawing needs.
-        for path in ["M0 0L1000001 0", "M0 0C1e30 0 5 5 0 5Z", "M1e7 0h1", "M0 0L-2e6 0", "m0 0 L1e999 1"] {
+        for path in [
+            "M0 0L1000001 0",
+            "M0 0C1e30 0 5 5 0 5Z",
+            "M1e7 0h1",
+            "M0 0L-2e6 0",
+            "m0 0 L1e999 1",
+        ] {
             assert!(!Words::Path.fit(path), "{path}");
         }
-        for styled in ["[x]{font=\"/a.ttf\"}", "[x]{font='Inter, /a.ttf'}", "{}", "\u{1f600}", "\u{4e2d}", "a\u{202e}b", "a\0"] {
+        for styled in [
+            "[x]{font=\"/a.ttf\"}",
+            "[x]{font='Inter, /a.ttf'}",
+            "{}",
+            "\u{1f600}",
+            "\u{4e2d}",
+            "a\u{202e}b",
+            "a\0",
+        ] {
             assert!(!Words::Letters.fit(styled), "{styled:?}");
         }
     }
@@ -295,7 +346,10 @@ mod tests {
             (Words::Word, "winter_night"),
             (Words::Path, "M-10.5 0L4e-2,3z"),
             (Words::Path, "M0 0L1000000 -1e6"),
-            (Words::Letters, "Caf\u{e9}, \u{20ac}5 \u{2014} \u{201c}hi\u{201d} 50% [x]"),
+            (
+                Words::Letters,
+                "Caf\u{e9}, \u{20ac}5 \u{2014} \u{201c}hi\u{201d} 50% [x]",
+            ),
             (Words::Font, "ultrafast:sans"),
             (Words::FilmsOwn, ""),
         ] {
@@ -307,8 +361,27 @@ mod tests {
     #[test]
     fn only_flat_drawings_are_on_the_list() {
         for no in [
-            "shader", "feedback", "raymarch", "video", "audio", "svg", "lottie", "lut", "mesh", "light", "camera",
-            "render3d", "pin3d", "swarm", "fluid", "captions", "code", "clip_camera", "sequence", "transition", "stack",
+            "shader",
+            "feedback",
+            "raymarch",
+            "video",
+            "audio",
+            "svg",
+            "lottie",
+            "lut",
+            "mesh",
+            "light",
+            "camera",
+            "render3d",
+            "pin3d",
+            "swarm",
+            "fluid",
+            "captions",
+            "code",
+            "clip_camera",
+            "sequence",
+            "transition",
+            "stack",
         ] {
             assert!(!op(no), "{no}");
         }

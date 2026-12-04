@@ -103,12 +103,21 @@ fn graphs(doc: &Document) -> Vec<Graph<'_>> {
     /// Nesting deeper than this is left to flattening.
     const DEPTH: usize = 32;
     type Shown = BTreeMap<String, Vec<(String, Vec<Timing>)>>;
-    fn visit(doc: &Document, nodes: &BTreeMap<NodeId, Node>, at: &str, clocks: &[Timing], depth: usize, out: &mut Shown) {
+    fn visit(
+        doc: &Document,
+        nodes: &BTreeMap<NodeId, Node>,
+        at: &str,
+        clocks: &[Timing],
+        depth: usize,
+        out: &mut Shown,
+    ) {
         for (id, n) in nodes.iter().filter(|(_, n)| doc.components.contains_key(&n.op)) {
             let prefix = format!("{at}{id}/");
             let mut here = clocks.to_vec();
             here.extend(n.timing);
-            out.entry(n.op.clone()).or_default().push((prefix.clone(), here.clone()));
+            out.entry(n.op.clone())
+                .or_default()
+                .push((prefix.clone(), here.clone()));
             if depth < DEPTH {
                 visit(doc, &doc.components[&n.op].nodes, &prefix, &here, depth + 1, out);
             }
@@ -259,7 +268,9 @@ impl<'a> Rigs<'a> {
                     _ => None,
                 };
                 let Some(what) = takes else { continue };
-                let Some((what, thing)) = thing(graph, graphs, &what) else { continue };
+                let Some((what, thing)) = thing(graph, graphs, &what) else {
+                    continue;
+                };
                 if a.does == Does::PickUp {
                     for s in (0..2).filter(|s| a.arms[*s]) {
                         has[s] = Some(what.clone());

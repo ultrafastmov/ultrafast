@@ -58,7 +58,11 @@ pub const LINE: usize = 240;
 
 /// A pack's words as one short line, with nothing in them but words.
 pub fn line_of(s: &str) -> String {
-    let plain: String = s.chars().take(4 * LINE).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let plain: String = s
+        .chars()
+        .take(4 * LINE)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let one: Vec<&str> = plain.split_whitespace().collect();
     let one = one.join(" ");
     match one.char_indices().nth(LINE) {
@@ -119,7 +123,9 @@ fn goes_on(c: &Component, reads: &BTreeSet<&str>, k: &str) -> bool {
 /// What the words in a param of an op must be; `inner` says those of other
 /// parts.
 fn words_at(op: &str, key: &str, inner: &mut dyn FnMut(&str) -> Slots, deep: usize) -> BTreeSet<Words> {
-    let Some((_, part)) = split(op) else { return [allowed::words(op, key)].into() };
+    let Some((_, part)) = split(op) else {
+        return [allowed::words(op, key)].into();
+    };
     if key == PRESET {
         return [Words::Word].into();
     }
@@ -139,7 +145,10 @@ pub fn slots(c: &Component, inner: &mut dyn FnMut(&str) -> Slots) -> Slots {
             if let Param::Text(s) = v
                 && let Some(name) = named(s)
             {
-                settings.entry(name.to_string()).or_default().extend(words_at(&n.op, k, inner, 0));
+                settings
+                    .entry(name.to_string())
+                    .or_default()
+                    .extend(words_at(&n.op, k, inner, 0));
             }
         }
         for item in &n.items {
@@ -187,7 +196,10 @@ pub fn refused(part: &Part, inner: &mut dyn FnMut(&str) -> Slots) -> Vec<(String
         } else if split(op).is_none() && !allowed::op(op) {
             out.push((
                 id.clone(),
-                format!("packs may not use `{}`: they hold flat drawings (no code, no files, no sound, no 3D)", line_of(op)),
+                format!(
+                    "packs may not use `{}`: they hold flat drawings (no code, no files, no sound, no 3D)",
+                    line_of(op)
+                ),
             ));
         }
         if !items.is_empty() && !allowed::WITH_ITEMS.contains(&op.as_str()) {
@@ -205,7 +217,10 @@ pub fn refused(part: &Part, inner: &mut dyn FnMut(&str) -> Slots) -> Vec<(String
                 params: _,
             } = item;
             if with.is_some() || !sounds.is_empty() {
-                out.push((format!("{id}#{}", item.name(i)), "packs have no sounds and no cuts".into()));
+                out.push((
+                    format!("{id}#{}", item.name(i)),
+                    "packs have no sounds and no cuts".into(),
+                ));
             }
         }
     }
@@ -218,7 +233,13 @@ pub fn refused(part: &Part, inner: &mut dyn FnMut(&str) -> Slots) -> Vec<(String
         }
     });
     all_words(part, inner, &mut out);
-    if part.about.picture.background.as_ref().is_some_and(|b| !Words::Color.fit(b)) {
+    if part
+        .about
+        .picture
+        .background
+        .as_ref()
+        .is_some_and(|b| !Words::Color.fit(b))
+    {
         out.push((String::new(), "what its picture stands on is a color (#aabbcc)".into()));
     }
     out
@@ -255,7 +276,12 @@ fn each_param(part: &Part, f: &mut dyn FnMut(&dyn Fn() -> String, &str, &Param))
             }
         }
     }
-    for (k, v) in c.params.iter().chain(c.presets.values().flatten()).chain(&part.about.picture.params) {
+    for (k, v) in c
+        .params
+        .iter()
+        .chain(c.presets.values().flatten())
+        .chain(&part.about.picture.params)
+    {
         f(&|| format!(".{k}"), k, v);
     }
 }
@@ -297,7 +323,12 @@ fn all_words(part: &Part, inner: &mut dyn FnMut(&str) -> Slots, out: &mut Vec<(S
     let own = slots(c, inner);
     let reads = c.reads();
     let rest = c.rest.as_ref().and_then(|r| c.nodes.get(r));
-    for (k, v) in c.params.iter().chain(c.presets.values().flatten()).chain(&part.about.picture.params) {
+    for (k, v) in c
+        .params
+        .iter()
+        .chain(c.presets.values().flatten())
+        .chain(&part.about.picture.params)
+    {
         let Param::Text(s) = v else { continue };
         if s.is_empty() {
             continue;
@@ -325,9 +356,17 @@ fn misnamed(part: &Part, out: &mut Vec<(String, String)>) {
     if too_wordy(&a.about) || too_wordy(&a.group) || a.docs.values().any(|d| too_wordy(d)) {
         out.push((String::new(), format!("its words are lines of at most {LINE} letters")));
     }
-    let names = c.params.keys().chain(c.presets.keys()).chain(c.points.keys()).chain(&c.inputs);
+    let names = c
+        .params
+        .keys()
+        .chain(c.presets.keys())
+        .chain(c.points.keys())
+        .chain(&c.inputs);
     for k in names.filter(|k| !is_setting_name(k)) {
-        out.push((String::new(), format!("`{}` can't name a setting, a preset, a point or an input", line_of(k))));
+        out.push((
+            String::new(),
+            format!("`{}` can't name a setting, a preset, a point or an input", line_of(k)),
+        ));
     }
     if c.params.contains_key(PRESET) && c.presets.is_empty() || c.reads().contains(PRESET) {
         out.push((String::new(), format!("`{PRESET}` names presets: it is no setting")));
@@ -348,13 +387,29 @@ fn misnamed(part: &Part, out: &mut Vec<(String, String)>) {
         ids.into_iter().find(|s| !is_plain(s)).cloned()
     };
     let node = |id: &String, n: &Node| {
-        let own = [id, &n.op].into_iter().chain(n.params.keys()).chain(n.inputs.iter().flat_map(|(k, v)| [k, v]));
-        own.into_iter().find(|s| !is_plain(s)).cloned().or_else(|| n.items.iter().find_map(item))
+        let own = [id, &n.op]
+            .into_iter()
+            .chain(n.params.keys())
+            .chain(n.inputs.iter().flat_map(|(k, v)| [k, v]));
+        own.into_iter()
+            .find(|s| !is_plain(s))
+            .cloned()
+            .or_else(|| n.items.iter().find_map(item))
     };
     let on = c.points.values().filter_map(|p| p.on.as_ref());
-    let outer = on.chain([&c.output]).chain(&c.rest).chain(&c.optional).find(|s| !is_plain(s)).cloned();
+    let outer = on
+        .chain([&c.output])
+        .chain(&c.rest)
+        .chain(&c.optional)
+        .find(|s| !is_plain(s))
+        .cloned();
     let wrong = c.nodes.iter().filter_map(|(id, n)| node(id, n)).chain(outer);
-    out.extend(wrong.map(|s| (String::new(), format!("`{}` can't name anything in a part", line_of(&s)))));
+    out.extend(wrong.map(|s| {
+        (
+            String::new(),
+            format!("`{}` can't name anything in a part", line_of(&s)),
+        )
+    }));
     for (id, _) in c.nodes.iter().filter(|(_, n)| n.uses_cues()) {
         out.push((id.clone(), "reads the film's cues: let a setting take the time".into()));
     }
@@ -396,7 +451,11 @@ fn outsized(key: &str, v: &Param) -> Option<String> {
 
 /// Why a pack may not be used, by what it says about itself.
 pub fn refused_pack(m: &Manifest) -> Option<String> {
-    let lines = [&m.title, &m.about, &m.license].into_iter().chain(&m.notes).chain(&m.groups).chain(&m.authors);
+    let lines = [&m.title, &m.about, &m.license]
+        .into_iter()
+        .chain(&m.notes)
+        .chain(&m.groups)
+        .chain(&m.authors);
     let listed = m.parts.values().flat_map(|e| [&e.about, &e.group]);
     if lines.chain(&m.background).chain(listed).any(|w| too_wordy(w)) || m.notes.len() > MOST_NOTES {
         return Some(format!(

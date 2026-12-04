@@ -15,7 +15,8 @@ impl Packs {
         let root = std::env::temp_dir().join(format!("ultrafast-laidout-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("toys/1.0.0/parts")).unwrap();
-        let about = r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "x", "license": "CC0-1.0"}"#;
+        let about =
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "x", "license": "CC0-1.0"}"#;
         std::fs::write(root.join("toys/1.0.0/pack.json"), about).unwrap();
         Packs(root)
     }
@@ -39,7 +40,11 @@ impl Packs {
             "nodes": nodes, "output": "o"});
         let mut d = Document::from_json(&film.to_string()).unwrap();
         d.load_packs(Arc::new(Store::new(vec![self.0.clone()])));
-        assert!(d.pack_troubles().iter().all(|t| !t.error), "{part}: {:?}", d.pack_troubles());
+        assert!(
+            d.pack_troubles().iter().all(|t| !t.error),
+            "{part}: {:?}",
+            d.pack_troubles()
+        );
         d
     }
 
@@ -59,8 +64,14 @@ fn doubled(n: usize) -> Map<String, Value> {
     let mut nodes = Map::new();
     nodes.insert("x0".into(), json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}));
     for i in 1..=n {
-        nodes.insert(format!("t{i}"), json!({"op": "transform", "inputs": {"source": format!("x{}", i - 1)}, "params": {"position": [i, 1]}}));
-        nodes.insert(format!("x{i}"), json!({"op": "over", "inputs": {"fg": format!("t{i}"), "bg": format!("x{}", i - 1)}}));
+        nodes.insert(
+            format!("t{i}"),
+            json!({"op": "transform", "inputs": {"source": format!("x{}", i - 1)}, "params": {"position": [i, 1]}}),
+        );
+        nodes.insert(
+            format!("x{i}"),
+            json!({"op": "over", "inputs": {"fg": format!("t{i}"), "bg": format!("x{}", i - 1)}}),
+        );
     }
     nodes
 }
@@ -80,24 +91,42 @@ fn what_a_film_takes_from_packs_comes_to_only_so_much() {
     p.write("chart", chart.as_object().unwrap().clone(), "c", json!({"values": [1]}));
     let values: Vec<usize> = (0..60).map(|k| k % 7 + 1).collect();
     let names: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
-    let mut charts: Map<String, Value> = names.iter().map(|n| (n.clone(), json!({"op": ":chart", "params": {"values": values}}))).collect();
+    let mut charts: Map<String, Value> = names
+        .iter()
+        .map(|n| (n.clone(), json!({"op": ":chart", "params": {"values": values}})))
+        .collect();
     charts.insert("o".into(), json!({"op": "over", "inputs": names}));
     p.write("charts", charts, "o", none());
     // Cameras that all look at the same layers, which come from outside.
     let layers: Vec<String> = (0..60).map(|i| format!("l{i}")).collect();
-    let mut seen: Map<String, Value> = layers.iter().map(|l| (l.clone(), json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}))).collect();
-    let items: Vec<Value> = layers.iter().map(|l| json!({"id": l, "source": l, "parallax": 0.5})).collect();
+    let mut seen: Map<String, Value> = layers
+        .iter()
+        .map(|l| (l.clone(), json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z"}})))
+        .collect();
+    let items: Vec<Value> = layers
+        .iter()
+        .map(|l| json!({"id": l, "source": l, "parallax": 0.5}))
+        .collect();
     seen.insert("world".into(), json!({"op": "scene2d", "items": items}));
     let cameras: Vec<String> = (0..70).map(|i| format!("c{i}")).collect();
     for (i, c) in cameras.iter().enumerate() {
-        seen.insert(c.clone(), json!({"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": [i, 1], "zoom": 1.5}}));
+        seen.insert(
+            c.clone(),
+            json!({"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": [i, 1], "zoom": 1.5}}),
+        );
     }
     seen.insert("all".into(), json!({"op": "over", "inputs": cameras}));
     p.write("seen", seen, "all", none());
     let begun = std::time::Instant::now();
     for part in ["endless", "lit", "charts", "seen"] {
-        let e = p.comes_to(&p.film(part, 0)).err().unwrap_or_else(|| panic!("{part} is let through"));
-        assert!(e.contains(&format!("comes to more than {FROM_PACKS} nodes")), "{part}: {e}");
+        let e = p
+            .comes_to(&p.film(part, 0))
+            .err()
+            .unwrap_or_else(|| panic!("{part} is let through"));
+        assert!(
+            e.contains(&format!("comes to more than {FROM_PACKS} nodes")),
+            "{part}: {e}"
+        );
     }
     assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
     // What is within it is as it was, and frozen it is the same.

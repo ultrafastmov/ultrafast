@@ -130,7 +130,12 @@ impl Cut {
         };
         let boxes = lines.exact.chunks(BLOCK).map(around).collect();
         let bound = |r: [f32; 4], l: &[f32; 4]| {
-            [r[0].min(l[0]).min(l[2]), r[1].min(l[1]).min(l[3]), r[2].max(l[0]).max(l[2]), r[3].max(l[1]).max(l[3])]
+            [
+                r[0].min(l[0]).min(l[2]),
+                r[1].min(l[1]).min(l[3]),
+                r[2].max(l[0]).max(l[2]),
+                r[3].max(l[1]).max(l[3]),
+            ]
         };
         let blocks = lines
             .lines
@@ -1279,11 +1284,21 @@ impl Renderer {
             true => self.device.max_buffer().max((1 << 31) - 1),
             false => self.device.max_buffer(),
         };
-        let needs = ready.bands.iter().map(|b| b.entries.max(b.pieces).max(b.marks)).max().unwrap_or(0);
-        let needs = needs.max(heap.as_ref().map_or(0, |h| h.len() as u64)).max(ready.data.len() as u64);
+        let needs = ready
+            .bands
+            .iter()
+            .map(|b| b.entries.max(b.pieces).max(b.marks))
+            .max()
+            .unwrap_or(0);
+        let needs = needs
+            .max(heap.as_ref().map_or(0, |h| h.len() as u64))
+            .max(ready.data.len() as u64);
         if needs > most {
             let tree = plan.groups[gi].stack.as_ref().expect("a stack");
-            let first = tree.shapes.first().map_or(String::new(), |s| plan.nodes[s.node].id.clone());
+            let first = tree
+                .shapes
+                .first()
+                .map_or(String::new(), |s| plan.nodes[s.node].id.clone());
             return Err(RenderError::TooMuchAtOnce(first, needs.div_ceil(1 << 20), most >> 20));
         }
         let mut tex: Vec<&Texture> = inputs.iter().map(|p| &p.tex).collect();
@@ -1964,7 +1979,10 @@ impl<'a> Frame<'a> {
         let tile = |v: f64| (v / TILE as f64).floor().clamp(-1e9, 1e9) as i32;
         let span = |(a0, a1): (f64, f64), (x0, x1): (f64, f64)| {
             let p = [a0 * x0, a0 * x1, a1 * x0, a1 * x1];
-            (p.iter().copied().fold(f64::MAX, f64::min), p.iter().copied().fold(f64::MIN, f64::max))
+            (
+                p.iter().copied().fold(f64::MAX, f64::min),
+                p.iter().copied().fold(f64::MIN, f64::max),
+            )
         };
         let of = |i: &Item| -> Spots {
             let s = i.shape.as_ref()?;
@@ -2075,7 +2093,10 @@ impl<'a> Frame<'a> {
                 }
                 let mut data = Vec::new();
                 // (What is told to stop makes no more of it: see `stack_data`.)
-                let made: Option<Vec<Band>> = rows.iter().map(|r| self.band(items, &spots, at, &own, *r, &mut data)).collect();
+                let made: Option<Vec<Band>> = rows
+                    .iter()
+                    .map(|r| self.band(items, &spots, at, &own, *r, &mut data))
+                    .collect();
                 let Some(bands) = made else {
                     return (Vec::new(), Vec::new());
                 };
@@ -2131,7 +2152,11 @@ impl<'a> Frame<'a> {
             let Some(t) = Self::part(i, r) else { continue };
             count += 1;
             let Some(s) = &i.shape else { continue };
-            let n = if i.held || s.only.is_some() { 1 } else { self.samples as u64 };
+            let n = if i.held || s.only.is_some() {
+                1
+            } else {
+                self.samples as u64
+            };
             entries += n * ((t[2] - t[0]) * (t[3] - t[1])) as u64;
             let len = s.cut.lines.lines.len();
             for (k, reach) in s.cut.reach.iter().enumerate() {
@@ -2158,7 +2183,9 @@ impl<'a> Frame<'a> {
         data.resize(data.len().next_multiple_of(64), 0);
         let base = data.len();
         let here: Vec<(&Item, [i64; 4])> = items.iter().filter_map(|i| Some((i, Self::part(i, r)?))).collect();
-        let index: Vec<usize> = (0..items.len()).filter(|&k| Self::part(&items[k], r).is_some()).collect();
+        let index: Vec<usize> = (0..items.len())
+            .filter(|&k| Self::part(&items[k], r).is_some())
+            .collect();
         let n = here.len();
         // Entries: those that move, one set a sample, then those that don't.
         let area = |t: &[i64; 4]| ((t[2] - t[0]) * (t[3] - t[1])) as u64;

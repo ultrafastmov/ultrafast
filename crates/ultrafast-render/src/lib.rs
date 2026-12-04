@@ -2814,7 +2814,10 @@ impl Renderer {
             let (sum, spare) = match acc.sum.take() {
                 Some(pair) => pair,
                 None => {
-                    let d = TextureDesc { format: PixelFormat::Rgba32Float, ..d };
+                    let d = TextureDesc {
+                        format: PixelFormat::Rgba32Float,
+                        ..d
+                    };
                     (self.pool.lease(&self.device, d)?, self.pool.lease(&self.device, d)?)
                 }
             };

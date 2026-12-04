@@ -12,7 +12,11 @@ const CELL: u32 = 10;
 
 /// The color of square `i`, told apart from every other.
 fn color(i: u32) -> [u8; 3] {
-    [40 + (i % 13 * 15) as u8, 40 + (i / 13 % 13 * 15) as u8, 60 + (i / 169 * 40) as u8]
+    [
+        40 + (i % 13 * 15) as u8,
+        40 + (i / 13 % 13 * 15) as u8,
+        60 + (i / 169 * 40) as u8,
+    ]
 }
 
 /// A grid of squares, each drawn into a texture of its own.

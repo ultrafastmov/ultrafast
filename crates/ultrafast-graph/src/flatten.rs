@@ -542,7 +542,11 @@ mod tests {
         let d = flat(r#"{"op":"room","inputs":{"light":"lamp"}}"#).unwrap();
         let empty = &d.nodes["o/__no_people"];
         assert_eq!(empty.params["color"], Param::Text("#00000000".into()));
-        assert!(d.nodes.values().any(|n| n.inputs.values().any(|s| s == "o/__no_people")));
+        assert!(
+            d.nodes
+                .values()
+                .any(|n| n.inputs.values().any(|s| s == "o/__no_people"))
+        );
         // Somebody is.
         let d = flat(r#"{"op":"room","inputs":{"light":"lamp","people":"family"}}"#).unwrap();
         assert!(!d.nodes.contains_key("o/__no_people"));

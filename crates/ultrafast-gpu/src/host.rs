@@ -68,7 +68,10 @@ fn host_memory_in(root: &std::path::Path) -> Option<HostMemory> {
             if let (Some(max), Some(used)) = (number("memory.max"), number("memory.current")) {
                 // (Files kept in memory make room when it is needed.)
                 let stat = read(dir.join("memory.stat")).unwrap_or_default();
-                let cached = ["active_file", "inactive_file"].map(|k| plain(&stat, k)).iter().sum::<u64>();
+                let cached = ["active_file", "inactive_file"]
+                    .map(|k| plain(&stat, k))
+                    .iter()
+                    .sum::<u64>();
                 m.total = m.total.min(max);
                 m.free = m.free.min(max.saturating_sub(used.saturating_sub(cached)));
             }
@@ -104,7 +107,12 @@ pub fn held_memory() -> Option<u64> {
 /// `KEY   123 kB`, in bytes.
 fn kilobytes(text: &str, key: &str) -> Option<u64> {
     let line = text.lines().find_map(|l| l.strip_prefix(key))?;
-    line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok().map(|n| n << 10)
+    line.trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|n| n << 10)
 }
 
 /// `key 123`.
@@ -295,7 +303,8 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Why one of several workers stopped (see [`stop_one`]).
-pub const LEFT_ROOM: &str = "one worker stopped to leave the others room: a film with packs had taken nearly all the memory it may";
+pub const LEFT_ROOM: &str =
+    "one worker stopped to leave the others room: a film with packs had taken nearly all the memory it may";
 
 /// This thread draws, from here on, for one of several workers that share the
 /// work (or no longer): one of them may be told to stop alone while the others
@@ -321,7 +330,10 @@ pub fn several() -> usize {
 /// stops with [`LEFT_ROOM`] and lets go of what it holds, and the others go on.
 /// False when fewer than two draw, or one was asked already and has not stopped.
 pub fn stop_one() -> bool {
-    several() > 1 && ASKED.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    several() > 1
+        && ASKED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
 }
 
 /// Whether one was asked to stop and has not yet.
@@ -339,7 +351,9 @@ fn stops_here() -> bool {
         ASKED.store(false, Ordering::SeqCst);
         return false;
     }
-    let taken = ASKED.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+    let taken = ASKED
+        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
     if taken {
         STOPPING.store(true, Ordering::SeqCst);
         one_of_several(false);
@@ -424,7 +438,10 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         };
-        write("proc/meminfo", "MemTotal:       64000000 kB\nMemFree:  1 kB\nMemAvailable:   32000000 kB\nSwapFree:  8000000 kB\n");
+        write(
+            "proc/meminfo",
+            "MemTotal:       64000000 kB\nMemFree:  1 kB\nMemAvailable:   32000000 kB\nSwapFree:  8000000 kB\n",
+        );
         let whole = HostMemory {
             total: 64_000_000 << 10,
             free: 32_000_000 << 10,
@@ -442,7 +459,10 @@ mod tests {
         write("sys/fs/cgroup/a.slice/b.service/memory.current", "5000\n");
         write("sys/fs/cgroup/a.slice/memory.max", "1000000\n");
         write("sys/fs/cgroup/a.slice/memory.current", "900000\n");
-        write("sys/fs/cgroup/a.slice/memory.stat", "anon 5\nactive_file 100000\ninactive_file 50000\n");
+        write(
+            "sys/fs/cgroup/a.slice/memory.stat",
+            "anon 5\nactive_file 100000\ninactive_file 50000\n",
+        );
         write("sys/fs/cgroup/a.slice/b.service/memory.swap.max", "max\n");
         write("sys/fs/cgroup/a.slice/memory.swap.max", "700000\n");
         write("sys/fs/cgroup/a.slice/memory.swap.current", "100000\n");
@@ -453,7 +473,10 @@ mod tests {
         write("proc/self/cgroup", "9:memory:/docker/abc\n0::/system.slice\n");
         write("sys/fs/cgroup/memory/memory.limit_in_bytes", "2000000\n");
         write("sys/fs/cgroup/memory/memory.usage_in_bytes", "1500000\n");
-        write("sys/fs/cgroup/memory/memory.stat", "total_inactive_file 300000\ntotal_active_file 100000\n");
+        write(
+            "sys/fs/cgroup/memory/memory.stat",
+            "total_inactive_file 300000\ntotal_active_file 100000\n",
+        );
         let m = host_memory_in(&root).unwrap();
         assert_eq!((m.total, m.free), (2_000_000, 900_000));
         write("sys/fs/cgroup/memory/memory.limit_in_bytes", "9223372036854771712\n");

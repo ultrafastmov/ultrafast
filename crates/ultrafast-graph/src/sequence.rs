@@ -882,8 +882,10 @@ mod tests {
     fn a_shot_may_have_any_name() {
         // (`empty` was the name of the layer under them all.)
         for name in ["empty", "in", "film", "0", "__empty", "__cut"] {
-            let d = film(json!([{"id": name, "source": "a", "start": 1}, {"id": "next", "source": "b", "start": 2},
-                {"id": "last", "source": "c", "start": 3, "duration": 1}]));
+            let d = film(
+                json!([{"id": name, "source": "a", "start": 1}, {"id": "next", "source": "b", "start": 2},
+                {"id": "last", "source": "c", "start": 3, "duration": 1}]),
+            );
             assert_eq!(problems(&d), Vec::<String>::new(), "{name}");
             let at = match name.starts_with("__") {
                 true => format!("film/~{name}/a"),
@@ -900,8 +902,10 @@ mod tests {
     #[test]
     fn shots_of_one_name_are_shots_of_their_own() {
         // (The third is called by its place, as the fourth is by its id.)
-        let d = film(json!([{"id": "x", "source": "a"}, {"id": "x", "source": "b", "start": 1},
-            {"source": "c", "start": 2}, {"id": "2", "source": "a", "start": 3}]));
+        let d = film(
+            json!([{"id": "x", "source": "a"}, {"id": "x", "source": "b", "start": 1},
+            {"source": "c", "start": 2}, {"id": "2", "source": "a", "start": 3}]),
+        );
         let seen: Vec<String> = [0, 30, 60, 90].iter().map(|f| on_top(&d, *f)).collect();
         assert_eq!(seen, ["film/x/a", "film/x~2/b", "film/2/c", "film/2~2/a"]);
         let ids: Vec<String> = d.shots().into_iter().map(|s| s.id).collect();

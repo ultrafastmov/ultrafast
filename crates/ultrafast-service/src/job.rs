@@ -1310,7 +1310,9 @@ impl Engine {
             .map(|i| serde_json::json!({"node": i.node, "severity": i.severity, "message": i.message}))
             .collect();
         if let Some(e) = too_much() {
-            return answer(vec![serde_json::json!({"node": "", "severity": "error", "message": e.message})]);
+            return answer(vec![
+                serde_json::json!({"node": "", "severity": "error", "message": e.message}),
+            ]);
         }
         if issues.iter().any(|i| i["severity"] == "error") {
             return answer(issues);
@@ -1441,7 +1443,11 @@ mod tests {
         let dir = home.join("toys/1.0.0");
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(dir.join("parts")).unwrap();
-        std::fs::write(dir.join("pack.json"), r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#).unwrap();
+        std::fs::write(
+            dir.join("pack.json"),
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#,
+        )
+        .unwrap();
         std::fs::write(
             dir.join("parts/frame.json"),
             r#"{"about": "a picture frame", "params": {"photo": "", "level": 0},
@@ -1466,21 +1472,37 @@ mod tests {
             )
             .unwrap();
             doc.load_packs(store.clone());
-            assert!(doc.pack_troubles().iter().all(|t| !t.error), "{:?}", doc.pack_troubles());
+            assert!(
+                doc.pack_troubles().iter().all(|t| !t.error),
+                "{:?}",
+                doc.pack_troubles()
+            );
             only_reads_from(&doc, inputs)
         };
         let ok = "/srv/inputs/7/photo.png";
         reads("toys:frame", serde_json::json!({"photo": ok})).unwrap();
-        reads("toys:frame", serde_json::json!({"photo": ok, "level": {"audio": {"src": "/srv/inputs/7/a.wav"}}})).unwrap();
+        reads(
+            "toys:frame",
+            serde_json::json!({"photo": ok, "level": {"audio": {"src": "/srv/inputs/7/a.wav"}}}),
+        )
+        .unwrap();
         reads("toys:any", serde_json::json!({"src": ok})).unwrap();
         for (op, params) in [
             ("toys:frame", serde_json::json!({"photo": "/etc/passwd"})),
-            ("toys:frame", serde_json::json!({"photo": "/srv/inputs/7/../8/photo.png"})),
-            ("toys:frame", serde_json::json!({"photo": ok, "level": {"audio": {"src": "/etc/passwd"}}})),
+            (
+                "toys:frame",
+                serde_json::json!({"photo": "/srv/inputs/7/../8/photo.png"}),
+            ),
+            (
+                "toys:frame",
+                serde_json::json!({"photo": ok, "level": {"audio": {"src": "/etc/passwd"}}}),
+            ),
             ("toys:any", serde_json::json!({"src": "/etc/passwd"})),
             ("mine", serde_json::json!({"preset": "theirs"})),
         ] {
-            let e = reads(op, params.clone()).err().unwrap_or_else(|| panic!("{op} {params}"));
+            let e = reads(op, params.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{op} {params}"));
             assert_eq!(e.code, "local_path_not_allowed", "{op} {params}");
         }
         let _ = std::fs::remove_dir_all(&home);

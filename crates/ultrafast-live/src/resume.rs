@@ -913,7 +913,10 @@ mod tests {
                 {"id": "hand_near", "parent": "fore_near", "pivot": [0, -30], "tip": [0, -26], "source": "art"}]);
             let acts = serde_json::json!([
                 {"do": "pick_up", "what": "cup", "at": 2}, {"do": "put_down", "at": 5, "to": [to, 20]}]);
-            let all: Vec<_> = [&bones, &acts].iter().flat_map(|a| a.as_array().unwrap().clone()).collect();
+            let all: Vec<_> = [&bones, &acts]
+                .iter()
+                .flat_map(|a| a.as_array().unwrap().clone())
+                .collect();
             let (man, components) = match part {
                 true => (
                     serde_json::json!({"op": "person", "items": acts}),

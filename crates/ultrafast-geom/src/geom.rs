@@ -321,8 +321,14 @@ const EMPTY_BOUNDS: [f32; 4] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
 /// put in place.)
 #[inline(always)]
 fn grow_by(b: &mut [f32; 4], p: [f32; 2], q: [f32; 2]) {
-    let lo = [if p[0] < q[0] { p[0] } else { q[0] }, if p[1] < q[1] { p[1] } else { q[1] }];
-    let hi = [if p[0] > q[0] { p[0] } else { q[0] }, if p[1] > q[1] { p[1] } else { q[1] }];
+    let lo = [
+        if p[0] < q[0] { p[0] } else { q[0] },
+        if p[1] < q[1] { p[1] } else { q[1] },
+    ];
+    let hi = [
+        if p[0] > q[0] { p[0] } else { q[0] },
+        if p[1] > q[1] { p[1] } else { q[1] },
+    ];
     b[0] = if lo[0] < b[0] { lo[0] } else { b[0] };
     b[1] = if lo[1] < b[1] { lo[1] } else { b[1] };
     b[2] = if hi[0] > b[2] { hi[0] } else { b[2] };
@@ -4078,13 +4084,24 @@ mod tests {
                 // Nothing but one place, and everything on one line.
                 0 => Affine([0.0, 0.0, 0.0, 0.0, 3.0, 4.0]),
                 1 => Affine([z, 0.0, z * 0.5, 0.0, -7.0, 0.25]),
-                _ => Affine([z * r.cos(), z * r.sin(), -z * r.sin(), z * r.cos(), dice.next() * 1e3, -dice.next() * 1e3]),
+                _ => Affine([
+                    z * r.cos(),
+                    z * r.sin(),
+                    -z * r.sin(),
+                    z * r.cos(),
+                    dice.next() * 1e3,
+                    -dice.next() * 1e3,
+                ]),
             };
             let cut = outline.cut(z * (0.5 + dice.next()), usize::MAX);
             let (at_once, one) = (cut.placed(&m), placed_one_by_one(&cut, &m));
             assert!(
                 at_once.segments.len() == one.segments.len()
-                    && at_once.segments.iter().zip(&one.segments).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    && at_once
+                        .segments
+                        .iter()
+                        .zip(&one.segments)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "case {case}: the lines differ"
             );
             assert_eq!(at_once.bounds, one.bounds, "case {case}");
@@ -4206,7 +4223,11 @@ mod tests {
         for size in [1e6, 3e7, 1e9] {
             let v = points_of(&quarter, size);
             // (A curve bent by a pixel over so many is lines of their root.)
-            assert!((v.len() as f64) < 8.0 * size.sqrt(), "{} points at size {size}", v.len());
+            assert!(
+                (v.len() as f64) < 8.0 * size.sqrt(),
+                "{} points at size {size}",
+                v.len()
+            );
             for i in 0..=1000 {
                 let t = i as f64 / 1000.0;
                 let off = (walked(&v, t) - on(&quarter, t)).hypot() * size;
@@ -4415,11 +4436,15 @@ mod tests {
             ("text on a path", text(format!(r#""size": 40, "on_path": "{wave}""#))),
             (
                 "underlined text",
-                text(format!(r##""size": {n}, "text": "a *b*", "markup": true, "em_underline": {n}"##)),
+                text(format!(
+                    r##""size": {n}, "text": "a *b*", "markup": true, "em_underline": {n}"##
+                )),
             ),
             (
                 "highlighted text",
-                text(format!(r##""size": {n}, "text": "a *b*", "markup": true, "em_highlight": "#ff0000""##)),
+                text(format!(
+                    r##""size": {n}, "text": "a *b*", "markup": true, "em_highlight": "#ff0000""##
+                )),
             ),
         ]
     }

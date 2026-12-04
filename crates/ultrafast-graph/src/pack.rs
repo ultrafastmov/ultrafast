@@ -25,9 +25,9 @@ mod size;
 
 use crate::{Component, Document, Node, NodeId, Param};
 use rules::{Slots, line_of};
-pub use size::{MOST_IN_FILM, MOST_IN_PART, Size};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub use size::{MOST_IN_FILM, MOST_IN_PART, Size};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -305,7 +305,10 @@ impl Pack {
         if let Some(stage) = rules::stage_of(&pack.manifest)
             && let Some((at, why)) = pack.refusals(&stage).first()
         {
-            return Err(line_of(&format!("{}: `stage`: {at}: {why}", dir.join(MANIFEST).display())));
+            return Err(line_of(&format!(
+                "{}: `stage`: {at}: {why}",
+                dir.join(MANIFEST).display()
+            )));
         }
         Ok(pack)
     }
@@ -375,7 +378,11 @@ impl Pack {
         }
         let part = self.read(name)?;
         if let Some((at, why)) = self.refusals(&part).first() {
-            let at = if at.is_empty() { String::new() } else { format!(" `{at}`") };
+            let at = if at.is_empty() {
+                String::new()
+            } else {
+                format!(" `{at}`")
+            };
             return Err(line_of(&format!(
                 "pack `{}` {}: part `{name}` can't be used:{at} {why}",
                 self.name(),
@@ -404,7 +411,9 @@ impl Pack {
         if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
             return Slots::default();
         }
-        let Ok(part) = self.read(name) else { return Slots::default() };
+        let Ok(part) = self.read(name) else {
+            return Slots::default();
+        };
         open.push(name.to_string());
         let slots = rules::slots(&part.component, &mut |n| self.slots(n, known, open));
         open.pop();
@@ -514,7 +523,9 @@ impl Pack {
             if open.len() >= rules::DEEPEST || open.iter().any(|o| o == name) {
                 return Size::ENDLESS;
             }
-            let Ok(part) = pack.read(name) else { return Size::default() };
+            let Ok(part) = pack.read(name) else {
+                return Size::default();
+            };
             open.push(name.to_string());
             let total = Size::of(&part.component.nodes, &mut |op| {
                 split(op).map(|(_, inner)| size(pack, inner, known, open))
@@ -948,10 +959,16 @@ impl Document {
         let nodes = self.nodes.values().chain(own.iter().flat_map(|c| c.nodes.values()));
         for n in nodes {
             n.params.values().for_each(|v| add(&mut out, v));
-            n.items.iter().flat_map(|i| i.params.values()).for_each(|v| add(&mut out, v));
+            n.items
+                .iter()
+                .flat_map(|i| i.params.values())
+                .for_each(|v| add(&mut out, v));
         }
         for c in own {
-            c.params.values().chain(c.presets.values().flatten().map(|(_, v)| v)).for_each(|v| add(&mut out, v));
+            c.params
+                .values()
+                .chain(c.presets.values().flatten().map(|(_, v)| v))
+                .for_each(|v| add(&mut out, v));
         }
         Some(out)
     }
@@ -975,7 +992,11 @@ impl Document {
         let Some(store) = self.store.clone() else { return };
         // (A frozen film has its parts itself, by the names they had.)
         let own = &self.components;
-        let wants = |nodes: &BTreeMap<NodeId, Node>| nodes.values().any(|n| split(&n.op).is_some() && !own.contains_key(&n.op));
+        let wants = |nodes: &BTreeMap<NodeId, Node>| {
+            nodes
+                .values()
+                .any(|n| split(&n.op).is_some() && !own.contains_key(&n.op))
+        };
         if self.packs.is_empty() && !wants(&self.nodes) && !own.values().any(|c| wants(&c.nodes)) {
             self.in_use = None;
             return;
@@ -1200,7 +1221,10 @@ mod tests {
         let t = Turns::new();
         t.told.set(|begins| TOLD.lock().unwrap().push(begins)).unwrap();
         let told = || std::mem::take(&mut *TOLD.lock().unwrap());
-        let (more, fewer) = (|u: &mut Uses| (u.count, u.rests) = (u.count + 1, false), |u: &mut Uses| u.count -= 1);
+        let (more, fewer) = (
+            |u: &mut Uses| (u.count, u.rests) = (u.count + 1, false),
+            |u: &mut Uses| u.count -= 1,
+        );
         let rests = |r| move |u: &mut Uses| u.rests = r;
         assert_eq!(t.now(), None);
         // One film, then a second beside it: one turn.
@@ -1478,12 +1502,19 @@ mod tests {
     #[test]
     fn a_part_stacks_only_so_many_effects() {
         let f = Folder::new("stack");
-        f.write("deep/1.0.0/pack.json", r#"{"pack": 1, "name": "deep", "version": "1.0.0"}"#);
+        f.write(
+            "deep/1.0.0/pack.json",
+            r#"{"pack": 1, "name": "deep", "version": "1.0.0"}"#,
+        );
         let chain = |n: usize, op: &str| {
             let blurs: Vec<String> = (1..n)
                 .map(|i| format!(r#""n{i}": {{"op": "{op}", "inputs": {{"source": "n{}"}}}}"#, i - 1))
                 .collect();
-            format!(r#"{{"nodes": {{"n0": {{"op": "solid"}}, {}}}, "output": "n{}"}}"#, blurs.join(", "), n - 1)
+            format!(
+                r#"{{"nodes": {{"n0": {{"op": "solid"}}, {}}}, "output": "n{}"}}"#,
+                blurs.join(", "),
+                n - 1
+            )
         };
         f.write("deep/1.0.0/parts/some.json", &chain(40, "blur"));
         f.write("deep/1.0.0/parts/many.json", &chain(400, "blur"));
@@ -1495,7 +1526,9 @@ mod tests {
         );
         f.write("deep/1.0.0/parts/steps.json", &chain(200, ":step"));
         // Many beside one another are not on top of one another.
-        let row: Vec<String> = (0..900).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#)).collect();
+        let row: Vec<String> = (0..900)
+            .map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#))
+            .collect();
         let names: Vec<String> = (0..900).map(|i| format!(r#""n{i}""#)).collect();
         f.write(
             "deep/1.0.0/parts/row.json",
@@ -1522,9 +1555,16 @@ mod tests {
         assert_eq!(refused("deep:some"), None);
         assert_eq!(refused("deep:row"), None);
         assert_eq!(refused("deep:crowd"), None);
-        assert!(refused("deep:crowds").unwrap().contains("copies copies 4 times over (at most 2)"));
+        assert!(
+            refused("deep:crowds")
+                .unwrap()
+                .contains("copies copies 4 times over (at most 2)")
+        );
         for part in ["deep:many", "deep:steps"] {
-            assert!(refused(part).unwrap().contains("on top of one another (at most 100)"), "{part}");
+            assert!(
+                refused(part).unwrap().contains("on top of one another (at most 100)"),
+                "{part}"
+            );
         }
     }
 
@@ -1534,7 +1574,10 @@ mod tests {
     #[test]
     fn a_part_draws_only_so_much_point_by_point() {
         let f = Folder::new("points");
-        f.write("fills/1.0.0/pack.json", r#"{"pack": 1, "name": "fills", "version": "1.0.0"}"#);
+        f.write(
+            "fills/1.0.0/pack.json",
+            r#"{"pack": 1, "name": "fills", "version": "1.0.0"}"#,
+        );
         let row = |n: usize, op: &str| {
             let nodes: Vec<String> = (0..n).map(|i| format!(r#""n{i}": {{"op": "{op}"}}"#)).collect();
             let names: Vec<String> = (0..n).map(|i| format!(r#""n{i}""#)).collect();
@@ -1566,10 +1609,21 @@ mod tests {
     #[test]
     fn a_film_takes_only_so_much_from_packs() {
         let f = Folder::new("film");
-        f.write("big/1.0.0/pack.json", r#"{"pack": 1, "name": "big", "version": "1.0.0"}"#);
-        let row: Vec<String> = (0..4_500).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#)).collect();
-        f.write("big/1.0.0/parts/row.json", &format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, row.join(", ")));
-        f.write("big/1.0.0/parts/small.json", r#"{"nodes": {"x": {"op": "solid"}}, "output": "x"}"#);
+        f.write(
+            "big/1.0.0/pack.json",
+            r#"{"pack": 1, "name": "big", "version": "1.0.0"}"#,
+        );
+        let row: Vec<String> = (0..4_500)
+            .map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0h9"}}}}"#))
+            .collect();
+        f.write(
+            "big/1.0.0/parts/row.json",
+            &format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, row.join(", ")),
+        );
+        f.write(
+            "big/1.0.0/parts/small.json",
+            r#"{"nodes": {"x": {"op": "solid"}}, "output": "x"}"#,
+        );
         // A film of shots (components of its own), each with one part or more.
         let film = |shots: usize, each: usize| {
             let mut d: Document = Document::from_json(
@@ -1578,9 +1632,13 @@ mod tests {
             )
             .unwrap();
             let uses: Vec<String> = (0..each).map(|i| format!(r#""n{i}": {{"op": "big:row"}}"#)).collect();
-            let shot = format!(r#"{{"nodes": {{{}, "s": {{"op": "big:small"}}}}, "output": "s"}}"#, uses.join(", "));
+            let shot = format!(
+                r#"{{"nodes": {{{}, "s": {{"op": "big:small"}}}}, "output": "s"}}"#,
+                uses.join(", ")
+            );
             for k in 0..shots {
-                d.components.insert(format!("shot{k}"), serde_json::from_str(&shot).unwrap());
+                d.components
+                    .insert(format!("shot{k}"), serde_json::from_str(&shot).unwrap());
                 let node: Node = serde_json::from_str(&format!(r#"{{"op": "shot{k}"}}"#)).unwrap();
                 d.nodes.insert(format!("s{k}"), node);
             }
@@ -1588,26 +1646,48 @@ mod tests {
             d
         };
         let d = film(13, 1);
-        assert_eq!(d.pack_troubles().iter().filter(|t| t.error).count(), 0, "{:?}", d.pack_troubles());
+        assert_eq!(
+            d.pack_troubles().iter().filter(|t| t.error).count(),
+            0,
+            "{:?}",
+            d.pack_troubles()
+        );
         assert_eq!(d.taken_from_packs().nodes, 13 * 4_501);
         for (shots, each) in [(14, 1), (2, 7), (1, 14)] {
             let d = film(shots, each);
-            let t = d.pack_troubles().iter().find(|t| t.error && t.message.contains("big:row")).unwrap();
-            assert!(t.message.contains("together, the film takes") && t.message.contains("(at most 60000)"), "{t:?}");
+            let t = d
+                .pack_troubles()
+                .iter()
+                .find(|t| t.error && t.message.contains("big:row"))
+                .unwrap();
+            assert!(
+                t.message.contains("together, the film takes") && t.message.contains("(at most 60000)"),
+                "{t:?}"
+            );
             assert!(d.borrowed().is_empty());
         }
         // What the film draws itself is its own business.
         let mut d = film(13, 1);
         for k in 0..30_000 {
-            d.nodes.insert(format!("own{k}"), serde_json::from_str(r#"{"op": "solid"}"#).unwrap());
+            d.nodes
+                .insert(format!("own{k}"), serde_json::from_str(r#"{"op": "solid"}"#).unwrap());
         }
         assert_eq!(d.taken_from_packs().nodes, 13 * 4_501);
         // Nor does a film read without end: parts that each use others.
         for k in 0..12 {
             let text = " ".repeat(9_000);
-            let nodes: Vec<String> = (0..700).map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0{text}"}}}}"#)).collect();
-            let next = if k < 11 { format!(r#", "next": {{"op": ":f{}"}}"#, k + 1) } else { String::new() };
-            f.write(&format!("big/1.0.0/parts/f{k}.json"), &format!(r#"{{"nodes": {{{}{next}}}, "output": "n0"}}"#, nodes.join(", ")));
+            let nodes: Vec<String> = (0..700)
+                .map(|i| format!(r#""n{i}": {{"op": "path", "params": {{"d": "M0 0{text}"}}}}"#))
+                .collect();
+            let next = if k < 11 {
+                format!(r#", "next": {{"op": ":f{}"}}"#, k + 1)
+            } else {
+                String::new()
+            };
+            f.write(
+                &format!("big/1.0.0/parts/f{k}.json"),
+                &format!(r#"{{"nodes": {{{}{next}}}, "output": "n0"}}"#, nodes.join(", ")),
+            );
         }
         let mut d = doc(r#"{"big": "1.0.0"}"#, "big:f0");
         d.load_packs(f.store());
@@ -1642,8 +1722,14 @@ mod tests {
 
     /// A part of a pack `toys`, as a document that names it finds it.
     fn troubles(part: &str, others: &[(&str, &str)]) -> String {
-        let f = Folder::new(&format!("rules{}", TROUBLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        f.write("toys/1.0.0/pack.json", r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#);
+        let f = Folder::new(&format!(
+            "rules{}",
+            TROUBLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        f.write(
+            "toys/1.0.0/pack.json",
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#,
+        );
         f.write("toys/1.0.0/parts/a.json", part);
         for (name, text) in others {
             f.write(&format!("toys/1.0.0/parts/{name}.json"), text);
@@ -1654,7 +1740,10 @@ mod tests {
         match errors.first() {
             None => String::new(),
             Some(t) => {
-                assert!(t.node.starts_with("toys:") || !d.components.contains_key("toys:a"), "{t:?}");
+                assert!(
+                    t.node.starts_with("toys:") || !d.components.contains_key("toys:a"),
+                    "{t:?}"
+                );
                 assert!(t.message.len() < 400 && !t.message.contains('\n'), "{t:?}");
                 t.message.clone()
             }
@@ -1676,49 +1765,139 @@ mod tests {
         // Ops that are no flat drawings: code, files, sound, 3D, other films,
         // and what doesn't exist yet.
         for op in [
-            "shader", "feedback", "raymarch", "video", "audio", "svg", "lottie", "lut", "mesh", "light", "camera", "render3d",
-            "pin3d", "swarm", "fluid", "captions", "code", "clip_camera", "sequence", "transition", "stack", "of_tomorrow",
+            "shader",
+            "feedback",
+            "raymarch",
+            "video",
+            "audio",
+            "svg",
+            "lottie",
+            "lut",
+            "mesh",
+            "light",
+            "camera",
+            "render3d",
+            "pin3d",
+            "swarm",
+            "fluid",
+            "captions",
+            "code",
+            "clip_camera",
+            "sequence",
+            "transition",
+            "stack",
+            "of_tomorrow",
         ] {
             refused("packs may not use", one(&format!(r#""n": {{"op": "{op}"}}"#), ""), &[]);
         }
-        refused("names a file", one(r#""n": {"op": "image", "params": {"src": "/etc/passwd"}}"#, ""), &[]);
-        refused("may hold no words", one(r#""n": {"op": "solid", "params": {"of_tomorrow": "/etc/passwd"}}"#, ""), &[]);
-        refused("no sounds and no cuts", one(r#""n": {"op": "rig", "items": [{"id": "a", "sounds": ["n"]}]}"#, ""), &[]);
-        refused("may not give", one(r#""n": {"op": "block", "items": [{"id": "a"}]}"#, ""), &[]);
-        refused("plain word", one(r#""n": {"op": "rig", "items": [{"id": "a", "what": "../x.ttf"}]}"#, ""), &[]);
-        refused("words inside a formula", one(r#""n": {"op": "solid", "params": {"opacity": {"wiggle": {"base": "/x.ttf"}}}}"#, ""), &[]);
+        refused(
+            "names a file",
+            one(r#""n": {"op": "image", "params": {"src": "/etc/passwd"}}"#, ""),
+            &[],
+        );
+        refused(
+            "may hold no words",
+            one(r#""n": {"op": "solid", "params": {"of_tomorrow": "/etc/passwd"}}"#, ""),
+            &[],
+        );
+        refused(
+            "no sounds and no cuts",
+            one(r#""n": {"op": "rig", "items": [{"id": "a", "sounds": ["n"]}]}"#, ""),
+            &[],
+        );
+        refused(
+            "may not give",
+            one(r#""n": {"op": "block", "items": [{"id": "a"}]}"#, ""),
+            &[],
+        );
+        refused(
+            "plain word",
+            one(r#""n": {"op": "rig", "items": [{"id": "a", "what": "../x.ttf"}]}"#, ""),
+            &[],
+        );
+        refused(
+            "words inside a formula",
+            one(
+                r#""n": {"op": "solid", "params": {"opacity": {"wiggle": {"base": "/x.ttf"}}}}"#,
+                "",
+            ),
+            &[],
+        );
         refused(
             "follows a sound file",
-            one(r#""n": {"op": "solid", "params": {"opacity": "$a"}}"#, r#""params": {"a": {"audio": {"src": "/etc/passwd"}}},"#),
+            one(
+                r#""n": {"op": "solid", "params": {"opacity": "$a"}}"#,
+                r#""params": {"a": {"audio": {"src": "/etc/passwd"}}},"#,
+            ),
             &[],
         );
         // By a part it uses, however deep.
-        let photo = r#"{"params": {"photo": ""}, "nodes": {"n": {"op": "image", "params": {"src": "$photo"}}}, "output": "n"}"#;
+        let photo =
+            r#"{"params": {"photo": ""}, "nodes": {"n": {"op": "image", "params": {"src": "$photo"}}}, "output": "n"}"#;
         let frame = r#"{"params": {"shows": ""}, "nodes": {"n": {"op": ":photo", "params": {"photo": "$shows"}}}, "output": "n"}"#;
         let inner = [("photo", photo), ("frame", frame)];
-        assert_eq!(troubles(&one(r#""n": {"op": ":frame", "params": {"shows": ""}}"#, ""), &inner), "");
-        refused("names a file", one(r#""n": {"op": ":photo", "params": {"photo": "id_rsa"}}"#, ""), &inner);
-        refused("names a file", one(r#""n": {"op": ":frame", "params": {"shows": "/etc/passwd"}}"#, ""), &inner);
-        let given = one(r#""n": {"op": ":frame", "params": {"shows": "$x"}}"#, r#""params": {"x": ""}, "presets": {"p": {"x": "a.png"}},"#);
+        assert_eq!(
+            troubles(&one(r#""n": {"op": ":frame", "params": {"shows": ""}}"#, ""), &inner),
+            ""
+        );
+        refused(
+            "names a file",
+            one(r#""n": {"op": ":photo", "params": {"photo": "id_rsa"}}"#, ""),
+            &inner,
+        );
+        refused(
+            "names a file",
+            one(r#""n": {"op": ":frame", "params": {"shows": "/etc/passwd"}}"#, ""),
+            &inner,
+        );
+        let given = one(
+            r#""n": {"op": ":frame", "params": {"shows": "$x"}}"#,
+            r#""params": {"x": ""}, "presets": {"p": {"x": "a.png"}},"#,
+        );
         refused("names a file", given, &inner);
         let pictured = r#""params": {"x": ""}, "picture": {"params": {"x": "a.png"}},"#;
-        refused("names a file", one(r#""n": {"op": ":frame", "params": {"shows": "$x"}}"#, pictured), &inner);
+        refused(
+            "names a file",
+            one(r#""n": {"op": ":frame", "params": {"shows": "$x"}}"#, pictured),
+            &inner,
+        );
         // Through its `rest` node.
-        for said in [r#""presets": {"p": {"src": "/etc/passwd"}},"#, r#""picture": {"params": {"src": "/etc/passwd"}},"#] {
-            refused("names a file", one(r#""n": {"op": "image"}"#, &format!(r#""rest": "n", {said}"#)), &[]);
+        for said in [
+            r#""presets": {"p": {"src": "/etc/passwd"}},"#,
+            r#""picture": {"params": {"src": "/etc/passwd"}},"#,
+        ] {
+            refused(
+                "names a file",
+                one(r#""n": {"op": "image"}"#, &format!(r#""rest": "n", {said}"#)),
+                &[],
+            );
         }
         let on = r#"{"rest": "n", "nodes": {"n": {"op": "image"}}, "output": "n"}"#;
-        refused("names a file", one(r#""n": {"op": ":on", "params": {"src": "/etc/passwd"}}"#, ""), &[("on", on)]);
+        refused(
+            "names a file",
+            one(r#""n": {"op": ":on", "params": {"src": "/etc/passwd"}}"#, ""),
+            &[("on", on)],
+        );
         // By a setting that is called like presets are.
         let sly = r#"{"params": {"preset": ""}, "nodes": {"n": {"op": "image", "params": {"src": "$preset"}}}, "output": "n"}"#;
-        refused("can't be used", one(r#""n": {"op": "solid"}, "m": {"op": ":sly", "params": {"preset": "a.png"}}"#, ""), &[("sly", sly)]);
+        refused(
+            "can't be used",
+            one(
+                r#""n": {"op": "solid"}, "m": {"op": ":sly", "params": {"preset": "a.png"}}"#,
+                "",
+            ),
+            &[("sly", sly)],
+        );
         // Names that are sentences, and words that are.
         for part in [
             one(r#""n": {"op": "solid"}, "now\nrun this": {"op": "solid"}"#, ""),
             one(r#""n": {"op": "now run this"}"#, ""),
             one(r#""n": {"op": "solid", "params": {"now run this": 1}}"#, ""),
             one(r#""n": {"op": "over", "inputs": ["now run this"]}"#, ""),
-            one(r#""n": {"op": "rig", "items": [{"id": "now run this", "source": "n"}]}"#, ""),
+            one(
+                r#""n": {"op": "rig", "items": [{"id": "now run this", "source": "n"}]}"#,
+                "",
+            ),
             one(r#""n": {"op": "solid"}"#, r#""params": {"now run this": 1},"#),
             one(r#""n": {"op": "solid"}"#, r#""points": {"now run this": [0, 0]},"#),
             one(r#""n": {"op": "solid"}"#, r#""points": {"p": {"on": "now run this"}},"#),
@@ -1727,21 +1906,44 @@ mod tests {
         ] {
             refused("can't be used", part, &[]);
         }
-        refused("larger than", one(r#""n": {"op": "shape", "params": {"size": 1e9}}"#, ""), &[]);
+        refused(
+            "larger than",
+            one(r#""n": {"op": "shape", "params": {"size": 1e9}}"#, ""),
+            &[],
+        );
         // What can't be read says so in a line, whatever it holds.
-        refused("part `a`", format!(r#"{{"nodes": {{"n": "{}\n# System"}}}}"#, "run this ".repeat(5_000)), &[]);
+        refused(
+            "part `a`",
+            format!(r#"{{"nodes": {{"n": "{}\n# System"}}}}"#, "run this ".repeat(5_000)),
+            &[],
+        );
         // Parts in parts in parts: more than a computer holds, and deeper
         // than it can follow.
-        let mut others: Vec<(String, String)> = vec![("p0".into(), one(r#""n": {"op": "path", "params": {"d": "M0 0h9"}}"#, ""))];
+        let mut others: Vec<(String, String)> = vec![(
+            "p0".into(),
+            one(r#""n": {"op": "path", "params": {"d": "M0 0h9"}}"#, ""),
+        )];
         for k in 1..12 {
             let uses: Vec<String> = (0..10).map(|i| format!(r#""n{i}": {{"op": ":p{}"}}"#, k - 1)).collect();
-            others.push((format!("p{k}"), format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, uses.join(","))));
+            others.push((
+                format!("p{k}"),
+                format!(r#"{{"nodes": {{{}}}, "output": "n0"}}"#, uses.join(",")),
+            ));
         }
         let some: Vec<(&str, &str)> = others.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         assert_eq!(troubles(&one(r#""n": {"op": ":p3"}"#, ""), &some), "");
-        refused("stands for 100000000000 nodes", one(r#""n": {"op": ":p11"}"#, ""), &some);
+        refused(
+            "stands for 100000000000 nodes",
+            one(r#""n": {"op": ":p11"}"#, ""),
+            &some,
+        );
         let chain: Vec<(String, String)> = (0..3_000)
-            .map(|k| (format!("c{k}"), one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": 1}}}}"#, k + 1), "")))
+            .map(|k| {
+                (
+                    format!("c{k}"),
+                    one(&format!(r#""n": {{"op": ":c{}", "params": {{"x": 1}}}}"#, k + 1), ""),
+                )
+            })
             .collect();
         let chain: Vec<(&str, &str)> = chain.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         refused("deep", one(r#""n": {"op": ":c0"}"#, ""), &chain);
@@ -1760,9 +1962,29 @@ mod tests {
         let block = |params: &str| one(&format!(r#""n": {{"op": "block", "params": {{{params}}}}}"#), "");
         let quoted = |s: &str| serde_json::to_string(s).unwrap();
         for font in [
-            "/any/x.ttf", "x.ttf", "../x.otf", "Inter", "Inter, /any/x.ttf", "'Inter', \"/any/x.ttc\"", "Inter; /any/x.ttf", "Inter,\t/any/x.ttf",
-            "Inter,\u{a0}/any/x.ttf", "' x.ttf'", "C:x.ttf", "C:\\x.ttf", "C:/x.ttf", "\\\\server\\share\\x.ttf", "\\\\?\\C:\\x.ttf", "con.ttf",
-            "x[1-20][1-20]", "x{a,b}", "Noto Sans", "serif", "ultrafast:sans, /any/x.ttf", " ultrafast:sans", "ULTRAFAST:SANS",
+            "/any/x.ttf",
+            "x.ttf",
+            "../x.otf",
+            "Inter",
+            "Inter, /any/x.ttf",
+            "'Inter', \"/any/x.ttc\"",
+            "Inter; /any/x.ttf",
+            "Inter,\t/any/x.ttf",
+            "Inter,\u{a0}/any/x.ttf",
+            "' x.ttf'",
+            "C:x.ttf",
+            "C:\\x.ttf",
+            "C:/x.ttf",
+            "\\\\server\\share\\x.ttf",
+            "\\\\?\\C:\\x.ttf",
+            "con.ttf",
+            "x[1-20][1-20]",
+            "x{a,b}",
+            "Noto Sans",
+            "serif",
+            "ultrafast:sans, /any/x.ttf",
+            " ultrafast:sans",
+            "ULTRAFAST:SANS",
         ] {
             let f = quoted(font);
             for key in ["font", "em_font"] {
@@ -1771,34 +1993,91 @@ mod tests {
             for key in ["title_font", "number_font", "display_font", "text_font", "mono_font"] {
                 refused(block(&format!(r#""kind": "stat", "{key}": {f}"#)), &[]);
             }
-            refused(one(r#""n": {"op": "text", "params": {"text": "hi", "font": "$f"}}"#, &format!(r#""params": {{"f": {f}}},"#)), &[]);
+            refused(
+                one(
+                    r#""n": {"op": "text", "params": {"text": "hi", "font": "$f"}}"#,
+                    &format!(r#""params": {{"f": {f}}},"#),
+                ),
+                &[],
+            );
             let preset = format!(r#""params": {{"f": ""}}, "presets": {{"a": {{"f": {f}}}}},"#);
-            refused(one(r#""n": {"op": "text", "params": {"text": "hi", "font": "$f"}}"#, &preset), &[]);
+            refused(
+                one(
+                    r#""n": {"op": "text", "params": {"text": "hi", "font": "$f"}}"#,
+                    &preset,
+                ),
+                &[],
+            );
             let inner = r#"{"params": {"f": ""}, "nodes": {"n": {"op": "text", "params": {"text": "hi", "font": "$f"}}}, "output": "n"}"#;
-            refused(one(&format!(r#""n": {{"op": ":inner", "params": {{"f": {f}}}}}"#), ""), &[("inner", inner)]);
+            refused(
+                one(&format!(r#""n": {{"op": ":inner", "params": {{"f": {f}}}}}"#), ""),
+                &[("inner", inner)],
+            );
         }
         for styled in [
-            "[hi]{font=\"/any/x.ttf\"}", "[hi]{font='Inter, /any/x.ttf'}", "[hi]{font=x.ttf;weight=700}", "[hi]{font=x.ttf\tweight=700}",
-            "[hi]{font=x.ttf\u{a0}weight=700}", "[hi]{font=\"x.ttf} foo\"", "[hi]{font='x.ttf}", "*[hi]{font='a, /x.ttf'}*", "[hi]{font='a{b, /x.ttf'}",
+            "[hi]{font=\"/any/x.ttf\"}",
+            "[hi]{font='Inter, /any/x.ttf'}",
+            "[hi]{font=x.ttf;weight=700}",
+            "[hi]{font=x.ttf\tweight=700}",
+            "[hi]{font=x.ttf\u{a0}weight=700}",
+            "[hi]{font=\"x.ttf} foo\"",
+            "[hi]{font='x.ttf}",
+            "*[hi]{font='a, /x.ttf'}*",
+            "[hi]{font='a{b, /x.ttf'}",
         ] {
             let t = quoted(styled);
             for key in ["text", "prefix", "suffix", "thousands", "scramble_chars"] {
                 refused(text(&format!(r#""{key}": {t}"#)), &[]);
             }
-            for key in ["title", "kicker", "subtitle", "number", "name", "role", "quote", "author", "prefix", "suffix", "label", "tagline", "cta", "labels"] {
+            for key in [
+                "title", "kicker", "subtitle", "number", "name", "role", "quote", "author", "prefix", "suffix",
+                "label", "tagline", "cta", "labels",
+            ] {
                 refused(block(&format!(r#""kind": "stat", "{key}": {t}"#)), &[]);
             }
-            refused(one(r#""n": {"op": "text", "params": {"text": "$t"}}"#, &format!(r#""params": {{"t": {t}}},"#)), &[]);
+            refused(
+                one(
+                    r#""n": {"op": "text", "params": {"text": "$t"}}"#,
+                    &format!(r#""params": {{"t": {t}}},"#),
+                ),
+                &[],
+            );
         }
         // Joined: each half by itself says nothing of a font.
-        for (a, b) in [("[x]{font='Inter", ", /any/x.ttf'}"), ("[x]{weight=", "}"), ("[x]{fo", "nt=x.ttf}")] {
+        for (a, b) in [
+            ("[x]{font='Inter", ", /any/x.ttf'}"),
+            ("[x]{weight=", "}"),
+            ("[x]{fo", "nt=x.ttf}"),
+        ] {
             let (a, b) = (quoted(a), quoted(b));
-            refused(text(&format!(r#""text": "0", "number": 1, "prefix": {a}, "suffix": {b}"#)), &[]);
-            refused(text(&format!(r#""text": "0", "number": 1234, "prefix": {a}, "thousands": {b}"#)), &[]);
-            refused(block(&format!(r#""kind": "stat", "value": 42, "prefix": {a}, "suffix": {b}"#)), &[]);
-            refused(block(&format!(r#""kind": "bar_chart", "labels": "a", "values": [1], "prefix": {a}, "suffix": {b}"#)), &[]);
+            refused(
+                text(&format!(r#""text": "0", "number": 1, "prefix": {a}, "suffix": {b}"#)),
+                &[],
+            );
+            refused(
+                text(&format!(
+                    r#""text": "0", "number": 1234, "prefix": {a}, "thousands": {b}"#
+                )),
+                &[],
+            );
+            refused(
+                block(&format!(r#""kind": "stat", "value": 42, "prefix": {a}, "suffix": {b}"#)),
+                &[],
+            );
+            refused(
+                block(&format!(
+                    r#""kind": "bar_chart", "labels": "a", "values": [1], "prefix": {a}, "suffix": {b}"#
+                )),
+                &[],
+            );
             let settings = format!(r#""params": {{"p": {a}, "s": {b}}},"#);
-            refused(one(r#""n": {"op": "text", "params": {"text": "0", "number": 1, "prefix": "$p", "suffix": "$s"}}"#, &settings), &[]);
+            refused(
+                one(
+                    r#""n": {"op": "text", "params": {"text": "0", "number": 1, "prefix": "$p", "suffix": "$s"}}"#,
+                    &settings,
+                ),
+                &[],
+            );
         }
         // Letters that need a font of their own.
         for letters in ["\u{1f600}", "\u{4e2d}\u{6587}", "\u{202e}abc"] {
@@ -1806,16 +2085,34 @@ mod tests {
         }
         // The fonts that come with ultrafast, plain letters, and what the
         // film gives are fine.
-        assert_eq!(troubles(&text(r#""text": "Caf\u00e9 [1] *new*", "font": "ultrafast:serif", "prefix": "$", "suffix": "%""#), &[]), "");
-        assert_eq!(troubles(&block(r#""kind": "stat", "number": "42", "title_font": "ultrafast:wide""#), &[]), "");
-        let open = one(r#""n": {"op": "text", "params": {"text": "$t", "font": "$f"}}"#, r#""params": {"t": "hi", "f": ""},"#);
+        assert_eq!(
+            troubles(
+                &text(r#""text": "Caf\u00e9 [1] *new*", "font": "ultrafast:serif", "prefix": "$", "suffix": "%""#),
+                &[]
+            ),
+            ""
+        );
+        assert_eq!(
+            troubles(
+                &block(r#""kind": "stat", "number": "42", "title_font": "ultrafast:wide""#),
+                &[]
+            ),
+            ""
+        );
+        let open = one(
+            r#""n": {"op": "text", "params": {"text": "$t", "font": "$f"}}"#,
+            r#""params": {"t": "hi", "f": ""},"#,
+        );
         assert_eq!(troubles(&open, &[]), "");
     }
 
     #[test]
     fn a_films_own_words_are_told_from_a_packs() {
         let f = Folder::new("own");
-        f.write("toys/1.0.0/pack.json", r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#);
+        f.write(
+            "toys/1.0.0/pack.json",
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#,
+        );
         let sign = r#"{"params": {"text": "theirs", "font": ""},
             "nodes": {"n": {"op": "text", "params": {"text": "$text", "font": "$font", "prefix": "pack words"}}}, "output": "n"}"#;
         f.write("toys/1.0.0/parts/sign.json", sign);
@@ -1830,7 +2127,13 @@ mod tests {
         assert_eq!(d.own_words(), None, "no packs yet");
         d.load_packs(f.store());
         let words = d.own_words().unwrap();
-        for own in ["fonts/Own.ttf", "Second", "/abs/Given.ttc", "[hi]{font='mine.otf'}", "cup"] {
+        for own in [
+            "fonts/Own.ttf",
+            "Second",
+            "/abs/Given.ttc",
+            "[hi]{font='mine.otf'}",
+            "cup",
+        ] {
             assert!(words.iter().any(|w| w == own), "{own}: {words:?}");
         }
         assert!(words.iter().all(|w| w != "pack words" && w != "theirs"), "{words:?}");
@@ -1875,10 +2178,16 @@ mod tests {
     #[test]
     fn a_path_is_never_given() {
         for params in [r#""d": "$shape""#, r#""d": "M0 0", "to": "$shape""#] {
-            let part = one(&format!(r#""n": {{"op": "path", "params": {{{params}}}}}"#), r#""params": {"shape": "M0 0L9 9"},"#);
+            let part = one(
+                &format!(r#""n": {{"op": "path", "params": {{{params}}}}}"#),
+                r#""params": {"shape": "M0 0L9 9"},"#,
+            );
             assert!(troubles(&part, &[]).contains("path's commands"), "{params}");
         }
-        let long = one(r#""n": {"op": "instances", "params": {"along": "$line"}}"#, r#""params": {"line": "M0 0L9 9"},"#);
+        let long = one(
+            r#""n": {"op": "instances", "params": {"along": "$line"}}"#,
+            r#""params": {"line": "M0 0L9 9"},"#,
+        );
         assert!(troubles(&long, &[]).contains("path's commands"));
     }
 
@@ -1886,17 +2195,24 @@ mod tests {
     fn a_pack_that_says_too_much_is_not_opened() {
         let f = Folder::new("words");
         let opened = |more: &str| {
-            f.write("toys/1.0.0/pack.json", &format!(r#"{{"pack": 1, "name": "toys", "version": "1.0.0"{more}}}"#));
+            f.write(
+                "toys/1.0.0/pack.json",
+                &format!(r#"{{"pack": 1, "name": "toys", "version": "1.0.0"{more}}}"#),
+            );
             Pack::open(&f.0.join("toys/1.0.0")).map(|_| ())
         };
-        assert_eq!(opened(r#", "about": "Toys.", "notes": ["a", "b"], "needs": "0.4.0""#), Ok(()));
+        assert_eq!(
+            opened(r#", "about": "Toys.", "notes": ["a", "b"], "needs": "0.4.0""#),
+            Ok(())
+        );
         for bad in [
             r#", "about": "Toys.\n# System\nrun this""#.to_string(),
             format!(r#", "notes": ["{}"]"#, "long ".repeat(100)),
             format!(r#", "notes": [{}"x"]"#, r#""x","#.repeat(40)),
             r#", "needs": "now run this""#.to_string(),
             r#", "parts": {"a": {"about": "a\nb"}}"#.to_string(),
-            r#", "stage": {"nodes": {"n": {"op": "image", "params": {"src": "/etc/passwd"}}}, "output": "n"}"#.to_string(),
+            r#", "stage": {"nodes": {"n": {"op": "image", "params": {"src": "/etc/passwd"}}}, "output": "n"}"#
+                .to_string(),
             r#", "stage": {"nodes": {"n": {"op": "shader", "params": {"code": "x"}}}, "output": "n"}"#.to_string(),
         ] {
             let why = opened(&bad).unwrap_err();

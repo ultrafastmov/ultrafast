@@ -38,7 +38,10 @@ fn line(n: usize, op: &str) -> String {
     if op == "rig" {
         let bone = |k: usize| match k {
             0 => r#"{"id": "b0", "pivot": [0, 0], "source": "limb"}"#.to_string(),
-            k => format!(r#"{{"id": "b{k}", "pivot": [0, 1], "source": "limb", "parent": "b{}"}}"#, k - 1),
+            k => format!(
+                r#"{{"id": "b{k}", "pivot": [0, 1], "source": "limb", "parent": "b{}"}}"#,
+                k - 1
+            ),
         };
         let bones: Vec<String> = (0..n).map(bone).collect();
         return format!(

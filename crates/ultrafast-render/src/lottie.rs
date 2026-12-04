@@ -465,7 +465,12 @@ fn item_d(item: &Value, f: f64) -> String {
             let p = eval(&item["p"], f);
             let (cx, cy) = (p.first().copied().unwrap_or(0.0), p.get(1).copied().unwrap_or(0.0));
             // (A star that is drawn has some ten points.)
-            let n = eval(&item["pt"], f).first().copied().unwrap_or(5.0).clamp(2.0, 10_000.0).round() as usize;
+            let n = eval(&item["pt"], f)
+                .first()
+                .copied()
+                .unwrap_or(5.0)
+                .clamp(2.0, 10_000.0)
+                .round() as usize;
             let or = eval(&item["or"], f).first().copied().unwrap_or(0.0);
             let ir = eval(&item["ir"], f).first().copied().unwrap_or(or * 0.5);
             let rot = eval(&item["r"], f).first().copied().unwrap_or(0.0);

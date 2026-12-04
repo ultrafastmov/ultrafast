@@ -37,11 +37,16 @@ fn a_request_fails_alone() {
     let _ = std::fs::remove_dir_all(&root);
     let pack = root.join("data/packs/toys/1.0.0");
     std::fs::create_dir_all(pack.join("parts")).unwrap();
-    let about = r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "x", "license": "CC0-1.0"}"#;
+    let about =
+        r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "x", "license": "CC0-1.0"}"#;
     std::fs::write(pack.join("pack.json"), about).unwrap();
     let ball = r#"{"about": "a ball", "nodes": {"b": {"op": "path", "params": {"d": "M0 0h9v9h-9Z"}}}, "output": "b"}"#;
     std::fs::write(pack.join("parts/ball.json"), ball).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let child = Command::new(env!("CARGO_BIN_EXE_ultrafast-service"))
         .current_dir(&root)
         .env("PORT", port.to_string())
@@ -75,7 +80,10 @@ fn a_request_fails_alone() {
     };
     for _ in 0..3 {
         let (status, said) = frame(r#"{"toys": "1.0.0"}"#, "toys:ball");
-        assert!(status == 413 && said.contains("stopped before the computer runs out of memory"), "{status} {said}");
+        assert!(
+            status == 413 && said.contains("stopped before the computer runs out of memory"),
+            "{status} {said}"
+        );
         assert_eq!(frame("{}", "solid").0, 200);
     }
 }

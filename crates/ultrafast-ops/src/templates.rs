@@ -10,7 +10,15 @@
 //! them: no code edits it in the long ones, and it is long enough.
 
 /// Template names, in the order `ultrafast new` lists them.
-pub const NAMES: &[&str] = &["vertical", "title", "square", "promo", "explainer", "product", "illustrated"];
+pub const NAMES: &[&str] = &[
+    "vertical",
+    "title",
+    "square",
+    "promo",
+    "explainer",
+    "product",
+    "illustrated",
+];
 
 /// The document JSON of template `name`, or `None` for an unknown name.
 pub fn get(name: &str) -> Option<&'static str> {

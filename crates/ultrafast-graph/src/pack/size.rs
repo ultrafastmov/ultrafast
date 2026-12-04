@@ -69,8 +69,23 @@ pub const MOST_IN_FILM: Size = Size {
 /// Ops that draw no more than what they are given. (Every other counts as an
 /// effect.)
 const LIGHT: &[&str] = &[
-    "path", "shape", "solid", "gradient", "over", "group", "transform", "opacity", "relight", "crop", "mask", "text",
-    "instances", "rig", "toon", "scene2d", "camera2d",
+    "path",
+    "shape",
+    "solid",
+    "gradient",
+    "over",
+    "group",
+    "transform",
+    "opacity",
+    "relight",
+    "crop",
+    "mask",
+    "text",
+    "instances",
+    "rig",
+    "toon",
+    "scene2d",
+    "camera2d",
 ];
 
 /// Ops that draw letters.
@@ -78,7 +93,9 @@ const LIGHT_WORDS: &[&str] = &["text", "block"];
 
 /// Settings of those that are no letters.
 fn is_style(key: &str) -> bool {
-    key.contains("font") || key.contains("color") || matches!(key, "features" | "variations" | "style" | "align" | "valign" | "kind")
+    key.contains("font")
+        || key.contains("color")
+        || matches!(key, "features" | "variations" | "style" | "align" | "valign" | "kind")
 }
 
 /// What the renderer makes of each at most.
@@ -181,7 +198,11 @@ impl Size {
         let mut waits: BTreeMap<&str, usize> = BTreeMap::new();
         let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (id, n) in nodes {
-            let sources: Vec<&str> = n.sources().map(String::as_str).filter(|s| nodes.contains_key(*s)).collect();
+            let sources: Vec<&str> = n
+                .sources()
+                .map(String::as_str)
+                .filter(|s| nodes.contains_key(*s))
+                .collect();
             waits.insert(id, sources.len());
             for s in sources {
                 readers.entry(s).or_default().push(id);
@@ -218,7 +239,11 @@ impl Size {
                 }
             }
         }
-        Size { layers, copies: copied, ..all }
+        Size {
+            layers,
+            copies: copied,
+            ..all
+        }
     }
 
     /// Why a part of this size can't be used.
@@ -232,9 +257,17 @@ impl Size {
             (self.layers, m.layers, "# of its nodes are on top of one another"),
             (self.copies, m.copies, "it copies copies # times over"),
             (self.stamps, m.stamps, "it makes # copies"),
-            (self.pieces, m.pieces, "its paths are # lines and curves, with all their copies"),
+            (
+                self.pieces,
+                m.pieces,
+                "its paths are # lines and curves, with all their copies",
+            ),
             (self.effects, m.effects, "it has # effects"),
-            (self.points, m.points, "its fills, shapes and effects count # (gradients 3 each, effects 6)"),
+            (
+                self.points,
+                m.points,
+                "its fills, shapes and effects count # (gradients 3 each, effects 6)",
+            ),
             (self.letters, m.letters, "its texts are # letters"),
             (self.values, m.values, "its keys and formulas are # numbers and letters"),
         ]
@@ -250,7 +283,11 @@ impl Size {
             (self.stamps, m.stamps, "# copies"),
             (self.pieces, m.pieces, "# lines and curves"),
             (self.effects, m.effects, "# effects"),
-            (self.points, m.points, "fills, shapes and effects that count # (gradients 3 each, effects 6)"),
+            (
+                self.points,
+                m.points,
+                "fills, shapes and effects that count # (gradients 3 each, effects 6)",
+            ),
             (self.letters, m.letters, "# letters"),
             (self.values, m.values, "# numbers and letters of keys and formulas"),
         ]
@@ -398,7 +435,9 @@ fn copies(n: &Node) -> u64 {
         match (d, given("count"), given("spacing")) {
             (_, Some(_), _) => counted,
             (Param::Text(d), None, None) if !d.starts_with('$') => Some(measure(d).1 / 100.0),
-            (Param::Text(d), None, Some(Param::Number(gap))) if !d.starts_with('$') => Some(measure(d).1 / gap.max(0.5)),
+            (Param::Text(d), None, Some(Param::Number(gap))) if !d.starts_with('$') => {
+                Some(measure(d).1 / gap.max(0.5))
+            }
             _ => None,
         }
     } else if let Some(p) = given("points") {
@@ -569,7 +608,11 @@ mod tests {
                 None => format!(r#"{{"id": "b{k}"}}"#),
             };
             let items: Vec<String> = parents.iter().enumerate().map(|(k, p)| item(k, p)).collect();
-            Size::of_node(&node(&format!(r#"{{"op": "rig", "items": [{}]}}"#, items.join(","))), 0, 0)
+            Size::of_node(
+                &node(&format!(r#"{{"op": "rig", "items": [{}]}}"#, items.join(","))),
+                0,
+                0,
+            )
         };
         // All from the first, or one from the other, in whatever order.
         assert_eq!(figure(&[None, Some(0), Some(0), Some(0)]).layers, 3);
@@ -578,7 +621,10 @@ mod tests {
         let back: Vec<Option<usize>> = (0..40).map(|k| (k < 39).then_some(k + 1)).collect();
         assert_eq!(figure(&back).layers, 41);
         // Two lines: the longer one counts.
-        assert_eq!(figure(&[None, Some(0), Some(1), None, Some(3), Some(4), Some(5)]).layers, 5);
+        assert_eq!(
+            figure(&[None, Some(0), Some(1), None, Some(3), Some(4), Some(5)]).layers,
+            5
+        );
         // A ring of bones, and a parent that isn't there, are no line (checks
         // say so).
         assert!(figure(&[Some(1), Some(2), Some(0)]).layers <= 4);
@@ -586,7 +632,10 @@ mod tests {
         // The largest figure of a real pack has 10 in a line.
         assert!(figure(&line(10)).too_much().is_none());
         let why = figure(&line(1_950)).too_much().unwrap();
-        assert!(why.contains("1951 of its nodes are on top of one another (at most 100)"), "{why}");
+        assert!(
+            why.contains("1951 of its nodes are on top of one another (at most 100)"),
+            "{why}"
+        );
         assert!(figure(&line(2_400)).too_much().is_some());
     }
 
@@ -604,10 +653,20 @@ mod tests {
         assert!(size(r#"{"op": "path", "params": {"d": "$shape"}}"#).pieces >= 1_000_000);
         assert!(size(r#"{"op": "path", "params": {"kind": "polygon", "sides": 300000}}"#).pieces >= 300_000);
         assert!(size(r#"{"op": "path", "params": {"kind": "polygon", "sides": "$n"}}"#).pieces >= 1_000_000);
-        assert!(size(r#"{"op": "path", "params": {"kind": "polygon", "sides": {"keys": [[0, 3], [1, 900000]]}}}"#).pieces >= 900_000);
+        assert!(
+            size(r#"{"op": "path", "params": {"kind": "polygon", "sides": {"keys": [[0, 3], [1, 900000]]}}}"#).pieces
+                >= 900_000
+        );
         assert!(size(r#"{"op": "path", "params": {"d": "M0 0L1 1", "dash": "$dash"}}"#).pieces >= 400_000);
         let points: Vec<String> = (0..4_000).map(|i| i.to_string()).collect();
-        assert!(size(&format!(r#"{{"op": "path", "params": {{"points": [{}]}}}}"#, points.join(","))).pieces >= 4_000);
+        assert!(
+            size(&format!(
+                r#"{{"op": "path", "params": {{"points": [{}]}}}}"#,
+                points.join(",")
+            ))
+            .pieces
+                >= 4_000
+        );
         let fine = size(r#"{"op": "path", "params": {"d": "M0 0H1000000", "rough": [2, 0.0001], "dash": [0, 0]}}"#);
         assert!(fine.pieces > 400_000 && fine.pieces < 500_000, "{}", fine.pieces);
         let drawn = |json: &str| {
@@ -621,12 +680,19 @@ mod tests {
         let rig = size(r#"{"op": "rig", "items": [{"id": "a"}, {"id": "b"}]}"#);
         assert_eq!((rig.nodes, rig.effects), (5, 0));
         // A chart is several for each value, and a camera one for each layer.
-        for (values, nodes) in [("[1, 2, 3]", 25), (r#"{"keys": [[0, [1, 2, 3, 4]], [1, [4, 3, 2, 1]]]}"#, 33)] {
-            let chart = format!(r#"{{"op": "block", "params": {{"kind": "bar_chart", "values": {values}, "labels": "a,b"}}}}"#);
+        for (values, nodes) in [
+            ("[1, 2, 3]", 25),
+            (r#"{"keys": [[0, [1, 2, 3, 4]], [1, [4, 3, 2, 1]]]}"#, 33),
+        ] {
+            let chart =
+                format!(r#"{{"op": "block", "params": {{"kind": "bar_chart", "values": {values}, "labels": "a,b"}}}}"#);
             assert_eq!(size(&chart).nodes, nodes, "{values}");
         }
         let layers: Vec<String> = (0..50).map(|i| format!(r#"{{"id": "i{i}", "source": "a"}}"#)).collect();
-        let scene = format!(r#"{{"a": {{"op": "solid"}}, "s": {{"op": "scene2d", "items": [{}]}}}}"#, layers.join(","));
+        let scene = format!(
+            r#"{{"a": {{"op": "solid"}}, "s": {{"op": "scene2d", "items": [{}]}}}}"#,
+            layers.join(",")
+        );
         let mut graph: BTreeMap<NodeId, Node> = serde_json::from_str(&scene).unwrap();
         let count = |g: &BTreeMap<NodeId, Node>| Size::of(g, &mut |_| None).nodes;
         assert_eq!(count(&graph), 1 + 101);
@@ -646,7 +712,10 @@ mod tests {
             (20_000, r#"{"grid": "$grid", "spacing": 9}"#),
             (20_000, r#"{"along": "$line"}"#),
             (20_000, r#"{"along": "M0 0H1000", "spacing": "$gap"}"#),
-            (5_000, r#"{"scatter": [0, 0, 9, 9], "count": {"keys": [[0, 1], [1, 5000]]}}"#),
+            (
+                5_000,
+                r#"{"scatter": [0, 0, 9, 9], "count": {"keys": [[0, 1], [1, 5000]]}}"#,
+            ),
             (20_000, r#"{"scatter": [0, 0, 9, 9], "count": {"expr": "9 * $n"}}"#),
             (10, r#"{"along": "M0 0H1000"}"#),
             (20_000, r#"{"along": "M0 0H1000000", "spacing": 0.01}"#),
@@ -660,19 +729,30 @@ mod tests {
     fn keys_formulas_and_words_are_counted() {
         let graph = |json: &str| -> Size {
             let nodes: BTreeMap<NodeId, Node> = serde_json::from_str(json).unwrap();
-            Size::of(&nodes, &mut |op| op.starts_with("p:").then(|| Size { nodes: 7, ..Size::default() }))
+            Size::of(&nodes, &mut |op| {
+                op.starts_with("p:").then(|| Size {
+                    nodes: 7,
+                    ..Size::default()
+                })
+            })
         };
         let keys: Vec<String> = (0..3_000).map(|i| format!("[{i}, [1, 2]]")).collect();
-        let s = graph(&format!(r#"{{"a": {{"op": "solid", "params": {{"x": {{"keys": [{}]}}, "y": [1, 2, 3]}}}}}}"#, keys.join(",")));
+        let s = graph(&format!(
+            r#"{{"a": {{"op": "solid", "params": {{"x": {{"keys": [{}]}}, "y": [1, 2, 3]}}}}}}"#,
+            keys.join(",")
+        ));
         assert_eq!(s.values, 3_000 * 3 + 3);
         let s = graph(r#"{"a": {"op": "solid", "params": {"x": {"expr": ["sin(t)", "cos(t) + 1"]}}}}"#);
         assert_eq!(s.values, 6 + 10);
         // In bones as well.
-        let s = graph(r#"{"a": {"op": "rig", "items": [{"id": "b", "pivot": [1, 2], "rotation": {"expr": "sin(t)"}}]}}"#);
+        let s =
+            graph(r#"{"a": {"op": "rig", "items": [{"id": "b", "pivot": [1, 2], "rotation": {"expr": "sin(t)"}}]}}"#);
         assert_eq!(s.values, 8);
         // What a part is given counts where it is given.
         let long = "x".repeat(500);
-        let s = graph(&format!(r#"{{"a": {{"op": "p:t", "params": {{"text": "{long}", "size": {{"expr": "1 + 1"}}}}}}}}"#));
+        let s = graph(&format!(
+            r#"{{"a": {{"op": "p:t", "params": {{"text": "{long}", "size": {{"expr": "1 + 1"}}}}}}}}"#
+        ));
         assert_eq!((s.letters, s.values, s.nodes), (500, 5, 7));
         // Copies of a text, also through what it is drawn by.
         let s = graph(&format!(
@@ -682,7 +762,11 @@ mod tests {
         ));
         assert_eq!(s.letters, 500 + 50 * 500);
         assert!(graph(r#"{"r": {"op": "repeater", "params": {"count": 5000}}}"#).effects >= 5_000);
-        assert!(graph(r#"{"r": {"op": "repeater", "params": {"count": "$n"}}}"#).too_much().is_some());
+        assert!(
+            graph(r#"{"r": {"op": "repeater", "params": {"count": "$n"}}}"#)
+                .too_much()
+                .is_some()
+        );
     }
 
     #[test]

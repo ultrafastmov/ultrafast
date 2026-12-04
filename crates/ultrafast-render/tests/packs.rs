@@ -187,17 +187,31 @@ fn a_part_too_long_for_one_kernel_stays_sharp() {
         names.push(format!("s{i}"));
     }
     nodes.insert("all".into(), json!({"op": "over", "inputs": names}));
-    nodes.insert("way".into(), json!({"op": "wave", "inputs": {"source": "all"}, "params": {"amplitude": 2}}));
+    nodes.insert(
+        "way".into(),
+        json!({"op": "wave", "inputs": {"source": "all"}, "params": {"amplitude": 2}}),
+    );
     p.write("many", json!({"about": "many shapes", "nodes": nodes, "output": "all"}));
-    p.write("waving", json!({"about": "many shapes", "nodes": nodes, "output": "way"}));
+    p.write(
+        "waving",
+        json!({"about": "many shapes", "nodes": nodes, "output": "way"}),
+    );
     let close = json!({"anchor": [160, 100], "position": [160, 100], "scale": 4});
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     for (part, how, params) in [
         ("many", "transform", close.clone()),
-        ("many", "camera2d", json!({"zoom": {"keys": [[0, 1], [2, 5]]}, "look": {"keys": [[0, [160, 100]], [2, [190, 80]]]}})),
+        (
+            "many",
+            "camera2d",
+            json!({"zoom": {"keys": [[0, 1], [2, 5]]}, "look": {"keys": [[0, [160, 100]], [2, [190, 80]]]}}),
+        ),
         ("waving", "transform", close),
     ] {
-        let (port, seen) = if how == "camera2d" { ("scene", "world") } else { ("source", "a") };
+        let (port, seen) = if how == "camera2d" {
+            ("scene", "world")
+        } else {
+            ("source", "a")
+        };
         let doc = p.doc(json!({"sky": {"op": "solid", "params": {"color": "#e8e2d6"}},
             "a": {"op": format!("toys:{part}")}, "world": {"op": "scene2d", "items": [{"source": "a", "parallax": 1}]},
             "z": {"op": how, "inputs": {port: seen}, "params": params},
@@ -226,7 +240,10 @@ fn a_part_too_long_for_one_kernel_stays_sharp() {
         let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(off <= 2, "{part} under {how}: {off}");
         // (It shows something.)
-        assert!(a.chunks_exact(4).filter(|p| *p != &a[..4]).count() > W * H / 20, "{part} under {how}");
+        assert!(
+            a.chunks_exact(4).filter(|p| *p != &a[..4]).count() > W * H / 20,
+            "{part} under {how}"
+        );
     }
 }
 
@@ -259,10 +276,19 @@ fn edits_bring_in_the_parts_they_name() {
 /// A drawing laid over itself, moved, `n` times: each time doubles it.
 fn doubled(n: usize) -> Value {
     let mut nodes = serde_json::Map::new();
-    nodes.insert("x0".into(), json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z", "color": "#c00000"}}));
+    nodes.insert(
+        "x0".into(),
+        json!({"op": "path", "params": {"d": "M0 0h9v9h-9Z", "color": "#c00000"}}),
+    );
     for i in 1..=n {
-        nodes.insert(format!("t{i}"), json!({"op": "transform", "inputs": {"source": format!("x{}", i - 1)}, "params": {"position": [i, 1]}}));
-        nodes.insert(format!("x{i}"), json!({"op": "over", "inputs": {"fg": format!("t{i}"), "bg": format!("x{}", i - 1)}}));
+        nodes.insert(
+            format!("t{i}"),
+            json!({"op": "transform", "inputs": {"source": format!("x{}", i - 1)}, "params": {"position": [i, 1]}}),
+        );
+        nodes.insert(
+            format!("x{i}"),
+            json!({"op": "over", "inputs": {"fg": format!("t{i}"), "bg": format!("x{}", i - 1)}}),
+        );
     }
     json!({"about": "x", "nodes": nodes, "output": format!("x{n}")})
 }
@@ -273,11 +299,16 @@ fn what_doubles_itself_is_refused_at_once() {
     let p = Packs::new("much");
     p.write("endless", doubled(45));
     p.write("twice", doubled(5));
-    let film = |op: &str| p.doc(json!({"a": {"op": op}, "sky": {"op": "solid"}, "o": {"op": "over", "inputs": ["sky", "a"]}}));
+    let film =
+        |op: &str| p.doc(json!({"a": {"op": op}, "sky": {"op": "solid"}, "o": {"op": "over", "inputs": ["sky", "a"]}}));
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let begun = std::time::Instant::now();
     let doc = film("toys:endless");
-    assert!(doc.pack_troubles().iter().all(|t| !t.error), "{:?}", doc.pack_troubles());
+    assert!(
+        doc.pack_troubles().iter().all(|t| !t.error),
+        "{:?}",
+        doc.pack_troubles()
+    );
     let e = r.render_rgba8(&doc, 0.0).err().expect("refused").to_string();
     assert!(e.contains("comes to more than 150000 nodes"), "{e}");
     assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
@@ -289,7 +320,19 @@ fn what_doubles_itself_is_refused_at_once() {
 #[test]
 fn curves_drawn_very_large_are_refused() {
     let p = Packs::new("large");
-    let d: String = (0..30_000).map(|i| format!("C{} {} {} {} {} {}", i * 37 % 90, i * 91 % 90, i * 53 % 90, i * 17 % 90, i * 71 % 90, i * 29 % 90)).collect();
+    let d: String = (0..30_000)
+        .map(|i| {
+            format!(
+                "C{} {} {} {} {} {}",
+                i * 37 % 90,
+                i * 91 % 90,
+                i * 53 % 90,
+                i * 17 % 90,
+                i * 71 % 90,
+                i * 29 % 90
+            )
+        })
+        .collect();
     p.write(
         "knot",
         json!({"about": "x", "params": {"scale": 1}, "output": "k",
@@ -297,13 +340,20 @@ fn curves_drawn_very_large_are_refused() {
     );
     let film = |scale: f64| {
         let knots: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
-        let mut nodes: serde_json::Map<String, Value> = knots.iter().map(|k| (k.clone(), json!({"op": "toys:knot", "params": {"scale": scale}}))).collect();
+        let mut nodes: serde_json::Map<String, Value> = knots
+            .iter()
+            .map(|k| (k.clone(), json!({"op": "toys:knot", "params": {"scale": scale}})))
+            .collect();
         nodes.insert("o".into(), json!({"op": "over", "inputs": knots}));
         p.doc(Value::Object(nodes))
     };
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let few = film(1.0);
-    assert!(few.pack_troubles().iter().all(|t| !t.error), "{:?}", few.pack_troubles());
+    assert!(
+        few.pack_troubles().iter().all(|t| !t.error),
+        "{:?}",
+        few.pack_troubles()
+    );
     let px = r.render_rgba8(&few, 0.0).unwrap().0;
     let e = r.render_rgba8(&film(1000.0), 0.0).err().expect("refused").to_string();
     assert!(e.contains("may come to 32000000 lines at most"), "{e}");

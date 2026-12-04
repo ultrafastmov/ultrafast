@@ -128,7 +128,12 @@ fn a_group_is_empty_outside_its_window() {
 #[test]
 fn a_shot_of_any_name_shows() {
     let mut r = renderer();
-    for (a, b) in [("empty", "next"), ("first", "empty"), ("__empty", "in"), ("same", "same")] {
+    for (a, b) in [
+        ("empty", "next"),
+        ("first", "empty"),
+        ("__empty", "in"),
+        ("same", "same"),
+    ] {
         let d = doc(
             shots(json!([{"id": a, "source": "red"}, {"id": b, "source": "blue", "start": 1}])),
             false,

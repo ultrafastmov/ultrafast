@@ -85,14 +85,19 @@ fn whatever_waits_is_answered() {
     std::thread::scope(|all| {
         let drawing = all.spawn(|| ask(at, "GET", "/slow", ""));
         begins.recv_timeout(Duration::from_secs(60)).unwrap();
-        let waiting: Vec<_> = (0..20).map(|_| all.spawn(|| ask(at, "POST", "/v1/frame", film))).collect();
+        let waiting: Vec<_> = (0..20)
+            .map(|_| all.spawn(|| ask(at, "POST", "/v1/frame", film)))
+            .collect();
         std::thread::sleep(Duration::from_millis(300));
         let begun = Instant::now();
         server::end_all("the memory is full");
         assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
         for one in waiting.into_iter().chain([drawing]) {
             let (status, said) = one.join().unwrap();
-            assert!(status == 503 && said.contains("the server is stopping"), "{status} {said}");
+            assert!(
+                status == 503 && said.contains("the server is stopping"),
+                "{status} {said}"
+            );
         }
         assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
         // And whatever comes now.

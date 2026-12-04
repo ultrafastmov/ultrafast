@@ -28,7 +28,10 @@ impl Unfinished {
         Unfinished::of(path, |path| {
             remove(path);
             let mine = format!(".ultrafast-export-{}-", std::process::id());
-            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let dir = path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
             for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 if f.file_name().to_string_lossy().starts_with(&mine) {
                     remove(&f.path());
@@ -91,7 +94,14 @@ mod tests {
         std::fs::create_dir_all(dir.join("parts")).unwrap();
         let file = |name: &str| dir.join(name);
         let sound = format!(".ultrafast-export-{}-0.wav", std::process::id());
-        for name in ["half.png", "film.partial.mp4", &sound, ".ultrafast-export-1-0.wav", "whole.png", "parts/part1.mp4"] {
+        for name in [
+            "half.png",
+            "film.partial.mp4",
+            &sound,
+            ".ultrafast-export-1-0.wav",
+            "whole.png",
+            "parts/part1.mp4",
+        ] {
             std::fs::write(file(name), "x").unwrap();
         }
         // (A list of its own: other tests' files stay.)
@@ -104,7 +114,14 @@ mod tests {
         let listed = all().iter().position(|(n, ..)| *n == film.0).unwrap();
         mine.push(all().remove(listed));
         take_away(&mut mine);
-        let left = ["half.png", "film.partial.mp4", &sound, ".ultrafast-export-1-0.wav", "whole.png", "parts"];
+        let left = [
+            "half.png",
+            "film.partial.mp4",
+            &sound,
+            ".ultrafast-export-1-0.wav",
+            "whole.png",
+            "parts",
+        ];
         assert_eq!(left.map(|n| file(n).exists()), [false, false, false, true, true, false]);
         // What is whole is no longer listed.
         let one = Unfinished::file(&file("one.png"));

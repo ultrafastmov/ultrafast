@@ -2606,7 +2606,12 @@ impl Scratch {
     fn unfinished(dir: &Path) -> crate::unfinished::Unfinished {
         crate::unfinished::Unfinished::of(dir, |dir| {
             let dir = Some(dir.to_path_buf());
-            drop(Scratch { dir, keep: false, _unfinished: None, _lock: None });
+            drop(Scratch {
+                dir,
+                keep: false,
+                _unfinished: None,
+                _lock: None,
+            });
         })
     }
 

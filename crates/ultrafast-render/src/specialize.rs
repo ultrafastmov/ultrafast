@@ -19,7 +19,10 @@ const DEPTH: usize = 32;
 pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool) -> Option<Document> {
     // (What an instance has a figure do names what is around it: its copy
     // says where that is.)
-    let nodes = doc.nodes.values().chain(doc.components.values().flat_map(|c| c.nodes.values()));
+    let nodes = doc
+        .nodes
+        .values()
+        .chain(doc.components.values().flat_map(|c| c.nodes.values()));
     let mut holds: BTreeSet<String> = nodes
         .filter(|n| names_things(&n.items))
         .flat_map(|n| goes_through(doc, &n.op))

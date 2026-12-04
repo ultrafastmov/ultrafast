@@ -103,9 +103,7 @@ fn named(spec: &str) -> (&str, Option<&str>) {
 /// A pack by its folder, or by name among those on this computer.
 fn find(spec: &str) -> Result<Arc<Pack>> {
     if Path::new(spec).join(MANIFEST).is_file() {
-        return Ok(Arc::new(
-            Pack::open(Path::new(spec)).map_err(anyhow::Error::msg)?,
-        ));
+        return Ok(Arc::new(Pack::open(Path::new(spec)).map_err(anyhow::Error::msg)?));
     }
     let (name, version) = named(spec);
     Store::beside(Path::new("."))
@@ -448,7 +446,9 @@ fn check(dir: &Path) -> Result<()> {
                 .into_iter()
                 .map(|i| json!({ "part": i.node, "severity": i.severity, "message": i.message }))
                 .collect();
-            let bad = |found: &[serde_json::Value], name: &str| found.iter().any(|i| i["part"] == name && i["severity"] == "error");
+            let bad = |found: &[serde_json::Value], name: &str| {
+                found.iter().any(|i| i["part"] == name && i["severity"] == "error")
+            };
             for name in &p.names() {
                 // (What it comes to when it is laid out, without drawing it.)
                 let why = match bad(&found, name) {
@@ -688,7 +688,10 @@ fn draw(r: &mut Renderer, p: &Arc<Pack>, page: &Page) -> Result<(usize, Vec<u8>)
 /// The names on a page, on its paper: text, size, weight and place.
 fn words_document(words: &[(String, u32, u32, usize, usize)], height: usize) -> Result<Document> {
     let mut nodes = serde_json::Map::new();
-    nodes.insert("paper".into(), json!({ "op": "solid", "params": { "color": "#f7f4ee" } }));
+    nodes.insert(
+        "paper".into(),
+        json!({ "op": "solid", "params": { "color": "#f7f4ee" } }),
+    );
     let mut layers = vec!["paper".to_string()];
     for (k, (text, size, weight, x, y)) in words.iter().enumerate() {
         nodes.insert(
@@ -784,7 +787,11 @@ fn paste(page: &mut [u8], at: [usize; 2], size: [usize; 2], cell: &[u8]) {
             for (c, v) in to.iter_mut().enumerate() {
                 let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
                     .iter()
-                    .map(|(i, k)| cell.get(4 * ((2 * y + k) * 2 * w + 2 * x + i) + c).copied().unwrap_or(0) as u32)
+                    .map(|(i, k)| {
+                        cell.get(4 * ((2 * y + k) * 2 * w + 2 * x + i) + c)
+                            .copied()
+                            .unwrap_or(0) as u32
+                    })
                     .sum();
                 let new = sum as f64 / 4.0;
                 *v = (*v as f64 + (new - *v as f64) * inside).round() as u8;
@@ -929,7 +936,8 @@ mod tests {
     #[test]
     fn pictures_fit_what_they_show() {
         let part = |b: [f64; 4]| {
-            let text = format!(r#"{{"about": "x", "bounds": {b:?}, "nodes": {{"x": {{"op": "solid"}}}}, "output": "x"}}"#);
+            let text =
+                format!(r#"{{"about": "x", "bounds": {b:?}, "nodes": {{"x": {{"op": "solid"}}}}, "output": "x"}}"#);
             Arc::new(Part::parse(&text).unwrap())
         };
         let group = |name: &str, n: usize, b: [f64; 4]| -> (String, Parts) {
@@ -942,12 +950,18 @@ mod tests {
         for columns in [4, 5, 8] {
             let mut shapes = [[0.4, 1.0, 1.8][[8, 5, 4].iter().position(|c| *c == columns).unwrap()]];
             let c = Cells::of(&mut shapes);
-            assert!(c.columns == columns && GAP + columns * (c.size[0] + GAP) <= PAGE, "{c:?}");
+            assert!(
+                c.columns == columns && GAP + columns * (c.size[0] + GAP) <= PAGE,
+                "{c:?}"
+            );
         }
         assert!(is_scene(&part([0.0, 0.0, 1920.0, 1080.0])));
         assert!(!is_scene(&part([-2600.0, -40.0, 2600.0, 700.0])));
         // Pages are no higher than they may be, and hold every part once.
-        let groups = [group("a", 70, [0.0, 0.0, 10.0, 10.0]), group("b", 3, [0.0, 0.0, 10.0, 30.0])];
+        let groups = [
+            group("a", 70, [0.0, 0.0, 10.0, 10.0]),
+            group("b", 3, [0.0, 0.0, 10.0, 30.0]),
+        ];
         let pages = paged(&groups);
         let mut seen = Vec::new();
         for page in &pages {
@@ -1006,7 +1020,10 @@ mod tests {
         // (A path from the root is unpacked under the folder, where nothing
         // takes it.)
         let outside = d.0.join("escaped.json");
-        let root = d.zip("root.zip", &[("pack.json", manifest), (&outside.to_string_lossy(), part)]);
+        let root = d.zip(
+            "root.zip",
+            &[("pack.json", manifest), (&outside.to_string_lossy(), part)],
+        );
         refused("a path from the root", &root, "no parts");
         // Through a link.
         let path = d.0.join("link.zip");
@@ -1041,7 +1058,10 @@ mod tests {
         }
         // Code, and files it would read.
         for (node, why) in [
-            (r#"{"op": "shader", "params": {"code": "x"}}"#, "packs may not use `shader`"),
+            (
+                r#"{"op": "shader", "params": {"code": "x"}}"#,
+                "packs may not use `shader`",
+            ),
             (
                 r#"{"op": "image", "params": {"src": "/home/me/secret.png"}}"#,
                 "names a file",

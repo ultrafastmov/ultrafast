@@ -414,18 +414,29 @@ fn rest_node<'a>(doc: &'a Document, c: &'a Component) -> Option<&'a Node> {
 fn given_presets(doc: &Document, prefix: &str, node: &Node) -> Vec<std::collections::BTreeMap<String, Param>> {
     use ultrafast_graph::settings::{PRESET, named};
     let mut params = node.params.clone();
-    let Some(Param::Text(s)) = params.get(PRESET) else { return vec![params] };
+    let Some(Param::Text(s)) = params.get(PRESET) else {
+        return vec![params];
+    };
     let Some(setting) = named(s) else { return vec![params] };
     let own = doc.components.get(prefix.trim_end_matches('/'));
     let said = own.into_iter().flat_map(|c| {
         let presets = c.presets.values().filter_map(|p| p.get(setting));
         c.params.get(setting).into_iter().chain(presets)
     });
-    let said: Vec<Param> = said.filter(|v| !matches!(v, Param::Text(s) if named(s).is_some())).cloned().collect();
+    let said: Vec<Param> = said
+        .filter(|v| !matches!(v, Param::Text(s) if named(s).is_some()))
+        .cloned()
+        .collect();
     params.remove(PRESET);
     let mut out = vec![params.clone()];
     for v in said {
-        out.push(params.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(PRESET.to_string(), v)]).collect());
+        out.push(
+            params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain([(PRESET.to_string(), v)])
+                .collect(),
+        );
     }
     out
 }
@@ -448,7 +459,10 @@ fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, Strin
         if item.sources().next().is_some() || !does {
             out.push((
                 format!("#{}", item.name(place)),
-                format!("an item of `{}` says what it does (`do`) or a `pose`, and shows no node", node.op),
+                format!(
+                    "an item of `{}` says what it does (`do`) or a `pose`, and shows no node",
+                    node.op
+                ),
                 "warning",
             ));
         }
@@ -470,7 +484,12 @@ fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, Strin
         let before: Vec<String> = ultrafast_graph::rig::Rig::of(to).1.into_iter().map(|w| w.why).collect();
         for w in ultrafast_graph::rig::Rig::of(&with).1 {
             if !before.contains(&w.why) {
-                let at = node.items.iter().enumerate().map(|(i, item)| item.name(i)).find(|n| *n == w.at);
+                let at = node
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| item.name(i))
+                    .find(|n| *n == w.at);
                 let at = at.map(|n| format!("#{n}")).unwrap_or_default();
                 out.push((at, w.why, if w.error { "error" } else { "warning" }));
             }
@@ -1333,14 +1352,22 @@ mod tests {
             (r#"{"id": "low", "do": "crowch", "at": 0.5, "until": 1.5}"#, false),
             (r#"{"id": "low", "do": "crouch", "at": 0.5, "utnil": 1.5}"#, false),
             (r#"{"id": "low", "do": "crouch", "at": "soon", "until": 1.5}"#, false),
-            (r#"{"id": "low", "do": "crouch", "at": 0.5, "until": 1.5, "arm": "left"}"#, false),
+            (
+                r#"{"id": "low", "do": "crouch", "at": 0.5, "until": 1.5, "arm": "left"}"#,
+                false,
+            ),
             (r#"{"id": "jump", "do": "startle"}"#, false),
             (r#"{"id": "low", "do": "crouch", "at": 1.5, "until": 0.5}"#, false),
         ] {
-            let here = film(format!(r#"{leg}, "who": {{"op": "rig", "items": [{bones}, {item}]}}"#), String::new());
+            let here = film(
+                format!(r#"{leg}, "who": {{"op": "rig", "items": [{bones}, {item}]}}"#),
+                String::new(),
+            );
             let inside = film(
                 format!(r#""who": {{"op": "person", "items": [{item}]}}"#),
-                format!(r#""person": {{"rest": "fig", "nodes": {{{leg}, "fig": {{"op": "rig", "items": [{bones}]}}}}, "output": "fig"}}"#),
+                format!(
+                    r#""person": {{"rest": "fig", "nodes": {{{leg}, "fig": {{"op": "rig", "items": [{bones}]}}}}, "output": "fig"}}"#
+                ),
             );
             assert_eq!(inside, here, "{item}");
             assert_eq!(here.is_empty(), fine, "{item}: {here:?}");

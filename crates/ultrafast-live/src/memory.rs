@@ -217,7 +217,9 @@ fn watch(begins: bool) {
         go_on();
         return;
     }
-    let Some(host) = ultrafast_gpu::host_memory() else { return };
+    let Some(host) = ultrafast_gpu::host_memory() else {
+        return;
+    };
     let kept = KEPT.load(Ordering::SeqCst).min(own);
     let said = std::env::var(MOST_VAR).ok().and_then(|v| v.trim().parse().ok());
     let other = own - kept;
@@ -271,7 +273,10 @@ fn watching() {
             (packs, film) => {
                 // (The memory isn't known here.)
                 let Some(now) = now(&mut left) else { return };
-                let waits = [packs.map(|turn| look(turn, now)), film.map(|turn| server::look(turn, now))];
+                let waits = [
+                    packs.map(|turn| look(turn, now)),
+                    film.map(|turn| server::look(turn, now)),
+                ];
                 waits.into_iter().flatten().min().unwrap_or(50)
             }
         };
@@ -484,7 +489,9 @@ pub fn room_for_a_frame(let_go: impl FnOnce(), stop: impl Fn() -> bool) -> Resul
         // Nobody else draws: one goes on, the first to say so.
         let waiting = WAITING.load(Ordering::SeqCst);
         if ultrafast_gpu::several() <= waiting
-            && WAITING.compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            && WAITING
+                .compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
         {
             begin();
             return Ok(());
@@ -641,7 +648,11 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn at(free: u64, own: u64, other: u64) -> Now {
-        let host = HostMemory { total: 48 * GB, free, swap: 0 };
+        let host = HostMemory {
+            total: 48 * GB,
+            free,
+            swap: 0,
+        };
         let fills = 0;
         Now {
             host,
@@ -656,7 +667,11 @@ mod tests {
         const MB: u64 = 1 << 20;
         // (As fourteen programs fill a computer of 8 GB, and as one does.)
         let stops = |free: u64, own: u64, fills: u64| {
-            let host = HostMemory { total: 8 * GB, free, swap: 0 };
+            let host = HostMemory {
+                total: 8 * GB,
+                free,
+                swap: 0,
+            };
             let other = 60 * MB;
             let now = Now {
                 host,
