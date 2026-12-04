@@ -772,6 +772,12 @@ pub struct Renderer {
     mb_off: bool,
     /// Bytes of resident slot textures before unused ones are given back.
     slot_budget: u64,
+    /// What the program held as the last frame began, while a film is held to
+    /// a limit of memory (see [`Renderer::room_near_limit`]).
+    held_at: Option<u64>,
+    /// The most the program held more as a frame began than as the one before
+    /// it began, since the document was planned.
+    frame_took: u64,
     /// Frames are rendered once each, in order (an export): no seeking
     /// back, so simulations keep no checkpoints.
     pub(crate) sequential: bool,
@@ -927,6 +933,8 @@ impl Renderer {
             memory_wait: std::time::Duration::ZERO,
             mb_off: false,
             slot_budget: 0,
+            held_at: None,
+            frame_took: 0,
             sequential: false,
             out_size: None,
             view: View { px: 1.0, w: 1, h: 1 },
@@ -1836,6 +1844,7 @@ impl Renderer {
         report.replanned = self.ensure_plan(doc, chains)?;
         report.plan_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.media_pending = 0;
+        self.room_near_limit(doc, t, report.replanned);
         // Under memory pressure (zooming layers replace big textures every
         // frame), finish the frames in flight and let go of what they and
         // the pool hold before starting another.
@@ -2069,6 +2078,76 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// While a film is held to a limit of memory (one with packs), and the
+    /// program would come near it if this frame took as much more as one did
+    /// before: what can't be seen at `t` (other shots of a sequence, layers
+    /// faded out) is given back before it is drawn, with what the pool keeps.
+    /// What frames show is kept, so a film of one shot draws as fast as before.
+    /// (On its own the renderer gives back only what it keeps past a third of
+    /// the GPU's memory, or when the GPU is nearly full: a driver that runs on
+    /// the CPU says all of the computer's memory is its own, so under a
+    /// film's limit neither comes.)
+    fn room_near_limit(&mut self, doc: &Document, t: f64, replanned: bool) {
+        let Some((own, most)) = ultrafast_gpu::memory_limit() else {
+            self.held_at = None;
+            return;
+        };
+        match (replanned, self.held_at) {
+            (true, _) => self.frame_took = 0,
+            (false, Some(at)) => self.frame_took = self.frame_took.max(own.saturating_sub(at)),
+            (false, None) => {}
+        }
+        self.held_at = Some(own);
+        if own.saturating_add(self.frame_took) <= most / 8 * 7 {
+            return;
+        }
+        let Some(mut active) = self.active.take() else { return };
+        let gone = self.let_go_of_unseen(&mut active, doc, t);
+        self.active = Some(active);
+        if gone > 0 {
+            self.pool.clear();
+            self.device.reclaim();
+            self.held_at = ultrafast_gpu::held_memory();
+        }
+    }
+
+    /// Gives back resident slots and kept raster textures that nothing drawn
+    /// at `t` uses, as [`Renderer::trim_slots`] gives back cold ones (not
+    /// simulations': they go on unseen). The bytes given back.
+    fn let_go_of_unseen(&mut self, active: &mut Active, doc: &Document, t: f64) -> u64 {
+        let live = match self.no_skip {
+            true => live_groups(&active.plan, At { t, frame: t }),
+            false => {
+                self.learn(&active.plan, doc);
+                live_shown(&active.plan, &self.facts, t, &[t])
+            }
+        };
+        let kept = |g: usize| live[g] || active.plan.groups[g].kind == GroupKind::Sim;
+        let slot_bytes = tex_bytes(active.slot_desc);
+        let mut gone = 0;
+        for s in 0..active.slots.len() {
+            if active.resident[s] && !active.slot_groups[s].iter().any(|&g| kept(g)) {
+                drop(std::mem::replace(&mut active.slots[s], self.placeholder.clone()));
+                active.resident[s] = false;
+                for &g in &active.slot_groups[s] {
+                    active.cache[g] = None;
+                }
+                gone += slot_bytes;
+            }
+        }
+        for g in 0..active.raster.len() {
+            if kept(g) || active.borrowed[g] {
+                continue;
+            }
+            if let Some(p) = active.raster[g].take() {
+                gone += tex_bytes(p.tex.desc());
+                active.drawn[g] = 0;
+                active.cache[g] = None;
+            }
+        }
+        gone
     }
 
     /// What the layers drawn now hold of GPU memory: (node or nodes, bytes),

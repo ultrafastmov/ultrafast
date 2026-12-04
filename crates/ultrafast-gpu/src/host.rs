@@ -198,6 +198,21 @@ pub fn when_taken(look: fn(u64)) {
     let _ = LOOK.set(look);
 }
 
+static LIMIT: OnceLock<fn() -> Option<(u64, u64)>> = OnceLock::new();
+
+/// `limit` says what this program holds and may hold, in bytes, while a film
+/// is held to a limit of memory (one with packs), and None otherwise: near it,
+/// what is drawn keeps less from one frame to the next.
+pub fn when_limited(limit: fn() -> Option<(u64, u64)>) {
+    let _ = LIMIT.set(limit);
+}
+
+/// What this program holds and may hold, in bytes, while a film is held to a
+/// limit of memory (see [`when_limited`]).
+pub fn memory_limit() -> Option<(u64, u64)> {
+    LIMIT.get().and_then(|limit| limit())
+}
+
 pub(crate) fn piece() -> u64 {
     PIECE.load(Ordering::Relaxed)
 }

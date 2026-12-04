@@ -81,6 +81,7 @@ static WATCH: OnceLock<(Ends, fn(&str))> = OnceLock::new();
 pub fn end_program(last: fn(&str)) {
     if WATCH.set((Ends::Program, last)).is_ok() {
         pack::when_used(watch);
+        ultrafast_gpu::when_limited(limit);
     }
 }
 
@@ -90,6 +91,7 @@ pub fn end_program(last: fn(&str)) {
 pub fn end_film(last: fn(&str)) {
     if WATCH.set((Ends::Film, last)).is_ok() {
         pack::when_used(watch);
+        ultrafast_gpu::when_limited(limit);
     }
 }
 

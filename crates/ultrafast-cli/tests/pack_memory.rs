@@ -596,3 +596,52 @@ fn an_exports_workers_make_room_for_each_other() {
     // (No frame of it; the folder named for them may be left, empty.)
     assert_eq!(std::fs::read_dir(d.0.join("small")).map_or(0, |f| f.count()), 0);
 }
+
+/// A sheet of a film whose shots each take a lot, one after another, is drawn
+/// under a limit that holds one shot and not all of them: what a shot no
+/// longer seen keeps is let go of. (A driver that runs on the CPU never says
+/// its GPU is full, so it was kept until the film was refused.)
+#[test]
+fn shots_no_longer_seen_make_room() {
+    let d = Dir::new("shots");
+    d.large_films(1);
+    let k = 4;
+    let nodes: Vec<String> =
+        (0..k).map(|i| format!(r#""p{i}": {{"op": "toys:soft", "params": {{"turn": {}}}}}"#, i * 7)).collect();
+    let items: Vec<String> = (0..k).map(|i| format!(r#"{{"id": "s{i}", "source": "p{i}", "duration": 1}}"#)).collect();
+    d.write(
+        "shots.json",
+        &format!(
+            r#"{{"version": 1, "format": {{"width": 1920, "height": 1080, "fps": 30, "duration": {k}}}, "packs": {{"toys": "1.0.0"}},
+                "nodes": {{{}, "film": {{"op": "sequence", "items": [{}]}}}}, "output": "film"}}"#,
+            nodes.join(", "),
+            items.join(", ")
+        ),
+    );
+    let sheet = |at: &str, limit: &str, out: &str| {
+        watched(&mut d.command(&["sheet", "shots.json", "--at", at, "--out", out], limit), &d)
+    };
+    let every = "0.5,1.5,2.5,3.5";
+    // (Its kernels first, compiled and kept on disk.)
+    let (ok, said, _) = sheet(every, "100000", "warm.png");
+    // (With a GPU, or a driver in its place.)
+    if !ok && (said.contains("no GPU") || said.contains("Vulkan")) {
+        return;
+    }
+    assert!(ok, "{said}");
+    let (ok, said, one) = sheet("0.5", "100000", "one.png");
+    assert!(ok, "{said}");
+    let (ok, said, all) = sheet(every, "100000", "all.png");
+    assert!(ok, "{said}");
+    // On a card, shots hold little of the computer's memory: nothing to show.
+    if all < one * 2 {
+        return;
+    }
+    for limit in [(one + all) / 2, one * 3 / 2] {
+        let out = format!("near{limit}.png");
+        let (ok, said, most) = sheet(every, &limit.to_string(), &out);
+        assert!(ok && !said.contains("stopped before"), "{limit} MB (one {one}, all {all}): {said}");
+        assert!(most <= limit + 16, "held {most} MB of {limit}");
+        assert!(d.0.join(&out).exists());
+    }
+}
