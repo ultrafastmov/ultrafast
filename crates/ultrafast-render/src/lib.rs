@@ -2718,7 +2718,7 @@ impl Renderer {
         let frame = TextureDesc {
             width: self.view.w,
             height: self.view.h,
-            format: PixelFormat::Rgba16Float,
+            format: PixelFormat::Rgba32Float,
             cpu_readable: false,
         };
         // Large outputs (a frame-sized slot, particles all over) go into a
@@ -2734,7 +2734,10 @@ impl Renderer {
             let first = acc.sum.is_none();
             let (sum, spare) = match acc.sum.take() {
                 Some(pair) => pair,
-                None => (self.pool.lease(&self.device, d)?, self.pool.lease(&self.device, d)?),
+                None => {
+                    let d = TextureDesc { format: PixelFormat::Rgba32Float, ..d };
+                    (self.pool.lease(&self.device, d)?, self.pool.lease(&self.device, d)?)
+                }
             };
             if first {
                 acc.origin = out.origin;
@@ -2811,7 +2814,7 @@ impl Renderer {
             let desc = TextureDesc {
                 width: bucket((u[2] / px).ceil() - x0),
                 height: bucket((u[3] / px).ceil() - y0),
-                format: PixelFormat::Rgba16Float,
+                format: PixelFormat::Rgba32Float,
                 cpu_readable: false,
             };
             let (mut a, mut b) = (
