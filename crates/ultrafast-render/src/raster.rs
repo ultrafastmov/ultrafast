@@ -129,6 +129,11 @@ impl Renderer {
         };
         let now = self.frame_no;
         let built = &mut self.built.get_mut(id).expect("just made")[at];
+        // (One that is zoomed until its numbers are too large is refused as
+        // it is where it has such numbers.)
+        if step > built.outline.top_step() {
+            return Err(too_many());
+        }
         let step = match built.outline.is_straight() {
             true => 0,
             false => step,

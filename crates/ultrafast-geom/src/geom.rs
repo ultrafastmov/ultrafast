@@ -139,20 +139,30 @@ pub struct Outline {
     groups: Vec<Option<[f32; 4]>>,
     images: Vec<GlyphImage>,
     units: usize,
+    /// The largest of its numbers.
+    reach: f64,
 }
 
 impl Outline {
     fn new(paths: Vec<(BezPath, f32, u32)>) -> Outline {
+        let reach = paths.iter().map(|p| reach(&p.0)).fold(0.0, f64::max);
         match paths.iter().all(|p| is_straight(&p.0)) {
             true => Outline {
                 straight: Some(Arc::new(Runs::of(&paths, 1.0, usize::MAX))),
+                reach,
                 ..Default::default()
             },
             false => Outline {
                 paths,
+                reach,
                 ..Default::default()
             },
         }
+    }
+
+    /// The [`size_step`] above which it is too large to draw.
+    pub fn top_step(&self) -> i32 {
+        top_step(self.reach)
     }
 
     /// A text's glyph units laid out (see [`Geometry::units`]).
@@ -284,6 +294,30 @@ pub fn size_step(stretch: f64) -> i32 {
 /// The size of a [`size_step`].
 pub fn size_of(step: i32) -> f64 {
     2f64.powf(step as f64 / SIZE_STEPS)
+}
+
+/// The largest of a path's numbers (infinite if one isn't a number).
+pub fn reach(path: &BezPath) -> f64 {
+    let far = |m: f64, p: Point| match p.x.is_finite() && p.y.is_finite() {
+        true => m.max(p.x.abs()).max(p.y.abs()),
+        false => f64::INFINITY,
+    };
+    path.elements().iter().fold(0.0, |m, el| match *el {
+        PathEl::MoveTo(a) | PathEl::LineTo(a) => far(m, a),
+        PathEl::QuadTo(a, b) => far(far(m, a), b),
+        PathEl::CurveTo(a, b, c) => far(far(far(m, a), b), c),
+        PathEl::ClosePath => m,
+    })
+}
+
+/// The [`size_step`] above which an outline whose largest number is `reach`
+/// is too large to draw ([`LARGEST`]).
+pub fn top_step(reach: f64) -> i32 {
+    match reach {
+        r if !r.is_finite() => i32::MIN,
+        r if r <= 0.0 => i32::MAX,
+        r => size_step(LARGEST / r),
+    }
 }
 
 /// Which half octave a [`size_step`] is in, from which a color glyph's bitmap
@@ -2311,6 +2345,8 @@ pub struct Lines {
     /// The lines of one so large that numbers of half the size don't do: as
     /// they are, not about the middle.
     pub exact: Vec<[Point; 2]>,
+    /// The [`size_step`] above which it is too large to draw.
+    pub top: i32,
 }
 
 /// Cuts `path` (a filled outline in its own space) into lines fine enough
@@ -2325,9 +2361,11 @@ pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
     for p in pts.iter().flatten() {
         b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
     }
+    let top = top_step(reach(path));
     if pts.is_empty() || !b.iter().all(|v| v.is_finite()) {
         return Lines {
             straight,
+            top,
             ..Default::default()
         };
     }
@@ -2338,6 +2376,7 @@ pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
         middle,
         half,
         straight,
+        top,
         lines: pts
             .iter()
             .map(|[a, b]| {

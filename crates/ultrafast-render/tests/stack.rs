@@ -811,6 +811,55 @@ fn shapes_far_larger_than_the_frame_match() {
     }
 }
 
+/// What is zoomed until its numbers are a billion px is refused, as path data
+/// with such numbers is, whichever engine draws it: before it is cut, still
+/// and moving, with curves and without, and seen at a smaller size first.
+#[test]
+fn what_is_zoomed_past_any_frame_is_refused() {
+    for d in ["M0 0h100v100h-100Z", "M0 0C100 0 100 100 0 100C-100 100 -100 0 0 0Z"] {
+        let film = |scale: Value, moving: bool| {
+            let mut nodes = json!({});
+            let mut layers = Vec::new();
+            for i in 0..9 {
+                let id = format!("s{i}");
+                let mut p = json!({"d": "M0 0L14 3L9 16Z", "color": "#22558899", "position": [20 + 30 * i, 20]});
+                if moving {
+                    p["position"] = json!({"keys": [{"t": 0, "v": [20 + 30 * i, 20], "ease": "linear"}, {"t": 2, "v": [40 + 25 * i, 150]}]});
+                }
+                nodes[&id] = json!({"op": "path", "params": p});
+                layers.push(id);
+            }
+            nodes["far"] =
+                json!({"op": "path", "params": {"d": d, "color": "#304050", "position": [100, 60], "scale": scale}});
+            layers.push("far".into());
+            let out = pile(&mut nodes, &layers);
+            doc(&nodes, &out)
+        };
+        for stack in [true, false] {
+            for moving in [false, true] {
+                let mut r = renderer(stack);
+                r.render_rgba8(&film(json!([9e6, 9e6]), moving), 0.5).unwrap();
+                for big in [1.2e7, 1e9, 1e12, 1e30, 1e200] {
+                    let e = r.render_rgba8(&film(json!([big, big]), moving), 0.5).map(|_| ());
+                    assert!(
+                        matches!(&e, Err(RenderError::Endless(id)) if id == "far"),
+                        "{d} at {big}, stack: {stack}, moving: {moving}: {e:?}"
+                    );
+                }
+            }
+            // The same film, first small and then past it.
+            let grows = json!({"keys": [{"t": 0, "v": [1, 1], "ease": "linear"}, {"t": 2, "v": [1e9, 1e9]}]});
+            let (grows, mut r) = (film(grows, true), renderer(stack));
+            r.render_rgba8(&grows, 0.005).unwrap();
+            assert!(
+                matches!(r.render_rgba8(&grows, 1.5), Err(RenderError::Endless(_))),
+                "{d}, stack: {stack}"
+            );
+            r.render_rgba8(&grows, 0.005).unwrap();
+        }
+    }
+}
+
 /// Big curves, and thin strokes of them, under a camera that turns (36 degrees
 /// in a second) at `size`.
 fn turning(size: f64) -> Document {

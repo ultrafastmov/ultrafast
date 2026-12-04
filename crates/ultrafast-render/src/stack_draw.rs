@@ -411,6 +411,10 @@ impl Kept {
                     })
                 }
             };
+            // (Zoomed until its numbers are too large.)
+            if w.level > geom::top_step(geom::reach(&outline)) {
+                return Err(too_many(w.shape));
+            }
             let lines = geom::cut(&outline, level_scale(w.level), room, EXACT);
             if most < usize::MAX {
                 left.store(room.saturating_sub(lines.lines.len()), Ordering::Relaxed);
@@ -831,6 +835,9 @@ impl Moment<'_> {
             _ => Vec::new(),
         };
         let most = f.at[placed..].iter().map(|m| m.stretch().0).fold(0.0, f64::max);
+        if most == f64::INFINITY {
+            return Err(crate::raster::too_many(self.doc, &pn.id));
+        }
         if !(most > 1e-9 && most.is_finite()) {
             f.at.truncate(placed);
             f.paint.truncate(painted);
@@ -1384,10 +1391,9 @@ impl Renderer {
             usize::MAX => usize::MAX,
             _ => crate::raster::MOST_LINES,
         };
-        let items = frame.items(most).map_err(|shape| {
-            let id = plan.nodes[tree.shapes[shape].node].id.clone();
-            RenderError::TooManyLines(id, crate::raster::MOST_LINES)
-        })?;
+        let items = frame
+            .items(most)
+            .map_err(|shape| crate::raster::too_many(doc, &plan.nodes[tree.shapes[shape].node].id))?;
         // (What picking and inspection read; an export asks for neither.)
         let bounds: Vec<(usize, [f64; 4])> = match self.sequential {
             true => Vec::new(),
@@ -1714,6 +1720,7 @@ fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2], most: usize) ->
         lines,
         straight: true,
         exact: Vec::new(),
+        top: i32::MAX,
     })
 }
 
@@ -1787,6 +1794,9 @@ impl<'a> Frame<'a> {
                     let Some(cut) = self.kept.cut(*index, *key, *level) else {
                         continue;
                     };
+                    if *level > cut.lines.top {
+                        return Err(*index);
+                    }
                     if cut.lines.lines.is_empty() {
                         continue;
                     }
