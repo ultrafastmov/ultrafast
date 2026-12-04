@@ -1500,9 +1500,28 @@ mod tests {
         );
         assert_eq!(jumps(&r, 0.0, 4.0), Vec::new());
         let lean = |t: f64| spot(&r, "torso", [0.0, -150.0], t)[0];
-        assert!(lean(0.1) > 2.0 && lean(3.9) < -2.0, "{} {}", lean(0.1), lean(3.9));
+        assert!(lean(0.1) > 1.0 && lean(3.9) < -2.0, "{} {}", lean(0.1), lean(3.9));
         let moved: Vec<f64> = (1..400).map(|k| (lean(0.01 * k as f64) - lean(0.01 * (k - 1) as f64)).abs()).collect();
         assert!(moved.iter().all(|d| *d < 0.4), "{moved:?}");
+    }
+
+    /// A place to reach that comes up from low ahead of it to beside its hips
+    /// (as a hand let go goes back to its own reach) only ever needs less of a
+    /// lean, and the lean ends without a jolt.
+    #[test]
+    fn its_lean_only_lessens_as_what_it_reaches_comes_nearer() {
+        let r = does(r#""reach_arm":{"keys":[[0,[40,-20]],[4,[10,-112]]]}"#, r#"{"do":"crouch","at":9}"#);
+        let b = r.bone("torso").unwrap();
+        let lean = |t: f64| r.at(t)[ROOT + PER_BONE * b + 2];
+        let all: Vec<f64> = (0..=4000).map(|k| lean(k as f64 / 1000.0)).collect();
+        assert!(all[0].abs() > 5.0 && all[4000].abs() < 1e-9, "{} {}", all[0], all[4000]);
+        let steps: Vec<f64> = all.windows(2).map(|w| (w[1] - w[0]) * all[0].signum()).collect();
+        let more = steps.iter().position(|d| *d > 1e-9);
+        assert!(more.is_none(), "it leans more again at {:?} s", more.map(|k| k as f64 / 1000.0));
+        // (A step in its pace stays as big however finely it is looked at.)
+        let most = steps.iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+        let turns = steps.windows(2).fold(0.0_f64, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(turns < 0.1 * most, "its lean changes pace at once: {turns} of {most}");
     }
 
     /// A mouth that is told nothing opens from how it was drawn, and shuts to

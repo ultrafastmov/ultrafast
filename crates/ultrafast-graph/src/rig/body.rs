@@ -444,14 +444,19 @@ impl Rig {
             let (lean, by) = self.bent(of(u), body);
             length(sub(to, self.joint(a, body, lean, by).0)) / long.max(1e-9)
         };
-        // As far as is easy for an arm at first, then only as far as it must.
+        // As far as is easy for an arm at first, then only as far as it must:
+        // the more it leans, the more of its length its arm gives, all it may
+        // by a small lean already. One lean that is enough for both, so a place
+        // that comes nearer never needs more of it; and it starts and ends
+        // without a jolt.
         const EASY: f64 = 0.88;
+        let gives = |x: f64| {
+            let u = (x / 0.1).clamp(0.0, 1.0);
+            EASY.min(most) + (most - EASY).max(0.0) * u * (2.0 - u)
+        };
         let forth = |dir: f64| {
-            let need = |stretch: f64| enough(|x| off(dir * x) - stretch);
-            match need(EASY.min(most)) {
-                easy if easy > 0.0 => easy + (need(most) - easy) * smooth(easy / 0.4),
-                _ => 0.0,
-            }
+            let x = enough(|x| off(dir * x) - gives(x));
+            x * smooth(x / 0.03)
         };
         // Toward it: ahead or below, unless it is well behind.
         let beyond = |x: f64, band: f64| smooth(x / (band * long.max(1e-9)) + 0.5);
