@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit};
 use ultrafast_render::plan::GroupKind;
-use ultrafast_render::{FrameReport, Renderer};
+use ultrafast_render::{FrameReport, RenderError, Renderer};
 
 const W: u32 = 320;
 const H: u32 = 180;
@@ -798,7 +798,10 @@ fn shapes_far_larger_than_the_frame_match() {
         assert!(worst <= 3 && off < 40, "worst {worst}, {off} off by more than 2");
         let (a, report) = renderer(true).render_rgba8(&near, 0.5).unwrap();
         assert_eq!(report.mb_samples > 1, moving);
-        for big in [60_000.0, 140_000.0, 3e6, 1e8, 1e12] {
+        // (Path data of a billion and more is refused in any film.)
+        let refused = renderer(true).render_rgba8(&reaching(1e12, moving), 0.5);
+        assert!(matches!(refused, Err(RenderError::Endless(_))));
+        for big in [60_000.0, 140_000.0, 3e6, 1e8, 9e8] {
             let mut r = renderer(true);
             let (b, _) = r.render_rgba8(&reaching(big, moving), 0.5).unwrap();
             assert!(stacks(&r) > 0);
