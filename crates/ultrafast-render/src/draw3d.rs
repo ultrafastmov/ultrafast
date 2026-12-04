@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The most triangles a 3D scene draws. (Films' scenes draw 74,000 at most; 60
+/// round solids of 256 rings, 16 million, took a driver that runs on the
+/// processor more than 2 GB in one draw.)
+pub(crate) const MOST_TRIANGLES: u64 = 2_000_000;
+
 /// Hash of every parameter a 3D pass depends on, for static caching.
 pub(crate) fn scene_key(plan: &Plan, g: &plan::Group, doc: &Document, t: At) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -535,6 +540,7 @@ impl Renderer {
         let mut draws_params: Vec<MeshDraw> = Vec::new();
         let mut scene_min = [f32::MAX; 3];
         let mut scene_max = [f32::MIN; 3];
+        let mut triangles = 0u64;
         for &o in &meshes {
             let pn = &plan.nodes[o];
             let node = &doc.nodes[&pn.id];
@@ -575,6 +581,17 @@ impl Renderer {
                 three
                     .meshes
                     .insert(key.clone(), (vb, ib, m.indices.len() as u32, [lo, hi]));
+            }
+            // (A driver draws a scene at once, and can't be stopped meanwhile.)
+            triangles += three.meshes[&key].2 as u64 / 3;
+            if triangles > MOST_TRIANGLES {
+                return Err(RenderError::BadParam {
+                    node: pn.id.clone(),
+                    param: "segments".into(),
+                    reason: format!(
+                        "this 3D scene draws more than {MOST_TRIANGLES} triangles; use fewer `segments` and `rings`, or fewer solids"
+                    ),
+                });
             }
             let p = Params { node, t: lt };
             let model = p.model();
