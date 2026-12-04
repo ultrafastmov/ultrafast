@@ -102,18 +102,30 @@ list is refused, so a setting that is added to ultrafast later is refused too, u
 - names a file, an address, or a font that doesn't come with ultrafast, so that a pack never has anything opened or downloaded (a film may
   give a picture or a font to a setting that has no default);
 - gives words where none belong, or words in another shape than that place takes (a color, a plain word, a path, letters);
-- gives a path to a setting (a part's paths are its own), emoji, or letters the fonts that come with ultrafast don't have;
+- gives a path to a setting (a part's paths are its own), a path with a number beyond 1,000,000, emoji, or letters the fonts that come with
+  ultrafast don't have;
 - uses a part of another pack;
-- is far larger than a drawing needs: more than 5,000 nodes (a bone counts two), 100 on top of one another, 20,000 copies, 2 million lines and curves (with all copies, dashes and
+- is far larger than a drawing needs: more than 5,000 nodes (a bone counts two), 100 on top of one another (bones that hang from one another too), 20,000 copies, 2 million lines and curves (with all copies, dashes and
   rough edges), 64 effects (weather, smoke, blurs), 400 fills and shapes (a gradient counts 3, an effect 6), 50,000 letters, or 200,000 keys and
   steps of formulas;
 - has long or many-lined descriptions (agents read them, so they are short and shown as the author's words).
 
 A film may take at most 60,000 nodes, 100,000 copies, 20 million lines and curves and 500 effects from all its packs together (about twenty
-rich shots in one document). On Linux, while a film
-uses packs, the program holds at most what it held and half of the memory that was free when it began (`ULTRAFAST_PACK_MEMORY_MB` says another
-amount). At more, or when the computer's memory is nearly full, it stops, says so, and leaves nothing half-written. Films without packs run as
-they always have.
+rich shots in one document), and what it takes may come to 150,000 nodes once it is laid out: a chart is eight nodes for each value, a layer is
+drawn for each camera that shows it, and what is moved over itself doubles each time. (`uf pack check` says so of a part, and drawing it fails.)
+
+Curves come to more lines the larger they are drawn: what such a film draws may come to 32 million lines.
+
+While a film that uses packs is worked on, the program may hold what it held and, for packs, half of the memory that was free when it began, but
+at most 2 GB and 3 KB for each pixel of its picture (8 GB at 1080p), and 16 GB at most; `ULTRAFAST_PACK_MEMORY_MB` says another amount, larger or
+smaller. It also counts as too much when the computer's memory is nearly
+full and packs took part of it. A command then stops, says so, and leaves nothing half-written. In `uf mcp` and `uf serve`, which have several
+films, only that call or request fails (on the server with 413 `over_limit`, limit `pack_memory`), what it took is given back, and the rest goes
+on. Each film has the whole limit: what earlier films with packs left is given back when it is more than 1 GB (2 GB in `uf mcp`; never more than a
+quarter of the limit). In `uf mcp` the films that were longest not worked on are let go for it and read again when they are asked for, and a call
+that goes over although earlier films kept some is tried once more, with all of it given back. Only if the memory fills up all the same does the program itself stop, answering whatever waits (503). Films without packs are watched
+on a server alone, where one may take all memory but the last of it ([SELF_HOST.md](service/SELF_HOST.md), Memory), and run elsewhere as they always have. The watch begins before a film's parts are read, so it minds checks as well as drawing. (On Linux, and on macOS,
+where that part has been compiled but not run yet.)
 
 Links, odd names and huge archives are refused before anything is unpacked into place. Other files in a folder (programs, notes) are left
 where they are, and `uf pack add` names them. Once a pack is added it doesn't change: one that was

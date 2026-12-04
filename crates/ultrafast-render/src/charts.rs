@@ -29,10 +29,20 @@ const PALETTE: &[&str] = &[
     "#ffd23f", "#4d7cff", "#36d6a0", "#b18cff", "#ff9f43", "#5ad1ff", "#f6f3ee",
 ];
 
+/// The most values a chart has. (Films' charts have ten; each value is a bar
+/// or a point with its label, and 100,000 of them took gigabytes.)
+pub(crate) const MOST_VALUES: usize = 10_000;
+
 fn values(node: &Node) -> Result<Vec<f64>, String> {
     let v = node.params.get("values").and_then(|p| p.eval(0.0)).unwrap_or_default();
     if v.is_empty() {
         return Err("a chart needs `values` (a list of numbers)".into());
+    }
+    if v.len() > MOST_VALUES {
+        return Err(format!(
+            "a chart has at most {MOST_VALUES} values, and this one has {}",
+            v.len()
+        ));
     }
     Ok(v)
 }

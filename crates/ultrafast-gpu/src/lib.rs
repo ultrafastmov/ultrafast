@@ -13,7 +13,10 @@
 
 mod host;
 mod stats;
-pub use host::{HostMemory, held_memory, host_memory};
+pub use host::{
+    HostMemory, allow_memory, drawing, go_on, halt, halted, held_memory, host_memory, largest_drawn, look_every,
+    may_go_on, mind, when_taken,
+};
 pub use stats::TransferStats;
 
 #[cfg(backend_metal)]
@@ -128,6 +131,9 @@ pub enum GpuError {
     /// process to) and the same call can succeed.
     #[error("out of GPU memory: {}", .0)]
     OutOfMemory(MemoryShortage),
+    /// What is being drawn gets nothing more (see [`halt`]).
+    #[error("{0}")]
+    Halted(String),
 }
 
 impl GpuError {

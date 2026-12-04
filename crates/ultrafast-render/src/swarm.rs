@@ -5,7 +5,7 @@
 //! `particles`: any frame renders in any order.
 
 use crate::RenderError;
-use crate::geom::Fonts;
+use crate::geom::{Fonts, PathTrouble, fits, read_path};
 use crate::ops::{parse_hex, srgb_to_linear, text};
 use crate::particles::{Particles, STRIDE, hash};
 use std::collections::HashMap;
@@ -62,6 +62,13 @@ fn color(node: &Node, name: &str, t: f64, d: [f64; 4]) -> [f64; 4] {
     }
 }
 
+/// How finely outlines are cut, and the most lines that one of them comes to.
+const CUT: f64 = 0.4;
+const MOST_EDGES: usize = 100_000;
+/// The most looks at edges for points (each edge is looked at for every place
+/// that is tried).
+const MOST_LOOKS: f64 = 2e9;
+
 /// Uniform points inside the filled outlines (nonzero rule).
 fn sample_inside(paths: &[kurbo::BezPath], count: usize, seed: u32) -> Vec<[f32; 2]> {
     let mut edges: Vec<[f64; 4]> = Vec::new();
@@ -69,7 +76,7 @@ fn sample_inside(paths: &[kurbo::BezPath], count: usize, seed: u32) -> Vec<[f32;
     for p in paths {
         let mut start = kurbo::Point::ZERO;
         let mut last = kurbo::Point::ZERO;
-        kurbo::flatten(p.iter(), 0.4, |el| match el {
+        kurbo::flatten(p.iter(), CUT, |el| match el {
             kurbo::PathEl::MoveTo(q) => {
                 if last != start {
                     edges.push([last.x, last.y, start.x, start.y]);
@@ -113,7 +120,8 @@ fn sample_inside(paths: &[kurbo::BezPath], count: usize, seed: u32) -> Vec<[f32;
     };
     let mut out = Vec::with_capacity(count);
     let mut k = 0u32;
-    while out.len() < count && k < (count as u32).saturating_mul(60).max(1000) {
+    let most = ((count as u32).saturating_mul(60).max(1000) as f64).min(MOST_LOOKS / edges.len() as f64) as u32;
+    while out.len() < count && k < most {
         let x = b[0] + (b[2] - b[0]) * hash(seed, k, 101);
         let y = b[1] + (b[3] - b[1]) * hash(seed, k, 102);
         k += 1;
@@ -154,10 +162,13 @@ fn homes(
     let count = num(node, "count", t, 4000.0).clamp(1.0, 200_000.0) as usize;
     let seed = num(node, "seed", t, 1.0) as u32;
     let paths: Vec<kurbo::BezPath> = if let Some(d) = text(node, "d") {
-        let p = kurbo::BezPath::from_svg(d).map_err(|e| RenderError::BadParam {
-            node: id.into(),
-            param: "d".into(),
-            reason: format!("invalid SVG path data: {e}"),
+        let p = read_path(d).map_err(|e| match e {
+            PathTrouble::Endless => RenderError::Endless(id.into()),
+            PathTrouble::Invalid(e) => RenderError::BadParam {
+                node: id.into(),
+                param: "d".into(),
+                reason: format!("invalid SVG path data: {e}"),
+            },
         })?;
         let pos = vec2(node, "position", t, [0.0, 0.0]);
         vec![kurbo::Affine::translate((pos[0], pos[1])) * p]
@@ -175,6 +186,10 @@ fn homes(
             .map(|(p, _, _)| p)
             .collect()
     };
+    // (Before they are cut.)
+    if paths.iter().any(|p| fits(p, CUT, MOST_EDGES).is_err()) {
+        return Err(RenderError::Endless(id.into()));
+    }
     let v = Arc::new(sample_inside(&paths, count, seed));
     if cache.len() > 64 {
         cache.clear();
@@ -269,4 +284,44 @@ pub fn evaluate(
         bounds = [0.0; 4];
     }
     Ok(Particles { data, count, bounds })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn points(params: &str) -> Result<usize, RenderError> {
+        let node: Node = serde_json::from_str(&format!(r#"{{"op": "swarm", "params": {{{params}}}}}"#)).unwrap();
+        let mut cache = HashMap::new();
+        evaluate("s", &node, 0.0, &mut Fonts::new(), Path::new("."), &mut cache).map(|p| p.count)
+    }
+
+    #[test]
+    fn what_is_too_large_is_refused_before_it_is_cut() {
+        for n in ["1e10", "1e15", "1e18", "1e30", "1e48", "1e60", "1e300"] {
+            for shape in [
+                format!(r#""d": "M0 0C{n} 0 {n} {n} 0 {n}Z", "count": 50"#),
+                format!(r#""d": "M0 0A{n} {n} 0 1 1 {n} {n}Z", "count": 50"#),
+                format!(r#""text": "hello", "size": {n}, "count": 50"#),
+            ] {
+                assert!(
+                    matches!(points(&shape), Err(RenderError::Endless(id)) if id == "s"),
+                    "{shape}: {:?}",
+                    points(&shape).map_err(|e| e.to_string())
+                );
+            }
+        }
+        assert_eq!(points(r#""d": "M0 0h90v90h-90Z", "count": 50"#).unwrap(), 50);
+        assert!(points(r#""text": "hello", "size": 90, "count": 50"#).unwrap() > 0);
+    }
+
+    #[test]
+    fn points_are_not_looked_for_without_end() {
+        // (A thin line in a very large box: hardly any place tried is inside.)
+        let begun = std::time::Instant::now();
+        let many = format!("M0 0{}", "l9 0l0 9l-9 0l0 -9".repeat(20_000));
+        let params = format!(r#""d": "{many}", "count": 200000"#);
+        points(&params).unwrap();
+        assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
+    }
 }

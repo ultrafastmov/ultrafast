@@ -40,7 +40,7 @@
 //!   needs (see `Renderer::fineness`).
 
 use std::collections::{BTreeMap, HashMap};
-use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing, stopped};
 
 /// Pixelwise ops: transforming their inputs is the same as transforming
 /// their output.
@@ -398,13 +398,13 @@ fn shared(flat: &Flat, known: &mut Known) -> Vec<(NodeId, NodeId)> {
 
 /// A copy of the node `id` for the transform `t`, with everything under it
 /// when it is evaluated whole inside a kernel. Returns its id.
-fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known) -> NodeId {
-    let deep = below(&flat.doc.nodes, id, known).inline;
+fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known, most: usize) -> NodeId {
+    let deep = flat.doc.nodes.len() <= most && !stopped() && below(&flat.doc.nodes, id, known).inline;
     let name = format!("{id}/{t}");
     let mut copy = flat.doc.nodes[id].clone();
     if deep {
         for s in copy.inputs.values_mut() {
-            *s = copy_for(flat, t, s, known);
+            *s = copy_for(flat, t, s, known, most);
         }
     }
     if let Some(c) = flat.chains.get(id).cloned() {
@@ -414,18 +414,22 @@ fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known) -> NodeId {
     name
 }
 
-/// Gives each transform over a shared layer its own copy of it.
-fn unshare(flat: &mut Flat) {
+/// Gives each transform over a shared layer its own copy of it. False if
+/// that comes to more than `most` nodes.
+fn unshare(flat: &mut Flat, most: usize) -> bool {
     // A copied transform reads what it moves once more, so this repeats
     // until the layers at the bottom have one reader each.
     let mut known = Known::new();
     loop {
         let found = shared(flat, &mut known);
-        if found.is_empty() {
-            return;
+        if found.is_empty() || flat.doc.nodes.len() > most {
+            return flat.doc.nodes.len() <= most;
         }
         for (t, s) in found {
-            let id = copy_for(flat, &t, &s, &mut known);
+            if stopped() {
+                return false;
+            }
+            let id = copy_for(flat, &t, &s, &mut known, most);
             let n = flat.doc.nodes.get_mut(&t).expect("transform");
             n.inputs.insert("source".into(), id);
         }
@@ -467,6 +471,8 @@ struct Push<'a> {
     nodes: &'a mut BTreeMap<NodeId, Node>,
     chains: &'a mut HashMap<NodeId, Vec<Timing>>,
     known: Known,
+    /// More nodes than this is too many.
+    most: usize,
 }
 
 impl Push<'_> {
@@ -501,7 +507,7 @@ impl Push<'_> {
             return id.clone();
         }
         let id = format!("{t}~{n}");
-        if worth_moving(self.nodes, n, &mut self.known) {
+        if self.nodes.len() <= self.most && !stopped() && worth_moving(self.nodes, n, &mut self.known) {
             let mut copy = self.nodes[n].clone();
             let inputs: Vec<(String, String)> = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
             for (port, src) in inputs {
@@ -551,8 +557,9 @@ impl Push<'_> {
 
 /// Pushes every transform that moves more than a small picture down onto
 /// the layers under it. The transform's own id then holds the moved
-/// composite, so its consumers are unchanged.
-pub fn distribute(flat: &mut Flat) {
+/// composite, so its consumers are unchanged. False, and nothing to be drawn,
+/// if that comes to more than `most` nodes: each copy of a copy doubles it.
+pub fn distribute(flat: &mut Flat, most: usize) -> bool {
     let doc = &flat.doc;
     // Inner transforms first (sources before consumers), so an outer one
     // reaches layers an inner one has already moved.
@@ -568,8 +575,12 @@ pub fn distribute(flat: &mut Flat) {
         nodes: &mut flat.doc.nodes,
         chains: &mut flat.chains,
         known,
+        most,
     };
     for t in order {
+        if p.nodes.len() > most || stopped() {
+            return false;
+        }
         // (As it is by now: the transform of a transform moves what that one
         // gave way to.)
         let Some(n) = p.nodes.get(&t).filter(|n| n.op == "transform") else {
@@ -599,7 +610,7 @@ pub fn distribute(flat: &mut Flat) {
             }
         }
     }
-    unshare(flat);
+    unshare(flat, most)
 }
 
 /// What transforms still stretch in a document they were pushed through, as

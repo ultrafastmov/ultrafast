@@ -16,11 +16,13 @@ mod flatten;
 mod items;
 pub mod mix;
 pub mod pack;
+pub mod path_text;
 pub mod points;
 pub mod rig;
 pub mod sequence;
 pub mod settings;
 pub mod snap;
+mod stop;
 mod timing;
 mod vals;
 
@@ -33,6 +35,7 @@ pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef, names_apart};
 pub use mix::Mix;
 pub use points::Point;
+pub use stop::{stop, stopped};
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
@@ -76,8 +79,16 @@ impl MotionBlur {
     /// Px of motion one sample covers when the count adapts.
     pub const SPACING: f64 = 2.0;
 
+    /// The most samples a frame takes, whatever it asks for. (Films ask for
+    /// up to 128; each takes time, and memory for what moves.)
+    pub const MOST: u32 = 1024;
+
     /// Samples for a frame whose fastest layer moves `px` over the shutter.
     pub fn samples_for(&self, px: f64) -> u32 {
+        self.wanted_for(px).min(Self::MOST)
+    }
+
+    fn wanted_for(&self, px: f64) -> u32 {
         match self.max_samples {
             Some(max) if max > self.samples => {
                 let want = (px / Self::SPACING - 1e-6).ceil();

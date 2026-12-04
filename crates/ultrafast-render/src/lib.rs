@@ -31,6 +31,8 @@ mod draw3d;
 mod draw_particles;
 mod effects;
 mod expand;
+#[cfg(test)]
+mod expand_tests;
 mod flat3d;
 mod glyph_atlas;
 pub mod images;
@@ -66,6 +68,7 @@ pub use ultrafast_geom::{fontfetch, geom, lru, markup};
 pub use ultrafast_ops::{builtins, ops, schema};
 
 use draw3d::scene_key;
+pub use expand::laid_out_nodes;
 pub(crate) use expand::needs_flat;
 use images::ImageCache;
 use kernels::{KernelState, Kernels};
@@ -100,6 +103,24 @@ pub enum RenderError {
     TooManyInputs { node: NodeId, count: usize },
     #[error("kernel setup failed: {0}")]
     Setup(String),
+    /// What a film takes from packs comes to too much when it is laid out.
+    #[error(
+        "what it takes from packs comes to more than {0} nodes when it is laid out, the most it may (a chart's bars, a layer for each camera that \
+         shows it, and each copy of what is moved over itself count)"
+    )]
+    TooManyNodes(usize),
+    /// Curves drawn very large, in a film that uses packs.
+    #[error(
+        "node `{0}`: what a film that uses packs draws may come to {1} lines at most, and this one to more (a curve is more lines the larger it \
+         is drawn)"
+    )]
+    TooManyLines(NodeId, usize),
+    /// Curves that can't be drawn, in any film.
+    #[error(
+        "node `{0}`: its outline is too large to draw (a number beyond 1,000,000,000 px, or more than 32,000,000 lines): draw it smaller, or \
+         with a smaller scale"
+    )]
+    Endless(NodeId),
     /// A frame that doesn't fit in GPU memory, with everything kept from
     /// earlier frames already let go.
     #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]
@@ -138,6 +159,7 @@ impl From<ultrafast_geom::GeomError> for RenderError {
             ultrafast_geom::GeomError::BadParam { node, param, reason } => {
                 RenderError::BadParam { node, param, reason }
             }
+            ultrafast_geom::GeomError::Endless(node) => RenderError::Endless(node),
         }
     }
 }
@@ -598,6 +620,8 @@ pub struct Renderer {
     made: u64,
     cuts: u64,
     bounds: HashMap<NodeId, [f32; 4]>,
+    /// The lines in `geometry`.
+    lines: usize,
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
     flat: Option<((u64, u64), Arc<ultrafast_graph::Flat>)>,
@@ -777,6 +801,7 @@ impl Renderer {
             made: 0,
             cuts: 0,
             bounds: HashMap::new(),
+            lines: 0,
             acc: None,
             videos: HashMap::new(),
             flat: None,
@@ -931,6 +956,7 @@ impl Renderer {
         self.images.set_device(&self.device);
         self.export = None;
         self.geometry.clear();
+        self.lines = 0;
         self.built.clear();
         self.bounds.clear();
         self.acc = None;
@@ -1417,6 +1443,7 @@ impl Renderer {
             // (outlines are flattened and glyphs drawn for their size): a
             // size renders the same however the renderer got to it.
             self.geometry.clear();
+            self.lines = 0;
             self.built.clear();
         }
         if same_view && self.seen_revision == Some((doc.instance, doc.revision)) {
@@ -1438,6 +1465,7 @@ impl Renderer {
         let plan = plan::compile(doc, chains)?;
         // Per-node caches of nodes that no longer exist are dropped.
         self.geometry.retain(|id, _| doc.nodes.contains_key(id));
+        self.lines = self.geometry.values().map(|(.., g)| g.count()).sum();
         self.built.retain(|id, _| doc.nodes.contains_key(id));
         self.bounds.retain(|id, _| doc.nodes.contains_key(id));
         if let Some(three) = self.three.as_mut()
@@ -1676,6 +1704,8 @@ impl Renderer {
     ) -> Result<(CommandList, Placed), RenderError> {
         let start = Instant::now();
         self.encoding = None;
+        let (w, h) = self.frame_size(doc);
+        ultrafast_gpu::drawing(w as u64 * h as u64);
         // (A frame that failed may not have drawn it.)
         if let Some(three) = &mut self.three {
             three.shadow_of = 0;
@@ -2206,7 +2236,7 @@ impl Renderer {
                         / self.view.px as f64,
                 )
             }
-            _ => mb.samples,
+            _ => mb.samples_for(0.0),
         };
         let plan = &active.plan;
         let ng = plan.groups.len();

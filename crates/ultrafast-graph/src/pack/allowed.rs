@@ -42,7 +42,10 @@ impl Words {
             Words::Color => s.split([' ', ',']).all(is_color_at),
             Words::Word => s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_ ,#+-".contains(c)),
             Words::Name => Words::Word.fit(s) || is_name_of_a_thing(s),
-            Words::Path => s.chars().all(|c| "MmLlHhVvCcSsQqTtAaZz0123456789eE+-., \n\r\t".contains(c)),
+            Words::Path => {
+                s.chars().all(|c| "MmLlHhVvCcSsQqTtAaZz0123456789eE+-., \n\r\t".contains(c))
+                    && crate::path_text::largest_number(s) <= super::rules::MOST_NUMBER
+            }
             Words::Letters => s.chars().all(is_letter),
             Words::Font => FONTS.contains(&s),
             Words::FilmsOwn | Words::Nothing => s.is_empty(),
@@ -55,7 +58,7 @@ impl Words {
             Words::Color => "it may hold colors (#aabbcc) and nothing else",
             Words::Word => "it may hold a plain word and nothing else",
             Words::Name => "it may hold a plain word, or the name of a thing (log.grip, man#hand_near), and nothing else",
-            Words::Path => "it may hold a path's commands and nothing else",
+            Words::Path => "it may hold a path's commands, with numbers up to 1,000,000, and nothing else",
             Words::Letters => "it may hold plain letters and nothing else (no styling, no emoji)",
             Words::Font => "names a font that doesn't come with ultrafast: only those that do (ultrafast:sans, mono, serif, \
                             display, wide) may be named, or a setting with no default, for the film to name one",
@@ -272,6 +275,10 @@ mod tests {
         for name in ["log", "log.grip", "man#hand_near", "stool.top", "cup#handle.rim", "wood-pile.top", "pick_up", ""] {
             assert!(Words::Name.fit(name), "{name}");
         }
+        // Numbers that no drawing needs.
+        for path in ["M0 0L1000001 0", "M0 0C1e30 0 5 5 0 5Z", "M1e7 0h1", "M0 0L-2e6 0", "m0 0 L1e999 1"] {
+            assert!(!Words::Path.fit(path), "{path}");
+        }
         for styled in ["[x]{font=\"/a.ttf\"}", "[x]{font='Inter, /a.ttf'}", "{}", "\u{1f600}", "\u{4e2d}", "a\u{202e}b", "a\0"] {
             assert!(!Words::Letters.fit(styled), "{styled:?}");
         }
@@ -287,6 +294,7 @@ mod tests {
             (Words::Word, "day"),
             (Words::Word, "winter_night"),
             (Words::Path, "M-10.5 0L4e-2,3z"),
+            (Words::Path, "M0 0L1000000 -1e6"),
             (Words::Letters, "Caf\u{e9}, \u{20ac}5 \u{2014} \u{201c}hi\u{201d} 50% [x]"),
             (Words::Font, "ultrafast:sans"),
             (Words::FilmsOwn, ""),
