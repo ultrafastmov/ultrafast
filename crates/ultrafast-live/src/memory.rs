@@ -10,7 +10,7 @@ pub mod server;
 use crate::unfinished;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use ultrafast_gpu::HostMemory;
@@ -37,13 +37,14 @@ const SOONER: u64 = 15;
 const PLENTY: u64 = 4;
 /// What work with packs may always take.
 const ENOUGH: u64 = 768 << 20;
-/// And the most it may, however much is free: so much and so much for each
-/// pixel of its picture (8 GB at 1080p), up to the ceiling. (On a driver that
-/// runs on the CPU the largest place of a real pack takes 2.5 GB at 1080p and
-/// 7.8 GB at 4K.)
+/// And the most it may, however much is free.
+const CEILING: u64 = 16 << 30;
+/// What a worker's first frame may take, before one was drawn: so much and so
+/// much for each pixel of its picture (8 GB at 1080p), up to the ceiling. (On
+/// a driver that runs on the CPU the largest place of a real pack takes 2.5 GB
+/// at 1080p and 7.8 GB at 4K.)
 const BASE: u64 = 2 << 30;
 const A_PIXEL: u64 = 3 << 10;
-const CEILING: u64 = 16 << 30;
 /// What films with packs that are done may keep in the renderer that draws the
 /// next one, and at most this share of what packs may take.
 const LITTLE: u64 = 1 << 30;
@@ -60,8 +61,6 @@ const ROOM_TIME: u64 = 1000;
 
 /// What the program may hold while it works with packs.
 static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Whether someone said so.
-static SAID: AtomicBool = AtomicBool::new(false);
 /// What it holds that work with packs did not take.
 static OTHER: AtomicU64 = AtomicU64::new(0);
 /// What it took and the program still held when it last ended.
@@ -232,7 +231,6 @@ fn watch(begins: bool) {
     ultrafast_gpu::largest_drawn(true);
     OTHER.store(now.other, Ordering::SeqCst);
     MOST.store(most(now, said), Ordering::SeqCst);
-    SAID.store(said.is_some(), Ordering::SeqCst);
     if let Some(why) = too_much(now, MOST.load(Ordering::SeqCst)) {
         over(&why, now);
     }
@@ -255,8 +253,8 @@ fn most(now: Now, said: Option<u64>) -> u64 {
     }
 }
 
-/// What packs may take for a picture of so many pixels (until the first is
-/// drawn, as for one of 1080p).
+/// What a first frame may take, for a picture of so many pixels (until the
+/// first is drawn, as for one of 1080p).
 fn for_picture(pixels: u64) -> u64 {
     let pixels = match pixels {
         0 => 1920 * 1080,
@@ -284,19 +282,15 @@ fn watching() {
     }
 }
 
-/// What the program may hold while it works with packs, now: what it was
-/// given, or less for a small picture.
-fn most_now(other: u64) -> u64 {
-    let most = MOST.load(Ordering::SeqCst);
-    match SAID.load(Ordering::SeqCst) {
-        true => most,
-        false => most.min(other + for_picture(ultrafast_gpu::largest_drawn(false))),
-    }
+/// What the program may hold while it works with packs: what it was given.
+/// (However small the picture: a long film holds more of itself.)
+fn most_now() -> u64 {
+    MOST.load(Ordering::SeqCst)
 }
 
 /// Ends what must end. How long until it looks again, in milliseconds.
 fn look(turn: u64, now: Now) -> u64 {
-    let most = most_now(now.other);
+    let most = most_now();
     if let Some(why) = too_much(now, most)
         && !make_room(now, most)
     {
@@ -321,8 +315,8 @@ fn too_much(now: Now, most: u64) -> Option<String> {
     let Now { host, own, other, .. } = now;
     if own > most {
         return Some(format!(
-            "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began, or less for a \
-             small picture; {MOST_VAR} says how many megabytes, if the film is meant to be this large)",
+            "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began; \
+             {MOST_VAR} says how many megabytes, if the film is meant to be this large)",
             gb(own),
             gb(most)
         ));
@@ -385,7 +379,7 @@ fn limit() -> Option<(u64, u64)> {
         return None;
     }
     let own = ultrafast_gpu::held_memory().unwrap_or(0);
-    Some((own, most_now(OTHER.load(Ordering::SeqCst))))
+    Some((own, most_now()))
 }
 
 /// Whether work with packs holds so much that one more frame could take it
