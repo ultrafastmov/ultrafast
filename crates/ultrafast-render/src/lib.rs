@@ -372,6 +372,13 @@ struct TexturePool {
     /// size, last week's shot) to keep the ones every frame uses.
     clock: u64,
     last_used: HashMap<TextureDesc, u64>,
+    /// While a frame is recorded: what it gives back is kept whatever the
+    /// limits above, which [`TexturePool::trim`] applies once it is done.
+    /// Its commands keep every texture they use alive until the GPU has
+    /// run them, so letting go of one would free nothing yet, while kept,
+    /// the rest of the frame uses it again (motion blur draws the same
+    /// layers once a sample).
+    in_frame: bool,
 }
 
 fn tex_bytes(d: TextureDesc) -> u64 {
@@ -408,21 +415,32 @@ impl TexturePool {
     fn give_back(&mut self, tex: Texture) {
         let desc = tex.desc();
         let bytes = tex_bytes(desc);
-        if bytes > self.max_free_bytes || self.free.get(&desc).is_some_and(|l| l.len() >= self.max_free_per_desc) {
+        if !self.in_frame
+            && (bytes > self.max_free_bytes || self.free.get(&desc).is_some_and(|l| l.len() >= self.max_free_per_desc))
+        {
             return;
         }
         self.clock += 1;
         self.last_used.insert(desc, self.clock);
-        // Make room by dropping the sizes asked for least recently.
+        if !self.in_frame && !self.make_room(bytes, Some(desc)) {
+            return;
+        }
+        self.free.entry(desc).or_default().push(tex);
+        self.free_bytes += bytes;
+    }
+
+    /// Drops the sizes asked for least recently (but `keep`) until `bytes`
+    /// more fit. False when they don't.
+    fn make_room(&mut self, bytes: u64, keep: Option<TextureDesc>) -> bool {
         while self.free_bytes + bytes > self.max_free_bytes {
             let Some(old) = self
                 .free
                 .iter()
-                .filter(|(d, l)| !l.is_empty() && **d != desc)
+                .filter(|(d, l)| !l.is_empty() && Some(**d) != keep)
                 .min_by_key(|(d, _)| self.last_used.get(*d).copied().unwrap_or(0))
                 .map(|(d, _)| *d)
             else {
-                return;
+                return false;
             };
             let list = self.free.get_mut(&old).unwrap();
             while self.free_bytes + bytes > self.max_free_bytes && list.pop().is_some() {
@@ -433,8 +451,19 @@ impl TexturePool {
                 self.last_used.remove(&old);
             }
         }
-        self.free.entry(desc).or_default().push(tex);
-        self.free_bytes += bytes;
+        true
+    }
+
+    /// The frame is recorded: back to the limits, the sizes used last kept.
+    fn trim(&mut self) {
+        self.in_frame = false;
+        for list in self.free.values_mut() {
+            while list.len() > self.max_free_per_desc {
+                let t = list.pop().unwrap();
+                self.free_bytes -= tex_bytes(t.desc());
+            }
+        }
+        self.make_room(0, None);
     }
 }
 
@@ -892,6 +921,7 @@ impl Renderer {
                 max_free_bytes: 1 << 30,
                 clock: 0,
                 last_used: HashMap::new(),
+                in_frame: false,
             },
             images: ImageCache::new(),
             placeholder,
@@ -1880,6 +1910,7 @@ impl Renderer {
         }
         let mut list = self.device.begin()?;
         let encoded = self.encode_into(doc, t, &mut list, report);
+        self.pool.trim();
         self.debug_memory(t);
         match encoded {
             Ok(output) => match list.failed() {
@@ -1914,6 +1945,7 @@ impl Renderer {
         for tex in std::mem::take(&mut self.mb_release) {
             self.pool.give_back(tex);
         }
+        self.pool.in_frame = true;
         // Frames older than the in-flight window are no longer read by the GPU.
         self.frame_no += 1;
         while self.retained.front().is_some_and(|(n, _)| *n + 4 < self.frame_no) {

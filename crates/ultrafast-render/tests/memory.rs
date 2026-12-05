@@ -421,6 +421,14 @@ fn motion_blur_holds_little_however_many_layers_move() {
     assert!(report.mb_held <= 16, "{}", report.mb_held);
     // (Blurred layers cover more of the frame, and the output is averaged.)
     assert!(2 * blurred <= 3 * sharp, "blurred {blurred}, sharp {sharp}");
+    // So with no textures kept between frames (the least an export keeps):
+    // what a frame lets go of, it uses again before the GPU is done with it.
+    let mut least = Renderer::new(Device::new().unwrap()).unwrap();
+    least.set_slot_budget(0);
+    let (sharp, ..) = needs(&mut least, &crowd(24, false), t);
+    let (blurred, ..) = needs(&mut least, &d, t);
+    eprintln!("keeping nothing: sharp {} KiB, blurred {} KiB", sharp >> 10, blurred >> 10);
+    assert!(2 * blurred <= 3 * sharp, "keeping nothing: blurred {blurred}, sharp {sharp}");
     // As sampling every layer blurs it.
     let mut full = Renderer::new(Device::new().unwrap()).unwrap();
     full.set_full_motion_blur(true);
