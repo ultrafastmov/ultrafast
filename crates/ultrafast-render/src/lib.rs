@@ -159,7 +159,7 @@ fn advice(s: &ultrafast_gpu::MemoryShortage) -> &'static str {
     if m.others() > m.total / 4 && m.others() > m.used {
         "Other programs hold most of the GPU's memory: wait for them, or close them"
     } else {
-        "Use fewer --workers, a smaller --size, or fewer motion blur samples (format.motion_blur.max_samples)"
+        "Use fewer --workers or a smaller --size"
     }
 }
 
@@ -1814,7 +1814,7 @@ impl Renderer {
                     let export = self.export.take();
                     self.release_gpu();
                     self.export = export;
-                    if !e.is_out_of_memory() || !self.wait_for_room(deadline) {
+                    if !e.is_out_of_memory() || !self.wait_for_room(deadline, &e) {
                         return Err(e);
                     }
                 }
@@ -1976,12 +1976,19 @@ impl Renderer {
         self.memory_wait = wait;
     }
 
-    /// Waits a moment for other programs to free GPU memory. False when
-    /// they hold too little to be the reason, or `deadline` has passed.
-    fn wait_for_room(&self, deadline: Instant) -> bool {
+    /// Waits a moment for other programs to free GPU memory, once the frame
+    /// that ran out (`e`) has let go of what it took. False when they hold
+    /// too little to be the reason (a twentieth of the GPU, or less than the
+    /// frame had taken when it ran out: it is too large for the GPU more
+    /// than they are in its way), or `deadline` has passed.
+    fn wait_for_room(&self, deadline: Instant, e: &RenderError) -> bool {
         let start = self.device.memory_state();
         let now = Instant::now();
-        if now >= deadline || start.others() < start.total / 20 {
+        let taken = match e {
+            RenderError::OutOfMemory { shortage, .. } => shortage.memory.used.saturating_sub(start.used),
+            _ => 0,
+        };
+        if now >= deadline || start.others() < start.total / 20 || start.others() < taken {
             return false;
         }
         // Until they have freed something worth trying again for; now and

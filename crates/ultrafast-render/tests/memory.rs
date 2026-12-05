@@ -437,3 +437,29 @@ fn motion_blur_holds_little_however_many_layers_move() {
     assert!(worst <= 1, "differs from sampling everything by {worst}");
 }
 
+/// A frame that had taken more of the GPU than other programs hold when it
+/// ran out is not waited for: their letting go would not make room for it.
+#[test]
+fn a_frame_larger_than_what_others_hold_does_not_wait() {
+    use std::time::{Duration, Instant};
+    let d = crowd(24, false);
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.set_frugal();
+    let (needs, ..) = needs(&mut r, &d, 1.0);
+    r.release_gpu();
+    let base = r.device().memory_live();
+    // Others hold a tenth of what the frame needs, more than a twentieth of
+    // the GPU.
+    let total = base + needs;
+    let others = (needs / 10).max(total / 19);
+    r.device().set_memory_limit(total);
+    r.device().pretend_others(others);
+    r.set_memory_wait(Duration::from_secs(20));
+    let t0 = Instant::now();
+    let e = r.render_rgba8(&d, 1.0).unwrap_err();
+    let RenderError::OutOfMemory { shortage, .. } = &e else {
+        panic!("{e:?}");
+    };
+    assert!(shortage.memory.used > base + others, "{shortage:?}");
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+}
