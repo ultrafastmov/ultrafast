@@ -439,7 +439,7 @@ fn shared(flat: &Flat, known: &mut Known) -> Vec<(NodeId, NodeId)> {
 
 /// A copy of the node `id` for the transform `t`, with everything under it
 /// when it is evaluated whole inside a kernel. Returns its id.
-fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known, most: usize) -> NodeId {
+fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known) -> NodeId {
     // Inputs before the node that reads them, in a loop of its own rather
     // than by recursion.
     struct Visit {
@@ -451,7 +451,7 @@ fn copy_for(flat: &mut Flat, t: &str, id: &str, known: &mut Known, most: usize) 
     let mut stack: Vec<Visit> = Vec::new();
     let mut next = id.to_string();
     loop {
-        let deep = flat.doc.nodes.len() <= most && !stopped() && below(&flat.doc.nodes, &next, known).inline;
+        let deep = !stopped() && below(&flat.doc.nodes, &next, known).inline;
         let copy = flat.doc.nodes[&next].clone();
         let mut got = None;
         if deep && !copy.inputs.is_empty() {
@@ -496,21 +496,21 @@ fn place_copy(flat: &mut Flat, t: &str, id: &str, copy: Node) -> NodeId {
 }
 
 /// Gives each transform over a shared layer its own copy of it. False if
-/// that comes to more than `most` nodes.
-fn unshare(flat: &mut Flat, most: usize) -> bool {
+/// work on the film was told to stop.
+fn unshare(flat: &mut Flat) -> bool {
     // A copied transform reads what it moves once more, so this repeats
     // until the layers at the bottom have one reader each.
     let mut known = Known::new();
     loop {
         let found = shared(flat, &mut known);
-        if found.is_empty() || flat.doc.nodes.len() > most {
-            return flat.doc.nodes.len() <= most;
+        if found.is_empty() {
+            return true;
         }
         for (t, s) in found {
             if stopped() {
                 return false;
             }
-            let id = copy_for(flat, &t, &s, &mut known, most);
+            let id = copy_for(flat, &t, &s, &mut known);
             let n = flat.doc.nodes.get_mut(&t).expect("transform");
             n.inputs.insert("source".into(), id);
         }
@@ -552,8 +552,6 @@ struct Push<'a> {
     nodes: &'a mut BTreeMap<NodeId, Node>,
     chains: &'a mut HashMap<NodeId, Vec<Timing>>,
     known: Known,
-    /// More nodes than this is too many.
-    most: usize,
 }
 
 impl Push<'_> {
@@ -603,7 +601,7 @@ impl Push<'_> {
                     // (Known before what is under it is moved: a document
                     // may hold a loop, which is reported later.)
                     memo.insert(next.clone(), id.clone());
-                    if self.nodes.len() <= self.most && !stopped() && worth_moving(self.nodes, &next, &mut self.known) {
+                    if !stopped() && worth_moving(self.nodes, &next, &mut self.known) {
                         let copy = self.nodes[&next].clone();
                         let inputs = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
                         stack.push(Visit {
@@ -680,8 +678,8 @@ impl Push<'_> {
 /// Pushes every transform that moves more than a small picture down onto
 /// the layers under it. The transform's own id then holds the moved
 /// composite, so its consumers are unchanged. False, and nothing to be drawn,
-/// if that comes to more than `most` nodes: each copy of a copy doubles it.
-pub fn distribute(flat: &mut Flat, most: usize) -> bool {
+/// if work on the film was told to stop.
+pub fn distribute(flat: &mut Flat) -> bool {
     let doc = &flat.doc;
     // Inner transforms first (sources before consumers), so an outer one
     // reaches layers an inner one has already moved.
@@ -697,10 +695,9 @@ pub fn distribute(flat: &mut Flat, most: usize) -> bool {
         nodes: &mut flat.doc.nodes,
         chains: &mut flat.chains,
         known,
-        most,
     };
     for t in order {
-        if p.nodes.len() > most || stopped() {
+        if stopped() {
             return false;
         }
         // (As it is by now: the transform of a transform moves what that one
@@ -732,7 +729,7 @@ pub fn distribute(flat: &mut Flat, most: usize) -> bool {
             }
         }
     }
-    unshare(flat, most)
+    unshare(flat)
 }
 
 /// What transforms still stretch in a document they were pushed through, as
@@ -881,7 +878,7 @@ mod tests {
         let n = 50_000;
         let mut flat = under_a_camera(n);
         assert!(wanted(&flat.doc));
-        assert!(distribute(&mut flat, usize::MAX));
+        assert!(distribute(&mut flat));
         let nodes = &flat.doc.nodes;
         // The camera's id now holds the moved composite, and each shape is
         // under a copy of the camera.

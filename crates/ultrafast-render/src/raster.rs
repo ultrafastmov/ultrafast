@@ -3,10 +3,6 @@
 
 use super::*;
 
-/// The most lines that what a film with packs draws may come to at once (each
-/// place a layer is drawn at counts).
-pub(crate) const MOST_LINES: usize = if cfg!(test) { 200_000 } else { 32_000_000 };
-
 /// How many outlines of a node are kept (what it looks like now; color glyphs
 /// look otherwise at other sizes), and how many cuts of one: those of the
 /// sizes this frame and the last one saw it at (copies of a layer, two
@@ -26,15 +22,6 @@ pub(crate) struct Built {
     outline: Arc<geom::Outline>,
     /// Its cuts: the step of sizes, the last frame that used it.
     cuts: Vec<(i32, u64, Arc<geom::Cut>)>,
-}
-
-/// What is said of node `id` when what is drawn comes to more lines than it
-/// may.
-pub(crate) fn too_many(doc: &Document, id: &str) -> RenderError {
-    match doc.holds_packs() {
-        true => RenderError::TooManyLines(id.to_string(), MOST_LINES),
-        false => RenderError::Endless(id.to_string()),
-    }
 }
 
 impl Renderer {
@@ -85,19 +72,14 @@ impl Renderer {
             all.iter()
                 .position(|b| b.content == content && (b.strike == strike || !b.outline.has_images()))
         });
-        // (What a film with packs draws comes to only so many lines, however
-        // large its curves are drawn; one drawing of any film, too.)
-        let own = self.geometry.get(name).map_or(0, |(_, g)| g.count());
-        let most = match doc.holds_packs() {
-            true => MOST_LINES.saturating_sub(self.lines.saturating_sub(own) + self.stacks.lines()),
-            false => geom::MOST_EVER,
-        };
-        let too_many = || too_many(doc, id);
+        // (One drawing comes to only so many lines, however large its curves
+        // are drawn.)
+        let most = geom::MOST_EVER;
+        let too_many = || RenderError::Endless(id.to_string());
         let at = match kept {
             Some(at) => at,
             None => {
                 self.made += 1;
-                geom::most_lines(most);
                 let made = geom::outline_at_rest(
                     id,
                     node,
@@ -107,7 +89,6 @@ impl Renderer {
                     &mut self.fonts,
                     &self.base_dir,
                 );
-                geom::most_lines(usize::MAX);
                 // (Too many lines before any of them is made: the same
                 // answer.)
                 let outline = Arc::new(match made {
@@ -171,7 +152,6 @@ impl Renderer {
             return Err(too_many());
         }
         let g = Arc::new(cut.placed(&place));
-        self.lines = self.lines.saturating_sub(own) + g.count();
         self.geometry.insert(name.to_string(), (key, g.clone()));
         Ok(g)
     }

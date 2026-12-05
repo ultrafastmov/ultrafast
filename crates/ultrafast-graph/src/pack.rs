@@ -27,7 +27,7 @@ use crate::{Component, Document, Node, NodeId, Param};
 use rules::{Slots, line_of};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-pub use size::{MOST_IN_FILM, MOST_IN_PART, Size};
+pub use size::{MOST_IN_PART, Size};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1090,17 +1090,6 @@ impl Document {
                 message: format!("`{op}` can't be used: {why}"),
             });
         }
-        // Nor are any, if all that the film uses of them do.
-        if let Some(why) = self.taken_from_packs().too_much_in_film() {
-            for op in std::mem::take(&mut self.borrowed) {
-                self.components.remove(&op);
-                self.troubles.push(Trouble {
-                    node: users.remove(&op).unwrap_or_default(),
-                    error: true,
-                    message: format!("`{op}` can't be used: together, the film takes {why} from packs"),
-                });
-            }
-        }
         // A pack that is named and not used may still be wrong.
         for (name, found) in packs {
             if let Err(message) = found
@@ -1607,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_film_takes_only_so_much_from_packs() {
+    fn a_film_takes_from_packs_all_that_it_uses() {
         let f = Folder::new("film");
         f.write(
             "big/1.0.0/pack.json",
@@ -1645,28 +1634,19 @@ mod tests {
             d.load_packs(f.store());
             d
         };
-        let d = film(13, 1);
-        assert_eq!(
-            d.pack_troubles().iter().filter(|t| t.error).count(),
-            0,
-            "{:?}",
-            d.pack_troubles()
-        );
-        assert_eq!(d.taken_from_packs().nodes, 13 * 4_501);
-        for (shots, each) in [(14, 1), (2, 7), (1, 14)] {
+        // However many shots use them (a long film), and however many times.
+        for (shots, each) in [(13, 1), (14, 1), (2, 7), (1, 14), (60, 2)] {
             let d = film(shots, each);
-            let t = d
-                .pack_troubles()
-                .iter()
-                .find(|t| t.error && t.message.contains("big:row"))
-                .unwrap();
-            assert!(
-                t.message.contains("together, the film takes") && t.message.contains("(at most 60000)"),
-                "{t:?}"
+            assert_eq!(
+                d.pack_troubles().iter().filter(|t| t.error).count(),
+                0,
+                "{shots} {each}: {:?}",
+                d.pack_troubles()
             );
-            assert!(d.borrowed().is_empty());
+            assert_eq!(d.borrowed().len(), 2);
+            assert_eq!(d.taken_from_packs().nodes, (shots * (each * 4_500 + 1)) as u64);
         }
-        // What the film draws itself is its own business.
+        // What the film draws itself is not taken from packs.
         let mut d = film(13, 1);
         for k in 0..30_000 {
             d.nodes

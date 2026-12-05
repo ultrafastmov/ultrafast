@@ -18,7 +18,6 @@ use crate::stack::{Step, Tree};
 use kurbo::BezPath;
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use ultrafast_graph::{Format, Node};
 
 /// Side of a tile, texels.
@@ -230,8 +229,6 @@ impl KeptShape {
 /// A stack's shapes and transforms.
 struct Kept {
     shapes: Vec<KeptShape>,
-    /// The lines it was drawn with last.
-    lines: usize,
     /// The lines of all their cuts.
     cut_lines: usize,
     /// The frame it was drawn in last.
@@ -331,7 +328,6 @@ impl Kept {
         let changing = chains.iter().map(|c| c.iter().any(changes)).collect();
         Ok(Kept {
             shapes,
-            lines: 0,
             changing,
             cut_lines: 0,
             drawn: 0,
@@ -368,38 +364,16 @@ impl Kept {
     }
 
     /// Cuts the outlines that are not cut yet, on several threads when there
-    /// are many. `most`: the lines that what it shows may come to. How many
-    /// they are.
-    fn make(
-        &mut self,
-        plan: &Plan,
-        doc: &Document,
-        tree: &Tree,
-        shown: &[Shown],
-        wanted: Vec<Wanted>,
-        most: usize,
-    ) -> Result<usize, RenderError> {
-        // (Counted only where it matters.)
-        let had = match most {
-            usize::MAX => 0,
-            _ => self.shown_lines(shown),
-        };
+    /// are many.
+    fn make(&mut self, plan: &Plan, doc: &Document, tree: &Tree, wanted: Vec<Wanted>) -> Result<(), RenderError> {
         let mut seen = std::collections::HashSet::new();
         let wanted: Vec<Wanted> = wanted
             .into_iter()
             .filter(|w| self.cut(w.shape, w.key, w.level).is_none() && seen.insert((w.shape, w.key, w.level)))
             .collect();
-        let left = AtomicUsize::new(most.saturating_sub(had));
-        let too_many = |shape: usize| crate::raster::too_many(doc, &plan.nodes[tree.shapes[shape].node].id);
-        let top = shown.iter().rev().find_map(|s| match s.what {
-            What::Shape { index, .. } => Some(index),
-            _ => None,
-        });
-        if let Some(shape) = top.filter(|_| had >= most) {
-            return Err(too_many(shape));
-        }
+        let too_many = |shape: usize| RenderError::Endless(plan.nodes[tree.shapes[shape].node].id.clone());
         if wanted.is_empty() {
-            return Ok(had);
+            return Ok(());
         }
         // (A shape's last outline may be cut again. The others of a frame, one
         // for each moment of its shutter, are not kept for it.)
@@ -409,18 +383,14 @@ impl Kept {
         let one = |(i, w): &(usize, &Wanted)| -> Made {
             // (What is told to stop cuts no more.)
             ultrafast_gpu::may_go_on()?;
-            // (Of any film, one drawing comes to no more than that.)
-            let room = left.load(Ordering::Relaxed).min(geom::MOST_EVER);
-            if room == 0 {
-                return Err(too_many(w.shape));
-            }
+            // (One drawing comes to no more than that.)
+            let room = geom::MOST_EVER;
             let k = &shapes[w.shape];
             let outline = match &k.outline {
                 Some((key, l, o)) if *key == w.key && *l == k.outline_for(w.level) => o.clone(),
                 _ => {
                     let pn = &plan.nodes[tree.shapes[w.shape].node];
                     let node = &doc.nodes[&pn.id];
-                    geom::most_lines(room);
                     let made = geom::filled_outline(
                         &pn.id,
                         node,
@@ -428,7 +398,6 @@ impl Kept {
                         w.time,
                         geom::strike_size(geom::strike_step(w.level)),
                     );
-                    geom::most_lines(usize::MAX);
                     // (Too many lines before any of them is made: the same
                     // answer.)
                     Arc::new(match made {
@@ -442,9 +411,6 @@ impl Kept {
                 return Err(too_many(w.shape));
             }
             let lines = geom::cut(&outline, level_scale(w.level), room, EXACT);
-            if most < usize::MAX {
-                left.store(room.saturating_sub(lines.lines.len()), Ordering::Relaxed);
-            }
             if lines.lines.len() >= room {
                 return Err(too_many(w.shape));
             }
@@ -452,10 +418,7 @@ impl Kept {
             let again = last[&w.shape] == *i && !lines.straight;
             Ok((again.then_some(outline), Cut::new(lines)))
         };
-        // (With a limit, one after the other: several at once could each come
-        // to all that is left.)
         let threads = match wanted.len() {
-            _ if most < usize::MAX => 1,
             0..32 => 1,
             _ => std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
         };
@@ -476,10 +439,8 @@ impl Kept {
                 })
             }
         };
-        let mut lines = had;
         for (w, m) in wanted.iter().zip(made) {
             let (outline, cut) = m?;
-            lines += cut.lines.lines.len();
             let k = &mut self.shapes[w.shape];
             k.outline = outline.map(|o| (w.key, k.outline_for(w.level), o));
             self.cut_lines += cut.lines.lines.len();
@@ -495,16 +456,7 @@ impl Kept {
             }
         }
         debug_assert_eq!(self.cut_lines, self.shapes.iter().map(KeptShape::lines).sum::<usize>());
-        Ok(lines)
-    }
-
-    /// The lines of what is cut already of `shown`.
-    fn shown_lines(&self, shown: &[Shown]) -> usize {
-        let of = |s: &Shown| match &s.what {
-            What::Shape { index, key, level, .. } => self.cut(*index, *key, *level).map_or(0, |c| c.lines.lines.len()),
-            _ => 0,
-        };
-        shown.iter().map(of).sum()
+        Ok(())
     }
 
     /// Lets go of the older cuts where there are more than are kept. (Before
@@ -866,7 +818,7 @@ impl Moment<'_> {
         };
         let most = f.at[placed..].iter().map(|m| m.stretch().0).fold(0.0, f64::max);
         if most == f64::INFINITY {
-            return Err(crate::raster::too_many(self.doc, &pn.id));
+            return Err(RenderError::Endless(pn.id.clone()));
         }
         if !(most > 1e-9 && most.is_finite()) {
             f.at.truncate(placed);
@@ -1060,11 +1012,6 @@ impl Stacks {
         }
     }
 
-    /// The lines that stacks were drawn with last.
-    pub fn lines(&self) -> usize {
-        self.kept.values().map(|k| k.lines).sum()
-    }
-
     /// GPU bytes held between frames.
     pub fn bytes(&self) -> u64 {
         self.working()
@@ -1124,17 +1071,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// How many lines stack `gi` may be drawn with: what a film with packs has
-    /// left beside its layers and its other stacks.
-    fn lines_for(&self, doc: &Document, gi: usize) -> usize {
-        if !doc.holds_packs() {
-            return usize::MAX;
-        }
-        // (Its own is taken out while it is worked out.)
-        debug_assert!(!self.stacks.kept.contains_key(&gi));
-        crate::raster::MOST_LINES.saturating_sub(self.lines + self.stacks.lines())
-    }
-
     /// How far (device texels) the fastest shape of the stacks `shown` now
     /// travels between the instants `at`: the shutter's start, middle and
     /// end. Measured on the corners of its outline, as far as the frame
@@ -1169,8 +1105,7 @@ impl Renderer {
                 movers: true,
             }
             .all()?;
-            let room = self.lines_for(doc, gi);
-            kept.make(plan, doc, &tree, &found.shown, found.wanted, room)?;
+            kept.make(plan, doc, &tree, found.wanted)?;
             for s in &found.shown {
                 let What::Shape {
                     index,
@@ -1404,20 +1339,17 @@ impl Renderer {
             paint,
             ..
         } = found;
-        // (What is kept is for all stacks together. A film with packs keeps
-        // only what it draws.)
-        let room = self.lines_for(doc, gi);
+        // (What is kept is for all stacks together.)
         let others: usize = self.stacks.kept.values().map(|k| k.cut_lines).sum();
-        if others + kept.cut_lines > CUT_LINES || room < usize::MAX {
+        if others + kept.cut_lines > CUT_LINES {
             kept.keep_only(&shown);
             let gone = |k: &&mut Kept| k.drawn + 1 < self.frame_no;
             for k in self.stacks.kept.values_mut().filter(gone) {
                 k.keep_only(&[]);
-                k.lines = 0;
             }
         }
         kept.drawn = self.frame_no;
-        kept.lines = kept.make(plan, doc, &tree, &shown, wanted, room)?;
+        kept.make(plan, doc, &tree, wanted)?;
         let frame = Frame {
             kept: &kept,
             shown: &shown,
@@ -1441,14 +1373,9 @@ impl Renderer {
             // Drawn sample by sample, a picture may move.
             pictures_move: matches!(run, Run::One(..)),
         };
-        // (Copies of lines are not counted, but they may be no more than that.)
-        let most = match room {
-            usize::MAX => usize::MAX,
-            _ => crate::raster::MOST_LINES,
-        };
         let items = frame
-            .items(most)
-            .map_err(|shape| crate::raster::too_many(doc, &plan.nodes[tree.shapes[shape].node].id))?;
+            .items()
+            .map_err(|shape| RenderError::Endless(plan.nodes[tree.shapes[shape].node].id.clone()))?;
         // (What is told to stop leaves its items and data unmade, and goes no
         // further: a frame's data may come to much more than its pictures.)
         ultrafast_gpu::may_go_on()?;
@@ -1701,16 +1628,13 @@ fn tight(cut: &Cut, m: &Affine) -> [f64; 4] {
 /// texels at `origin` shows them. (What is above, below or to the right of it
 /// is not in it, and what is to the left shows like a line straight down.)
 /// It ends once they are `most`.
-fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2], most: usize) -> Arc<Cut> {
+fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2]) -> Arc<Cut> {
     let lo = origin.map(|o| o as f64 - MARGIN);
     let hi = [0, 1].map(|k| origin[k] as f64 + size[k] as f64 + MARGIN);
     let middle = [0, 1].map(|k| (lo[k] + hi[k]) / 2.0);
     let left = (lo[0] - middle[0]) as f32;
     let mut lines: Vec<[f32; 4]> = Vec::new();
     let mut put = |a: (f64, f64), b: (f64, f64)| {
-        if lines.len() >= most {
-            return;
-        }
         let f = |p: (f64, f64)| {
             let x = p.0.clamp(lo[0], hi[0]);
             [(x - middle[0]) as f32, (p.1 - middle[1]) as f32]
@@ -1829,11 +1753,9 @@ fn tiles(n: u32) -> i64 {
 }
 
 impl<'a> Frame<'a> {
-    /// Everything that shows inside the picture, from the bottom up. If the
-    /// lines of shapes far larger than it, once for each moment, come to more
-    /// than `most`: the shape that is too many.
-    fn items(&self, most: usize) -> Result<Vec<Item<'a>>, usize> {
-        let mut most = most;
+    /// Everything that shows inside the picture, from the bottom up; or the
+    /// shape that can't be drawn.
+    fn items(&self) -> Result<Vec<Item<'a>>, usize> {
         let (w, h) = (self.size[0] as f64, self.size[1] as f64);
         let mut out = Vec::with_capacity(self.shown.len());
         for s in self.shown {
@@ -1934,11 +1856,7 @@ impl<'a> Frame<'a> {
                             let Some(tiles) = self.touched(bounds) else {
                                 continue;
                             };
-                            let here = near(cut, m, self.origin, self.size, most);
-                            most = most.saturating_sub(here.lines.lines.len());
-                            if most == 0 {
-                                return Err(*index);
-                            }
+                            let here = near(cut, m, self.origin, self.size);
                             let shape = ShapeItem {
                                 cut: Cow::Owned(here),
                                 only: if at.len() > 1 { Some(s) } else { *only },

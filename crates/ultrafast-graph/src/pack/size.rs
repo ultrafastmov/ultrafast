@@ -51,21 +51,6 @@ pub const MOST_IN_PART: Size = Size {
     spoken: u64::MAX,
 };
 
-/// The most a film may take from packs, all its parts together.
-pub const MOST_IN_FILM: Size = Size {
-    nodes: 60_000,
-    layers: u64::MAX,
-    copies: u64::MAX,
-    stamps: 100_000,
-    pieces: 20_000_000,
-    effects: 500,
-    points: 3_000,
-    letters: 500_000,
-    values: 4_000_000,
-    largest: u64::MAX,
-    spoken: u64::MAX,
-};
-
 /// Ops that draw no more than what they are given. (Every other counts as an
 /// effect.)
 const LIGHT: &[&str] = &[
@@ -270,26 +255,6 @@ impl Size {
             ),
             (self.letters, m.letters, "its texts are # letters"),
             (self.values, m.values, "its keys and formulas are # numbers and letters"),
-        ]
-        .iter()
-        .find_map(|(has, most, what)| beyond(*has, *most, what))
-    }
-
-    /// Why a film that takes this much from packs can't be drawn.
-    pub fn too_much_in_film(&self) -> Option<String> {
-        let m = MOST_IN_FILM;
-        [
-            (self.nodes, m.nodes, "# nodes"),
-            (self.stamps, m.stamps, "# copies"),
-            (self.pieces, m.pieces, "# lines and curves"),
-            (self.effects, m.effects, "# effects"),
-            (
-                self.points,
-                m.points,
-                "fills, shapes and effects that count # (gradients 3 each, effects 6)",
-            ),
-            (self.letters, m.letters, "# letters"),
-            (self.values, m.values, "# numbers and letters of keys and formulas"),
         ]
         .iter()
         .find_map(|(has, most, what)| beyond(*has, *most, what))

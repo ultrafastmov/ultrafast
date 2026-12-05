@@ -23,7 +23,6 @@ fn lay(doc: &Document) -> (Flat, Vec<String>) {
         kept: &mut kept,
         diagnostics: &mut diagnostics,
         inspect: false,
-        most: usize::MAX,
     };
     let (flat, _) = x.laid_out(doc).unwrap();
     let bad = diagnostics.iter().map(|d| format!("{}: {}", d.node, d.message));
@@ -1842,7 +1841,6 @@ fn a_figure_stands_the_same_without_what_it_takes_in_another_shot() {
                     kept: &mut kept,
                     diagnostics: &mut diagnostics,
                     inspect: true,
-                    most: usize::MAX,
                 };
                 x.laid_out(&doc).unwrap()
             };

@@ -134,15 +134,14 @@ impl Ways {
 }
 
 /// Lights every path under a `toon` node. The node itself gives way to its
-/// source: what read it reads that instead. Returns what is wrong, by node
-/// (None, and nothing done, if it comes to more than `most` nodes: what is
-/// reached by several ways is drawn for each).
-pub fn attach(flat: &mut Flat, most: usize) -> Option<Vec<(String, String)>> {
+/// source: what read it reads that instead. Returns what is wrong, by node.
+/// (What is reached by several ways is drawn for each.)
+pub fn attach(flat: &mut Flat) -> Vec<(String, String)> {
     let mut problems = Vec::new();
     let doc = &flat.doc;
     let Ok(order) = doc.reachable_topo_order() else {
         // (Reported where the graph is planned.)
-        return Some(problems);
+        return problems;
     };
     // What has a path to light in it.
     let mut lit_below: std::collections::HashSet<&str> = Default::default();
@@ -187,9 +186,6 @@ pub fn attach(flat: &mut Flat, most: usize) -> Option<Vec<(String, String)>> {
             }
         }
         let list = list.clone();
-        if added.len() + list.len() > most {
-            return None;
-        }
         for (way, name) in list {
             if n.op != "toon" {
                 added.push((name.clone(), id, way));
@@ -321,7 +317,7 @@ pub fn attach(flat: &mut Flat, most: usize) -> Option<Vec<(String, String)>> {
     for (name, n, chain) in kept {
         put(flat, name, n, chain);
     }
-    Some(problems)
+    problems
 }
 
 fn put(flat: &mut Flat, name: NodeId, n: Node, chain: Option<Vec<Timing>>) {
@@ -1017,7 +1013,7 @@ mod tests {
             "lit":{"op":"toon","inputs":{"source":"both"}},
             "cam":{"op":"transform","inputs":{"source":"lit"},"params":{"scale":2}}}}"##,
         );
-        assert!(attach(&mut f, usize::MAX).unwrap().is_empty());
+        assert!(attach(&mut f).is_empty());
         let n = &f.doc.nodes;
         assert_eq!(n["cam"].inputs["source"], "both");
         assert_eq!(n["arm"].params[LIGHT], Param::Text("lit\njoint~".into()));
@@ -1037,7 +1033,7 @@ mod tests {
             "lit":{"op":"toon","inputs":{"source":"pair"}},
             "out":{"op":"over","inputs":{"fg":"lit","bg":"pair"}}}}"##,
         );
-        attach(&mut f, usize::MAX).unwrap();
+        attach(&mut f);
         let n = &f.doc.nodes;
         assert_eq!(n["out"].inputs["bg"], "pair");
         assert_eq!(n["out"].inputs["fg"], "pair/lit");
@@ -1058,7 +1054,7 @@ mod tests {
             "both":{"op":"over","inputs":{"fg":"inner","bg":"leg"}},
             "outer":{"op":"toon","inputs":{"source":"both"}}}}"##,
         );
-        attach(&mut f, usize::MAX).unwrap();
+        attach(&mut f);
         let n = &f.doc.nodes;
         assert_eq!(f.doc.output, "both");
         assert_eq!(n["both"].inputs["fg"], "arm");
@@ -1079,7 +1075,7 @@ mod tests {
             "all":{"op":"over","inputs":{"fg":"left","bg":"right"}},
             "lit":{"op":"toon","inputs":{"source":"all"}}}}"##,
         );
-        attach(&mut f, usize::MAX).unwrap();
+        attach(&mut f);
         let ups: Vec<Lit> = ["up", "up/lit"]
             .iter()
             .map(|id| Lit::of(&f.doc.nodes[*id]).unwrap())
