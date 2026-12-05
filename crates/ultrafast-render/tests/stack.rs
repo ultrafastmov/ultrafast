@@ -702,6 +702,75 @@ fn a_stack_does_not_depend_on_the_frames_before() {
     assert_eq!(alone, after);
 }
 
+/// `n` curved shapes around the frame, each a color of its own, one over the
+/// other with the words `text` going across them: a stack drawn blur step by
+/// step. Returns the top layer.
+fn curves(nodes: &mut Value, d: &mut Dice, name: &str, n: usize, text: &str) -> String {
+    let mut below = String::new();
+    for i in 0..n {
+        let (x, y) = (d.of(0.0, 320.0), d.of(0.0, 180.0));
+        let r = d.of(6.0, 40.0);
+        let p = json!({"d": format!("M{x} {y}c{r} {} {r} {r} 0 {r}c{} 0 {} {} 0 {}Z", -r, -r, -r, -r, -r),
+            "color": color(d)});
+        let shape = format!("{name}{i}");
+        nodes[&shape] = json!({"op": "path", "params": p});
+        below = match i {
+            0 => shape,
+            _ => {
+                let layer = format!("{name}_over{i}");
+                nodes[&layer] = json!({"op": "over", "inputs": {"fg": shape, "bg": below}});
+                layer
+            }
+        };
+        if i == n / 2 {
+            let words = format!("{name}_words");
+            nodes[&words] = json!({"op": "text", "params": {"text": text, "size": 40, "color": "#ffffff",
+                "position": {"keys": [{"t": 0, "v": [10, 90], "ease": "linear"}, {"t": 1, "v": [290, 90]}]}}});
+            let layer = format!("{name}_over_words");
+            nodes[&layer] = json!({"op": "over", "inputs": {"fg": words, "bg": below}});
+            below = layer;
+        }
+    }
+    below
+}
+
+/// Frames drawn one after another, as an export draws them, are the frames
+/// drawn alone, whatever the stacks put on the GPU in between. Here stacks
+/// are drawn blur step by step, side by side, so each is drawn between two
+/// steps of the others; and their lines have little room, so that one of
+/// them often puts them all in anew there. (The others drew their later
+/// steps from where their lines had been: shapes went missing or wrong, in
+/// some frames of an export and not in the same frames drawn alone.)
+#[test]
+fn frames_drawn_in_turn_are_the_frames_drawn_alone() {
+    let mut d = Dice(71);
+    let mut nodes = json!({"bg": {"op": "solid", "params": {"color": "#c8b890"}}});
+    let mut below = "bg".to_string();
+    for (i, (shapes, from, to)) in [(12, 3.0, 0.6), (30, 0.7, 2.5), (20, 1.5, 0.4)].into_iter().enumerate() {
+        let top = curves(&mut nodes, &mut d, &format!("s{i}_"), shapes, "words");
+        let zoom = json!({"keys": [{"t": 0, "v": [from], "ease": "linear"}, {"t": 1, "v": [to]}]});
+        let (cam, soft, layer) = (format!("cam{i}"), format!("soft{i}"), format!("layer{i}"));
+        nodes[&cam] = json!({"op": "transform", "inputs": {"source": top}, "params": {"scale": zoom}});
+        // (Each a stack of its own.)
+        nodes[&soft] = json!({"op": "blur", "inputs": {"source": cam}, "params": {"radius": 1}});
+        nodes[&layer] = json!({"op": "over", "inputs": {"fg": soft, "bg": below}});
+        below = layer;
+    }
+    let film = doc(&nodes, &below);
+    let mut export = renderer(true);
+    export.set_sequential(true);
+    export.set_stack_heap(64);
+    for k in 0..20 {
+        let t = 0.1 + k as f64 / 30.0;
+        let (drawn, report) = export.render_rgba8(&film, t).unwrap();
+        assert!(stacks(&export) >= 3, "three stacks");
+        assert!(report.mb_samples > 1);
+        let (alone, _) = renderer(true).render_rgba8(&film, t).unwrap();
+        let worst = drawn.iter().zip(&alone).map(|(x, y)| x.abs_diff(*y)).max();
+        assert_eq!(worst, Some(0), "frame at {t}");
+    }
+}
+
 /// A stack that reads something blurred step by step is drawn step by step
 /// with it.
 #[test]

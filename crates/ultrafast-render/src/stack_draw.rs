@@ -937,6 +937,10 @@ struct Band {
 #[derive(Clone)]
 struct Ready {
     data: Buffer,
+    /// The heap its lines are in, as it was when the data was made: the data
+    /// says where in it they are. (Another stack drawn between two samples
+    /// of this one may put the heap's lines in a new one.)
+    heap: Option<Buffer>,
     bands: Vec<Band>,
     bounds: ops::Rect,
     scoped: bool,
@@ -959,6 +963,8 @@ pub(crate) struct Stacks {
     pub wanted: bool,
     /// Bytes one pass may use ([`SCRATCH`]).
     pub scratch: u64,
+    /// Lines the heap has room for at least ([`HEAP_LINES`]).
+    pub heap_lines: usize,
     /// The document [`Stacks::kept`] is of, as the plan it was made for.
     seen: Option<(u64, u64, u64)>,
     kept: HashMap<usize, Kept>,
@@ -979,8 +985,14 @@ impl Stacks {
         Stacks {
             wanted: crate::stack::wanted(),
             scratch: SCRATCH,
+            heap_lines: HEAP_LINES,
             ..Default::default()
         }
+    }
+
+    /// A frame begins: what the last one made for its samples goes.
+    pub fn next_frame(&mut self) {
+        self.ready = Default::default();
     }
 
     /// Lets go of what is on the GPU.
@@ -1209,7 +1221,7 @@ impl Renderer {
         )?;
         let mut hdr = header(doc, self.frame_t, self.view).to_vec();
         hdr.extend([sample as f32, samples as f32]);
-        let heap = self.stacks.heap.as_ref().map(|h| h.buf.clone());
+        let heap = ready.heap.clone();
         // (Nothing a kernel reads may be larger than the GPU lets it read: what
         // is past that would be lost, not drawn. What blurs is then drawn a
         // blur step at a time, which needs less: see `motion_blur_phases`. A
@@ -1400,6 +1412,7 @@ impl Renderer {
         let buf = self.put_data(data, list)?;
         let ready = Ready {
             data: buf.0,
+            heap: self.stacks.heap.as_ref().map(|h| h.buf.clone()),
             bands: bands.into_iter().map(|b| Band { at: buf.1 + b.at, ..b }).collect(),
             bounds,
             scoped: scopes.len() > 1,
@@ -1436,7 +1449,7 @@ impl Renderer {
             self.stacks.heap = None;
             put = new(&None);
             let room = match lines(&put) {
-                n if n * 16 < LARGE => (n * 2).next_power_of_two().max(HEAP_LINES),
+                n if n * 16 < LARGE => (n * 2).next_power_of_two().max(self.stacks.heap_lines),
                 n => n + n / 4,
             };
             // (With room to spare only as far as a kernel can read it.)

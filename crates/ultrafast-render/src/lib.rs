@@ -2043,6 +2043,7 @@ impl Renderer {
         self.pool.in_frame = true;
         // Frames older than the in-flight window are no longer read by the GPU.
         self.frame_no += 1;
+        self.stacks.next_frame();
         while self.retained.front().is_some_and(|(n, _)| *n + 4 < self.frame_no) {
             self.retained.pop_front();
         }
@@ -3483,6 +3484,13 @@ impl Renderer {
     /// is drawn in bands, which look the same.
     pub fn set_stack_scratch(&mut self, bytes: u64) {
         self.stacks.scratch = bytes;
+    }
+
+    /// The fewest lines of outlines the GPU keeps room for, for all stacks
+    /// together: past what they hold, they are put in anew. (A small heap is
+    /// put in anew often, even between two blur steps; it looks the same.)
+    pub fn set_stack_heap(&mut self, lines: usize) {
+        self.stacks.heap_lines = lines;
     }
 
     /// Encodes every group; returns the placed output of the last one.
