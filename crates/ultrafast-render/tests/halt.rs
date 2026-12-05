@@ -260,6 +260,9 @@ fn what_is_told_to_stop_gets_nothing_more() {
     }
     let wait = making / 4;
     let mut stopped = None;
+    // (Each try that missed: when it was told after it began, and when it
+    // ended, or that it was drawn whole.)
+    let mut missed = Vec::new();
     for _ in 0..20 {
         let stopper = std::thread::spawn(move || {
             std::thread::sleep(wait);
@@ -270,19 +273,27 @@ fn what_is_told_to_stop_gets_nothing_more() {
         let took = begun.elapsed();
         let told = stopper.join().unwrap();
         ultrafast_gpu::go_on();
-        // (In its middle: told after it began, and ended before three
-        // quarters of the making would have been done.)
+        // (In its middle: told after it began, and ended before the making
+        // would have been done, as a draw not stopped while it made what it
+        // draws never does. How soon a stop is seen depends on the machine:
+        // on two CPUs, 1 to 5 ms after it was told, of a making of 10 to 14.)
         if let Err(e) = drawn {
             assert!(e.contains("enough"), "{e}");
-            if told > begun && took < making * 3 / 4 {
+            if told > begun && took < making {
                 stopped = Some(took);
                 break;
             }
+            missed.push(format!(
+                "told at {:?}, ended at {took:?}",
+                told.saturating_duration_since(begun)
+            ));
+        } else {
+            missed.push("drawn whole".to_string());
         }
     }
     assert!(
         stopped.is_some(),
-        "a draw takes {whole:?}, {making:?} of it making what it draws, and was never stopped while it made it"
+        "a draw takes {whole:?}, {making:?} of it making what it draws, and was never stopped while it made it: {missed:?}"
     );
     eprintln!(
         "stacks: a draw takes {whole:?}, {making:?} of it making what it draws; one told to stop after {wait:?} ended after {:?}",
