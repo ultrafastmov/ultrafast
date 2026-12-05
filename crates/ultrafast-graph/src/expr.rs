@@ -117,9 +117,40 @@ impl<'de> Deserialize<'de> for Expr {
             S::One(s) => (vec![s], true),
             S::Many(v) => (v, false),
         };
-        let ast = src.iter().map(|s| parse(s)).collect();
+        let mut ast: Vec<Result<Ast, String>> = src.iter().map(|s| parse(s)).collect();
+        // A vector written as one formula: say how it is written.
+        if let [Err(why)] = &mut ast[..]
+            && let Some(list) = as_list(&src[0])
+        {
+            *why = format!(
+                "a vector takes a list of formulas, one for each number: {{\"expr\": {}}}",
+                serde_json::Value::from(list)
+            );
+        }
         Ok(Expr { src, ast, scalar })
     }
+}
+
+/// The formulas of a vector written as one (`"[540 + t, 960]"`, with the
+/// brackets or without), when there are two or more and each reads.
+fn as_list(s: &str) -> Option<Vec<String>> {
+    let s = s.trim();
+    let s = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(s);
+    let mut parts = Vec::new();
+    let (mut depth, mut from) = (0i64, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(s[from..i].trim().to_string());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[from..].trim().to_string());
+    (parts.len() > 1 && parts.iter().all(|p| parse(p).is_ok())).then_some(parts)
 }
 
 impl Expr {
@@ -735,6 +766,32 @@ mod tests {
         let long = vec!["sin(t * 2 + 1)"; 600].join(" + ");
         assert!(parse(&long).is_ok());
         assert!(parse(&format!("{}t{}", "abs(".repeat(90), ")".repeat(90))).is_ok());
+    }
+
+    /// A vector written as one formula is told the list it takes.
+    #[test]
+    fn a_vector_in_one_formula_is_shown_its_list() {
+        let x = |json: &str| serde_json::from_str::<Expr>(json).unwrap();
+        let said = r#"a vector takes a list of formulas, one for each number: {"expr": ["#;
+        let e = x(r#""[540 + 3 * sin(t * 1.3), 900 + 4 * sin(t * 1.7 + 0.5)]""#).errors();
+        assert_eq!(
+            e,
+            [format!(
+                "expression `[540 + 3 * sin(t * 1.3), 900 + 4 * sin(t * 1.7 + 0.5)]`: {said}\
+                 \"540 + 3 * sin(t * 1.3)\",\"900 + 4 * sin(t * 1.7 + 0.5)\"]}}"
+            )]
+        );
+        // Without the brackets, and with commas inside a call.
+        let e = x(r#""min(t, 1) * 10, 960, 2""#).errors();
+        assert!(e[0].ends_with(r#"["min(t, 1) * 10","960","2"]}"#), "{e:?}");
+        // The list it says reads as it should.
+        let list = x(r#"["min(t, 1) * 10", "960", "2"]"#);
+        assert!(list.errors().is_empty());
+        assert_eq!(list.eval(0.5), [5.0, 960.0, 2.0]);
+        // What is wrong in another way is told that.
+        assert!(x(r#""[1, sin(]""#).errors()[0].contains("unexpected `[` at 0"));
+        assert!(x(r#""1 +""#).errors()[0].contains("unexpected end"));
+        assert!(x(r#""[t]""#).errors()[0].contains("unexpected `[` at 0"));
     }
 
     #[test]
