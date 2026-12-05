@@ -49,7 +49,7 @@ impl<T> std::ops::Deref for Shared<T> {
 type P<T> = Retained<ProtocolObject<T>>;
 
 /// Frames that may be encoded while earlier ones still execute.
-const FRAMES_IN_FLIGHT: usize = 3;
+pub const FRAMES_IN_FLIGHT: usize = 3;
 /// Param arena per in-flight frame.
 const ARENA_BYTES: usize = 32 << 20;
 const ARENA_ALIGN: usize = 256;

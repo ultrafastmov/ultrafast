@@ -109,8 +109,9 @@ usage:
                                              what exporting it costs: rendered minutes (at the output
                                              size), GPU seconds (timed on sampled frames on this GPU,
                                              with the quality level's motion blur) and the time to the
-                                             first frame; --memory: the GPU memory a worker needs on the
-                                             heaviest frame found, and how many workers fit now
+                                             first frame; --memory: the GPU memory a worker takes on the
+                                             heaviest frame found (with what it keeps from frame to frame
+                                             while there is room, and without), and how many workers fit now
   ultrafast bench  <doc.json> [--frames N] [--live-edits]
                                              GPU throughput, no readback
   ultrafast export <doc.json> <out> [--quality draft|standard|high|master] [--size 720p|1080p|4k|WxH | --scale S]

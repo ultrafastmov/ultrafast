@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use ultrafast_graph::{Document, Format};
-use ultrafast_render::{Mode, Renderer};
+use ultrafast_render::{Mode, Renderer, WINDOW};
 
 /// How many rendered minutes one minute of output counts as at this size:
 /// 720p and below half, up to 1080p one, 4K three (and larger frames in
@@ -79,13 +79,20 @@ impl Default for Options {
 }
 
 /// The GPU memory an export takes, measured on sampled frames at its size
-/// with its motion blur. Frames that were not sampled can need more.
+/// with its motion blur, each drawn as an export draws it. Frames that were
+/// not sampled can need more.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
-    /// What one worker needs on the heaviest frame found, its encoder
-    /// included. It keeps more than this from frame to frame while there
-    /// is room.
+    /// What one worker takes at its most on this GPU, on the heaviest frame
+    /// found, its encoder included: the frame, the frames still in flight,
+    /// and what it keeps from earlier frames of its window while there is
+    /// room (up to a third of the GPU).
     pub worker_bytes: u64,
+    /// Of that, what the frame and the frames in flight take with nothing
+    /// kept for later frames: what is left when the GPU runs short and the
+    /// rest is given back.
+    #[serde(default)]
+    pub least_bytes: u64,
     /// When the heaviest frame is (seconds).
     pub at: f64,
     /// The layers holding most on that frame, and their bytes.
@@ -126,10 +133,16 @@ pub struct Estimate {
 /// The most workers `uf estimate` suggests and `--workers auto` goes to.
 pub const MAX_WORKERS: usize = 8;
 
-/// How many workers of `each` bytes fit in `free`, leaving a sixteenth of
-/// the GPU for peaks and other programs.
-pub fn workers_that_fit(each: u64, free: u64, total: u64) -> u32 {
-    (free.saturating_sub(total / 16) / each.max(1)).min(MAX_WORKERS as u64) as u32
+/// How many workers fit in `free`, each taking `least` and keeping `kept`
+/// more from frame to frame while there is room: workers side by side share
+/// a third of the GPU for what they keep, and a sixteenth of it stays free
+/// for peaks and other programs.
+pub fn workers_that_fit(least: u64, kept: u64, free: u64, total: u64) -> u32 {
+    let room = free.saturating_sub(total / 16);
+    (1..=MAX_WORKERS as u64)
+        .take_while(|&n| n.saturating_mul(least.max(1)) + n.saturating_mul(kept).min(total / 3) <= room)
+        .last()
+        .unwrap_or(0) as u32
 }
 
 /// What an encoder takes beside its worker's renderer: the frames handed to
@@ -139,50 +152,132 @@ pub fn encoder_bytes(width: u32, height: u32) -> u64 {
     width as u64 * height as u64 * 3 / 2 * 24 + (64 << 20)
 }
 
-/// The frames whose memory has been measured.
+/// What a worker takes beside its frames: its queue's own buffers, and its
+/// encoder where the export writes video.
+pub fn own_bytes(target: &crate::output::Target) -> u64 {
+    let encoder = match target.video {
+        Some(_) => encoder_bytes(target.width, target.height),
+        None => 0,
+    };
+    (96 << 20) + encoder
+}
+
+/// The frames whose memory has been measured, each drawn as an export
+/// draws it: after the frames before it, which the GPU still holds (what a
+/// frame lets go of lives on until its slot in the ring of frames in flight
+/// comes round again).
 struct Probe<'a> {
     renderer: &'a mut Renderer,
     doc: &'a Document,
     fps: f64,
     first: u64,
-    /// Device memory each frame peaked at.
+    /// The last frame drawn, while frames are drawn in order.
+    at: Option<u64>,
+    /// Device memory each frame takes at its peak in an export.
     peaks: std::collections::BTreeMap<u64, u64>,
-    heaviest: u64,
-    largest: Vec<(String, u64)>,
+    /// The same with nothing kept from other frames but what it reuses.
+    least: std::collections::BTreeMap<u64, u64>,
+    /// What an export keeps from earlier frames at frames measured on their
+    /// own: as at the frame they were found next to.
+    kept: std::collections::BTreeMap<u64, u64>,
+    /// Frames submitted and not yet waited for, as many as an export keeps
+    /// (a GPU waited on frame by frame clocks down), and whether each is
+    /// timed.
+    inflight: std::collections::VecDeque<(ultrafast_gpu::Submitted, bool)>,
+    /// GPU milliseconds of the frames timed, and how many.
+    gpu_ms: f64,
+    timed: u32,
 }
 
 impl Probe<'_> {
-    /// Renders frame `f` after the one before it (what is kept from that
-    /// one is part of the peak).
-    fn frame(&mut self, f: u64) -> Result<(), String> {
-        if self.peaks.contains_key(&f) {
-            return Ok(());
-        }
+    /// Draws frame `f` after the frames before it that are still in flight
+    /// when it is drawn (from the last one drawn, going on in order), and
+    /// returns the device memory it peaked at; `time`: its GPU time counts.
+    fn draw(&mut self, f: u64, time: bool) -> Result<u64, String> {
         let device = self.renderer.device().clone();
-        self.renderer.drop_kept();
-        for k in f.saturating_sub(1).max(self.first)..=f {
+        let ring = ultrafast_gpu::FRAMES_IN_FLIGHT;
+        let mut from = f.saturating_sub(ring as u64 - 1).max(self.first);
+        if let Some(at) = self.at.filter(|at| *at < f) {
+            from = from.max(at + 1);
+        }
+        let mut peak = 0;
+        for k in from..=f {
             device.take_frame_peak();
             let (sub, _) = self
                 .renderer
                 .submit_frame(self.doc, k as f64 / self.fps, false)
                 .map_err(|e| e.to_string())?;
-            sub.wait().map_err(|e| e.to_string())?;
-            let peak = device.take_frame_peak();
-            let seen = self.peaks.entry(k).or_default();
-            *seen = peak.max(*seen);
-            if peak > self.heaviest {
-                self.heaviest = peak;
-                self.largest = self.renderer.memory_by_layer();
-                self.largest.truncate(5);
+            peak = device.take_frame_peak();
+            self.inflight.push_back((sub, time && k == f));
+            while self.inflight.len() >= ring {
+                self.take()?;
             }
         }
+        self.at = Some(f);
+        Ok(peak)
+    }
+
+    /// Waits for the oldest frame in flight.
+    fn take(&mut self) -> Result<(), String> {
+        if let Some((sub, timed)) = self.inflight.pop_front() {
+            let ms = sub.wait().map_err(|e| e.to_string())?.gpu_ms;
+            if timed {
+                self.gpu_ms += ms;
+                self.timed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Frame `f` drawn as the export gets to it, keeping what it keeps.
+    fn in_order(&mut self, f: u64, time: bool) -> Result<(), String> {
+        let peak = self.draw(f, time)?;
+        self.peaks.insert(f, peak);
+        Ok(())
+    }
+
+    /// What frame `f` takes with nothing kept from other frames but what it
+    /// reuses from the ones just before it (drawn again, keeping no more
+    /// than each one uses).
+    fn least(&mut self, f: u64) -> Result<u64, String> {
+        if let Some(b) = self.least.get(&f) {
+            return Ok(*b);
+        }
+        self.renderer.set_frugal();
+        self.at = None;
+        let b = self.draw(f, false)?;
+        self.at = None;
+        self.least.insert(f, b);
+        Ok(b)
+    }
+
+    /// What an export keeps from earlier frames at `f`, a frame measured.
+    fn kept(&mut self, f: u64) -> Result<u64, String> {
+        if let Some(b) = self.kept.get(&f) {
+            return Ok(*b);
+        }
+        let b = self.peaks[&f].saturating_sub(self.least(f)?);
+        self.kept.insert(f, b);
+        Ok(b)
+    }
+
+    /// Frame `f` near frame `by`, which an export comes to with as much
+    /// kept.
+    fn near(&mut self, f: u64, by: u64) -> Result<(), String> {
+        if self.peaks.contains_key(&f) {
+            return Ok(());
+        }
+        let kept = self.kept(by)?;
+        let least = self.least(f)?;
+        self.peaks.insert(f, least + kept);
+        self.kept.insert(f, kept);
         Ok(())
     }
 
     /// The frames measured heaviest.
     fn top(&self, n: usize) -> Vec<u64> {
         let mut v: Vec<(&u64, &u64)> = self.peaks.iter().collect();
-        v.sort_by_key(|(_, peak)| std::cmp::Reverse(**peak));
+        v.sort_by_key(|(f, peak)| (std::cmp::Reverse(**peak), **f));
         v.into_iter().take(n).map(|(f, _)| *f).collect()
     }
 }
@@ -228,9 +323,21 @@ fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: u64) -> V
     frames
 }
 
-/// Finds the heaviest of frames `first..last` and what it needs: evenly
-/// spread samples and one in every shot, then closer and closer around the
-/// heaviest of them.
+/// The heaviest frame found: device bytes at its peak in an export, and
+/// with nothing kept from other frames.
+struct Heaviest {
+    at: u64,
+    most: u64,
+    least: u64,
+    largest: Vec<(String, u64)>,
+}
+
+/// Finds the heaviest of frames `first..last` in an export and what it
+/// takes: evenly spread samples and one in every shot, in order, keeping
+/// what an export keeps (so what it holds from earlier frames of their
+/// window builds up as it does), then closer and closer around the
+/// heaviest of them. The evenly spread samples are timed as well (GPU
+/// milliseconds a frame, frames timed).
 fn measure_memory(
     renderer: &mut Renderer,
     doc: &Document,
@@ -238,63 +345,128 @@ fn measure_memory(
     first: u64,
     last: u64,
     samples: u64,
-) -> Result<Memory, String> {
+) -> Result<(Memory, f64, u32), String> {
     renderer.release_gpu();
     let device = renderer.device().clone();
     let empty = device.memory_live();
     let budget = renderer.slot_budget();
-    renderer.set_frugal();
+    // As an export: nothing kept for seeking back.
+    renderer.set_sequential(true);
     let total = last - first;
     let n = samples.clamp(1, total);
+    let fps = target.fps.max(1.0);
     let mut p = Probe {
         renderer,
         doc,
-        fps: target.fps.max(1.0),
+        fps,
         first,
+        at: None,
         peaks: Default::default(),
-        heaviest: 0,
-        largest: Vec::new(),
+        least: Default::default(),
+        kept: Default::default(),
+        inflight: Default::default(),
+        gpu_ms: 0.0,
+        timed: 0,
     };
-    let measured = (|| -> Result<(), String> {
-        for k in 0..n {
-            p.frame(first + total * (2 * k + 1) / (2 * n))?;
+    let measured = (|| -> Result<Heaviest, String> {
+        // Evenly spread frames and the middle of every stretch between two
+        // cuts (however short), in order.
+        let evenly: Vec<u64> = (0..n).map(|k| first + total * (2 * k + 1) / (2 * n)).collect();
+        let mut order: Vec<(u64, bool)> = evenly.iter().map(|f| (*f, true)).collect();
+        order.extend(
+            between_cuts(doc, fps, first, last, 4 * n)
+                .into_iter()
+                .map(|f| (f, false)),
+        );
+        // (A frame both evenly spread and between cuts is timed.)
+        order.sort_unstable_by_key(|(f, timed)| (*f, !*timed));
+        order.dedup_by_key(|(f, _)| *f);
+        for (f, time) in order {
+            p.in_order(f, time)?;
         }
-        // The middle of every stretch between two cuts, however short.
-        for f in between_cuts(doc, p.fps, first, last, 4 * n) {
-            p.frame(f)?;
-        }
-        let mut step = total / n / 2;
-        while step >= 1 {
-            for f in p.top(3) {
-                p.frame(f.saturating_sub(step).max(first))?;
-                p.frame((f + step).min(last - 1))?;
+        // Closer and closer around each of the three heaviest in turn, each
+        // frame drawn on its own with as much kept as at the frame it is
+        // found next to. A long film's frames are drawn from windows of it
+        // (see `Renderer::window_at`), each holding what it alone holds:
+        // frames are looked for in the window of the one they are near.
+        let windowed = !doc.shot_times().is_empty();
+        let window_of = |f: u64| {
+            let of = |f: u64| (f as f64 / fps / WINDOW).floor();
+            let w = of(f);
+            let (mut lo, mut hi) = (first, last);
+            if windowed {
+                lo = lo.max((w * WINDOW * fps).floor() as u64);
+                hi = hi.min(((w + 1.0) * WINDOW * fps).ceil() as u64);
+                while of(lo) < w {
+                    lo += 1;
+                }
+                while hi > lo + 1 && of(hi - 1) > w {
+                    hi -= 1;
+                }
             }
-            step /= 2;
+            lo..hi
+        };
+        let mut tops = p.top(3);
+        tops.sort_unstable();
+        for mut best in tops {
+            let w = window_of(best);
+            let mut step = total / n / 2;
+            while step >= 1 {
+                let around = [best.saturating_sub(step).max(w.start), (best + step).min(w.end - 1)];
+                for f in around {
+                    p.near(f, best)?;
+                }
+                best = [best, around[0], around[1]]
+                    .into_iter()
+                    .max_by_key(|f| (p.peaks[f], std::cmp::Reverse(*f)))
+                    .unwrap();
+                step /= 2;
+            }
         }
-        Ok(())
+        let at = p.top(1).first().copied().unwrap_or(first);
+        // Drawn on its own (again) for the layers the frame itself holds.
+        let inherited = p.kept.get(&at).copied();
+        p.least.remove(&at);
+        let least = p.least(at)?;
+        let kept = inherited.unwrap_or(p.peaks[&at].saturating_sub(least));
+        let mut largest = p.renderer.memory_by_layer();
+        largest.truncate(5);
+        while !p.inflight.is_empty() {
+            p.take()?;
+        }
+        Ok(Heaviest {
+            at,
+            most: least + kept,
+            least,
+            largest,
+        })
     })();
-    let at = p.top(1).first().map_or(0.0, |f| *f as f64 / p.fps);
-    let (heaviest, largest, measured_frames) = (p.heaviest, p.largest, p.peaks.len() as u32);
+    let measured_frames = p.peaks.len() as u32;
+    let (gpu_ms, timed) = (p.gpu_ms, p.timed);
+    for (sub, _) in p.inflight {
+        let _ = sub.wait();
+    }
+    renderer.set_sequential(false);
     renderer.set_slot_budget(budget);
     renderer.release_gpu();
-    measured?;
+    let h = measured?;
     // Each worker's queue has buffers of its own, as this renderer's has.
-    let encoder = match target.video {
-        Some(_) => encoder_bytes(target.width, target.height),
-        None => 0,
-    };
-    let worker_bytes = heaviest.saturating_sub(empty) + (96 << 20) + encoder;
+    let own = own_bytes(target);
+    let least_bytes = h.least.saturating_sub(empty) + own;
+    let worker_bytes = h.most.saturating_sub(empty) + own;
     let m = device.memory_state();
     let free = m.free() + device.memory_live();
-    Ok(Memory {
+    let memory = Memory {
         worker_bytes,
-        at,
-        largest,
+        least_bytes,
+        at: h.at as f64 / fps,
+        largest: h.largest,
         total_bytes: m.total,
         free_bytes: free,
-        workers: workers_that_fit(worker_bytes, free, m.total),
+        workers: workers_that_fit(least_bytes, worker_bytes - least_bytes, free, m.total),
         measured_frames,
-    })
+    };
+    Ok((memory, gpu_ms / timed.max(1) as f64, timed))
 }
 
 /// Estimates a render of `doc` on `renderer` (whose base directory is set
@@ -343,7 +515,7 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
     if target.video.is_some() && !target.native_size(&fmt) {
         renderer.set_output_size(Some((target.width, target.height)));
     }
-    let result = (|| -> Result<(f64, f64, u32), String> {
+    let result = (|| -> Result<(f64, Option<(f64, u32)>), String> {
         // The first frame pays for planning, compiles and opening media:
         // what a caller waits before the first byte.
         let t0 = Instant::now();
@@ -362,6 +534,10 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
                 .map_err(|e| e.to_string())?;
             sub.wait().map_err(|e| e.to_string())?;
             frame += 1;
+        }
+        if opts.memory {
+            // Timed as the memory is measured, in order as an export goes.
+            return Ok((first_byte, None));
         }
 
         // The frames to time: all of them for a short range, otherwise one
@@ -418,7 +594,7 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
             gpu_ms += sub.wait().map_err(|e| e.to_string())?.gpu_ms;
             timed = 1;
         }
-        Ok((first_byte, gpu_ms / timed as f64, timed))
+        Ok((first_byte, Some((gpu_ms / timed as f64, timed))))
     })();
     let memory = match (&result, opts.memory) {
         (Ok(_), true) => Some(measure_memory(
@@ -433,8 +609,13 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
     };
     renderer.set_mode(prev_mode);
     renderer.set_output_size(own_size);
-    let (first_byte_s, ms_per_frame, sampled_frames) = result?;
+    let (first_byte_s, timing) = result?;
     let memory = memory.transpose()?;
+    let ((ms_per_frame, sampled_frames), memory) = match (timing, memory) {
+        (Some(t), m) => (t, m.map(|m| m.0)),
+        (None, Some((m, ms, n))) => ((ms, n), Some(m)),
+        (None, None) => unreachable!("timed with the memory"),
+    };
     Ok(Estimate {
         minutes: price.minutes,
         usd: opts.usd_per_minute.map(|rate| price.minutes * rate),
@@ -499,8 +680,9 @@ impl Memory {
             .map(|(what, n)| format!("{what} {}", b(*n)))
             .collect();
         format!(
-            "gpu memory {} a worker, at its most at {:.2} s ({} frames measured) · {} free of {}: {fit}\nlargest there: {}",
+            "gpu memory {} a worker at its most ({} keeping nothing for later frames), at {:.2} s ({} frames measured) · {} free of {}: {fit}\nlargest there: {}",
             b(self.worker_bytes),
+            b(self.least_bytes),
             self.at,
             self.measured_frames,
             b(self.free_bytes),
@@ -578,10 +760,16 @@ mod tests {
     fn workers_leave_room_for_peaks() {
         const GB: u64 = 1 << 30;
         // 2 GB of a 32 GB card stay free.
-        assert_eq!(workers_that_fit(8 * GB, 32 * GB, 32 * GB), 3);
-        assert_eq!(workers_that_fit(8 * GB, 9 * GB, 32 * GB), 0);
-        assert_eq!(workers_that_fit(GB / 2, 30 * GB, 32 * GB), MAX_WORKERS as u32);
-        assert_eq!(workers_that_fit(GB, GB, 32 * GB), 0);
+        assert_eq!(workers_that_fit(8 * GB, 0, 32 * GB, 32 * GB), 3);
+        assert_eq!(workers_that_fit(8 * GB, 0, 9 * GB, 32 * GB), 0);
+        assert_eq!(workers_that_fit(GB / 2, 0, 30 * GB, 32 * GB), MAX_WORKERS as u32);
+        assert_eq!(workers_that_fit(GB, 0, GB, 32 * GB), 0);
+        // What workers keep while there is room comes out of one third of
+        // the GPU, however many there are.
+        assert_eq!(workers_that_fit(8 * GB, 6 * GB, 32 * GB, 32 * GB), 2);
+        assert_eq!(workers_that_fit(4 * GB, 10 * GB, 32 * GB, 32 * GB), 4);
+        assert_eq!(workers_that_fit(4 * GB, 10 * GB, 15 * GB, 32 * GB), 0);
+        assert_eq!(workers_that_fit(4 * GB, 10 * GB, 16 * GB, 32 * GB), 1);
     }
 
     #[test]

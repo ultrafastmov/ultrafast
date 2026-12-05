@@ -27,6 +27,8 @@ mod surface;
 pub mod vulkan;
 
 #[cfg(backend_metal)]
+pub use metal::FRAMES_IN_FLIGHT;
+#[cfg(backend_metal)]
 pub use metal::{
     Bindings, Buffer, BufferBinding, CommandList, Device, Draw, DrawPipeline, DrawTarget, Kernel, Library, Submitted,
     Texture,
@@ -35,6 +37,8 @@ pub use metal::{
 pub use surface::{Drawable, Surface};
 #[cfg(backend_vulkan)]
 pub use vulkan::ExportedMemory;
+#[cfg(backend_vulkan)]
+pub use vulkan::FRAMES_IN_FLIGHT;
 #[cfg(backend_vulkan)]
 pub use vulkan::{
     Bindings, Buffer, BufferBinding, CommandList, Device, Draw, DrawPipeline, DrawTarget, Kernel, Library, Submitted,

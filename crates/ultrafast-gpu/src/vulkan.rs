@@ -42,7 +42,9 @@ pub type ExportedMemory = i32;
 #[cfg(windows)]
 pub type ExportedMemory = vk::HANDLE;
 
-const FRAMES_IN_FLIGHT: usize = 3;
+/// Frames recorded while earlier ones still execute: what a frame lets go
+/// of stays alive until its slot in this ring comes round again.
+pub const FRAMES_IN_FLIGHT: usize = 3;
 const ARENA_BYTES: usize = 32 << 20;
 const ARENA_ALIGN: usize = 256;
 /// Allocations at least this large get their own device memory.

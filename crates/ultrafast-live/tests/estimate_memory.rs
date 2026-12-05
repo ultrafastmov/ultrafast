@@ -1,11 +1,14 @@
-//! `uf estimate --memory`: what a worker needs on the heaviest frame, found
-//! among many light ones, and how many workers that lets run.
+//! `uf estimate --memory`: what a worker takes on the heaviest frame, found
+//! among many light ones, as much as an export takes, and how many workers
+//! that lets run.
 
 use serde_json::json;
+use std::collections::VecDeque;
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
-use ultrafast_live::estimate::{Options, estimate, workers_that_fit};
-use ultrafast_render::Renderer;
+use ultrafast_live::estimate::{Options, estimate, own_bytes, workers_that_fit};
+use ultrafast_live::output::Target;
+use ultrafast_render::{Mode, Renderer};
 
 /// Twenty light seconds with a burst of `layers` frame-sized layers for a
 /// tenth of a second at 13.5 s (between two evenly spread samples).
@@ -49,7 +52,12 @@ fn the_heaviest_frame_is_found_and_named() {
     assert!(heavy.largest[0].0.contains("hill"), "{:?}", heavy.largest);
     assert_eq!(
         heavy.workers,
-        workers_that_fit(heavy.worker_bytes, heavy.free_bytes, heavy.total_bytes)
+        workers_that_fit(
+            heavy.least_bytes,
+            heavy.worker_bytes - heavy.least_bytes,
+            heavy.free_bytes,
+            heavy.total_bytes
+        )
     );
     // Without asking, nothing more is rendered.
     let plain = estimate(
@@ -62,10 +70,112 @@ fn the_heaviest_frame_is_found_and_named() {
     )
     .unwrap();
     assert!(plain.memory.is_none());
-    // A GPU with room for two.
+    // A GPU with room for two, and not three: under a limit, all of it is
+    // the GPU and free.
     let m = &heavy;
-    let device = r.device().clone();
-    device.set_memory_limit(device.memory_live() + m.worker_bytes * 5 / 2 * 16 / 15);
+    let fit = |limit: u64| workers_that_fit(m.least_bytes, m.worker_bytes - m.least_bytes, limit, limit);
+    let least_for = |n: u32| (1u64..).map(|mb| mb << 20).find(|&limit| fit(limit) >= n).unwrap();
+    r.device().set_memory_limit((least_for(2) + least_for(3)) / 2);
     let tight = estimate(&mut r, &film(12), &opts).unwrap().memory.unwrap();
     assert_eq!(tight.workers, 2, "{tight:?}");
+}
+
+/// Four one-second shots of `layers` turning layers over a still one each,
+/// with motion blur: every frame lets go of what its samples drew, which
+/// lives on while it is in flight, and what earlier shots drew is kept
+/// while there is room.
+fn shots(layers: usize) -> Document {
+    let mut nodes = json!({"paper": {"op": "solid", "params": {"color": "#303030"}}});
+    let mut below = "paper".to_string();
+    for s in 0..4 {
+        for i in 0..=layers {
+            let id = |k: &str| format!("{k}{s}_{i}");
+            nodes[id("hill")] = json!({"op": "path", "params": {
+                "d": "M -200 -200 L 900 -100 L 800 600 L -100 500 Z",
+                "color": format!("#{:02x}8040", 40 * s + 10 * i)}});
+            let fg = if i == 0 {
+                id("hill")
+            } else {
+                nodes[id("move")] = json!({"op": "transform", "inputs": {"source": id("hill")},
+                    "params": {"rotation": {"expr": format!("t * {}", 40 * i)}}});
+                id("move")
+            };
+            // (A blur reads what it blurs from a texture.)
+            nodes[id("soft")] = json!({"op": "blur", "inputs": {"source": fg}, "params": {"radius": 3}});
+            nodes[id("lay")] = json!({"op": "over", "inputs": {"fg": id("soft"), "bg": below},
+                "timing": {"in": s, "out": s + 1}});
+            below = id("lay");
+        }
+    }
+    Document::from_json(
+        &json!({"version": 1, "format": {"width": 1280, "height": 720, "fps": 30, "duration": 4,
+            "motion_blur": {"samples": 4}}, "output": below, "nodes": nodes})
+        .to_string(),
+    )
+    .unwrap()
+}
+
+/// The most device memory drawing every frame of `doc` takes as an export
+/// draws them: in order, three in flight, nothing kept for seeking back.
+fn exported(r: &mut Renderer, doc: &Document) -> u64 {
+    r.release_gpu();
+    r.set_mode(Mode::Exact);
+    r.set_sequential(true);
+    let device = r.device().clone();
+    let empty = device.memory_live();
+    device.reset_peak();
+    let fps = doc.format.fps;
+    let mut inflight = VecDeque::new();
+    for f in 0..(doc.format.duration * fps).round() as u64 {
+        inflight.push_back(r.submit_frame(doc, f as f64 / fps, false).unwrap().0);
+        while inflight.len() >= 3 {
+            inflight.pop_front().unwrap().wait().unwrap();
+        }
+    }
+    for sub in inflight {
+        sub.wait().unwrap();
+    }
+    r.set_sequential(false);
+    let took = device.memory_peak() - empty;
+    r.release_gpu();
+    took
+}
+
+#[test]
+fn a_worker_takes_what_an_export_takes() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let doc = shots(8);
+    let took = exported(&mut r, &doc);
+    let m = estimate(
+        &mut r,
+        &doc,
+        &Options {
+            samples: 8,
+            memory: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .memory
+    .unwrap();
+    let frames = m.worker_bytes - own_bytes(&Target::of(&doc.format));
+    let mb = |b: u64| b >> 20;
+    eprintln!(
+        "export {} MB, estimate {} MB ({} MB keeping nothing) at {:.2} s",
+        mb(took),
+        mb(frames),
+        mb(m.least_bytes - own_bytes(&Target::of(&doc.format))),
+        m.at
+    );
+    // (The textures frames give back wait to be used again, up to a limit:
+    // an export that draws every frame fills more of that than the frames
+    // an estimate draws.)
+    assert!(
+        frames > took / 20 * 17 && frames < took / 20 * 23,
+        "the estimate's {} MB against the export's {} MB",
+        mb(frames),
+        mb(took)
+    );
+    // What the frames in flight and earlier shots hold is part of it.
+    assert!(m.least_bytes < m.worker_bytes, "{m:?}");
 }

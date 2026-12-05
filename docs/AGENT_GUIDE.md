@@ -267,9 +267,13 @@ composite first when only the frame matters. A layer faded out entirely
 
 Before a long export, `ultrafast estimate film.json --size 4k --memory` finds
 the heaviest frame (every shot is looked at), names the layers holding most on
-it, and says how many workers fit in what is free now; `--workers N` needs N
-times as much. `--workers auto` starts with one and adds workers while the GPU
-has memory and time for them. A worker that runs out frees what it holds and
+it, and says what a worker takes there: at its most, as the export's "peak GPU
+memory" will say (the frames in flight, and what it keeps from earlier frames
+while there is room), and keeping nothing for later frames, which is what is
+left when the GPU runs short. It says how many workers fit in what is free
+now: `--workers N` needs N times what one takes keeping nothing, and workers
+share a third of the GPU for what they keep. `--workers auto` starts with one
+and adds workers while the GPU has memory and time for them. A worker that runs out frees what it holds and
 leaves its frames to the others; an export fails for lack of memory only when
 a frame doesn't fit with the GPU to itself, and the error names the frame, the
 layer and the bytes. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the

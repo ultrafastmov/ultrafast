@@ -865,7 +865,7 @@ const SEQUENCE_AHEAD: usize = 12;
 /// How much of a long film is planned at once (seconds): it is drawn from
 /// windows this long, one after another from its start. A film no longer is
 /// planned whole, as ever.
-pub(crate) const WINDOW: f64 = 20.0;
+pub const WINDOW: f64 = 20.0;
 
 /// When each window of a long film begins (see [`Renderer::window_at`]), from
 /// its start. (One that leaves nothing out is the whole film.)
