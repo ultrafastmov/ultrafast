@@ -102,6 +102,10 @@ pub enum RenderError {
         param: String,
         reason: String,
     },
+    /// A 3D object or a sound where a picture belongs.
+    /// (No `port`: what `node` holds.)
+    #[error("node `{node}`{}: {reason}", if .port.is_empty() { String::new() } else { format!(" input `{port}`") })]
+    NotAnImage { node: NodeId, port: String, reason: String },
     #[error("node `{node}` needs {count} texture inputs in one kernel (max 16)")]
     TooManyInputs { node: NodeId, count: usize },
     #[error("kernel setup failed: {0}")]
