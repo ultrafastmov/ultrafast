@@ -181,6 +181,9 @@ lines where fingers touch, nails that face the camera).
   camera; yaw turns it on the screen, pitch tips the fingers into the picture,
   roll 180 shows the palm. Try a few views in one `uf sheet` before you animate.
 - `position` puts its `point`: the wrist, or `palm`, `grip` or a fingertip.
+  A `snap` line holds it on a named point and takes it from one to the next:
+  `{"what": "rh.position", "to": "machine.key_t", "from": 1.2}` with
+  `"point": "index"` puts the index on that key.
 - Poses: rest, type, point, press, flat, grip, fist, pinch, hold, open. A
   `pose` item reaches its pose by `at`. A finger's own param bends it further
   (`"index": 0.5`) or gives its angles.
