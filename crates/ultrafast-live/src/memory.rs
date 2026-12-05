@@ -362,6 +362,8 @@ static WAITING: AtomicUsize = AtomicUsize::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 /// Workers that draw their first frame now.
 static FIRSTS: AtomicUsize = AtomicUsize::new(0);
+/// Workers that draw a frame now: let begin it, and not back for the next.
+static DRAWING: AtomicUsize = AtomicUsize::new(0);
 /// (So that two don't begin one on the same room.)
 static BEGIN: Mutex<()> = Mutex::new(());
 
@@ -371,6 +373,17 @@ thread_local! {
     /// What the program held as this worker began its first frame, while it
     /// draws it.
     static FIRST_FROM: Cell<Option<u64>> = const { Cell::new(None) };
+    /// This worker draws a frame now (one of [`DRAWING`]).
+    static DRAWS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// This worker begins to draw a frame, or no longer draws one.
+fn draws(now: bool) {
+    match (DRAWS.with(|d| d.replace(now)), now) {
+        (false, true) => DRAWING.fetch_add(1, Ordering::SeqCst),
+        (true, false) => DRAWING.fetch_sub(1, Ordering::SeqCst),
+        _ => 0,
+    };
 }
 
 /// What the program holds, and may hold, while it works with packs now.
@@ -423,19 +436,30 @@ pub fn workers_begin() {
 
 /// One of several workers ends (or begins anew).
 pub fn worker_ends() {
+    draws(false);
     first_drawn();
     DREW.with(|d| d.set(false));
 }
 
 /// Before one of several workers draws its next frame of a film with packs.
 /// Its first waits while another draws its first, so what one takes is known,
-/// and then while that much more would not fit (see [`room_for_a_first`]).
-/// Its others wait while work with packs holds nearly all it may and other
-/// workers draw: it lets go of what it keeps itself (`let_go`), and as the
-/// others' frames end they let go of some. One always draws. It waits no
-/// longer once `stop` says so. An error if it is the worker asked to stop
-/// meanwhile (see [`make_room`]): it holds memory and draws nothing.
+/// and then, if that much more would not fit (see [`room_for_a_first`]) beside
+/// workers that draw, it stops ([`ultrafast_gpu::LEFT_ROOM`]) and leaves its
+/// frames to them. Its others wait while work with packs holds nearly all it
+/// may and other workers draw: it lets go of what it keeps itself (`let_go`),
+/// and as the others' frames end they let go of some. One always draws. It
+/// waits no longer once `stop` says so. An error too if it is the worker asked
+/// to stop meanwhile (see [`make_room`]): it holds memory and draws nothing.
 pub fn room_for_a_frame(let_go: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> {
+    draws(false);
+    let room = wait_for_room(let_go, stop);
+    if room.is_ok() {
+        draws(true);
+    }
+    room
+}
+
+fn wait_for_room(let_go: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> {
     first_drawn();
     let first = !DREW.with(|d| d.replace(true));
     if ultrafast_gpu::several() < 2 || limit().is_none() {
@@ -456,12 +480,24 @@ pub fn room_for_a_frame(let_go: impl FnOnce(), stop: impl Fn() -> bool) -> Resul
         begin();
         return Ok(());
     }
-    drop(begun);
     if !first {
+        // What it keeps may be the room it needs: it looks again once that is
+        // let go of, before it counts as one that waits. (Counted first, it
+        // waited for a moment while about to draw, and another that found
+        // every worker waiting began beside it: two frames at once, where
+        // there was room for one.)
+        drop(begun);
         let_go();
         give_back();
+        begun = BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        if room() {
+            begin();
+            return Ok(());
+        }
     }
+    // (Counted while no other begins: it found no room.)
     WAITING.fetch_add(1, Ordering::SeqCst);
+    drop(begun);
     let left = |answer| {
         WAITING.fetch_sub(1, Ordering::SeqCst);
         answer
@@ -489,6 +525,15 @@ pub fn room_for_a_frame(let_go: impl FnOnce(), stop: impl Fn() -> bool) -> Resul
         {
             begin();
             return Ok(());
+        }
+        // Others draw, and a first frame beside them doesn't fit: it leaves
+        // them its frames. (Waiting for its turn instead, it began the frames
+        // anew on a thread of its own, after the one before it left: and the
+        // allocator keeps some of what each thread let go of for that thread.
+        // Each worker in turn held more, until the last, alone, went over.)
+        if first && FIRST.load(Ordering::SeqCst) > 0 && DRAWING.load(Ordering::SeqCst) > 0 {
+            drop(begun);
+            return left(Err(ultrafast_gpu::LEFT_ROOM.to_string()));
         }
         drop(begun);
         std::thread::sleep(Duration::from_millis(20));
@@ -775,23 +820,116 @@ mod tests {
         assert!(small(3 * GB).is_some() && small(4 * GB / 10).is_none());
     }
 
-    /// The program itself, which keeps what it took each time. It reads the
-    /// whole process's memory and the module's own counts, so it runs alone in
-    /// a copy of the test program: tests beside it took and gave back memory
-    /// meanwhile (149.5 MB seen of 192 MB taken, as ffmpeg's test ended).
+    /// Runs the test `name` alone in a copy of the test program, as one that
+    /// reads the whole process's memory and the module's own counts must:
+    /// tests beside it take and give back memory meanwhile (149.5 MB seen of
+    /// 192 MB taken, as ffmpeg's test ended). True there.
+    #[cfg(target_os = "linux")]
+    fn alone(name: &str) -> bool {
+        if std::env::var_os("ULTRAFAST_TEST_ALONE").is_some() {
+            return true;
+        }
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env("ULTRAFAST_TEST_ALONE", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// Workers whose frames each take nearly all a film with packs may hold
+    /// draw one at a time, each letting go of what it kept before its next
+    /// frame. One between two frames, letting go, isn't one that waits: if it
+    /// were, another that found every worker waiting would begin beside it.
+    /// And one whose first frame can't begin beside one that draws leaves its
+    /// frames to it. (Here each looks whether it was told to stop for a while,
+    /// as a busy computer may keep it from going on, and a frame takes its
+    /// memory only some time after it begins.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workers_short_of_room_draw_one_at_a_time() {
+        if !alone("memory::tests::workers_short_of_room_draw_one_at_a_time") {
+            return;
+        }
+        const MB: usize = 1 << 20;
+        // (What a frame takes goes back to the computer as it is let go of,
+        // not to the threads' own heaps.)
+        #[cfg(target_env = "gnu")]
+        // SAFETY: a setting of the allocator, before any thread of the test.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, MB as i32)
+        };
+        let _ = WATCH.set((Ends::Film, |_| {}));
+        let _packs = pack::InUse::begin();
+        // Room for what the program holds and one frame (32 MB), kept or
+        // drawn, and not for two.
+        let base = ultrafast_gpu::held_memory().unwrap();
+        MOST.store((base + 16 * MB as u64) / 7 * 8, Ordering::SeqCst);
+        assert!(limit().is_some());
+        let (drawing, most_at_once) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (drawn, left_room) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let frame = || {
+            let at_once = drawing.fetch_add(1, Ordering::SeqCst) + 1;
+            most_at_once.fetch_max(at_once, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            let mut taken = Vec::new();
+            for _ in 0..4 {
+                taken.push(std::hint::black_box(vec![1u8; 8 * MB]));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drawing.fetch_sub(1, Ordering::SeqCst);
+            drawn.fetch_add(1, Ordering::SeqCst);
+            taken
+        };
+        // (As in an export, where every worker is one before any draws: each
+        // makes its renderer first.)
+        let all = std::sync::Barrier::new(3);
+        let worker = || {
+            ultrafast_gpu::one_of_several(true);
+            all.wait();
+            let kept = std::cell::RefCell::new(Vec::new());
+            for _ in 0..4 {
+                let slow = || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    false
+                };
+                if let Err(e) = room_for_a_frame(|| drop(kept.take()), slow) {
+                    assert_eq!(e, ultrafast_gpu::LEFT_ROOM);
+                    left_room.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                *kept.borrow_mut() = frame();
+            }
+            drop(kept);
+            give_back();
+            ultrafast_gpu::one_of_several(false);
+            worker_ends();
+        };
+        workers_begin();
+        let begun = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(worker);
+            }
+        });
+        assert_eq!(most_at_once.load(Ordering::SeqCst), 1, "frames drawn at once");
+        // (The first to draw draws all of its own; whoever steps down draws none.)
+        let (drawn, left_room) = (drawn.load(Ordering::SeqCst), left_room.load(Ordering::SeqCst));
+        assert!(
+            left_room >= 1 && drawn == 4 * (3 - left_room),
+            "{drawn} drawn, {left_room} left"
+        );
+        assert!(begun.elapsed() < Duration::from_secs(20), "{:?}", begun.elapsed());
+    }
+
+    /// The program itself, which keeps what it took each time.
     #[cfg(target_os = "linux")]
     #[test]
     fn beginning_again_and_again_allows_no_more() {
-        const NAME: &str = "memory::tests::beginning_again_and_again_allows_no_more";
-        if std::env::var_os("ULTRAFAST_TEST_ALONE").is_none() {
-            let o = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
-                .env("ULTRAFAST_TEST_ALONE", "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
-            assert!(o.status.success(), "{said}");
-            assert!(said.contains("1 passed"), "{said}");
+        if !alone("memory::tests::beginning_again_and_again_allows_no_more") {
             return;
         }
         const MB: u64 = 1 << 20;
