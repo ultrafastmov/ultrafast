@@ -3340,7 +3340,7 @@ impl Renderer {
         for (gi, g) in plan.groups.iter().enumerate() {
             if g.kind == GroupKind::Sim {
                 for (i, pn) in plan.nodes.iter().enumerate() {
-                    if !pn.is_static && plan::bit(&plan.group_up[gi], i) {
+                    if !pn.is_static && plan.group_up[gi][i] {
                         moving[i] = true;
                     }
                 }

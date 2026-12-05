@@ -221,10 +221,9 @@ pub struct Plan {
     /// once per frame on the blurred image).
     pub mb_split: Option<usize>,
     pub post: Vec<bool>,
-    /// Per group: bitset of the plan nodes its root depends on.
-    pub group_up: Vec<Vec<u64>>,
-    /// Per group: the groups its root depends on are exactly those before it.
-    pub prefix: Vec<bool>,
+    /// Per group: for a simulation, the plan nodes its root depends on (what
+    /// steps with it); nothing for any other.
+    pub group_up: Vec<Vec<bool>>,
     /// Per node: a generator only used as an overlay texture.
     pub overlay: Vec<bool>,
     /// Nodes present in the document but not reachable from the output.
@@ -847,30 +846,14 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
         }
         None => (None, vec![false; groups.len()]),
     };
-    // Per group: the nodes its root depends on, and whether those span
-    // exactly the groups before it (so the groups up to it can be sampled
-    // for motion blur and the rest run once).
-    // (For very many nodes this is a lot of memory.)
-    let words = n.div_ceil(64);
-    let mut up_nodes: Vec<Vec<u64>> = Vec::with_capacity(n);
-    for (i, node) in nodes.iter().enumerate() {
-        ultrafast_gpu::may_go_on()?;
-        let mut up = vec![0u64; words];
-        up[i / 64] |= 1 << (i % 64);
-        for &s in &node.inputs {
-            for (w, v) in up.iter_mut().zip(&up_nodes[s]) {
-                *w |= *v;
-            }
-        }
-        up_nodes.push(up);
-    }
-    let mut group_up: Vec<Vec<u64>> = Vec::with_capacity(groups.len());
-    for g in &groups {
-        ultrafast_gpu::may_go_on()?;
-        group_up.push(up_nodes[g.root].clone());
-    }
-    let prefix: Vec<bool> = (0..groups.len())
-        .map(|k| (0..groups.len()).all(|j| (j <= k) == bit(&group_up[k], groups[j].root)))
+    // What each simulation depends on. (Only theirs: a set for every group
+    // grows with the square of a film's length.)
+    let group_up: Vec<Vec<bool>> = groups
+        .iter()
+        .map(|g| match g.kind {
+            GroupKind::Sim => upstream(&nodes, g.root),
+            _ => Vec::new(),
+        })
         .collect();
     let overlay = overlays(&nodes);
     let eliminated = doc
@@ -907,7 +890,6 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
         mb_split,
         post,
         group_up,
-        prefix,
         overlay,
     })
 }
@@ -923,11 +905,6 @@ impl Plan {
             o => o == gi,
         }
     }
-}
-
-/// Whether bit `i` is set in a node set.
-pub fn bit(set: &[u64], i: usize) -> bool {
-    set[i / 64] >> (i % 64) & 1 == 1
 }
 
 /// Generators that only ever lie over the picture as a texture (grain, a
@@ -994,30 +971,28 @@ fn finishing_split(nodes: &[PlanNode]) -> Option<usize> {
             _ => false,
         }
     };
-    // Upstream sets, in topological order (inputs come first).
-    let words = n.div_ceil(64);
-    let mut up = vec![vec![0u64; words]; n];
-    for i in 0..n {
-        up[i][i / 64] |= 1 << (i % 64);
-        for k in 0..nodes[i].inputs.len() {
-            let s = nodes[i].inputs[k];
-            let (a, b) = if s < i { up.split_at_mut(i) } else { continue };
-            for (w, v) in b[0].iter_mut().zip(&a[s]) {
-                *w |= *v;
-            }
+    // It holds every node that is no finishing look: it is the last of them,
+    // or reads it. (Each one's upstream nodes are found when it is looked
+    // at: a set for every node grows with the square of a film's length.)
+    let scene: Vec<usize> = (0..n).filter(|&i| !finishing(i)).collect();
+    let Some(&last) = scene.last() else {
+        // (Then the first node is as small as any.)
+        return (n > 1).then_some(0);
+    };
+    let mut after = vec![false; n];
+    let mut stack = vec![last];
+    while let Some(i) = stack.pop() {
+        if !std::mem::replace(&mut after[i], true) {
+            stack.extend(consumers[i].iter().copied());
         }
     }
-    let has = |set: &Vec<u64>, j: usize| set[j / 64] >> (j % 64) & 1 == 1;
-    let scene: Vec<usize> = (0..n).filter(|&i| !finishing(i)).collect();
-    let mut best: Option<(usize, u32)> = None;
-    for x in 0..n.saturating_sub(1) {
-        if !scene.iter().all(|&s| has(&up[x], s)) {
+    let mut best: Option<(usize, usize)> = None;
+    for x in (0..n.saturating_sub(1)).filter(|&x| after[x]) {
+        let up = upstream(nodes, x);
+        if !scene.iter().all(|&s| up[s]) {
             continue;
         }
-        if !(0..n).all(|j| has(&up[x], j) || finishing(j)) {
-            continue;
-        }
-        let size: u32 = up[x].iter().map(|w| w.count_ones()).sum();
+        let size = up.iter().filter(|&&u| u).count();
         if best.is_none_or(|(_, b)| size < b) {
             best = Some((x, size));
         }
