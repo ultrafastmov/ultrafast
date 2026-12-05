@@ -842,6 +842,25 @@ mod tests {
         // Standing, nothing swings.
         let still = walker(r#""gait":"walk","travel":5"#);
         assert!(turn(&still, "arm", 1.0).abs() < 1e-9);
+        // A pose to stand in has its arm forward a little, its elbow bent:
+        // walking, the arm swings from hanging, not from there; standing, it
+        // is posed.
+        let stand = |more: &str| {
+            let mut n = person(&format!(r#""pose_easy":1{more}"#));
+            let pose = r#"{"pose":"easy","arm":-12,"fore":-25}"#;
+            n.items.push(serde_json::from_str(pose).unwrap());
+            Rig::of(&n).0.unwrap()
+        };
+        let walks = stand(&format!(
+            r#","gait":"walk","travel":{{"keys":[[0,0,"linear"],[20,{}]]}}"#,
+            px(1.3) * 20.0
+        ));
+        let mean = (0..240)
+            .map(|k| turn(&walks, "arm", 4.0 + k as f64 / 120.0))
+            .sum::<f64>()
+            / 240.0;
+        assert!(mean.abs() < 3.0, "{mean}");
+        assert!((turn(&stand(""), "arm", 1.0) + 12.0).abs() < 1e-9);
     }
 
     #[test]

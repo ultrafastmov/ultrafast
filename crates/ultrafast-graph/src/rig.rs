@@ -1224,6 +1224,13 @@ impl Rig {
                     let fore = self.child[b].map_or(0.0, |l| turn[l]);
                     let posed = smooth((fore.abs() - 35.0) / 20.0).max(smooth((turn[b].abs() - 30.0) / 20.0));
                     let free = (1.0 - self.arm_busy(side, b, t)) * (1.0 - posed);
+                    // A free arm's pose to stand in gives way to the walk: it
+                    // hangs, and swings from there.
+                    let eases = 1.0 - going * free;
+                    turn[b] *= eases;
+                    if let Some(low) = self.child[b] {
+                        turn[low] *= eases;
+                    }
                     // Back as the leg on its side is forward, whichever way
                     // its `swing` is written.
                     let way = if side == 0 { 1.0 } else { -1.0 };
