@@ -82,8 +82,19 @@ bones, back to front, then its poses, then what it does.
   limbs. A hand's `tip` is its palm; `with` is its fist.
 - `drape: 1` on skirts, robes, cloaks; `hang` on swords and braids; `lag` on
   tails and hair.
-- Walk with `gait: "walk"` and `travel` in px: feet stay where they land. Don't
-  move a walking figure with `position` keys.
+- Walk with `gait: "walk"` and `travel` in px, and leave `stride` out: it steps
+  as fast as it goes, as people do (about two steps a second at a usual pace,
+  slower and shorter steps slowly), its arms swing against its legs, its body
+  rises and falls and leans into its pace, and feet stay where they land. A
+  usual walk is about 0.75 of the figure's height of `travel` a second (1.3
+  m/s); a slow one half that. Much slower looks like creeping, faster like it
+  should run (`gait: "run"`). Ease `travel` where it sets off and stops
+  (`in_out_sine`); stopped anywhere, it finishes its step and stands. Keys from
+  0 at full speed: it is shown already walking. Don't move a walking figure
+  with `position` keys. `tall` (metres) makes a child step quicker.
+- A walking figure carrying something: stick the thing to its hand with `snap`
+  (below), or pose the arm to hold it (`pose_hold`): an arm that holds, reaches
+  or is posed to doesn't swing.
 - Still: `pose_stand: 1`. Alive: `breathe`, `blink`, `talk` (0..1), `look` at a
   point.
 - A hand that reaches too far makes the body lean, and bend its knees for low
@@ -106,7 +117,7 @@ One line each. `at` is the moment that counts; the body gets there by then
 
 - `what` sticks the thing to the hand until it is put down, thrown, or another
   figure picks it up. `arm`: near (default), far or both (`apart`: px between
-  the hands).
+  the hands). The hand gets to the thing by `at`, so nothing jumps.
 - The lines go with the figure into every shot. A shot may leave the thing out
   if it doesn't show the figure go to it; `check` says from when to when it does.
 - A pack person takes these lines as `items` of its node.
@@ -114,7 +125,8 @@ One line each. `at` is the moment that counts; the body gets there by then
 ## Things that touch
 
 `snap` lines stick a point of one thing to a point of another; `touch` lines
-only check. Use them for everything a hand, foot or seat meets.
+only check. Use them for everything a hand, foot or seat meets. A `transform`
+is stuck by its `anchor`: put the anchor where it is held.
 
 ```json
 "holds": { "op": "snap", "items": [
@@ -122,6 +134,14 @@ only check. Use them for everything a hand, foot or seat meets.
   { "what": "man#hand_far",  "to": "flail.butt" },
   { "what": "glow.center",   "to": "lamp.flame" } ] }
 ```
+
+A thing stuck to a hand from a moment (`"what": "cake_at", "to":
+"woman.hand_near", "from": 1`) is reached for by that hand, which gets to it by
+then; and the hand brings it to where the next line puts it (a place, or
+`table.top`), so it never jumps from one to the other. Don't aim the arm at the
+thing with numbers, and leave `before` out (it floats the thing there). A
+reach the arm is told while it holds something brings the point the thing
+hangs from.
 
 Two hands on one tool: animate the tool, stick both hands to it. The arms,
 the lean and the knees follow. At the top of a swing keep the hands below the
@@ -149,7 +169,9 @@ lands on what it strikes, or move the figure.
 ## Check before you look
 
 - `uf check film.json --no-gpu` says which hand misses what, when, and by how
-  many px. Fix those first. (Without `--no-gpu` it also tries shaders and files.)
+  many px, what jumps as it changes hands, and which walk steps too fast or
+  too slowly for its speed. Fix those first. (Without `--no-gpu` it also tries
+  shaders and files.)
 - Then one `uf sheet` of the shot, then single frames where something moves
   fast. Look at faces, hands and feet close up.
 - `uf review film.json` before the final render.
@@ -161,6 +183,8 @@ lands on what it strikes, or move the figure.
 - Everyone upright and still. Give each figure something to do, and a reason to
   look somewhere (`look`).
 - Moving an arm by hand to meet a thing. Use `do` or `snap`.
+- A `stride` on a walk: it makes the steps too quick or too slow for the
+  speed. Leave it out.
 - A hand over the face at the peak of a swing. Look at the peak frame.
 - Two tools, or a tool and a person, crossing as they pass. Look at the moment
   they are closest.
