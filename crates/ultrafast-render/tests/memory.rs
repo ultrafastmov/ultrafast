@@ -461,12 +461,16 @@ fn a_frame_larger_than_what_others_hold_does_not_wait() {
     let others = (needs / 10).max(total / 19);
     r.device().set_memory_limit(total);
     r.device().pretend_others(others);
-    r.set_memory_wait(Duration::from_secs(20));
+    // Waiting would take all of it: the others never let go. Not waiting
+    // takes the frame's own tries, 3.2 s on CI's CPU driver beside other
+    // tests.
+    let wait = Duration::from_secs(60);
+    r.set_memory_wait(wait);
     let t0 = Instant::now();
     let e = r.render_rgba8(&d, 1.0).unwrap_err();
     let RenderError::OutOfMemory { shortage, .. } = &e else {
         panic!("{e:?}");
     };
     assert!(shortage.memory.used > base + others, "{shortage:?}");
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < wait / 3, "{:?}", t0.elapsed());
 }
