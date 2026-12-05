@@ -156,3 +156,124 @@ fn a_render_says_which_params_it_cannot_use() {
     assert!(err.contains("`a`") && err.contains("colour"), "{err}");
     assert!(err.contains("`b`") && err.contains("opacity"), "{err}");
 }
+
+/// A 3D object or a sound where a picture belongs is named, by `check` and by
+/// a render, however the film reads it.
+#[test]
+fn an_object_used_as_a_picture_is_an_error() {
+    let film = |object: &str, nodes: Value| {
+        let mut all = json!({"x": {"op": object}, "bg": {"op": "solid"}});
+        for (id, n) in nodes.as_object().unwrap() {
+            all[id] = n.clone();
+        }
+        all
+    };
+    let on = |op: &str| json!({"n": {"op": op, "inputs": {"source": "x"}}});
+    let cases = [
+        ("mesh", on("transform"), "node `n` input `source`: `x` is a 3D object"),
+        ("mesh", on("blur"), "node `n` input `source`: `x` is a 3D object"),
+        ("audio", on("transform"), "node `n` input `source`: `x` is a sound"),
+        ("light", on("opacity"), "node `n` input `source`: `x` is a 3D light"),
+        (
+            "audio",
+            json!({"n": {"op": "over", "inputs": {"fg": "x", "bg": "bg"}}}),
+            "node `n` input `fg`: `x` is a sound",
+        ),
+        (
+            "mesh",
+            json!({"n": {"op": "shader", "inputs": {"in0": "x"},
+                "params": {"code": "float4 shade(float2 pos, float px) { return input(0, pos); }"}}}),
+            "node `n` input `in0`: `x` is a 3D object",
+        ),
+        // Only there later.
+        (
+            "mesh",
+            json!({"t": {"op": "transform", "inputs": {"source": "x"}, "timing": {"in": 2, "out": 3}},
+                "n": {"op": "over", "inputs": {"fg": "t", "bg": "bg"}}}),
+            "node `t` input `source`: `x` is a 3D object",
+        ),
+        (
+            "audio",
+            json!({"n": {"op": "toon", "inputs": {"source": "x"}}}),
+            "`x` is a sound",
+        ),
+    ];
+    for (i, (object, nodes, says)) in cases.into_iter().enumerate() {
+        let doc = doc(film(object, nodes), "n");
+        let (r, code) = check(&format!("object-{i}"), &doc);
+        assert_eq!((r["ok"].clone(), code), (json!(false), Some(1)), "{r}");
+        let issues = r["issues"].as_array().unwrap();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i["severity"] == "error" && i["message"].as_str().unwrap().contains(says)),
+            "{says}: {r}"
+        );
+        let (out, root) = run(
+            &format!("object-render-{i}"),
+            &["render", "--at", "0", "--out", "f.png"],
+            &doc,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{says}: {err}");
+        assert!(err.contains(says) && !err.contains("panicked"), "{says}: {err}");
+    }
+}
+
+/// A sound laid over the picture as its top layer, to export the film with
+/// it: the export says what to do instead, and leaves nothing behind.
+#[test]
+fn an_export_with_a_sound_over_its_picture_says_so() {
+    let doc = doc(
+        json!({"bg": {"op": "solid", "params": {"color": "#336699"}},
+            "tone": {"op": "audio", "params": {"src": "tone.wav"}},
+            "film": {"op": "over", "inputs": ["bg", "tone"]}}),
+        "film",
+    );
+    let (r, code) = check("sound-over", &doc);
+    assert_eq!((r["ok"].clone(), code), (json!(false), Some(1)), "{r}");
+    let says = "`tone` is a sound (`audio`), not an image: it plays without being connected to anything";
+    assert!(
+        r["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["message"].as_str().unwrap().contains(says)),
+        "{r}"
+    );
+    // (Without ffmpeg there is no export to test.)
+    let root = std::env::temp_dir().join(format!(
+        "ultrafast-check-reports-{}-sound-over-export",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("doc.json"), &doc).unwrap();
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=1"])
+        .arg(root.join("tone.wav"))
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_ultrafast"))
+        .args(["export", "doc.json", "out.mp4"])
+        .env("ULTRAFAST_NVENC", "0")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let mut left: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !matches!(n.as_str(), "doc.json" | "tone.wav"))
+        .collect();
+    left.sort();
+    let _ = std::fs::remove_dir_all(&root);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(says) && !err.contains("panicked"), "{err}");
+    assert!(left.is_empty(), "{left:?}");
+}

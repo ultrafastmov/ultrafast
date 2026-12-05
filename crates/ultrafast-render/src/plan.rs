@@ -274,6 +274,49 @@ fn gated(chains: Option<&Chains>, id: &str) -> bool {
         .is_some_and(|c| c.iter().any(Timing::has_window))
 }
 
+fn is_object(n: &PlanNode) -> bool {
+    n.def.form == Form::Object
+}
+
+/// Why an object can't be drawn, and what to do instead.
+fn not_an_image(o: &PlanNode) -> String {
+    let (id, op) = (&o.id, o.def.name);
+    match op {
+        "audio" => format!("`{id}` is a sound (`audio`), not an image: it plays without being connected to anything"),
+        "mesh" => {
+            format!(
+                "`{id}` is a 3D object (`mesh`), not an image: connect it to a `render3d` node and use that node instead"
+            )
+        }
+        _ => format!("`{id}` is a 3D {op}, not an image: it belongs in a `render3d` node's inputs"),
+    }
+}
+
+/// The group, sequence or timed component that `reader` is the picture of,
+/// if that is what reads `object`.
+fn holder<'a>(reader: &'a str, object: &str) -> Option<&'a str> {
+    let inside = object.strip_prefix(reader).is_some_and(|rest| rest.starts_with('/'));
+    reader.strip_suffix("/__gate").or(inside.then_some(reader))
+}
+
+/// Why an object can't be in a group, a sequence or a timed component whose
+/// picture is drawn.
+fn held(holder: &str, o: &PlanNode) -> String {
+    let (id, op) = (o.id.rsplit('/').next().unwrap_or(&o.id), o.def.name);
+    if op == "audio" {
+        return format!("`{id}` is a sound (`audio`), not an image: it plays without being connected to anything");
+    }
+    let what = if op == "mesh" {
+        "object (`mesh`)".into()
+    } else {
+        op.to_string()
+    };
+    format!(
+        "`{id}` is a 3D {what}, and `{holder}` makes a picture of what it holds: connect `{id}` to the `render3d` \
+         itself (its own `timing` says when it shows), or put the `render3d` inside `{holder}`"
+    )
+}
+
 pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -327,6 +370,24 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
         let def = ops::resolve(id, node)?;
         let ports = ops::connected_ports(def, id, node)?;
         let inputs: Vec<usize> = ports.iter().map(|p| index[node.inputs[p].as_str()]).collect();
+        // Only a 3D pass reads objects: to every other node an input is a
+        // picture, and these never become one.
+        if def.form != Form::Render3D
+            && let Some((port, &i)) = ports.iter().zip(&inputs).find(|&(_, &i)| is_object(&nodes[i]))
+        {
+            return Err(match holder(id, &nodes[i].id) {
+                Some(holder) => RenderError::NotAnImage {
+                    node: holder.into(),
+                    port: String::new(),
+                    reason: held(holder, &nodes[i]),
+                },
+                None => RenderError::NotAnImage {
+                    node: id.clone(),
+                    port: port.clone(),
+                    reason: not_an_image(&nodes[i]),
+                },
+            });
+        }
         let gated = gated(chains, id);
         let mut lit = light::Lit::of(node);
         if let Some(lit) = &mut lit {
@@ -412,15 +473,11 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
     }
 
     // Which nodes must exist as textures.
-    if nodes.last().is_some_and(|o| o.def.form == Form::Object) {
-        let o = nodes.last().unwrap();
+    if let Some(o) = nodes.last().filter(|o| is_object(o)) {
         return Err(RenderError::BadParam {
             node: o.id.clone(),
             param: "output".into(),
-            reason: format!(
-                "`{}` is a 3D object, not an image: render it with a `render3d` node",
-                o.def.name
-            ),
+            reason: not_an_image(o),
         });
     }
     // Motion blur: materialize the image every moving layer reaches, so the
@@ -1481,5 +1538,71 @@ mod tests {
         assert_eq!(signature(&a, None), s0);
         let b = layered(3, true);
         assert_ne!(signature(&b, None), s0);
+    }
+
+    /// Whatever op reads it: the plan's other parts take inputs for pictures.
+    #[test]
+    fn an_object_is_only_read_by_a_3d_pass() {
+        let plan = |nodes: serde_json::Value, output: &str| {
+            let doc = serde_json::json!({"version": 1, "output": output, "nodes": nodes,
+                "format": {"width": 8, "height": 8, "fps": 30, "duration": 1}});
+            compile(&Document::from_json(&doc.to_string()).unwrap(), None)
+        };
+        for object in ops::OPS.iter().filter(|d| d.form == Form::Object) {
+            for def in ops::OPS.iter().filter(|d| d.form != Form::Render3D) {
+                for port in def.ports {
+                    let mut inputs: HashMap<&str, &str> = def.ports.iter().map(|p| (*p, "pic")).collect();
+                    inputs.insert(port, "x");
+                    let nodes = serde_json::json!({"x": {"op": object.name}, "pic": {"op": "solid"},
+                        "n": {"op": def.name, "inputs": inputs}});
+                    let e = plan(nodes, "n").unwrap_err();
+                    assert!(
+                        matches!(&e, RenderError::NotAnImage { node, port: p, .. } if node == "n" && p == port),
+                        "{} in {}.{port}: {e}",
+                        object.name,
+                        def.name
+                    );
+                }
+            }
+            let nodes = serde_json::json!({"x": {"op": object.name}, "n": {"op": "render3d", "inputs": {"o": "x"}}});
+            assert!(plan(nodes.clone(), "n").is_ok(), "{}", object.name);
+            assert!(plan(nodes, "x").is_err(), "{}", object.name);
+        }
+        // What a group, a timed component or a sequence makes of one is named
+        // as the film has it.
+        let on = |op: &str, timing: serde_json::Value| {
+            let doc = serde_json::json!({"version": 1, "output": "r",
+                "format": {"width": 8, "height": 8, "fps": 30, "duration": 1},
+                "components": {"card": {"output": "x", "nodes": {"x": {"op": "mesh"}}}},
+                "nodes": {"x": {"op": "mesh"}, "r": {"op": "render3d", "inputs": {"o": "g"}},
+                    "g": {"op": op, "timing": timing, "inputs": if op == "card" { serde_json::json!({}) } else { serde_json::json!({"source": "x"}) },
+                        "items": if op == "sequence" { serde_json::json!([{"id": "a", "source": "x"}]) } else { serde_json::json!([]) }}}});
+            let flat = Document::from_json(&doc.to_string()).unwrap().flatten().unwrap();
+            compile(&flat.doc, Some(&flat.chains))
+        };
+        let window = || serde_json::json!({"in": 0.2, "out": 0.8});
+        for (op, timing) in [
+            ("group", serde_json::json!({})),
+            ("group", window()),
+            ("card", window()),
+            ("sequence", window()),
+        ] {
+            let e = on(op, timing).unwrap_err().to_string();
+            assert!(
+                e.starts_with("node `g`: `x` is a 3D object (`mesh`), and `g` makes a picture")
+                    && e.contains("its own `timing`"),
+                "{op}: {e}"
+            );
+        }
+        // (An untimed component passes it on as it is.)
+        assert!(on("card", serde_json::json!({})).is_ok());
+        // Not even when a 3D pass shows it too.
+        let nodes = serde_json::json!({"x": {"op": "mesh"}, "r": {"op": "render3d", "inputs": {"o": "x"}},
+            "t": {"op": "blur", "inputs": {"source": "x"}}, "n": {"op": "over", "inputs": {"fg": "t", "bg": "r"}}});
+        let e = plan(nodes, "n").unwrap_err().to_string();
+        assert!(
+            e.contains("`t` input `source`") && e.contains("`x` is a 3D object"),
+            "{e}"
+        );
     }
 }
