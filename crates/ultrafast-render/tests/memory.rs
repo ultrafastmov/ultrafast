@@ -427,8 +427,15 @@ fn motion_blur_holds_little_however_many_layers_move() {
     least.set_slot_budget(0);
     let (sharp, ..) = needs(&mut least, &crowd(24, false), t);
     let (blurred, ..) = needs(&mut least, &d, t);
-    eprintln!("keeping nothing: sharp {} KiB, blurred {} KiB", sharp >> 10, blurred >> 10);
-    assert!(2 * blurred <= 3 * sharp, "keeping nothing: blurred {blurred}, sharp {sharp}");
+    eprintln!(
+        "keeping nothing: sharp {} KiB, blurred {} KiB",
+        sharp >> 10,
+        blurred >> 10
+    );
+    assert!(
+        2 * blurred <= 3 * sharp,
+        "keeping nothing: blurred {blurred}, sharp {sharp}"
+    );
     // As sampling every layer blurs it.
     let mut full = Renderer::new(Device::new().unwrap()).unwrap();
     full.set_full_motion_blur(true);
