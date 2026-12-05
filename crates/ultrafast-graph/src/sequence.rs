@@ -699,35 +699,11 @@ impl Document {
     /// plans and holds what it may draw, not all the film. None when it has
     /// no such sequence.
     pub fn window(&self, t: f64, ahead: f64) -> Option<Window> {
-        // (A sequence in a group, or in another's shot, is on another clock.)
-        let inner: BTreeSet<NodeId> = (self.nodes.values())
-            .filter(|n| OPS.contains(&n.op.as_str()))
-            .flat_map(|n| {
-                let from: Vec<&NodeId> = n.sources().collect();
-                under(&self.nodes, &from)
-            })
-            .collect();
-        let outer: Vec<&NodeId> = (self.nodes.iter())
-            .filter(|(id, n)| n.op == "sequence" && !inner.contains(*id))
-            .map(|(id, _)| id)
-            .collect();
+        let outer = self.outer_sequences();
         if outer.is_empty() {
             return None;
         }
-        let mut x = Expander {
-            fps: self.format.fps.max(1e-6),
-            duration: self.format.duration,
-            made: BTreeMap::new(),
-            problems: Vec::new(),
-            shots: Vec::new(),
-            reader: Reader {
-                cues: self.cues.as_ref(),
-                problems: Vec::new(),
-                missing: Vec::new(),
-            },
-            main: self.output.clone(),
-            given: Vec::new(),
-        };
+        let mut x = self.placer();
         let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
         let mut trimmed: Vec<(NodeId, Vec<Item>)> = Vec::new();
         for id in outer {
@@ -821,6 +797,57 @@ impl Document {
         }
         window.doc = Some(doc);
         Some(window)
+    }
+}
+
+impl Document {
+    /// When the shots of its outermost sequences start and end (seconds;
+    /// the end may be infinite), sequence by sequence: where what a frame
+    /// draws changes most. Empty when it has no such sequence.
+    pub fn shot_times(&self) -> Vec<(f64, f64)> {
+        let mut x = self.placer();
+        let mut times = Vec::new();
+        for id in self.outer_sequences() {
+            let mut n = self.nodes[id].clone();
+            x.read(&mut n, id, &[]);
+            let items: Vec<Item> = n.items.into_iter().filter(|i| i.source.is_some()).collect();
+            times.extend(x.place(id, &items, "").into_iter().map(|p| (p.start, p.end)));
+        }
+        times
+    }
+
+    /// Its sequences on the film's own clock (not in a group, or in
+    /// another's shot: those are on another clock).
+    fn outer_sequences(&self) -> Vec<&NodeId> {
+        let inner: BTreeSet<NodeId> = (self.nodes.values())
+            .filter(|n| OPS.contains(&n.op.as_str()))
+            .flat_map(|n| {
+                let from: Vec<&NodeId> = n.sources().collect();
+                under(&self.nodes, &from)
+            })
+            .collect();
+        (self.nodes.iter())
+            .filter(|(id, n)| n.op == "sequence" && !inner.contains(*id))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// What places the shots of its sequences (expanding nothing).
+    fn placer(&self) -> Expander<'_> {
+        Expander {
+            fps: self.format.fps.max(1e-6),
+            duration: self.format.duration,
+            made: BTreeMap::new(),
+            problems: Vec::new(),
+            shots: Vec::new(),
+            reader: Reader {
+                cues: self.cues.as_ref(),
+                problems: Vec::new(),
+                missing: Vec::new(),
+            },
+            main: self.output.clone(),
+            given: Vec::new(),
+        }
     }
 }
 
@@ -980,6 +1007,11 @@ mod tests {
             "seq": {"op": "sequence", "items": [{"source": "a", "duration": 1}, {"source": "b", "duration": 30}]},
             "film": {"op": "group", "inputs": {"source": "seq"}, "timing": {"offset": 5}}}));
         assert!(grouped.window(20.0, 5.0).is_none());
+        // Where its shots start and end, the film's sequence's alone.
+        let inf = f64::INFINITY;
+        let times = [(0.0, 14.0), (14.0, 28.0), (28.0, 42.0), (42.0, 56.0), (56.0, inf)];
+        assert_eq!(d.shot_times(), times);
+        assert!(grouped.shot_times().is_empty());
     }
 
     #[test]

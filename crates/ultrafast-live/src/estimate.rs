@@ -206,9 +206,17 @@ pub(crate) fn cuts(doc: &Document, fps: f64, first: u64, last: u64) -> Vec<u64> 
 }
 
 /// The middle frame of every stretch of `first..last` between two times
-/// where a node's window opens or closes (the longest `most` of them).
+/// where a node's window opens or closes, or a shot of the film's
+/// sequences starts or ends (the longest `most` of them).
 fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: u64) -> Vec<u64> {
     let mut at = cuts(doc, fps, first, last);
+    let shots = doc.shot_times().into_iter().flat_map(|(a, b)| [a, b]);
+    at.extend(
+        shots
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(|s| (s * fps).round() as u64)
+            .filter(|f| (first..last).contains(f)),
+    );
     at.extend([first, last]);
     at.sort_unstable();
     at.dedup();
@@ -555,6 +563,15 @@ mod tests {
         // The longest, when there are too many.
         assert_eq!(between_cuts(&doc, 30.0, 0, 600, 2), [255, 496]);
         assert_eq!(between_cuts(&doc, 30.0, 100, 110, 100), [105]);
+        // The shots of the film's sequence too.
+        let doc = Document::from_json(
+            r#"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":20},"output":"g","nodes":{
+            "a":{"op":"solid","params":{}},
+            "s":{"op":"sequence","items":[{"source":"a","duration":2},{"source":"a","duration":8},{"source":"a"}]},
+            "g":{"op":"grain","inputs":{"source":"s"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 100), [30, 180, 450]);
     }
 
     #[test]
