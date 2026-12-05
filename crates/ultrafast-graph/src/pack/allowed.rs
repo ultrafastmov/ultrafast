@@ -124,7 +124,7 @@ fn is_letter(c: char) -> bool {
 }
 
 /// Ops whose items packs may give, with plain words in them.
-pub const WITH_ITEMS: &[&str] = &["rig", "scene2d"];
+pub const WITH_ITEMS: &[&str] = &["hand", "rig", "scene2d"];
 
 /// The ops packs may use, each with its settings that may hold words:
 /// C colors, W a word, P a path, T letters, F a font, X a file of the film's.
@@ -168,6 +168,10 @@ pub const OPS: &[(&str, &str)] = &[
     ("grain", ""),
     ("group", ""),
     ("halftone", ""),
+    (
+        "hand",
+        "cuff:C in_front:W layer:W line:C nail:C point:W pose:W side:W skin:C sleeve:C tones:C",
+    ),
     ("image", "fit:W space:W src:X"),
     ("instances", "along:P colors:C inside:P"),
     ("invert", ""),

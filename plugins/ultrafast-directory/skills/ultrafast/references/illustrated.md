@@ -158,6 +158,46 @@ downswing about half a second: ease it in (`in_sine`) while it bends the body,
 and whip only the last quarter. Then look at the frame of each blow: the tool
 lands on what it strikes, or move the figure.
 
+## Hands close up
+
+A person's own hands are fine across a room. A hand bigger than about 60 px
+(typing, pressing a key, a pinch, a phone) is a `hand` node: a hand in
+millimetres posed by its joints, turned and seen as the camera sees it, drawn
+as one shape under the shot's `toon` (fingers never come loose from the palm,
+lines where fingers touch, nails that face the camera).
+
+```json
+"rh": { "op": "hand", "params": { "side": "right", "size": 2.2, "skin": "#d39b78",
+        "position": [700, 900], "yaw": 200, "pitch": 30, "pose": "type",
+        "sleeve": "#efe8da", "cuff": "#e2d9c6" },
+  "items": [
+    { "touch": "index", "at": 0.42, "to": [612, 1040] },
+    { "touch": "middle", "at": 0.71, "to": [655, 1032] },
+    { "pose": "rest", "at": 1.4, "take": 0.3 } ] }
+```
+
+- `size` is px a millimetre: a hand is about 180 mm long. `yaw`, `pitch` and
+  `roll` all 0: the fingers point right and the back of the hand faces the
+  camera; yaw turns it on the screen, pitch tips the fingers into the picture,
+  roll 180 shows the palm. Try a few views in one `uf sheet` before you animate.
+- `position` puts its `point`: the wrist, or `palm`, `grip` or a fingertip.
+- Poses: rest, type, point, press, flat, grip, fist, pinch, hold, open. A
+  `pose` item reaches its pose by `at`. A finger's own param bends it further
+  (`"index": 0.5`) or gives its angles.
+- Typing is a `touch` for each key: the hand moves so the finger, pressed,
+  lands on the key at that moment. A careful typist strikes 3 or 4 keys a
+  second, a fast one 6 to 8. `tap` presses a finger where the hand is.
+- `reach` bends one finger onto a point while the hand stays: fingers resting
+  on their keys, a thumb on a phone's screen.
+- A thing in the hand: two `hand` nodes alike but for `layer` (`behind`, then
+  the thing, then `in_front`: the thumb by default).
+- `sleeve` and `cuff` draw a plain sleeve that runs on past the elbow and out
+  of the frame; draw your own (lace, buttons) in mm with the wrist at (0, 0)
+  and the forearm toward -x, long enough to leave the frame, and give it as the
+  `sleeve` input. Never a bare forearm running to the frame's edge.
+- Look at every moment a fingertip meets something at full size, and a strip
+  of frames around it: fingertips on the key at the hit, no finger floating.
+
 ## Again and again
 
 - `"repeat": "cycle"` on keys starts them over: one blow, one step, one turn.

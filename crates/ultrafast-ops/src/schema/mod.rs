@@ -758,7 +758,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                 }
                 let optional = matches!(
                     node.op.as_str(),
-                    "path" | "shader" | "raymarch" | "mesh" | "particles" | "fluid" | "feedback" | "stack"
+                    "path" | "shader" | "raymarch" | "mesh" | "particles" | "fluid" | "feedback" | "stack" | "hand"
                 );
                 for p in schema.ports {
                     if (node.op.as_str(), *p) == ("instances", "behind") {

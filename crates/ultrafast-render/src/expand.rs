@@ -70,6 +70,10 @@ const PASSES: &[ExpandPass] = &[
         run: |x, d| x.pass_rigs(d),
     },
     ExpandPass {
+        used_by: |d| anywhere(d, hand::used_by),
+        run: |x, d| x.everywhere(d, hand::used_by, hand::expand),
+    },
+    ExpandPass {
         used_by: |d| anywhere(d, effects::used_by),
         run: |x, d| x.pass_effects(d),
     },
@@ -118,6 +122,7 @@ const PER_INSTANCE: &[&str] = &[
     "camera2d",
     "rig",
     "pin3d",
+    "hand",
 ];
 
 /// An empty layer.

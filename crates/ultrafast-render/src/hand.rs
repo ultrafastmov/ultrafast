@@ -1,0 +1,1907 @@
+//! `hand`: a close-up hand drawn as one connected shape from a posed 3D
+//! skeleton. A hand in millimetres (wrist, carpals, four metacarpals, three
+//! bones a finger, a thumb of three) is posed by joint angles, turned by yaw,
+//! pitch and roll and projected for the camera. Each bone is a round-capped
+//! stroke as wide as its flesh, and all of them share one `limb`, so the toon
+//! light outlines the whole hand once: no seams at the joints, and fingers are
+//! always joined to the palm. Lines only where they belong: along the nearer
+//! finger's edge where two fingers touch (a closed hand is never a mitten),
+//! and nails on the fingertips that face the camera.
+//!
+//! It is worked out at each moment: items move it between poses, press its
+//! fingers (`tap`), bring a fingertip onto a point (`touch`: the hand goes
+//! there; `reach`: the finger bends there).
+
+use crate::effects::clock;
+use crate::expand::Expansion;
+use crate::looks::{Nodes, Value, worked_all};
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use ultrafast_graph::{Document, Item, Node, NodeId, Param};
+
+pub const OP: &str = "hand";
+
+pub fn used_by(doc: &Document) -> bool {
+    doc.nodes.values().any(|n| n.op == OP)
+}
+
+/// Every hand of `doc` as the nodes it is drawn with.
+pub fn expand(doc: &Document) -> Expansion {
+    let mut d = doc.clone();
+    let mut problems = Vec::new();
+    for (id, n) in doc.nodes.iter().filter(|(_, n)| n.op == OP) {
+        match Hand::of(n).map(|h| h.nodes(id, n)) {
+            Ok(nodes) => d.nodes.extend(nodes),
+            Err(why) => {
+                problems.push((id.clone(), why));
+                d.nodes.insert(id.clone(), crate::looks::clear());
+            }
+        }
+    }
+    (d, problems)
+}
+
+type V3 = [f64; 3];
+
+// ---------------------------------------------------------------- the skeleton (a right hand, mm)
+// x toward the fingers, y toward the thumb, z out of the back of the hand; the
+// wrist's middle at the origin.
+
+/// The four fingers, in order; the thumb is apart.
+pub const FINGERS: [&str; 4] = ["index", "middle", "ring", "little"];
+const MCP: [V3; 4] = [
+    [84.0, 26.0, 3.0],
+    [88.0, 7.0, 5.0],
+    [84.0, -11.0, 3.0],
+    [75.0, -28.0, 0.0],
+];
+const BASE: [V3; 4] = [
+    [16.0, 12.0, 3.0],
+    [16.0, 4.0, 5.0],
+    [15.0, -4.0, 4.0],
+    [14.0, -12.0, 1.0],
+];
+/// Each finger's way in the palm at rest, degrees.
+const FAN: [f64; 4] = [5.0, 0.0, -5.0, -11.0];
+const BONES: [[f64; 3]; 4] = [
+    [41.0, 24.0, 19.0],
+    [45.0, 27.0, 20.0],
+    [42.0, 26.0, 19.0],
+    [33.0, 19.0, 17.0],
+];
+const WIDTH: [[f64; 3]; 4] = [
+    [20.5, 18.5, 17.0],
+    [21.0, 19.0, 17.5],
+    [20.0, 18.0, 16.5],
+    [17.5, 16.0, 15.0],
+];
+const META_W: [f64; 4] = [26.0, 26.0, 25.0, 23.0];
+const CMC: V3 = [18.0, 19.0, -7.0];
+const THUMB_BONES: [f64; 3] = [42.0, 31.0, 26.0];
+const THUMB_W: [f64; 3] = [28.0, 22.5, 21.0];
+/// How far the forearm runs back from the wrist, mm.
+const FOREARM: f64 = 230.0;
+/// How long a finger takes to go down to the bottom of a key, and back up.
+const DOWN: f64 = 0.11;
+const UP: f64 = 0.1;
+/// Seconds apart of the moments a seam is steadied over.
+const STEP: f64 = 1.0 / 60.0;
+
+/// The pieces of a hand, in the order they are drawn: what `layer` and
+/// `in_front` name.
+pub const PIECES: [&str; 24] = [
+    "arm_a",
+    "arm_b",
+    "carpal",
+    "meta_index",
+    "meta_middle",
+    "meta_ring",
+    "meta_little",
+    "hypo",
+    "thumb_0",
+    "web",
+    "thumb_1",
+    "thumb_2",
+    "index_0",
+    "index_1",
+    "index_2",
+    "middle_0",
+    "middle_1",
+    "middle_2",
+    "ring_0",
+    "ring_1",
+    "ring_2",
+    "little_0",
+    "little_1",
+    "little_2",
+];
+
+/// Where each named piece is in [`PIECES`].
+fn piece(name: &str) -> usize {
+    PIECES.iter().position(|p| *p == name).unwrap_or(usize::MAX)
+}
+
+// ---------------------------------------------------------------- poses
+
+/// A hand's joints, degrees. A finger: its three bends (toward the palm) and
+/// how far it spreads from the others (-1..1). The thumb: its metacarpal
+/// turned out from the index side (radial) and out of the palm (palmar),
+/// `toward` (0 bends it across the palm's plane, 90 straight at the palm),
+/// and its two bends. The wrist: how far it bends back and to the side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub fingers: [[f64; 4]; 4],
+    pub thumb: [f64; 5],
+    pub wrist: [f64; 2],
+}
+
+/// The named poses, and the point a closed one's thumb rests on (its tip
+/// is solved onto it when the pose is made).
+const POSES: &[(&str, Pose, Option<On>)] = &[
+    (
+        "rest",
+        pose4(
+            [18., 28., 12., 0.1],
+            [22., 32., 14., 0.],
+            [26., 36., 15., -0.1],
+            [30., 38., 16., -0.2],
+            [38., 28., 55., 12., 12.],
+            [8., 0.],
+        ),
+        None,
+    ),
+    (
+        "type",
+        pose4(
+            [30., 52., 22., 0.15],
+            [32., 56., 24., 0.],
+            [34., 58., 24., -0.15],
+            [36., 56., 22., -0.3],
+            [40., 34., 45., 10., 6.],
+            [12., 0.],
+        ),
+        None,
+    ),
+    (
+        "point",
+        pose4(
+            [2., 4., 2., 0.],
+            [82., 98., 52., 0.],
+            [86., 98., 52., 0.],
+            [88., 94., 48., 0.],
+            [24., 44., 72., 28., 26.],
+            [6., 0.],
+        ),
+        Some(On::Middle(1)),
+    ),
+    (
+        "press",
+        pose4(
+            [24., 34., 14., 0.],
+            [74., 92., 50., 0.],
+            [80., 94., 50., 0.],
+            [84., 92., 46., 0.],
+            [26., 44., 72., 24., 24.],
+            [10., 0.],
+        ),
+        Some(On::Middle(1)),
+    ),
+    (
+        "flat",
+        pose4(
+            [4., 5., 2., -0.35],
+            [4., 5., 2., -0.35],
+            [4., 5., 2., -0.35],
+            [6., 6., 3., -0.35],
+            [30., 14., 40., 6., 4.],
+            [4., 0.],
+        ),
+        None,
+    ),
+    (
+        "grip",
+        pose4(
+            [62., 86., 46., -0.3],
+            [66., 90., 48., -0.3],
+            [70., 90., 48., -0.3],
+            [74., 88., 44., -0.3],
+            [34., 52., 74., 30., 34.],
+            [10., 0.],
+        ),
+        Some(On::Middle(0)),
+    ),
+    (
+        "fist",
+        pose4(
+            [86., 100., 60., -0.3],
+            [88., 102., 60., -0.3],
+            [90., 100., 58., -0.3],
+            [90., 96., 54., -0.3],
+            [30., 46., 80., 40., 40.],
+            [6., 0.],
+        ),
+        Some(On::Middle(0)),
+    ),
+    (
+        "pinch",
+        pose4(
+            [50., 62., 24., 0.],
+            [60., 78., 40., -0.1],
+            [66., 84., 42., -0.2],
+            [70., 86., 44., -0.3],
+            [40., 46., 70., 16., 18.],
+            [8., 0.],
+        ),
+        Some(On::Tip(0)),
+    ),
+    (
+        "hold",
+        pose4(
+            [40., 50., 22., 0.25],
+            [42., 54., 24., 0.05],
+            [44., 56., 24., -0.15],
+            [46., 54., 22., -0.35],
+            [46., 24., 30., 6., 4.],
+            [6., 0.],
+        ),
+        None,
+    ),
+    (
+        "open",
+        pose4(
+            [4., 8., 4., 0.55],
+            [4., 8., 4., 0.2],
+            [6., 10., 4., -0.2],
+            [8., 10., 5., -0.6],
+            [54., 14., 30., 4., 2.],
+            [12., 0.],
+        ),
+        None,
+    ),
+];
+
+/// The names of the poses.
+pub fn pose_names() -> impl Iterator<Item = &'static str> {
+    POSES.iter().map(|p| p.0)
+}
+
+const fn pose4(i: [f64; 4], m: [f64; 4], r: [f64; 4], l: [f64; 4], thumb: [f64; 5], wrist: [f64; 2]) -> Pose {
+    Pose {
+        fingers: [i, m, r, l],
+        thumb,
+        wrist,
+    }
+}
+
+/// Where a closed hand's thumb rests: a finger's tip, or the outside of a
+/// finger's middle bone (across the front of the hand), by the finger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum On {
+    Tip(usize),
+    /// The index's (0) or the middle finger's (1) middle bone.
+    Middle(usize),
+}
+
+impl Pose {
+    /// A named pose (its thumb not yet solved).
+    fn named(name: &str) -> Option<(Pose, Option<On>)> {
+        POSES.iter().find(|p| p.0 == name).map(|p| (p.1, p.2))
+    }
+
+    /// The pose `u` of the way to `b`.
+    pub fn mix(&self, b: &Pose, u: f64) -> Pose {
+        let m = |x: f64, y: f64| x + (y - x) * u;
+        let mut out = *self;
+        for (f, o) in out.fingers.iter_mut().enumerate() {
+            for (k, v) in o.iter_mut().enumerate() {
+                *v = m(self.fingers[f][k], b.fingers[f][k]);
+            }
+        }
+        for k in 0..5 {
+            out.thumb[k] = m(self.thumb[k], b.thumb[k]);
+        }
+        for k in 0..2 {
+            out.wrist[k] = m(self.wrist[k], b.wrist[k]);
+        }
+        out
+    }
+
+    /// A finger (0..4: index to little; 4: the thumb) bent further by `v`:
+    /// 1 is a key pressed to its bottom.
+    pub fn bent(&mut self, finger: usize, v: f64) {
+        if finger == 4 {
+            self.thumb[3] += 14.0 * v;
+            self.thumb[4] += 16.0 * v;
+        } else {
+            let a = &mut self.fingers[finger];
+            a[0] += 16.0 * v;
+            a[1] += 12.0 * v;
+            a[2] += 5.0 * v;
+        }
+    }
+
+    /// The point a closed hand's thumb rests on, in its own frame.
+    fn thumb_target(&self, on: On) -> V3 {
+        match on {
+            On::Tip(f) => finger_chain(f, &self.fingers[f]).0[3],
+            On::Middle(f) => {
+                let (pts, _) = finger_chain(f, &self.fingers[f]);
+                let [mcp, pip, _, spread] = self.fingers[f];
+                let th = (mcp + pip).to_radians();
+                let ang = (FAN[f] + spread * 11.0).to_radians();
+                let n = [ang.cos() * th.sin(), ang.sin() * th.sin(), th.cos()];
+                let r = WIDTH[f][1] / 2.0 + THUMB_W[2] / 2.0 - 2.0;
+                std::array::from_fn(|i| (pts[1][i] + pts[2][i]) / 2.0 + n[i] * r)
+            }
+        }
+    }
+
+    /// The thumb bent so its tip lands on `on`, its `toward` kept: a small
+    /// search over its angles near the pose's own.
+    fn thumb_onto(&mut self, on: On) {
+        let target = self.thumb_target(on);
+        const LIMITS: [(f64, f64); 5] = [(-10.0, 85.0), (0.0, 85.0), (0.0, 100.0), (-10.0, 75.0), (-15.0, 85.0)];
+        let base = self.thumb;
+        let cost = |v: &[f64; 5]| {
+            let tip = thumb_chain(v).0[3];
+            let reg: f64 = v.iter().zip(&base).map(|(x, y)| ((x - y) / 40.0).powi(2)).sum();
+            dist3(tip, target) + reg
+        };
+        let mut cur = self.thumb;
+        let mut best = cost(&cur);
+        let mut step = 12.0;
+        while step > 0.4 {
+            let mut moved = false;
+            // (Its `toward` is kept.)
+            for i in [0, 1, 3, 4] {
+                for sgn in [1.0, -1.0] {
+                    let mut v = cur;
+                    v[i] = (v[i] + sgn * step).clamp(LIMITS[i].0, LIMITS[i].1);
+                    let c = cost(&v);
+                    if c < best {
+                        (best, cur, moved) = (c, v, true);
+                    }
+                }
+            }
+            if !moved {
+                step *= 0.5;
+            }
+        }
+        self.thumb = cur.map(|x| (x * 100.0).round() / 100.0);
+    }
+}
+
+/// The finger (0..4: index to little, 4: thumb) a name means.
+fn finger_of(name: &str) -> Option<usize> {
+    match name {
+        "thumb" => Some(4),
+        _ => FINGERS.iter().position(|f| *f == name),
+    }
+}
+
+// ---------------------------------------------------------------- vectors
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn mul(a: V3, k: f64) -> V3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn unit(a: V3) -> V3 {
+    let n = dot(a, a).sqrt();
+    let n = if n > 0.0 { n } else { 1.0 };
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+
+fn dist3(a: V3, b: V3) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn lerp3(a: V3, b: V3, u: f64) -> V3 {
+    [
+        a[0] + (b[0] - a[0]) * u,
+        a[1] + (b[1] - a[1]) * u,
+        a[2] + (b[2] - a[2]) * u,
+    ]
+}
+
+/// The hand's frame to the screen's (x right, y down, z into the picture), as
+/// three columns: yaw turns it on the screen, pitch tips the fingers into the
+/// picture, roll turns it about the forearm.
+fn turned(yaw: f64, pitch: f64, roll: f64) -> [V3; 3] {
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let (sr, cr) = roll.to_radians().sin_cos();
+    let rx = [[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]];
+    let ry = |v: V3| [v[0] * cp + v[2] * sp, v[1], -v[0] * sp + v[2] * cp];
+    rx.map(|c| {
+        let c = ry(c);
+        // Hand x to screen x, hand y to screen -y, hand z toward the camera.
+        let c = [c[0], -c[1], -c[2]];
+        [c[0] * cy - c[1] * sy, c[0] * sy + c[1] * cy, c[2]]
+    })
+}
+
+fn apply(r: &[V3; 3], v: V3) -> V3 {
+    std::array::from_fn(|i| r[0][i] * v[0] + r[1][i] * v[1] + r[2][i] * v[2])
+}
+
+// ---------------------------------------------------------------- the posed hand (its own frame, mm)
+
+/// A finger's four points (its knuckle to its tip) and its nail's way out.
+fn finger_chain(f: usize, ang: &[f64; 4]) -> ([V3; 4], V3) {
+    let [mcp, pip, dip, spread] = *ang;
+    let a = (FAN[f] + spread * 11.0).to_radians();
+    let d0 = [a.cos(), a.sin(), 0.0];
+    let mut pts = [MCP[f]; 4];
+    let mut th = 0.0f64;
+    for (k, (len, flex)) in BONES[f].iter().zip([mcp, pip, dip]).enumerate() {
+        th += flex.to_radians();
+        let u = [d0[0] * th.cos(), d0[1] * th.cos(), -th.sin()];
+        pts[k + 1] = add(pts[k], mul(u, *len));
+    }
+    (pts, [d0[0] * th.sin(), d0[1] * th.sin(), th.cos()])
+}
+
+/// The thumb's four points (its base to its tip) and its nail's way out.
+fn thumb_chain(ang: &[f64; 5]) -> ([V3; 4], V3) {
+    let [radial, palmar, toward, mcp, ip] = *ang;
+    let (ra, pa, op) = (radial.to_radians(), palmar.to_radians(), toward.to_radians());
+    let d1 = [pa.cos() * ra.cos(), pa.cos() * ra.sin(), -pa.sin()];
+    let g = unit([0.25, -op.cos(), -op.sin()]);
+    let f = unit(add(g, mul(d1, -dot(g, d1))));
+    let mut pts = [CMC; 4];
+    pts[1] = add(CMC, mul(d1, THUMB_BONES[0]));
+    let mut th = 0.0f64;
+    for (k, (len, flex)) in THUMB_BONES[1..].iter().zip([mcp, ip]).enumerate() {
+        th += flex.to_radians();
+        let u = add(mul(d1, th.cos()), mul(f, th.sin()));
+        pts[k + 2] = add(pts[k + 1], mul(u, *len));
+    }
+    (pts, add(mul(d1, th.sin()), mul(f, -th.cos())))
+}
+
+/// A bone drawn as a round-capped stroke: its ends and width, mm.
+#[derive(Debug, Clone, Copy)]
+struct Cap {
+    a: V3,
+    b: V3,
+    w: f64,
+}
+
+/// A nail: on its finger's last bone, facing `n`.
+#[derive(Debug, Clone, Copy)]
+struct Nail {
+    a: V3,
+    b: V3,
+    w: f64,
+    n: V3,
+}
+
+/// The posed hand in its own frame.
+struct Bones {
+    /// As [`PIECES`].
+    caps: [Cap; 24],
+    /// The thumb's, then the fingers'.
+    nails: [Nail; 5],
+    /// Each finger's points, the thumb's last (as [`finger_of`]).
+    fingers: [[V3; 4]; 5],
+    /// The way the forearm runs from the wrist.
+    forearm: V3,
+}
+
+fn bones(p: &Pose, arm: f64) -> Bones {
+    let none = Cap {
+        a: [0.0; 3],
+        b: [0.0; 3],
+        w: 0.0,
+    };
+    let mut caps = [none; 24];
+    let (e, r) = (p.wrist[0].to_radians(), p.wrist[1].to_radians());
+    let fa = unit([-e.cos() * r.cos(), e.cos() * r.sin(), e.sin()]);
+    let side = if fa[2].abs() < 0.99 {
+        unit([-fa[1], fa[0], 0.0])
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    for (k, off) in [8.5, -8.5].into_iter().enumerate() {
+        let a = add([-2.0, 0.0, -1.0], mul(side, off));
+        caps[k] = Cap {
+            a,
+            b: add(a, mul(fa, arm)),
+            w: 33.0,
+        };
+    }
+    caps[2] = Cap {
+        a: [7.0, 10.0, 0.0],
+        b: [7.0, -9.0, 0.0],
+        w: 30.0,
+    };
+    for f in 0..4 {
+        caps[3 + f] = Cap {
+            a: BASE[f],
+            b: MCP[f],
+            w: META_W[f],
+        };
+    }
+    caps[7] = Cap {
+        a: [16.0, -15.0, -5.0],
+        b: [64.0, -25.0, -4.0],
+        w: 20.0,
+    };
+    let (tp, tn) = thumb_chain(&p.thumb);
+    caps[8] = Cap {
+        a: tp[0],
+        b: tp[1],
+        w: THUMB_W[0],
+    };
+    let web_end = add(tp[1], mul(unit(add(tp[1], [-58.0, -22.0, 3.0])), -6.0));
+    caps[9] = Cap {
+        a: [58.0, 22.0, -3.0],
+        b: web_end,
+        w: 13.0,
+    };
+    caps[10] = Cap {
+        a: tp[1],
+        b: tp[2],
+        w: THUMB_W[1],
+    };
+    caps[11] = Cap {
+        a: tp[2],
+        b: tp[3],
+        w: THUMB_W[2],
+    };
+    let mut nails = [Nail {
+        a: tp[2],
+        b: tp[3],
+        w: THUMB_W[2],
+        n: tn,
+    }; 5];
+    let mut fingers = [[[0.0; 3]; 4]; 5];
+    fingers[4] = tp;
+    for f in 0..4 {
+        let (pts, n) = finger_chain(f, &p.fingers[f]);
+        fingers[f] = pts;
+        for i in 0..3 {
+            caps[12 + 3 * f + i] = Cap {
+                a: pts[i],
+                b: pts[i + 1],
+                w: WIDTH[f][i],
+            };
+        }
+        nails[f + 1] = Nail {
+            a: pts[2],
+            b: pts[3],
+            w: WIDTH[f][2],
+            n,
+        };
+    }
+    Bones {
+        caps,
+        nails,
+        fingers,
+        forearm: fa,
+    }
+}
+
+/// The hand on the screen, mm from the wrist (x right, y down) with how far
+/// toward the camera each point is (z).
+struct Seen {
+    caps: [Cap; 24],
+    nails: [Nail; 5],
+    fingers: [[V3; 4]; 5],
+    forearm: V3,
+}
+
+fn seen(p: &Pose, arm: f64, mirror: f64, r: &[V3; 3]) -> Seen {
+    let b = bones(p, arm);
+    let to = |v: V3| {
+        let s = apply(r, [v[0], v[1] * mirror, v[2]]);
+        [s[0], s[1], -s[2]]
+    };
+    Seen {
+        caps: b.caps.map(|c| Cap {
+            a: to(c.a),
+            b: to(c.b),
+            w: c.w,
+        }),
+        nails: b.nails.map(|n| Nail {
+            a: to(n.a),
+            b: to(n.b),
+            w: n.w,
+            n: to(n.n),
+        }),
+        fingers: b.fingers.map(|f| f.map(to)),
+        forearm: to(b.forearm),
+    }
+}
+
+/// A finger's tip on the screen (as [`seen`]), with less work.
+fn tip_seen(p: &Pose, finger: usize, mirror: f64, r: &[V3; 3]) -> V3 {
+    let t = if finger == 4 {
+        thumb_chain(&p.thumb).0[3]
+    } else {
+        finger_chain(finger, &p.fingers[finger]).0[3]
+    };
+    let s = apply(r, [t[0], t[1] * mirror, t[2]]);
+    [s[0], s[1], -s[2]]
+}
+
+/// Screen distance from `q` to the segment `a`-`b`, and where along it.
+fn seg_dist(q: &[f64], a: &[f64], b: &[f64]) -> (f64, f64) {
+    let (ax, ay) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = ax * ax + ay * ay;
+    let u = if l2 < 1e-9 {
+        0.0
+    } else {
+        (((q[0] - a[0]) * ax + (q[1] - a[1]) * ay) / l2).clamp(0.0, 1.0)
+    };
+    ((q[0] - (a[0] + ax * u)).hypot(q[1] - (a[1] + ay * u)), u)
+}
+
+/// Whether the screen point `q` (`dq` toward the camera) is behind a piece
+/// that is drawn and not in `skip`.
+fn covered(q: &[f64], dq: f64, caps: &[Cap; 24], drawn: &[bool; 24], skip: &[usize]) -> bool {
+    caps.iter().enumerate().any(|(k, c)| {
+        if !drawn[k] || skip.contains(&k) {
+            return false;
+        }
+        let r = c.w / 2.0;
+        let (dist, u) = seg_dist(q, &c.a, &c.b);
+        dist < r * 0.98 && c.a[2] + (c.b[2] - c.a[2]) * u + (r * r - dist * dist).max(0.0).sqrt() > dq + 0.8
+    })
+}
+
+/// The pairs of fingers a seam may run between (as [`finger_of`]).
+const SEAMS: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (4, 0)];
+/// Points along a seam.
+const SEAM_POINTS: usize = 16;
+
+fn widths(f: usize) -> [f64; 3] {
+    if f == 4 { THUMB_W } else { WIDTH[f] }
+}
+
+/// The name of bone `i` of finger `f`.
+fn bone(f: usize, i: usize) -> usize {
+    if f == 4 { [8, 10, 11][i] } else { 12 + 3 * f + i }
+}
+
+/// A seam where two fingers touch: points along the nearer one's edge facing
+/// the other, and the stretch of it (0..1 of its length) where they touch.
+struct Seam {
+    pts: [[f64; 2]; SEAM_POINTS],
+    s0: f64,
+    s1: f64,
+}
+
+/// One candidate point of a seam.
+struct Near {
+    a: V3,
+    b: V3,
+    ra: f64,
+    rb: f64,
+    n: [f64; 2],
+    side: f64,
+    a_in_front: bool,
+    along: [f64; 2],
+}
+
+fn seam(s: &Seen, drawn: &[bool; 24], fa: usize, fb: usize) -> Seam {
+    let (a_pts, b_pts) = (&s.fingers[fa], &s.fingers[fb]);
+    let (wa, wb) = (widths(fa), widths(fb));
+    let (rx, ry) = (a_pts[1][0] - a_pts[0][0], a_pts[1][1] - a_pts[0][1]);
+    let rn = rx.hypot(ry);
+    let mut folded = false;
+    let mut cand: Vec<Option<Near>> = Vec::with_capacity(SEAM_POINTS);
+    let mut touch = [false; SEAM_POINTS];
+    for (j, touching) in touch.iter_mut().enumerate() {
+        let sj = j as f64 / (SEAM_POINTS - 1) as f64 * 2.85;
+        let i = (sj as usize).min(2);
+        let a = lerp3(a_pts[i], a_pts[i + 1], sj - i as f64);
+        let ra = wa[i] / 2.0;
+        let mut best: Option<(f64, V3, f64)> = None;
+        for k in 0..3 {
+            let (dist, v) = seg_dist(&a, &b_pts[k], &b_pts[k + 1]);
+            if best.is_none_or(|b| dist < b.0) {
+                best = Some((dist, lerp3(b_pts[k], b_pts[k + 1], v), wb[k] / 2.0));
+            }
+        }
+        let Some((dist, b, rb)) = best.filter(|b| b.0 >= 1e-6) else {
+            cand.push(None);
+            continue;
+        };
+        let (tx, ty) = (a_pts[i + 1][0] - a_pts[i][0], a_pts[i + 1][1] - a_pts[i][1]);
+        let tn = tx.hypot(ty);
+        // A finger curled back toward its own base on the screen folds under
+        // its knuckle: the line stops there.
+        if rn > 1e-6 && tn > 1e-6 && (tx * rx + ty * ry) / (tn * rn) < -0.1 {
+            folded = true;
+        }
+        if folded {
+            cand.push(None);
+            continue;
+        }
+        let n = if tn > 1e-6 {
+            [-ty / tn, tx / tn]
+        } else {
+            [(b[0] - a[0]) / dist, (b[1] - a[1]) / dist]
+        };
+        let side = (b[0] - a[0]) * n[0] + (b[1] - a[1]) * n[1];
+        let (ux, uy) = ((b[0] - a[0]) / dist, (b[1] - a[1]) / dist);
+        let e = if a[2] >= b[2] {
+            [a[0] + ux * ra, a[1] + uy * ra, a[2] + 0.3]
+        } else {
+            [b[0] - ux * rb, b[1] - uy * rb, b[2] + 0.3]
+        };
+        let near = dist < (ra + rb) * if fa == 4 { 0.9 } else { 0.97 } && !(fa == 4 && j < 5);
+        let skip = [bone(fa, i), bone(fb, 0), bone(fb, 1), bone(fb, 2)];
+        *touching = near && !covered(&e, e[2], &s.caps, drawn, &skip);
+        cand.push(Some(Near {
+            a,
+            b,
+            ra,
+            rb,
+            n,
+            side,
+            a_in_front: a[2] >= b[2],
+            along: if tn > 1e-6 { [tx / tn, ty / tn] } else { [0.0, 0.0] },
+        }));
+    }
+    // One side and one finger for the whole line, so it never flips or
+    // zigzags: the other finger's side, summed over the points that touch
+    // (else all), and the edge of whichever is in front at most of them.
+    let live: Vec<&Near> = {
+        let touching: Vec<&Near> = cand
+            .iter()
+            .zip(&touch)
+            .filter(|(_, t)| **t)
+            .filter_map(|(c, _)| c.as_ref())
+            .collect();
+        if touching.is_empty() {
+            cand.iter().flatten().collect()
+        } else {
+            touching
+        }
+    };
+    let sgn = if live.iter().map(|c| c.side).sum::<f64>() >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let use_a = live.is_empty() || 2 * live.iter().filter(|c| c.a_in_front).count() >= live.len();
+    let mut pts = [[0.0; 2]; SEAM_POINTS];
+    let mut last = [a_pts[0][0], a_pts[0][1]];
+    for (j, c) in cand.iter().enumerate() {
+        if let Some(c) = c {
+            let next = if use_a {
+                [c.a[0] + c.n[0] * sgn * c.ra, c.a[1] + c.n[1] * sgn * c.ra]
+            } else {
+                [c.b[0] - c.n[0] * sgn * c.rb, c.b[1] - c.n[1] * sgn * c.rb]
+            };
+            // Never backwards along the finger: the inside of a tight bend
+            // folds a line set off from it back on itself.
+            let back = j > 0 && (next[0] - pts[j - 1][0]) * c.along[0] + (next[1] - pts[j - 1][1]) * c.along[1] < 0.0;
+            last = if back { pts[j - 1] } else { next };
+        }
+        pts[j] = last;
+    }
+    // The longest run of points that touch, gaps of up to two bridged.
+    for j in 1..SEAM_POINTS - 1 {
+        if !touch[j]
+            && touch[j.saturating_sub(2)..j].iter().any(|t| *t)
+            && touch[j + 1..(j + 3).min(SEAM_POINTS)].iter().any(|t| *t)
+        {
+            touch[j] = true;
+        }
+    }
+    let (mut best, mut from) = ((0, 0, 0), None);
+    for (j, t) in touch.iter().chain([&false]).enumerate() {
+        match (t, from) {
+            (true, None) => from = Some(j),
+            (false, Some(f)) => {
+                if j - f > best.0 {
+                    best = (j - f, f, j - 1);
+                }
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    let mut cum = [0.0; SEAM_POINTS];
+    for j in 1..SEAM_POINTS {
+        cum[j] = cum[j - 1] + (pts[j][0] - pts[j - 1][0]).hypot(pts[j][1] - pts[j - 1][1]);
+    }
+    let total = if cum[SEAM_POINTS - 1] > 0.0 {
+        cum[SEAM_POINTS - 1]
+    } else {
+        1.0
+    };
+    let (s0, s1) = if best.0 >= 2 {
+        (cum[best.1] / total, cum[best.2] / total)
+    } else {
+        (0.0, 0.0)
+    };
+    Seam { pts, s0, s1 }
+}
+
+/// How much of a nail shows: as it faces the camera, and not behind another
+/// piece.
+fn nail_shows(s: &Seen, drawn: &[bool; 24], k: usize) -> f64 {
+    let nl = &s.nails[k];
+    let vis = ((nl.n[2] - 0.15) / 0.35).clamp(0.0, 1.0);
+    if vis <= 0.0 {
+        return 0.0;
+    }
+    let q = lerp3(nl.a, nl.b, 0.62);
+    let f = if k == 0 { 4 } else { k - 1 };
+    if covered(&q, q[2] + nl.w * 0.5, &s.caps, drawn, &[bone(f, 1), bone(f, 2)]) {
+        0.0
+    } else {
+        vis
+    }
+}
+
+// ---------------------------------------------------------------- what moves it
+
+fn ease(u: f64) -> f64 {
+    0.5 - 0.5 * (PI * u.clamp(0.0, 1.0)).cos()
+}
+
+/// 0..1: how far a finger is pressed at `t` by a strike that bottoms out at
+/// `at`.
+fn tap(t: f64, at: f64, down: f64, up: f64) -> f64 {
+    if at - down <= t && t <= at {
+        ease((t - (at - down)) / down.max(1e-6))
+    } else if at < t && t <= at + up {
+        1.0 - ease((t - at) / up.max(1e-6))
+    } else {
+        0.0
+    }
+}
+
+/// A pose a hand comes to: by `at`, from `take` seconds before.
+struct PoseItem {
+    pose: Pose,
+    at: f64,
+    take: f64,
+}
+
+/// A finger pressed: down to the bottom at `at`, `depth` deep.
+struct Tap {
+    finger: usize,
+    at: f64,
+    depth: f64,
+    down: f64,
+    up: f64,
+}
+
+/// The hand goes so that `finger`, pressed, lands on `to` at `at`.
+struct Touch {
+    finger: usize,
+    at: f64,
+    to: [f64; 2],
+}
+
+/// `finger` bends to put its tip on `to` from `from` until `until`.
+struct Reach {
+    finger: usize,
+    to: Value,
+    from: f64,
+    until: f64,
+    take: f64,
+    front: Option<f64>,
+    /// Angles it keeps, by their place (thumb: radial palmar toward mcp ip;
+    /// finger: mcp pip dip spread).
+    pins: Vec<(usize, f64)>,
+}
+
+/// The point of the hand `position` puts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Point {
+    Wrist,
+    Palm,
+    Grip,
+    Tip(usize),
+}
+
+/// A finger's own number param: how much further it bends, or all its
+/// angles.
+struct Own {
+    finger: usize,
+    value: Value,
+}
+
+struct Hand {
+    mirror: f64,
+    size: f64,
+    arm: f64,
+    position: Option<Value>,
+    point: Point,
+    yaw: Value,
+    pitch: Value,
+    roll: Value,
+    wrist: Option<Value>,
+    base: Pose,
+    poses: Vec<PoseItem>,
+    own: Vec<Own>,
+    taps: Vec<Tap>,
+    touches: Vec<Touch>,
+    arrive: f64,
+    reaches: Vec<Reach>,
+    drawn: [bool; 24],
+    skin: Param,
+    nail: Param,
+    line: Param,
+    tones: Option<Param>,
+    lit_width: Param,
+    shade_width: Param,
+    sleeve: Option<Param>,
+    cuff: Option<Param>,
+    moves: bool,
+}
+
+fn text<'a>(params: &'a BTreeMap<String, Param>, name: &str) -> Option<&'a str> {
+    match params.get(name) {
+        Some(Param::Text(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn number(params: &BTreeMap<String, Param>, name: &str) -> Option<f64> {
+    params
+        .get(name)
+        .and_then(|p| p.eval(0.0))
+        .and_then(|v| v.first().copied())
+}
+
+fn finger_named(name: &str, what: &str) -> Result<usize, String> {
+    finger_of(name).ok_or_else(|| format!("{what}: `{name}` is not a finger (thumb, index, middle, ring, little)"))
+}
+
+/// A named pose with its fingers' params (`index`: four angles, or a number
+/// that bends it further), its thumb solved onto its finger when it closes
+/// on one and isn't given.
+fn made_pose(name: &str, over: &BTreeMap<String, Param>) -> Result<Pose, String> {
+    let names = || pose_names().collect::<Vec<_>>().join(", ");
+    let (mut p, on) = Pose::named(name).ok_or_else(|| format!("`{name}` is not a pose ({})", names()))?;
+    let mut thumb_given = false;
+    for (f, fname) in FINGERS.iter().chain(&["thumb"]).enumerate() {
+        let Some(v) = over.get(*fname).and_then(|p| p.eval(0.0)) else {
+            continue;
+        };
+        thumb_given |= f == 4;
+        match (v.len(), f) {
+            (1, _) => p.bent(f, v[0]),
+            (5, 4) => p.thumb.copy_from_slice(&v[..5]),
+            (4, f) if f < 4 => p.fingers[f].copy_from_slice(&v[..4]),
+            _ => {
+                return Err(format!(
+                    "`{fname}`: one number (how much further it bends) or its {} angles",
+                    if f == 4 { 5 } else { 4 }
+                ));
+            }
+        }
+    }
+    if let (Some(on), false) = (on, thumb_given) {
+        p.thumb_onto(on);
+    }
+    Ok(p)
+}
+
+fn time(item: &Item, name: &str, what: &str) -> Result<f64, String> {
+    number(&item.params, name).ok_or_else(|| format!("{what} needs `{name}`: s"))
+}
+
+fn point2(item: &Item, what: &str) -> Result<[f64; 2], String> {
+    match item.params.get("to").and_then(|p| p.eval(0.0)) {
+        Some(v) if v.len() >= 2 => Ok([v[0], v[1]]),
+        _ => Err(format!("{what} needs `to`: [x, y] px")),
+    }
+}
+
+impl Hand {
+    fn of(n: &Node) -> Result<Hand, String> {
+        let p = &n.params;
+        let mirror = match text(p, "side").unwrap_or("right") {
+            "right" => 1.0,
+            "left" => -1.0,
+            o => return Err(format!("`side`: `{o}` is not right or left")),
+        };
+        let point = match text(p, "point").unwrap_or("wrist") {
+            "wrist" => Point::Wrist,
+            "palm" => Point::Palm,
+            "grip" => Point::Grip,
+            o => Point::Tip(finger_of(o).ok_or_else(|| {
+                format!("`point`: `{o}` is not wrist, palm, grip or a finger (thumb, index, middle, ring, little)")
+            })?),
+        };
+        let base = made_pose(text(p, "pose").unwrap_or("rest"), &BTreeMap::new())?;
+        let own: Vec<Own> = FINGERS
+            .iter()
+            .chain(&["thumb"])
+            .enumerate()
+            .filter_map(|(finger, name)| {
+                p.get(*name).map(|v| Own {
+                    finger,
+                    value: Value::of_param(Some(v.clone()), &[0.0]),
+                })
+            })
+            .collect();
+        for o in &own {
+            let len = o.value.at(0.0).len();
+            let ok = len == 1 || len == if o.finger == 4 { 5 } else { 4 };
+            if !ok {
+                return Err(format!(
+                    "`{}`: one number (how much further it bends) or its {} angles",
+                    if o.finger == 4 { "thumb" } else { FINGERS[o.finger] },
+                    if o.finger == 4 { 5 } else { 4 }
+                ));
+            }
+        }
+        let mut drawn = [true; 24];
+        let in_front: Vec<usize> = text(p, "in_front")
+            .unwrap_or("thumb_1 thumb_2")
+            .split([' ', ','])
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let hit: Vec<usize> = (0..24)
+                    .filter(|k| PIECES[*k] == s || PIECES[*k].starts_with(&format!("{s}_")))
+                    .collect();
+                if hit.is_empty() {
+                    Err(format!(
+                        "`in_front`: `{s}` is no piece of a hand ({})",
+                        PIECES.join(" ")
+                    ))
+                } else {
+                    Ok(hit)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .concat();
+        match text(p, "layer").unwrap_or("all") {
+            "all" => {}
+            "behind" => in_front.iter().for_each(|k| drawn[*k] = false),
+            "in_front" => (0..24).filter(|k| !in_front.contains(k)).for_each(|k| drawn[k] = false),
+            o => return Err(format!("`layer`: `{o}` is not all, behind or in_front")),
+        }
+        let mut hand = Hand {
+            mirror,
+            size: number(p, "size").unwrap_or(2.0).max(1e-3),
+            arm: number(p, "arm").unwrap_or(FOREARM).max(0.0),
+            position: p.get("position").map(|v| Value::of_param(Some(v.clone()), &[0.0, 0.0])),
+            point,
+            yaw: Value::of(n, "yaw", &[0.0]),
+            pitch: Value::of(n, "pitch", &[0.0]),
+            roll: Value::of(n, "roll", &[0.0]),
+            wrist: p.get("wrist").map(|v| Value::of_param(Some(v.clone()), &[0.0, 0.0])),
+            base,
+            poses: Vec::new(),
+            own,
+            taps: Vec::new(),
+            touches: Vec::new(),
+            arrive: number(p, "arrive").unwrap_or(0.35).max(0.0),
+            reaches: Vec::new(),
+            drawn,
+            skin: p.get("skin").cloned().unwrap_or(Param::Text("#d09a78".into())),
+            nail: p.get("nail").cloned().unwrap_or(Param::Text("#f1c9b8".into())),
+            line: p.get("line").cloned().unwrap_or(Param::Text("#6e3a30".into())),
+            tones: p.get("tones").cloned(),
+            lit_width: p.get("lit_width").cloned().unwrap_or(Param::Number(2.5)),
+            shade_width: p.get("shade_width").cloned().unwrap_or(Param::Number(5.0)),
+            sleeve: p.get("sleeve").cloned(),
+            cuff: p.get("cuff").cloned(),
+            moves: false,
+        };
+        for (k, item) in n.items.iter().enumerate() {
+            let what = format!("item {}", item.name(k));
+            let kinds: Vec<&str> = ["pose", "tap", "touch", "reach"]
+                .into_iter()
+                .filter(|w| item.params.contains_key(*w))
+                .collect();
+            match kinds.as_slice() {
+                ["pose"] => {
+                    let name = text(&item.params, "pose").ok_or_else(|| format!("{what}: `pose` is a pose's name"))?;
+                    hand.poses.push(PoseItem {
+                        pose: made_pose(name, &item.params).map_err(|e| format!("{what}: {e}"))?,
+                        at: time(item, "at", &what)?,
+                        take: number(&item.params, "take").unwrap_or(0.25).max(0.0),
+                    });
+                }
+                ["tap"] => {
+                    let finger = finger_named(text(&item.params, "tap").unwrap_or(""), &what)?;
+                    hand.taps.push(Tap {
+                        finger,
+                        at: time(item, "at", &what)?,
+                        depth: number(&item.params, "depth").unwrap_or(1.0),
+                        down: number(&item.params, "down").unwrap_or(DOWN).max(0.01),
+                        up: number(&item.params, "up").unwrap_or(UP).max(0.01),
+                    });
+                }
+                ["touch"] => {
+                    let finger = finger_named(text(&item.params, "touch").unwrap_or(""), &what)?;
+                    let at = time(item, "at", &what)?;
+                    hand.touches.push(Touch {
+                        finger,
+                        at,
+                        to: point2(item, &what)?,
+                    });
+                    hand.taps.push(Tap {
+                        finger,
+                        at,
+                        depth: number(&item.params, "depth").unwrap_or(1.0),
+                        down: number(&item.params, "down").unwrap_or(DOWN).max(0.01),
+                        up: number(&item.params, "up").unwrap_or(UP).max(0.01),
+                    });
+                }
+                ["reach"] => {
+                    let finger = finger_named(text(&item.params, "reach").unwrap_or(""), &what)?;
+                    point2(item, &what)?;
+                    let order: &[&str] = if finger == 4 {
+                        &["radial", "palmar", "toward", "mcp", "ip"]
+                    } else {
+                        &["mcp", "pip", "dip", "spread"]
+                    };
+                    let pins = order
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, nm)| number(&item.params, nm).map(|v| (i, v)))
+                        .collect();
+                    hand.reaches.push(Reach {
+                        finger,
+                        to: Value::of_param(item.params.get("to").cloned(), &[0.0, 0.0]),
+                        from: number(&item.params, "from").unwrap_or(f64::NEG_INFINITY),
+                        until: number(&item.params, "until").unwrap_or(f64::INFINITY),
+                        take: number(&item.params, "take").unwrap_or(0.2).max(0.0),
+                        front: number(&item.params, "front"),
+                        pins,
+                    });
+                }
+                [] => return Err(format!("{what}: say what it does: `pose`, `tap`, `touch` or `reach`")),
+                more => {
+                    return Err(format!(
+                        "{what}: one of `pose`, `tap`, `touch` or `reach`, not {}",
+                        more.join(" and ")
+                    ));
+                }
+            }
+        }
+        hand.poses.sort_by(|a, b| a.at.total_cmp(&b.at));
+        hand.touches.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let values = [&hand.yaw, &hand.pitch, &hand.roll];
+        hand.moves = !n.items.is_empty()
+            || values.iter().any(|v| v.animated())
+            || hand.position.as_ref().is_some_and(Value::animated)
+            || hand.wrist.as_ref().is_some_and(Value::animated)
+            || hand.own.iter().any(|o| o.value.animated());
+        Ok(hand)
+    }
+
+    /// Its pose at `t` before its fingers tap: the poses it goes through, its
+    /// fingers' own params and its wrist.
+    fn posed(&self, t: f64) -> Pose {
+        let mut p = self.base;
+        for item in &self.poses {
+            if t >= item.at {
+                p = item.pose;
+            } else {
+                if item.take > 0.0 && t > item.at - item.take {
+                    p = p.mix(&item.pose, ease((t - (item.at - item.take)) / item.take));
+                }
+                break;
+            }
+        }
+        for o in &self.own {
+            let v = o.value.at(t);
+            match (v.len(), o.finger) {
+                (1, f) => p.bent(f, v[0]),
+                (5, 4) => p.thumb.copy_from_slice(&v[..5]),
+                (4, f) if f < 4 => p.fingers[f].copy_from_slice(&v[..4]),
+                _ => {}
+            }
+        }
+        if let Some(w) = &self.wrist {
+            let v = w.at(t);
+            p.wrist = [v[0], v[1]];
+        }
+        p
+    }
+
+    /// Its pose at `t` with its fingers pressed.
+    fn tapped(&self, t: f64) -> Pose {
+        let mut p = self.posed(t);
+        for k in &self.taps {
+            let v = tap(t, k.at, k.down, k.up) * k.depth;
+            if v != 0.0 {
+                p.bent(k.finger, v);
+            }
+        }
+        p
+    }
+
+    fn turn(&self, t: f64) -> [V3; 3] {
+        turned(self.yaw.num(t), self.pitch.num(t), self.roll.num(t))
+    }
+
+    /// A point of the posed hand from its wrist, screen px.
+    fn point_at(&self, p: &Pose, r: &[V3; 3], point: Point) -> [f64; 2] {
+        let s = seen(p, self.arm, self.mirror, r);
+        let v = match point {
+            Point::Wrist => [0.0, 0.0],
+            Point::Palm => {
+                let c = s.caps[piece("meta_middle")];
+                [(c.a[0] + c.b[0]) / 2.0, (c.a[1] + c.b[1]) / 2.0]
+            }
+            Point::Grip => {
+                let g = |i: usize| (s.fingers[0][1][i] + s.fingers[1][2][i] + s.fingers[4][2][i]) / 3.0;
+                [g(0), g(1)]
+            }
+            Point::Tip(f) => [s.fingers[f][3][0], s.fingers[f][3][1]],
+        };
+        [v[0] * self.size, v[1] * self.size]
+    }
+
+    /// Where its wrist is at `t`, by `position` alone.
+    fn placed(&self, t: f64) -> [f64; 2] {
+        let at = self.position.as_ref().map_or([0.0, 0.0], |v| {
+            let v = v.at(t);
+            [v[0], v[1]]
+        });
+        if self.point == Point::Wrist {
+            return at;
+        }
+        let off = self.point_at(&self.posed(t), &self.turn(t), self.point);
+        [at[0] - off[0], at[1] - off[1]]
+    }
+
+    /// How far each touch moves the wrist from where `position` has it.
+    fn touch_offsets(&self) -> Vec<[f64; 2]> {
+        self.touches
+            .iter()
+            .map(|k| {
+                let tip = self.point_at(&self.tapped(k.at), &self.turn(k.at), Point::Tip(k.finger));
+                let w = self.placed(k.at);
+                [k.to[0] - tip[0] - w[0], k.to[1] - tip[1] - w[1]]
+            })
+            .collect()
+    }
+
+    /// Where its wrist is at `t`: where `position` has it, moved by the
+    /// touches: it is in place for each a little before it presses, goes from
+    /// one to the next between them, and stays after the last.
+    fn wrist_at(&self, t: f64, offsets: &[[f64; 2]]) -> [f64; 2] {
+        let w = self.placed(t);
+        let Some(first) = self.touches.first() else {
+            return w;
+        };
+        let mix = |a: [f64; 2], b: [f64; 2], u: f64| [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+        let off = if t <= first.at - DOWN {
+            // It comes from where `position` has it; with none, it is there.
+            match self.position {
+                Some(_) if self.arrive > 0.0 => mix(
+                    [0.0, 0.0],
+                    offsets[0],
+                    ease((t - (first.at - DOWN - self.arrive)) / self.arrive),
+                ),
+                _ => offsets[0],
+            }
+        } else {
+            let i = self.touches.iter().rposition(|k| k.at - DOWN <= t).unwrap_or(0);
+            match self.touches.get(i + 1) {
+                None => offsets[i],
+                Some(next) => {
+                    let gap = next.at - self.touches[i].at;
+                    let (t0, t1) = (self.touches[i].at + UP.min(gap * 0.3), next.at - DOWN.min(gap * 0.3));
+                    let u = if t1 > t0 {
+                        (t - t0) / (t1 - t0)
+                    } else {
+                        f64::from(t >= t0)
+                    };
+                    mix(offsets[i], offsets[i + 1], ease(u))
+                }
+            }
+        };
+        [w[0] + off[0], w[1] + off[1]]
+    }
+
+    /// The pose at `t` with a finger bent onto each point it reaches for
+    /// (from the wrist at `wrist`).
+    fn reached(&self, t: f64, mut p: Pose, wrist: [f64; 2], r: &[V3; 3]) -> Pose {
+        for k in &self.reaches {
+            let w = if t < k.from || t > k.until {
+                0.0
+            } else if k.take > 0.0 {
+                ease((t - k.from) / k.take).min(ease((k.until - t) / k.take))
+            } else {
+                1.0
+            };
+            if w <= 0.0 {
+                continue;
+            }
+            let to = k.to.at(t);
+            let target = [(to[0] - wrist[0]) / self.size, (to[1] - wrist[1]) / self.size];
+            let solved = self.solve(&p, r, k, target);
+            p = p.mix(&solved, w);
+        }
+        p
+    }
+
+    /// `p` with `k`'s finger bent so its tip lands on `target` (screen mm
+    /// from the wrist): a small search near its own angles.
+    fn solve(&self, p: &Pose, r: &[V3; 3], k: &Reach, target: [f64; 2]) -> Pose {
+        let thumb = k.finger == 4;
+        let mut limits: Vec<(f64, f64)> = if thumb {
+            vec![(-10.0, 85.0), (0.0, 85.0), (0.0, 100.0), (-10.0, 75.0), (-15.0, 85.0)]
+        } else {
+            vec![(-15.0, 95.0), (-5.0, 110.0), (-5.0, 80.0), (-1.0, 1.0)]
+        };
+        for (i, v) in &k.pins {
+            limits[*i] = (*v, *v);
+        }
+        let get = |q: &Pose| -> Vec<f64> {
+            if thumb {
+                q.thumb.to_vec()
+            } else {
+                q.fingers[k.finger].to_vec()
+            }
+        };
+        let set = |q: &mut Pose, v: &[f64]| {
+            if thumb {
+                q.thumb.copy_from_slice(v);
+            } else {
+                q.fingers[k.finger].copy_from_slice(v);
+            }
+        };
+        let base = get(p);
+        let mut cur: Vec<f64> = base
+            .iter()
+            .zip(&limits)
+            .map(|(x, (lo, hi))| x.clamp(*lo, *hi))
+            .collect();
+        let mut q = *p;
+        let mut cost = |v: &[f64]| {
+            set(&mut q, v);
+            let tip = tip_seen(&q, k.finger, self.mirror, r);
+            let mut e = (tip[0] - target[0]).hypot(tip[1] - target[1]);
+            if let Some(front) = k.front
+                && tip[2] < front
+            {
+                e += (front - tip[2]) * 2.0;
+            }
+            let reg: f64 = v
+                .iter()
+                .zip(&base)
+                .enumerate()
+                .map(|(i, (x, y))| ((x - y) / if i < 3 { 40.0 } else { 1.5 }).powi(2) * 0.5)
+                .sum();
+            e + reg
+        };
+        let mut best = cost(&cur);
+        let angles = if thumb { 5 } else { 3 };
+        let mut step = 10.0;
+        while step > 0.3 {
+            let mut moved = false;
+            for i in 0..cur.len() {
+                for sgn in [1.0, -1.0] {
+                    let mut v = cur.clone();
+                    v[i] = (v[i] + sgn * if i < angles { step } else { step / 20.0 }).clamp(limits[i].0, limits[i].1);
+                    let c = cost(&v);
+                    if c < best {
+                        (best, cur, moved) = (c, v, true);
+                    }
+                }
+            }
+            if !moved {
+                step *= 0.5;
+            }
+        }
+        let mut out = *p;
+        set(&mut out, &cur);
+        out
+    }
+
+    /// The hand at `t`: how it is seen, and where its wrist is (px).
+    fn at(&self, t: f64, offsets: &[[f64; 2]]) -> (Seen, [f64; 2]) {
+        let r = self.turn(t);
+        let wrist = self.wrist_at(t, offsets);
+        let p = self.reached(t, self.tapped(t), wrist, &r);
+        (seen(&p, self.arm, self.mirror, &r), wrist)
+    }
+
+    /// Everything its nodes read at `t`, in the order [`Hand::nodes`] lays
+    /// them out.
+    fn numbers(&self, t: f64, offsets: &[[f64; 2]]) -> Vec<f64> {
+        // The moments around this one steady the seams.
+        let near: Vec<(Seen, [f64; 2])> = (-7..=7).map(|k| self.at(t + f64::from(k) * STEP, offsets)).collect();
+        let (s, wrist) = &near[7];
+        let (s, wrist) = (s, *wrist);
+        let sz = self.size;
+        let px = |v: &[f64]| [wrist[0] + v[0] * sz, wrist[1] + v[1] * sz];
+        let mut out = Vec::with_capacity(OUT);
+        for c in &s.caps {
+            out.extend(px(&c.a));
+            out.extend(px(&c.b));
+        }
+        // Seams, steadied: shown where most of the moments near each show
+        // it, its ends the middle of theirs.
+        for (fa, fb) in SEAMS {
+            let raw: Vec<Seam> = near.iter().map(|(s, _)| seam(s, &self.drawn, fa, fb)).collect();
+            let (s0, s1, shown) = steady(&raw);
+            let pts = &raw[7].pts;
+            for p in pts {
+                out.extend(px(p));
+            }
+            out.extend([s0, s1, 0.62 * shown]);
+        }
+        for k in 0..5 {
+            let nl = &s.nails[k];
+            let off = [nl.n[0] * nl.w * 0.32, nl.n[1] * nl.w * 0.32];
+            let at = |u: f64| {
+                let v = lerp3(nl.a, nl.b, u);
+                px(&[v[0] + off[0], v[1] + off[1]])
+            };
+            out.extend(at(0.42));
+            out.extend(at(0.86));
+            out.push(0.8 * nail_shows(s, &self.drawn, k));
+        }
+        // The sleeve: its wrist, the way the forearm runs on the screen, and
+        // how much of its length shows.
+        let fa = s.forearm;
+        out.extend(wrist);
+        out.push((-fa[1]).atan2(-fa[0]).to_degrees());
+        out.extend([sz * fa[0].hypot(fa[1]).max(0.15), sz * self.mirror]);
+        out
+    }
+
+    fn nodes(self, id: &str, n: &Node) -> Nodes {
+        let offsets = self.touch_offsets();
+        let mut lens = vec![4; 24];
+        lens.extend([SEAM_POINTS * 2, 1, 1, 1].repeat(4));
+        lens.extend([4, 1].repeat(5));
+        lens.extend([2, 1, 2]);
+        let (moves, size, drawn) = (self.moves, self.size, self.drawn);
+        let hand = std::sync::Arc::new(self);
+        let params = {
+            let hand = hand.clone();
+            worked_all(&[], moves, &lens, move |t| hand.numbers(t, &offsets))
+        };
+        let mut params = params.into_iter();
+        let mut next = || params.next().unwrap_or(Param::Number(0.0));
+        let mut out = Nodes::new();
+        let mut layers: Vec<NodeId> = Vec::new();
+        let clocked = |mut x: Node| {
+            x.timing = clock(n);
+            x
+        };
+        let path = |kind: &str, points: Param, extra: Vec<(&str, Param)>| {
+            let mut x = Node {
+                op: "path".into(),
+                params: [
+                    ("kind".to_string(), Param::Text(kind.into())),
+                    ("points".to_string(), points),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            x.params.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
+            clocked(x)
+        };
+        let limb = Param::Text(format!("{id}/skin"));
+        let caps = bones(&Pose::named("rest").map(|p| p.0).unwrap_or(hand.base), hand.arm).caps;
+        for (k, name) in PIECES.iter().enumerate() {
+            let points = next();
+            if !drawn[k] {
+                continue;
+            }
+            let mut extra = vec![
+                ("color", hand.skin.clone()),
+                ("stroke", Param::Number(caps[k].w * size)),
+                ("cap", Param::Text("round".into())),
+                ("join", Param::Text("round".into())),
+                ("limb", limb.clone()),
+                ("lit_width", hand.lit_width.clone()),
+                ("shade_width", hand.shade_width.clone()),
+            ];
+            if let Some(t) = &hand.tones {
+                extra.push(("tones", t.clone()));
+            }
+            let key = format!("{id}/{name}");
+            out.insert(key.clone(), path("line", points, extra));
+            layers.push(key);
+        }
+        for (fa, fb) in SEAMS {
+            let (points, s0, s1, op) = (next(), next(), next(), next());
+            let fname = |f: usize| if f == 4 { "thumb" } else { FINGERS[f] };
+            if !drawn[bone(fa, 2)] || !drawn[bone(fb, 2)] {
+                continue;
+            }
+            let key = format!("{id}/seam_{}_{}", fname(fa), fname(fb));
+            let extra = vec![
+                ("color", hand.line.clone()),
+                ("stroke", Param::Number(1.5 * size)),
+                ("cap", Param::Text("round".into())),
+                ("join", Param::Text("round".into())),
+                ("toon", Param::Bool(false)),
+                ("trim_start", s0),
+                ("trim_end", s1),
+                ("opacity", op),
+            ];
+            out.insert(key.clone(), path("polyline", points, extra));
+            layers.push(key);
+        }
+        let nail_w = [THUMB_W[2], WIDTH[0][2], WIDTH[1][2], WIDTH[2][2], WIDTH[3][2]];
+        for (k, w) in nail_w.iter().enumerate() {
+            let (points, op) = (next(), next());
+            let f = if k == 0 { 4 } else { k - 1 };
+            if !drawn[bone(f, 2)] {
+                continue;
+            }
+            let key = format!("{id}/nail_{}", if f == 4 { "thumb" } else { FINGERS[f] });
+            let extra = vec![
+                ("color", hand.nail.clone()),
+                ("stroke", Param::Number(w * 0.56 * size)),
+                ("cap", Param::Text("round".into())),
+                ("toon", Param::Bool(false)),
+                ("opacity", op),
+            ];
+            out.insert(key.clone(), path("line", points, extra));
+            layers.push(key);
+        }
+        let (position, rotation, scale) = (next(), next(), next());
+        // What rides the forearm: its own sleeve, and one given.
+        let mut riding: Vec<NodeId> = Vec::new();
+        if let Some(color) = &hand.sleeve
+            && drawn[0]
+        {
+            let key = format!("{id}/sleeve_cloth");
+            let x0 = -14.0;
+            // On past the elbow and out of the frame, as an arm goes.
+            let elbow = -hand.arm.max(40.0);
+            let l = elbow - 600.0;
+            let d = format!(
+                "M{x0} -31C{a:.1} -33 {b:.1} -44 {elbow:.1} -46L{l:.1} -50L{l:.1} 50L{elbow:.1} 46C{b:.1} 44 {a:.1} 33 {x0} 31Z",
+                a = x0 + (elbow - x0) * 0.4,
+                b = x0 + (elbow - x0) * 0.7,
+            );
+            let mut cloth = Node {
+                op: "path".into(),
+                ..Default::default()
+            };
+            cloth.params.extend([
+                ("d".to_string(), Param::Text(d)),
+                ("color".to_string(), color.clone()),
+                ("texture".to_string(), Param::Text("weave".into())),
+                ("texture_amount".to_string(), Param::Number(0.22)),
+                ("lit_width".to_string(), Param::Number(1.5)),
+                ("shade_width".to_string(), Param::Number(4.0)),
+            ]);
+            out.insert(key.clone(), clocked(cloth));
+            riding.push(key);
+            if let Some(cuff) = &hand.cuff {
+                let key = format!("{id}/sleeve_cuff");
+                let mut band = Node {
+                    op: "path".into(),
+                    ..Default::default()
+                };
+                band.params.extend([
+                    (
+                        "d".to_string(),
+                        Param::Text(format!("M{x0} -32L{} -33L{} 33L{x0} 32Z", x0 - 24.0, x0 - 24.0)),
+                    ),
+                    ("color".to_string(), cuff.clone()),
+                    ("lit_width".to_string(), Param::Number(1.0)),
+                    ("shade_width".to_string(), Param::Number(2.5)),
+                ]);
+                out.insert(key.clone(), clocked(band));
+                riding.push(key);
+            }
+        }
+        if let Some(given) = n.inputs.get("sleeve")
+            && drawn[0]
+        {
+            riding.push(given.clone());
+        }
+        if !riding.is_empty() {
+            let mut group = Node {
+                op: "over".into(),
+                ..Default::default()
+            };
+            for (k, r) in riding.iter().enumerate() {
+                group.inputs.insert(format!("in{k}"), r.clone());
+            }
+            let gkey = format!("{id}/sleeve_art");
+            out.insert(gkey.clone(), clocked(group));
+            let mut tr = Node {
+                op: "transform".into(),
+                ..Default::default()
+            };
+            tr.params.extend([
+                ("anchor".to_string(), Param::Vector(vec![0.0, 0.0])),
+                ("position".to_string(), position),
+                ("rotation".to_string(), rotation),
+                ("scale".to_string(), scale),
+            ]);
+            tr.inputs.insert("source".into(), gkey);
+            let key = format!("{id}/sleeve");
+            out.insert(key.clone(), clocked(tr));
+            // Over the skin, under the seams and nails.
+            let skin = layers
+                .iter()
+                .take_while(|l| PIECES.iter().any(|p| **l == format!("{id}/{p}")))
+                .count();
+            layers.insert(skin, key);
+        }
+        let mut all = Node {
+            op: "over".into(),
+            timing: n.timing,
+            ..Default::default()
+        };
+        for (k, l) in layers.iter().enumerate() {
+            all.inputs.insert(format!("in{k}"), l.clone());
+        }
+        out.insert(id.to_string(), all);
+        out
+    }
+}
+
+/// How many numbers [`Hand::numbers`] gives.
+const OUT: usize = 24 * 4 + 4 * (SEAM_POINTS * 2 + 3) + 5 * 5 + 5;
+
+/// A seam steadied over the moments around one (the middle of `raw`): its
+/// ends, and how much it shows.
+fn steady(raw: &[Seam]) -> (f64, f64, f64) {
+    let n = raw.len();
+    let c = n / 2;
+    let shows: Vec<bool> = raw.iter().map(|s| s.s1 > s.s0).collect();
+    let win = |i: usize, k: usize| i.saturating_sub(k)..(i + k + 1).min(n);
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let (mut a, mut b, mut vote) = (0.0, 0.0, 0.0);
+    let span = win(c, 3);
+    let count = span.len() as f64;
+    for i in span {
+        let w = win(i, 4);
+        let seen: Vec<usize> = w.clone().filter(|j| shows[*j]).collect();
+        if 2 * seen.len() > w.len() {
+            vote += 1.0;
+        }
+        let ends = if seen.is_empty() {
+            // Held from the nearest moment that shows it, if one does.
+            (0..n)
+                .filter(|j| shows[*j])
+                .min_by_key(|j| j.abs_diff(i))
+                .map(|j| (raw[j].s0, raw[j].s1))
+        } else {
+            Some((
+                median(seen.iter().map(|j| raw[*j].s0).collect()),
+                median(seen.iter().map(|j| raw[*j].s1).collect()),
+            ))
+        };
+        let (s0, s1) = ends.unwrap_or((0.0, 0.0));
+        a += s0;
+        b += s1;
+    }
+    (a / count, b / count, vote / count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(name: &str) -> Pose {
+        made_pose(name, &BTreeMap::new()).unwrap()
+    }
+
+    #[test]
+    fn a_closed_hands_thumb_lands_on_its_finger() {
+        for (name, on) in [
+            ("pinch", On::Tip(0)),
+            ("fist", On::Middle(0)),
+            ("grip", On::Middle(0)),
+            ("point", On::Middle(1)),
+        ] {
+            let p = pose(name);
+            let tip = thumb_chain(&p.thumb).0[3];
+            let target = p.thumb_target(on);
+            let raw = Pose::named(name).unwrap().0;
+            let before = thumb_chain(&raw.thumb).0[3];
+            let off = dist3(tip, target);
+            assert!(off < 8.0, "{name}: the thumb's tip is {off:.1} mm off its finger");
+            assert!(
+                off <= dist3(before, raw.thumb_target(on)) + 1e-9,
+                "{name}: solving moved it away"
+            );
+        }
+    }
+
+    #[test]
+    fn every_finger_stays_joined_to_the_palm() {
+        for name in pose_names() {
+            let b = bones(&pose(name), FOREARM);
+            for f in 0..4 {
+                let meta = b.caps[3 + f];
+                let first = b.caps[12 + 3 * f];
+                assert!(
+                    dist3(meta.b, first.a) < 1e-9,
+                    "{name}: {} leaves its knuckle",
+                    FINGERS[f]
+                );
+                for i in 0..2 {
+                    assert!(dist3(b.caps[12 + 3 * f + i].b, b.caps[12 + 3 * f + i + 1].a) < 1e-9);
+                }
+            }
+            assert!(dist3(b.caps[10].b, b.caps[11].a) < 1e-9 && dist3(b.caps[8].b, b.caps[10].a) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_hand_at_rest_faces_as_the_guide_says() {
+        // Yaw 0, pitch 0, roll 0: the fingers point right with the back of the
+        // hand to the camera; a right hand's thumb is up, a left hand's down.
+        let r = turned(0.0, 0.0, 0.0);
+        let right = seen(&pose("flat"), FOREARM, 1.0, &r);
+        let left = seen(&pose("flat"), FOREARM, -1.0, &r);
+        assert!(right.fingers[1][3][0] > 100.0 && right.fingers[1][3][1].abs() < 20.0);
+        assert!(right.fingers[4][3][1] < -20.0 && left.fingers[4][3][1] > 20.0);
+        // The nails of a flat hand seen from its back face the camera.
+        assert!(right.nails[2].n[2] > 0.5);
+        // Yaw 90 turns it on the screen: the fingers point down.
+        let down = seen(&pose("flat"), FOREARM, 1.0, &turned(90.0, 0.0, 0.0));
+        assert!(down.fingers[1][3][1] > 100.0 && down.fingers[1][3][0].abs() < 20.0);
+        // Roll 180: the palm to the camera, no nails.
+        let palm = seen(&pose("flat"), FOREARM, 1.0, &turned(0.0, 0.0, 180.0));
+        let drawn = [true; 24];
+        assert!((0..5).all(|k| nail_shows(&palm, &drawn, k) == 0.0));
+    }
+
+    #[test]
+    fn a_tap_goes_down_and_comes_back_up() {
+        assert_eq!(tap(0.0, 0.5, DOWN, UP), 0.0);
+        assert!((tap(0.5, 0.5, DOWN, UP) - 1.0).abs() < 1e-12);
+        assert!(tap(0.5 - DOWN / 2.0, 0.5, DOWN, UP) > 0.4);
+        assert_eq!(tap(0.5 + UP + 0.01, 0.5, DOWN, UP), 0.0);
+    }
+
+    fn hand_of(doc: serde_json::Value) -> Hand {
+        let n: Node = serde_json::from_value(doc).unwrap();
+        Hand::of(&n).unwrap()
+    }
+
+    /// Where a fingertip is at `t`, px.
+    fn tip_px(h: &Hand, t: f64, finger: usize) -> [f64; 2] {
+        let (s, wrist) = h.at(t, &h.touch_offsets());
+        let v = s.fingers[finger][3];
+        [wrist[0] + v[0] * h.size, wrist[1] + v[1] * h.size]
+    }
+
+    #[test]
+    fn a_touch_puts_the_pressed_fingertip_on_its_point() {
+        let keys = [
+            (0.5, "index", [600.0, 1000.0]),
+            (0.8, "middle", [660.0, 990.0]),
+            (1.05, "index", [540.0, 1060.0]),
+        ];
+        let items: Vec<serde_json::Value> = keys
+            .iter()
+            .map(|(t, f, to)| serde_json::json!({"touch": f, "at": t, "to": to}))
+            .collect();
+        for position in [None, Some([300.0, 700.0])] {
+            let mut params = serde_json::json!({"size": 2.2, "yaw": 200, "pitch": 30, "pose": "type"});
+            if let Some(p) = position {
+                params["position"] = serde_json::json!(p);
+            }
+            let h = hand_of(serde_json::json!({"op": "hand", "params": params, "items": items}));
+            for (t, f, to) in keys {
+                let tip = tip_px(&h, t, finger_of(f).unwrap());
+                let off = (tip[0] - to[0]).hypot(tip[1] - to[1]);
+                assert!(off < 0.5, "{f} at {t}: {off:.2} px off its key ({position:?})");
+            }
+            // Pressed at the hit, lifted between hits.
+            assert!((h.tapped(0.5).fingers[0][0] - h.posed(0.5).fingers[0][0] - 16.0).abs() < 1e-9);
+            assert_eq!(h.tapped(0.3).fingers[0], h.posed(0.3).fingers[0]);
+            // It stays after the last.
+            assert_eq!(h.wrist_at(2.0, &h.touch_offsets()), h.wrist_at(1.5, &h.touch_offsets()));
+            // With no `position` it starts at its first key; with one, it comes from there.
+            let early = h.wrist_at(0.0, &h.touch_offsets());
+            let first = h.wrist_at(0.5 - DOWN, &h.touch_offsets());
+            assert_eq!(position.is_none(), early == first);
+        }
+    }
+
+    #[test]
+    fn a_reach_bends_a_finger_onto_its_point_and_lets_go() {
+        let h = hand_of(serde_json::json!({"op": "hand",
+            "params": {"size": 2.0, "position": [500, 900], "yaw": -100, "pitch": -10, "roll": 180, "pose": "hold"},
+            "items": [{"reach": "thumb", "to": [560, 700], "from": 0.4, "until": 1.2}]}));
+        let tip = tip_px(&h, 0.8, 4);
+        let off = (tip[0] - 560.0).hypot(tip[1] - 700.0);
+        assert!(off < 6.0, "the thumb is {off:.1} px off its point");
+        let before = tip_px(&h, 0.1, 4);
+        assert!((before[0] - 560.0).hypot(before[1] - 700.0) > off + 5.0);
+        assert_eq!(tip_px(&h, 1.5, 4), tip_px(&h, 0.1, 4));
+    }
+
+    #[test]
+    fn its_params_and_items_are_checked() {
+        let bad = |doc: serde_json::Value| {
+            let n: Node = serde_json::from_value(doc).unwrap();
+            Hand::of(&n).err().unwrap()
+        };
+        assert!(bad(serde_json::json!({"op": "hand", "params": {"pose": "wave"}})).contains("`wave` is not a pose"));
+        assert!(bad(serde_json::json!({"op": "hand", "params": {"side": "both"}})).contains("right or left"));
+        assert!(bad(serde_json::json!({"op": "hand", "items": [{"tap": "toe", "at": 1}]})).contains("not a finger"));
+        assert!(bad(serde_json::json!({"op": "hand", "items": [{"touch": "index", "at": 1}]})).contains("needs `to`"));
+        assert!(bad(serde_json::json!({"op": "hand", "items": [{"at": 1}]})).contains("say what it does"));
+        assert!(bad(serde_json::json!({"op": "hand", "params": {"index": [1, 2]}})).contains("its 4 angles"));
+    }
+
+    #[test]
+    fn it_lays_out_a_node_for_each_piece_and_one_for_the_hand() {
+        let doc: Document = serde_json::from_value(serde_json::json!({"version": 1,
+            "format": {"width": 400, "height": 400, "fps": 30, "duration": 1},
+            "nodes": {"h": {"op": "hand", "params": {"position": [200, 200], "sleeve": "#445566", "cuff": "#ddd", "layer": "behind"}}},
+            "output": "h"})).unwrap();
+        let (d, problems) = expand(&doc);
+        assert!(problems.is_empty(), "{problems:?}");
+        let h = &d.nodes["h"];
+        assert_eq!(h.op, "over");
+        let layers: Vec<&String> = h.inputs.values().collect();
+        // 22 pieces (the thumb's front two are in front), the sleeve, 3 seams
+        // (not the thumb's), 4 nails.
+        assert_eq!(layers.len(), 22 + 1 + 3 + 4, "{layers:?}");
+        assert!(!d.nodes.contains_key("h/thumb_2") && d.nodes.contains_key("h/thumb_0"));
+        assert_eq!(d.nodes["h/index_2"].params["limb"], Param::Text("h/skin".into()));
+        assert!(d.nodes.contains_key("h/sleeve_cuff"));
+    }
+
+    /// The hands the films were first drawn with (a script of their own)
+    /// gave these fingertips, seams and nails for these poses and views.
+    #[test]
+    fn it_draws_what_the_films_first_hands_drew() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!("hand_reference.json")).unwrap();
+        let drawn = [true; 24];
+        let (mut seams, mut differ) = (0, Vec::new());
+        for c in cases.as_array().unwrap() {
+            let name = c[0].as_str().unwrap();
+            let ypr: Vec<f64> = c[1].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let s = seen(&pose(name), FOREARM, 1.0, &turned(ypr[0], ypr[1], ypr[2]));
+            let tips: Vec<f64> = c[4].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            for (k, f) in [4, 0, 1, 2, 3].into_iter().enumerate() {
+                for i in 0..3 {
+                    assert!(
+                        (s.fingers[f][3][i] - tips[k * 3 + i]).abs() < 0.05,
+                        "{name} {ypr:?}: fingertip {f}"
+                    );
+                }
+            }
+            for (k, (fa, fb)) in SEAMS.into_iter().enumerate() {
+                let want = &c[2][k];
+                let (w0, w1) = (want[0].as_f64().unwrap(), want[1].as_f64().unwrap());
+                let got = seam(&s, &drawn, fa, fb);
+                seams += usize::from(w1 > w0);
+                if (got.s0 - w0).abs() > 0.02 || (got.s1 - w1).abs() > 0.02 {
+                    differ.push(format!(
+                        "{name} {ypr:?} seam {k}: {:.3}..{:.3}, was {w0}..{w1}",
+                        got.s0, got.s1
+                    ));
+                }
+            }
+            for k in 0..5 {
+                let want = c[3][k].as_f64().unwrap();
+                let got = nail_shows(&s, &drawn, k);
+                if (got - want).abs() > 0.01 {
+                    differ.push(format!("{name} {ypr:?} nail {k}: {got:.3}, was {want}"));
+                }
+            }
+        }
+        assert!(seams >= 40, "the cases show seams");
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+}
