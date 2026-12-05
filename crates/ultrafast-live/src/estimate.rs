@@ -95,7 +95,9 @@ pub struct Memory {
     pub least_bytes: u64,
     /// When the heaviest frame is (seconds).
     pub at: f64,
-    /// The layers holding most on that frame, and their bytes.
+    /// The layers holding most on that frame, and their bytes: what it
+    /// draws, and what it holds as it begins (the layers of the frames just
+    /// before it, which it may let go of).
     pub largest: Vec<(String, u64)>,
     /// The GPU's memory, and what is free of it for this export now.
     pub total_bytes: u64,
@@ -187,6 +189,9 @@ struct Probe<'a> {
     /// GPU milliseconds of the frames timed, and how many.
     gpu_ms: f64,
     timed: u32,
+    /// While `Some`: the layers the frames drawn hold at their peaks (see
+    /// [`held_by_layer`]).
+    layers: Option<Vec<(String, u64)>>,
 }
 
 impl Probe<'_> {
@@ -208,6 +213,14 @@ impl Probe<'_> {
                 .submit_frame(self.doc, k as f64 / self.fps, false)
                 .map_err(|e| e.to_string())?;
             peak = device.take_frame_peak();
+            // A frame's peak can be as it begins, holding the layers of the
+            // frame before it (and what that one still held of the one
+            // before), before it lets go of the ones it doesn't draw.
+            if k + 1 >= f
+                && let Some(seen) = &mut self.layers
+            {
+                held_by_layer(seen, self.renderer.memory_by_layer());
+            }
             self.inflight.push_back((sub, time && k == f));
             while self.inflight.len() >= ring {
                 self.take()?;
@@ -279,6 +292,29 @@ impl Probe<'_> {
         let mut v: Vec<(&u64, &u64)> = self.peaks.iter().collect();
         v.sort_by_key(|(f, peak)| (std::cmp::Reverse(**peak), **f));
         v.into_iter().take(n).map(|(f, _)| *f).collect()
+    }
+}
+
+/// Adds to `seen` what each layer holds after a frame (`now`, from
+/// [`Renderer::memory_by_layer`]): its textures together, at the most it
+/// held after any of the frames, in the order first seen.
+fn held_by_layer(seen: &mut Vec<(String, u64)>, now: Vec<(String, u64)>) {
+    let mut index: std::collections::HashMap<String, usize> = seen
+        .iter()
+        .enumerate()
+        .map(|(i, (what, _))| (what.clone(), i))
+        .collect();
+    let mut frame: Vec<u64> = vec![0; seen.len()];
+    for (what, bytes) in now {
+        let i = *index.entry(what).or_insert_with_key(|what| {
+            seen.push((what.clone(), 0));
+            frame.push(0);
+            seen.len() - 1
+        });
+        frame[i] += bytes;
+    }
+    for (l, b) in seen.iter_mut().zip(frame) {
+        l.1 = l.1.max(b);
     }
 }
 
@@ -367,6 +403,7 @@ fn measure_memory(
         inflight: Default::default(),
         gpu_ms: 0.0,
         timed: 0,
+        layers: None,
     };
     let measured = (|| -> Result<Heaviest, String> {
         // Evenly spread frames and the middle of every stretch between two
@@ -424,12 +461,14 @@ fn measure_memory(
             }
         }
         let at = p.top(1).first().copied().unwrap_or(first);
-        // Drawn on its own (again) for the layers the frame itself holds.
+        // Drawn on its own (again) for the layers it holds at its peak.
         let inherited = p.kept.get(&at).copied();
         p.least.remove(&at);
+        p.layers = Some(Vec::new());
         let least = p.least(at)?;
         let kept = inherited.unwrap_or(p.peaks[&at].saturating_sub(least));
-        let mut largest = p.renderer.memory_by_layer();
+        let mut largest = p.layers.take().unwrap_or_default();
+        largest.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
         largest.truncate(5);
         while !p.inflight.is_empty() {
             p.take()?;

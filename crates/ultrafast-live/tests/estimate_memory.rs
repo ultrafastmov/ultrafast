@@ -13,17 +13,26 @@ use ultrafast_render::{Mode, Renderer};
 /// Twenty light seconds with a burst of `layers` frame-sized layers for a
 /// tenth of a second at 13.5 s (between two evenly spread samples).
 fn film(layers: usize) -> Document {
+    burst(layers, 0)
+}
+
+/// The same, with `then` more frame-sized layers coming in just after the
+/// burst's, for two frames from 13.62 s.
+fn burst(layers: usize, then: usize) -> Document {
     let mut nodes = json!({"paper": {"op": "solid", "params": {"color": "#303030"}}});
     let mut below = "paper".to_string();
-    for i in 0..layers {
+    // (Only the shapes' own names say what they are.)
+    let hills = (0..layers).map(|i| (["hill", "move", "lay"], i, 13.5, 13.6));
+    let rocks = (0..then).map(|i| (["rock", "turn", "put"], i, 13.62, 13.7));
+    for ([shape, move_, lay], i, from, to) in hills.chain(rocks) {
         let id = |k: &str| format!("{k}{i}");
         // Moving, so every one is drawn in its own texture.
-        nodes[id("hill")] = json!({"op": "path", "params": {"d": "M -2000 -2000 L 4000 -2000 L 4000 4000 L -2000 4000 Z", "color": "#208040"}});
-        nodes[id("move")] = json!({"op": "transform", "inputs": {"source": id("hill")},
+        nodes[id(shape)] = json!({"op": "path", "params": {"d": "M -2000 -2000 L 4000 -2000 L 4000 4000 L -2000 4000 Z", "color": "#208040"}});
+        nodes[id(move_)] = json!({"op": "transform", "inputs": {"source": id(shape)},
             "params": {"rotation": {"expr": format!("t * {}", 1 + i)}}});
-        nodes[id("lay")] = json!({"op": "over", "inputs": {"fg": id("move"), "bg": below},
-            "timing": {"in": 13.5, "out": 13.6}});
-        below = id("lay");
+        nodes[id(lay)] = json!({"op": "over", "inputs": {"fg": id(move_), "bg": below},
+            "timing": {"in": from, "out": to}});
+        below = id(lay);
     }
     Document::from_json(
         &json!({"version": 1, "format": {"width": 1280, "height": 720, "fps": 30, "duration": 20},
@@ -78,6 +87,22 @@ fn the_heaviest_frame_is_found_and_named() {
     r.device().set_memory_limit((least_for(2) + least_for(3)) / 2);
     let tight = estimate(&mut r, &film(12), &opts).unwrap().memory.unwrap();
     assert_eq!(tight.workers, 2, "{tight:?}");
+}
+
+#[test]
+fn what_the_heaviest_frame_begins_with_is_named() {
+    // The first frame of the rocks begins holding the hills of the frame
+    // before it, and lets go of them only once it is under way: the hills
+    // are part of its peak, and named with it.
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let opts = Options {
+        samples: 16,
+        memory: true,
+        ..Default::default()
+    };
+    let m = estimate(&mut r, &burst(12, 12), &opts).unwrap().memory.unwrap();
+    assert!((13.45..13.7).contains(&m.at), "{m:?}");
+    assert!(m.largest.iter().any(|l| l.0.contains("hill")), "{m:?}");
 }
 
 /// Four one-second shots of `layers` turning layers over a still one each,
