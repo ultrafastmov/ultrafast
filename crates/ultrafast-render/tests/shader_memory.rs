@@ -34,7 +34,7 @@ fn a_shader_too_large_for_its_threads_says_so() {
     // A Metal kernel is MSL, which it doesn't read: Metal's compiler refuses
     // the kernel itself, and says only that.
     let why = match ultrafast_gpu::BACKEND {
-        "vulkan" => "take 381 MB for each pixel",
+        "vulkan" => "take 381 MiB for each pixel",
         _ => "Compilation failed",
     };
     assert!(

@@ -82,9 +82,9 @@ pub const MOST_OWN: u64 = 64 << 10;
 
 fn kilobytes(bytes: u64) -> String {
     match bytes {
-        b if b < 10 << 20 => format!("{} KB", b.div_ceil(1 << 10)),
-        b if b < 10 << 30 => format!("{} MB", b >> 20),
-        b if b < 1 << 50 => format!("{} GB", b >> 30),
+        b if b < 10 << 20 => format!("{} KiB", b.div_ceil(1 << 10)),
+        b if b < 10 << 30 => format!("{} MiB", b >> 20),
+        b if b < 1 << 50 => format!("{} GiB", b >> 30),
         _ => "no known amount of memory".to_string(),
     }
 }

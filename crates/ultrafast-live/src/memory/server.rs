@@ -254,7 +254,7 @@ mod tests {
         }
         let why = too_much(at(8 * GB, 200 * MB, 0, 7 * GB), BASE, 0).unwrap();
         assert!(
-            why.contains("takes 6.9 GB") && why.contains("0.2 GB of 8.0 GB"),
+            why.contains("takes 6.9 GiB") && why.contains("0.2 GiB of 8.0 GiB"),
             "{why}"
         );
     }
@@ -286,7 +286,7 @@ mod tests {
         assert!(!stops(10 * MB, 20 * MB));
         let why = too_much(at(8 * GB, 3 * GB, 0, 300 * MB), BASE, 4 * GB).unwrap();
         assert!(
-            why.contains("one of its pictures takes 4.0 GB, and 3.0 GB of 8.0 GB are left"),
+            why.contains("one of its pictures takes 4.0 GiB, and 3.0 GiB of 8.0 GiB are left"),
             "{why}"
         );
     }

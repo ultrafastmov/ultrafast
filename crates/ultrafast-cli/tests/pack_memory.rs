@@ -173,7 +173,7 @@ fn only_films_that_use_packs_are_held_to_a_limit() {
             o.status,
             said(&o)
         );
-        assert!(said(&o).contains("it may hold 0.0 GB") && said(&o).contains("ULTRAFAST_PACK_MEMORY_MB"));
+        assert!(said(&o).contains("it may hold 0.0 GiB") && said(&o).contains("ULTRAFAST_PACK_MEMORY_MB"));
         // The same limit, a film without packs. (A player would play on, and
         // `uf pack` works with packs whatever the film.)
         if !["live", "pack"].contains(&args[0]) {
@@ -362,13 +362,13 @@ fn a_film_without_packs_is_never_held() {
         ),
     );
     let mut a = Agent::new(&d, &limit.to_string()).unwrap();
-    assert!(!is_held(&a.check(&d, "packed.json")), "{limit} MB");
+    assert!(!is_held(&a.check(&d, "packed.json")), "{limit} MiB");
     for _ in 0..3 {
         let answer = a.check(&d, "large.json");
         assert!(!is_held(&answer) && answer["error"].is_null(), "{answer}");
         assert!(a.runs());
         let most = held(&a.child, "VmHWM:");
-        assert!(most > limit, "{most} of {limit} MB");
+        assert!(most > limit, "{most} of {limit} MiB");
         assert!(!is_held(&a.tool(
             &d,
             "ultrafast_frame",
@@ -411,7 +411,7 @@ fn an_agents_films_are_each_held_alone() {
             seen.push(picture);
             assert!(
                 held(&a.child, "VmRSS:") <= limit,
-                "{film}: {} of {limit} MB, {kept} kept",
+                "{film}: {} of {limit} MiB, {kept} kept",
                 held(&a.child, "VmRSS:")
             );
         }
@@ -629,7 +629,7 @@ fn a_servers_films_are_each_held_alone() {
             let now = held(&s.child, "VmRSS:");
             assert!(
                 now < before + (most - before) / 2 + 100,
-                "{film}: {now} MB, {before} before, {most} at most"
+                "{film}: {now} MiB, {before} before, {most} at most"
             );
         }
     }
@@ -693,9 +693,9 @@ fn an_exports_workers_make_room_for_each_other() {
         let (ok, said, most) = export("4", &limit.to_string(), &out);
         assert!(
             ok && !said.contains("stopped before"),
-            "{limit} MB (one {one}, four {four}): {said}"
+            "{limit} MiB (one {one}, four {four}): {said}"
         );
-        assert!(most <= limit + 16, "held {most} MB of {limit}");
+        assert!(most <= limit + 16, "held {most} MiB of {limit}");
         assert_eq!(std::fs::read_dir(d.0.join(&out)).map_or(0, |f| f.count()), 12);
     }
     let (ok, said, _) = export("4", &(one / 2).to_string(), "small");
@@ -758,9 +758,9 @@ fn shots_no_longer_seen_make_room() {
         let (ok, said, most) = sheet(every, &limit.to_string(), &out);
         assert!(
             ok && !said.contains("stopped before"),
-            "{limit} MB (one {one}, all {all}): {said}"
+            "{limit} MiB (one {one}, all {all}): {said}"
         );
-        assert!(most <= limit + 16, "held {most} MB of {limit}");
+        assert!(most <= limit + 16, "held {most} MiB of {limit}");
         assert!(d.0.join(&out).exists());
     }
 }

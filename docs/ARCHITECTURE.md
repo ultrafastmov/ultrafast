@@ -573,10 +573,10 @@ rasters). Two things use it:
   (zooming type under motion blur). No per-node allocations; frames in flight
   never stall unless the GPU is 3 frames behind.
 - **Group slots**: a plan can name thousands of frame-sized outputs (the
-  flagship: 2,089, 35 GB at 1080p half float). A slot gets a texture the
+  flagship: 2,089, 32 GiB at 1080p half float). A slot gets a texture the
   first time a live group needs it; slots and kept raster textures share a
   budget (a third of GPU memory, split between the renderers of a parallel
-  export; `ULTRAFAST_SLOT_BUDGET_MB` overrides it), and the ones no frame
+  export; `ULTRAFAST_SLOT_BUDGET_MB` overrides it, in MiB), and the ones no frame
   needed lately are given back first, dropping their groups' caches. The same
   happens whenever less than a sixteenth of the GPU is free, whoever holds the
   rest (VK_EXT_memory_budget counts other programs). Layers faded out
@@ -598,7 +598,7 @@ rasters). Two things use it:
   from earlier frames and is recorded again; if it still doesn't fit, the
   error names the layer being drawn. What an abandoned command list had
   recorded is submitted (and textures it would have set up are handed to the
-  next list), so caches stay truthful. Memory blocks start at 32 MB and an
+  next list), so caches stay truthful. Memory blocks start at 32 MiB and an
   allocation that finds no room for a block takes memory of its own size.
 - **Text and geometry caches**: see Vector paths and text. Outlines are
   rasterized at the size they are drawn, and the raster kept while its

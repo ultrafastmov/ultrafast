@@ -116,7 +116,7 @@ pub enum RenderError {
     /// blurs is drawn a blur step at a time first: this is said when even
     /// that needs too much.)
     #[error(
-        "node `{0}` and the shapes drawn with it need {1} MB in one buffer, and the GPU reads at most {2} MB of one: draw fewer of them, or \
+        "node `{0}` and the shapes drawn with it need {1} MiB in one buffer, and the GPU reads at most {2} MiB of one: draw fewer of them, or \
          with fewer lines"
     )]
     TooMuchAtOnce(NodeId, u64, u64),

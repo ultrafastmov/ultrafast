@@ -106,7 +106,7 @@ fn a_film_that_takes_too_much_ends_alone() {
         assert_eq!(status, 200, "{said}");
     }
     let most = held();
-    assert!(most < MB * 3 / 4, "{most} MB for an ordinary film");
+    assert!(most < MB * 3 / 4, "{most} MiB for an ordinary film");
     // One that would take 10 GB, or more: it alone fails, also when it is only
     // checked, and others are drawn.
     let large = shapes(300, 1920, 1080);
@@ -128,5 +128,5 @@ fn a_film_that_takes_too_much_ends_alone() {
         });
     }
     let most = held();
-    assert!(most <= MB, "it held {most} MB of {MB}");
+    assert!(most <= MB, "it held {most} MiB of {MB}");
 }

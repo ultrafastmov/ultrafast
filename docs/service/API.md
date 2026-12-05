@@ -525,7 +525,7 @@ succeed later. Fixtures: [fixtures/errors/](fixtures/errors/).
 | Synchronous wall time | 10 minutes | |
 | Inline video | 32 MiB | |
 | Requests waiting for the GPU | 128 | `ULTRAFAST_QUEUE` |
-| Memory | all there is (a container's limit), but for the last 1/32 | `ULTRAFAST_MEMORY_MB` |
+| Memory | all there is (a container's limit), but for the last 1/32 | `ULTRAFAST_MEMORY_MB` (MiB) |
 | Concurrent renders per key (Cloud) | per plan | |
 
 One server renders one thing at a time on its GPU, in the order requests

@@ -1045,7 +1045,7 @@ impl Document {
                 read += p.bytes;
                 match read > READ_BYTES {
                     true => Err(format!(
-                        "`{op}` can't be used: with it, the film reads more than {} MB of parts",
+                        "`{op}` can't be used: with it, the film reads more than {} MiB of parts",
                         READ_BYTES >> 20
                     )),
                     false => Ok(p),
@@ -1672,7 +1672,7 @@ mod tests {
         let mut d = doc(r#"{"big": "1.0.0"}"#, "big:f0");
         d.load_packs(f.store());
         let all: Vec<String> = d.pack_troubles().iter().map(|t| t.message.clone()).collect();
-        assert!(all.iter().any(|m| m.contains("more than 64 MB of parts")), "{all:?}");
+        assert!(all.iter().any(|m| m.contains("more than 64 MiB of parts")), "{all:?}");
     }
 
     #[test]

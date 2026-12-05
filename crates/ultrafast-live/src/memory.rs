@@ -307,7 +307,7 @@ fn look(turn: u64, now: Now) -> u64 {
 }
 
 fn gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 /// Why work with packs should end.
@@ -316,7 +316,7 @@ fn too_much(now: Now, most: u64) -> Option<String> {
     if own > most {
         return Some(format!(
             "this program holds {}, and while a film uses packs it may hold {} (what it held and half of what was free when it began; \
-             {MOST_VAR} says how many megabytes, if the film is meant to be this large)",
+             {MOST_VAR} says how many MiB, if the film is meant to be this large)",
             gb(own),
             gb(most)
         ));
@@ -735,10 +735,10 @@ mod tests {
         assert!(
             stops(19 * GB, 17 * GB, 16 * GB)
                 .unwrap()
-                .contains("it may hold 16.0 GB")
+                .contains("it may hold 16.0 GiB")
         );
         // Others may have filled the rest since: it stops if it holds much.
-        assert!(stops(2 * GB, 15 * GB, 16 * GB).unwrap().contains("only 2.0 GB"));
+        assert!(stops(2 * GB, 15 * GB, 16 * GB).unwrap().contains("only 2.0 GiB"));
         assert_eq!(stops(2 * GB, 3 * GB, 16 * GB), None, "another program filled it");
         assert_eq!(
             too_much(at(2 * GB, 15 * GB, 14 * GB + GB / 2), 16 * GB),
@@ -746,7 +746,7 @@ mod tests {
             "a film without packs filled it"
         );
         // Nearly all of it: whoever works with packs, if that took any of it.
-        assert!(stops(GB, 3 * GB, 16 * GB).unwrap().contains("only 1.0 GB"));
+        assert!(stops(GB, 3 * GB, 16 * GB).unwrap().contains("only 1.0 GiB"));
         assert_eq!(stops(GB, GB + GB / 2, 16 * GB), None, "it took next to nothing of it");
         assert_eq!(
             too_much(at(0, 15 * GB, 15 * GB), 16 * GB),

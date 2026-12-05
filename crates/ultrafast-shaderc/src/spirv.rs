@@ -199,7 +199,7 @@ mod tests {
         assert!(matches!(e, CompileError::TooLarge(_)), "{e}");
         let said = e.to_string();
         assert!(
-            said.contains("KB for each pixel") && said.contains("they may take 64 KB"),
+            said.contains("KiB for each pixel") && said.contains("they may take 64 KiB"),
             "{said}"
         );
     }

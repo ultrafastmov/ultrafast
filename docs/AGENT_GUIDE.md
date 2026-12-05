@@ -258,7 +258,7 @@ render once a frame, on the moving layers' averages, unless 8 or more moving
 layers meet in one composite, as under a camera: that is sampled whole).
 
 GPU memory goes mostly to vector layers: each visible path or text keeps a
-texture of the part of it on screen (8 bytes a pixel, so 66 MB for one that
+texture of the part of it on screen (8 bytes a pixel, so 63 MiB for one that
 fills a 4K frame). Layers read directly by a blur keep its radius more on
 each side; layers read directly by a shader node, `corner_pin`, `wave`,
 `twirl`, `tile` or a mesh keep up to nine frames, so lay them over a
@@ -278,7 +278,9 @@ leaves its frames to the others; an export fails for lack of memory only when
 a frame doesn't fit with the GPU to itself, and the error names the frame, the
 layer and the bytes. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the
 first frame and every Nth after it, each frame's peak and largest layers
-included; `ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates.
+included; `ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates (in MiB).
+Sizes are printed in powers of 1024 (KiB, MiB, GiB); `estimate --json` gives
+bytes.
 
 Several jobs on one GPU (other agents' renders, other programs): add `--wait`
 to a command that renders, or set `ULTRAFAST_GPU_LOCK=path` for all of them,

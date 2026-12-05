@@ -186,7 +186,7 @@ fn a_worker_takes_what_an_export_takes() {
     let frames = m.worker_bytes - own_bytes(&Target::of(&doc.format));
     let mb = |b: u64| b >> 20;
     eprintln!(
-        "export {} MB, estimate {} MB ({} MB keeping nothing) at {:.2} s",
+        "export {} MiB, estimate {} MiB ({} MiB keeping nothing) at {:.2} s",
         mb(took),
         mb(frames),
         mb(m.least_bytes - own_bytes(&Target::of(&doc.format))),
@@ -197,7 +197,7 @@ fn a_worker_takes_what_an_export_takes() {
     // an estimate draws.)
     assert!(
         frames > took / 20 * 17 && frames < took / 20 * 23,
-        "the estimate's {} MB against the export's {} MB",
+        "the estimate's {} MiB against the export's {} MiB",
         mb(frames),
         mb(took)
     );

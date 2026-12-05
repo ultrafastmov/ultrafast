@@ -38,7 +38,7 @@ fn a_dropped_compiler_gives_back_its_session() {
     // (They would be 1.5 GB or more if none was given back.)
     assert!(
         grew < 400,
-        "{sessions} sessions held {grew} MB more than the first two did"
+        "{sessions} sessions held {grew} MiB more than the first two did"
     );
 }
 

@@ -164,7 +164,7 @@ impl Room {
         let mb = |b: u64| b.div_ceil(1 << 20);
         if self.bytes > one {
             let message = format!(
-                "the request takes more than {} MB of memory once it is read, a quarter of what there is. Make its document smaller, or \
+                "the request takes more than {} MiB of memory once it is read, a quarter of what there is. Make its document smaller, or \
                  give the server more memory",
                 mb(one)
             );
@@ -174,7 +174,7 @@ impl Room {
         }
         if others > 0 && others + self.bytes > all {
             let message = format!(
-                "the requests that wait take {} MB of memory, and this one takes {} MB more, of {} MB there are for them. Retry in a few \
+                "the requests that wait take {} MiB of memory, and this one takes {} MiB more, of {} MiB there are for them. Retry in a few \
                  seconds, or send fewer or smaller ones at once",
                 mb(others),
                 mb(self.bytes),
