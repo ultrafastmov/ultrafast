@@ -683,6 +683,197 @@ impl Expander<'_> {
     }
 }
 
+/// A long film drawn a few shots at a time (see [`Document::window`]).
+pub struct Window {
+    /// The film with only those shots, or None when it leaves none out.
+    pub doc: Option<Document>,
+    /// The times (seconds) at which it draws what the whole film does.
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Document {
+    /// The film with only the shots of its outermost sequences that show
+    /// from `t` for `ahead` seconds (with the shot each of them turns from),
+    /// and with what no shot of it reads left out: a frame of a long film
+    /// plans and holds what it may draw, not all the film. None when it has
+    /// no such sequence.
+    pub fn window(&self, t: f64, ahead: f64) -> Option<Window> {
+        // (A sequence in a group, or in another's shot, is on another clock.)
+        let inner: BTreeSet<NodeId> = (self.nodes.values())
+            .filter(|n| OPS.contains(&n.op.as_str()))
+            .flat_map(|n| {
+                let from: Vec<&NodeId> = n.sources().collect();
+                under(&self.nodes, &from)
+            })
+            .collect();
+        let outer: Vec<&NodeId> = (self.nodes.iter())
+            .filter(|(id, n)| n.op == "sequence" && !inner.contains(*id))
+            .map(|(id, _)| id)
+            .collect();
+        if outer.is_empty() {
+            return None;
+        }
+        let mut x = Expander {
+            fps: self.format.fps.max(1e-6),
+            duration: self.format.duration,
+            made: BTreeMap::new(),
+            problems: Vec::new(),
+            shots: Vec::new(),
+            reader: Reader {
+                cues: self.cues.as_ref(),
+                problems: Vec::new(),
+                missing: Vec::new(),
+            },
+            main: self.output.clone(),
+            given: Vec::new(),
+        };
+        let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut trimmed: Vec<(NodeId, Vec<Item>)> = Vec::new();
+        for id in outer {
+            let written = &self.nodes[id];
+            let mut n = written.clone();
+            x.read(&mut n, id, &[]);
+            let shots: Vec<usize> = (0..n.items.len()).filter(|&k| n.items[k].source.is_some()).collect();
+            let items: Vec<Item> = shots.iter().map(|&k| n.items[k].clone()).collect();
+            // (Each is called what it is in the whole film.)
+            let names = names_apart(
+                shots
+                    .iter()
+                    .map(|&k| n.items[k].id.clone().unwrap_or_else(|| k.to_string())),
+            );
+            let placed = x.place(id, &items, "");
+            let kind = |k: usize| text(&items[k], "transition").unwrap_or("cut");
+            let long = |k: usize| num(&items[k], "transition_time").unwrap_or(0.5).max(0.0);
+            // When each shows: a shot stays under the next one's transition,
+            // and what covers a cut passes over it halfway before.
+            let base: Vec<usize> = (0..items.len()).filter(|&k| !placed[k].over).collect();
+            let mut spans: Vec<(f64, f64)> = placed.iter().map(|p| (p.start, p.end)).collect();
+            for (b, &k) in base.iter().enumerate() {
+                if let Some(&next) = base.get(b + 1)
+                    && placed[k].end.is_finite()
+                    && placed[next].start <= placed[k].end + 1e-9
+                    && !matches!(kind(next), "cut" | "cover")
+                {
+                    spans[k].1 = placed[k].end + x.on_frame(long(next));
+                }
+                if kind(k) == "cover" {
+                    spans[k].0 = spans[k].0.min(x.on_frame(placed[k].start - long(k) / 2.0));
+                    spans[k].1 = spans[k].1.max(x.on_frame(placed[k].start + long(k) / 2.0));
+                }
+            }
+            let shows = |(a, b): (f64, f64)| a < t + ahead && b > t;
+            let mut keep: Vec<bool> = spans.iter().map(|&s| shows(s)).collect();
+            for (k, &(a, b)) in spans.iter().enumerate() {
+                match keep[k] {
+                    true => {}
+                    false if b <= t => from = from.max(b),
+                    false => to = to.min(a),
+                }
+            }
+            // A shot that turns from the one before it reads that one.
+            for b in 1..base.len() {
+                if keep[base[b]] && kind(base[b]) != "cut" {
+                    keep[base[b - 1]] = true;
+                }
+            }
+            if keep.iter().all(|k| *k) {
+                continue;
+            }
+            // Where each starts and ends stays where it was.
+            let mut left: Vec<Item> = written.items.iter().filter(|i| i.source.is_none()).cloned().collect();
+            for (j, &k) in shots.iter().enumerate().filter(|(j, _)| keep[*j]) {
+                let mut i = written.items[k].clone();
+                i.id = Some(names[j].clone());
+                i.params.insert("start".into(), Param::Number(placed[j].start));
+                if placed[j].end.is_finite() {
+                    i.params.insert("end".into(), Param::Number(placed[j].end));
+                }
+                left.push(i);
+            }
+            trimmed.push((id.clone(), left));
+        }
+        let mut window = Window { doc: None, from, to };
+        if trimmed.is_empty() {
+            return Some(window);
+        }
+        let mut doc = self.clone();
+        doc.instance = crate::next_instance();
+        for (id, items) in trimmed {
+            if let Some(n) = doc.nodes.get_mut(&id) {
+                n.items = items;
+            }
+        }
+        let kept = needed(&doc.nodes, &doc.output);
+        doc.nodes.retain(|id, _| kept.contains(id));
+        // A list's lines for what is left out go with it.
+        let lists: Vec<NodeId> = doc
+            .nodes
+            .iter()
+            .filter(|(_, n)| snap::is_list(n))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in lists {
+            match lines_of(&doc.nodes[&id], &self.nodes, |n| n.is_none_or(|n| kept.contains(n))) {
+                Some(list) => doc.nodes.insert(id, list),
+                None => doc.nodes.remove(&id),
+            };
+        }
+        window.doc = Some(doc);
+        Some(window)
+    }
+}
+
+/// What a film with nodes `nodes` and output `output` draws, or may: what the
+/// output reads, its sounds and lists, and what any of it names.
+fn needed(nodes: &BTreeMap<NodeId, Node>, output: &NodeId) -> BTreeSet<NodeId> {
+    let lists = |n: &Node| snap::is_list(n);
+    let mut roots: Vec<&NodeId> = vec![output];
+    roots.extend(
+        nodes
+            .iter()
+            .filter(|(_, n)| n.op == "audio" || lists(n))
+            .map(|(id, _)| id),
+    );
+    let mut kept = under(nodes, &roots);
+    // (A name is a node's id, with a point or a part after it.)
+    let named = |s: &str| {
+        let short = s.len() < 256 && !s.contains(char::is_whitespace);
+        short.then(|| Name::of(s, nodes)).flatten().map(|n| n.node)
+    };
+    let mut todo: Vec<NodeId> = kept.iter().cloned().collect();
+    while let Some(id) = todo.pop() {
+        let n = &nodes[&id];
+        let mut found: Vec<NodeId> = Vec::new();
+        let mut look = |p: &Param| {
+            p.each(&mut |v| {
+                if let Param::Text(s) = v
+                    && let Some(m) = named(s)
+                {
+                    found.push(m);
+                }
+            })
+        };
+        n.params.values().for_each(&mut look);
+        for i in &n.items {
+            // (A list's lines for what is left out are left out with it.)
+            let moved = text(i, "what").and_then(|s| Name::of(s, nodes));
+            if lists(n) && moved.is_none_or(|m| !kept.contains(&m.node)) {
+                continue;
+            }
+            i.params.values().for_each(&mut look);
+        }
+        for m in found {
+            if !kept.contains(&m) {
+                let more = under(nodes, &[&m]);
+                todo.extend(more.iter().filter(|x| !kept.contains(*x)).cloned());
+                kept.extend(more);
+            }
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,6 +923,63 @@ mod tests {
     fn problems(d: &Document) -> Vec<String> {
         let p = d.with_shots().problems;
         p.into_iter().map(|p| format!("{}: {}", p.node, p.message)).collect()
+    }
+
+    #[test]
+    fn a_long_film_is_drawn_a_few_shots_at_a_time() {
+        let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 70}, "output": "top",
+            "nodes": {
+                "a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"}, "d": {"op": "solid"}, "e": {"op": "solid"},
+                "b2": {"op": "blur", "inputs": {"source": "b"}}, "loose": {"op": "solid"},
+                "holds": {"op": "snap", "items": [{"what": "b2", "to": [1, 2]}, {"what": "d", "to": [3, 4]}]},
+                "film": {"op": "sequence", "items": [
+                    {"id": "one", "source": "a", "duration": 14},
+                    {"source": "b2", "duration": 14},
+                    {"id": "three", "source": "c", "duration": 14, "transition": "dissolve", "transition_time": 1},
+                    {"id": "four", "source": "d", "duration": 14},
+                    {"id": "five", "source": "e"}]},
+                "top": {"op": "grain", "inputs": {"source": "film"}}}});
+        let d = Document::from_json(&text.to_string()).unwrap();
+        // From 20 s for 20: the second shot (14 to 28 s, and under the third's
+        // dissolve to 29 s) and the third (28 to 42 s); so from 14 s to 42 s.
+        let w = d.window(20.0, 20.0).unwrap();
+        assert_eq!((w.from, w.to), (14.0, 42.0));
+        let part = w.doc.unwrap();
+        let names: Vec<&str> = part.nodes.keys().map(String::as_str).collect();
+        assert_eq!(names, ["b", "b2", "c", "film", "holds", "top"]);
+        // (A shot is called what it is in the whole film; a list keeps its lines
+        // for what is there.)
+        let ids: Vec<_> = part.nodes["film"].items.iter().map(|i| i.id.clone().unwrap()).collect();
+        assert_eq!(ids, ["1", "three"]);
+        assert_eq!(part.nodes["holds"].items.len(), 1);
+        assert_ne!(part.instance, d.instance);
+        assert!(problems(&part).is_empty(), "{:?}", problems(&part));
+        // What it shows, and on what clock, is what the whole film does.
+        for frame in [14 * 30, 20 * 30, 28 * 30, 28 * 30 + 20, 29 * 30, 35 * 30, 42 * 30 - 1] {
+            assert_eq!(on_top(&part, frame), on_top(&d, frame), "{frame}");
+        }
+        for (id, frame) in [("film/1/b2", 20 * 30), ("film/three/c", 30 * 30)] {
+            assert_eq!(clock(&part, id, frame), clock(&d, id, frame), "{id}");
+        }
+        // The last window: the last two shots, the one with no end to the end.
+        let last = d.window(60.0, 20.0).unwrap();
+        assert_eq!((last.from, last.to), (56.0, f64::INFINITY));
+        let ids: Vec<_> = last.doc.unwrap().nodes["film"]
+            .items
+            .iter()
+            .map(|i| i.id.clone().unwrap())
+            .collect();
+        assert_eq!(ids, ["five"]);
+        // A window that holds every shot leaves the film as it is, and a film
+        // with no sequence has none.
+        let all = d.window(0.0, 70.0).unwrap();
+        assert!(all.doc.is_none() && all.from == f64::NEG_INFINITY && all.to == f64::INFINITY);
+        assert!(doc(json!({"film": {"op": "solid"}})).window(0.0, 20.0).is_none());
+        // Nor is a sequence in a group's shot cut: it is on the group's clock.
+        let grouped = doc(json!({"a": {"op": "solid"}, "b": {"op": "solid"},
+            "seq": {"op": "sequence", "items": [{"source": "a", "duration": 1}, {"source": "b", "duration": 30}]},
+            "film": {"op": "group", "inputs": {"source": "seq"}, "timing": {"offset": 5}}}));
+        assert!(grouped.window(20.0, 5.0).is_none());
     }
 
     #[test]

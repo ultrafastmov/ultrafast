@@ -321,20 +321,33 @@ pub fn misses(doc: &Document, base: &Path) -> Vec<Problem> {
         return Vec::new();
     }
     let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
-    let laid = crate::expand::Expander {
-        device: None,
-        base_dir: base,
-        fonts: &mut fonts,
-        kept: &mut kept,
-        diagnostics: &mut diagnostics,
-        inspect: true,
-    }
-    .laid_out(doc);
-    match laid {
-        Ok((flat, Some(holds))) => check::all(&flat, &holds).into_iter().map(Problem::plain).collect(),
+    let mut out: Vec<Problem> = Vec::new();
+    // (A long film a window at a time, as it is drawn.)
+    for from in crate::windows(doc) {
+        let window = doc.window(from, crate::WINDOW).and_then(|w| w.doc);
+        let whole = window.is_none();
+        let laid = crate::expand::Expander {
+            device: None,
+            base_dir: base,
+            fonts: &mut fonts,
+            kept: &mut kept,
+            diagnostics: &mut diagnostics,
+            inspect: true,
+        }
+        .laid_out(window.as_ref().unwrap_or(doc));
         // (What can't be laid out says so where it is drawn.)
-        _ => Vec::new(),
+        if let Ok((flat, Some(holds))) = laid {
+            for p in check::all(&flat, &holds).into_iter().map(Problem::plain) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        if whole {
+            break;
+        }
     }
+    out
 }
 
 /// Gives what `doc`'s lists and named points move numbers to be, and takes

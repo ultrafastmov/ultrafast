@@ -799,6 +799,9 @@ pub struct Renderer {
     /// The most the program held more as a frame began than as the one before
     /// it began, since the document was planned.
     frame_took: u64,
+    /// The shots of a long film that frames are drawn from now (see
+    /// [`Renderer::window_at`]), for the document and revision they are of.
+    window: Option<((u64, u64), Shots)>,
     /// Frames are rendered once each, in order (an export): no seeking
     /// back, so simulations keep no checkpoints.
     pub(crate) sequential: bool,
@@ -859,6 +862,39 @@ const MAX_RASTER: i64 = 8192;
 const SHARED_TEXELS: f64 = 4.0;
 /// Frames of an image sequence decoded ahead of the playhead.
 const SEQUENCE_AHEAD: usize = 12;
+/// How much of a long film is planned at once (seconds): it is drawn from
+/// windows this long, one after another from its start. A film no longer is
+/// planned whole, as ever.
+pub(crate) const WINDOW: f64 = 20.0;
+
+/// When each window of a long film begins (see [`Renderer::window_at`]), from
+/// its start. (One that leaves nothing out is the whole film.)
+pub(crate) fn windows(doc: &Document) -> impl Iterator<Item = f64> {
+    let end = doc.format.duration;
+    (0..)
+        .map(|k| k as f64 * WINDOW)
+        .take_while(move |&from| from == 0.0 || from < end)
+}
+
+/// Gives the computer what was freed: the allocator keeps it for later.
+fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: it gives back only what nobody uses.
+        unsafe { malloc_trim(0) };
+    }
+}
+
+/// Shots of a long film (see [`Renderer::window_at`]): the film they make
+/// (None: the whole film), and the times it draws as the whole film does.
+struct Shots {
+    doc: Option<Arc<Document>>,
+    from: f64,
+    to: f64,
+}
 
 /// Where a document's media reference points: URLs (`https://...`, decoded
 /// by ffmpeg straight from the network) and absolute paths as they are,
@@ -962,6 +998,7 @@ impl Renderer {
             mb_off: false,
             slot_budget: 0,
             held_at: None,
+            window: None,
             frame_took: 0,
             sequential: false,
             out_size: None,
@@ -1095,6 +1132,7 @@ impl Renderer {
         self.acc = None;
         self.videos.clear();
         self.flat = None;
+        self.window = None;
         self.swarm_homes.clear();
         if let Some(three) = self.three.as_mut() {
             three.attachments.clear();
@@ -1553,7 +1591,23 @@ impl Renderer {
     /// What transforms in `doc` stretch rather than draw moved, for `check`,
     /// as (node, message).
     pub fn camera_notes(&mut self, doc: &Document) -> Vec<(NodeId, String)> {
-        self.flattened(doc).map(|f| pushdown::notes(&f)).unwrap_or_default()
+        let mut out: Vec<(NodeId, String)> = Vec::new();
+        // (A long film a window at a time, as it is drawn.)
+        for from in windows(doc) {
+            let window = self.window_at(doc, from);
+            let notes = self
+                .flattened(window.as_deref().unwrap_or(doc))
+                .map(|f| pushdown::notes(&f));
+            for n in notes.unwrap_or_default() {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            if window.is_none() {
+                break;
+            }
+        }
+        out
     }
 
     /// Fetches the font families `doc` names that this machine lacks,
@@ -1845,13 +1899,70 @@ impl Renderer {
         let (own, off) = (self.out_size.replace(size), std::mem::replace(&mut self.mb_off, true));
         // Layers faded out at first are drawn too: their mistakes show.
         let skip = std::mem::replace(&mut self.no_skip, true);
-        let drawn = self
+        let mut drawn = self
             .submit_frame(doc, 0.0, false)
-            .and_then(|(sub, _)| sub.wait().map_err(Into::into));
+            .and_then(|(sub, _)| sub.wait().map_err(Into::into))
+            .map(|_| ());
+        // A long film's other shots are planned too, a window at a time.
+        for from in windows(doc).skip(1) {
+            if drawn.is_err() {
+                break;
+            }
+            let window = self.window_at(doc, from);
+            drawn = self.prepare(window.as_deref().unwrap_or(doc));
+            if window.is_none() {
+                break;
+            }
+        }
         self.out_size = own;
         self.mb_off = off;
         self.no_skip = skip;
         drawn.map(|_| ())
+    }
+
+    /// The film a frame at `t` is drawn from: a long one's shots of the
+    /// window `t` is in (see [`Document::window`]), so what is planned and
+    /// kept for a frame comes to them, however long the film is; None: `doc`
+    /// itself. (A frame is drawn from the same shots however the renderer got
+    /// to it: kernels are fused by what is in the plan, and a picture may
+    /// round otherwise.)
+    fn window_at(&mut self, doc: &Document, t: f64) -> Option<Arc<Document>> {
+        let key = (doc.instance, doc.revision);
+        if let Some((k, w)) = &self.window
+            && *k == key
+            && w.from <= t
+            && t < w.to
+        {
+            return w.doc.clone();
+        }
+        let from = (t / WINDOW).floor() * WINDOW;
+        let w = match doc.window(from, WINDOW) {
+            Some(w) => Shots {
+                doc: w.doc.map(Arc::new),
+                from,
+                to: from + WINDOW,
+            },
+            None => Shots {
+                doc: None,
+                from: f64::NEG_INFINITY,
+                to: f64::INFINITY,
+            },
+        };
+        let shown = w.doc.clone();
+        if self.window.as_ref().is_some_and(|(k, _)| *k == key) {
+            // The next shots begin as another film would: what the renderer
+            // kept for the last ones goes (what frames still being drawn use
+            // stays until they are done), and the memory back to the
+            // computer. So a long film holds no more as it goes on, and a
+            // window's frames are drawn the same whatever came before it.
+            let export = self.export.take();
+            let said = std::mem::take(&mut self.diagnostics);
+            self.release_document();
+            (self.export, self.diagnostics) = (export, said);
+            give_back();
+        }
+        self.window = Some((key, w));
+        shown
     }
 
     /// Records frame `t` and returns it with its output, on the device grid.
@@ -1869,6 +1980,8 @@ impl Renderer {
         if let Some(three) = &mut self.three {
             three.shadow_of = 0;
         }
+        let window = self.window_at(doc, t);
+        let doc: &Document = window.as_deref().unwrap_or(doc);
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {

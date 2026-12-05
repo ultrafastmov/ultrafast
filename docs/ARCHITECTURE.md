@@ -499,6 +499,14 @@ and what is made for the node itself `node/__name`, so an item may have any name
   worked out through several clocks is never just short of its cut.
 - A resumed export keys each shot's component by itself, without its sounds:
   changing one shot renders that shot again.
+- A film longer than 20 s is drawn from windows of 20 s on its own clock
+  (`Document::window`, `Renderer::window_at`): a frame plans and holds only
+  the shots of its outermost sequences that show in its window (and the shot a
+  transition turns from), with what they read, so what a frame takes in time
+  and memory comes to those shots, however long the film is. A frame always
+  comes from its own window, however the renderer got to it, and a window
+  begins as another film would (what was kept for the last one goes);
+  `check` lays out and plans the film a window at a time too.
 
 ### Sound levels
 

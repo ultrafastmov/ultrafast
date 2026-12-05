@@ -150,3 +150,63 @@ fn a_shot_of_any_name_shows() {
     let mid = at(&draw(&mut r, &d, 45), 32, 32);
     assert!(mid[0] > 60 && mid[2] > 60, "{mid:?}");
 }
+
+/// A film longer than what is planned at once is drawn a window of its shots
+/// at a time: every frame shows what the whole film does, a fade across
+/// from one window into the next too, and a frame is the same however the
+/// renderer got to it.
+#[test]
+fn a_long_film_shows_every_shot_a_window_at_a_time() {
+    let color = |k: usize| [20 * k as u8, 200 - 15 * k as u8, 40];
+    let mut nodes = serde_json::Map::new();
+    let mut items = Vec::new();
+    // Twelve shots over a minute; the ninth fades in from 39.5 s.
+    for k in 0..12 {
+        let [r, g, b] = color(k);
+        nodes.insert(
+            format!("s{k}"),
+            json!({"op": "solid", "params": {"color": format!("#{r:02x}{g:02x}{b:02x}")}}),
+        );
+        let mut item = json!({"id": format!("shot{k}"), "source": format!("s{k}"), "duration": 5});
+        match k {
+            7 => item["duration"] = json!(4.5),
+            8 => {
+                item["duration"] = json!(5.5);
+                item["transition"] = json!("crossfade");
+                item["transition_time"] = json!(1);
+            }
+            _ => {}
+        }
+        items.push(item);
+    }
+    nodes.insert("film".into(), json!({"op": "sequence", "items": items}));
+    let text = json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 60}, "output": "film", "nodes": nodes});
+    let d = Document::from_json(&text.to_string()).unwrap();
+    let mut r = renderer();
+    let near = |p: [u8; 4], c: [u8; 3]| (0..3).all(|i| p[i].abs_diff(c[i]) <= 1) && p[3] == 255;
+    for k in [0, 3, 4, 7, 9, 11] {
+        let middle = match k {
+            7 => 37 * 30,
+            _ => (5 * k + 2) * 30,
+        };
+        let px = draw(&mut r, &d, middle);
+        assert!(near(at(&px, 8, 8), color(k)), "shot {k}: {:?}", at(&px, 8, 8));
+    }
+    // Halfway through the fade, either side of 40 s.
+    for frame in [39 * 30 + 24, 40 * 30 + 3] {
+        let p = at(&draw(&mut r, &d, frame), 8, 8);
+        assert!(!near(p, color(7)) && !near(p, color(8)), "{frame}: {p:?}");
+        assert!((p[0] as usize) > 140 && (p[0] as usize) < 160, "{frame}: {p:?}");
+    }
+    let planned = r.plan().unwrap().nodes.len();
+    // The same frame, drawn first by another renderer.
+    let px = draw(&mut r, &d, 40 * 30 + 3);
+    assert_eq!(draw(&mut renderer(), &d, 40 * 30 + 3), px);
+    // What it planned for a frame is less than the whole film.
+    r.prepare(&d).unwrap();
+    assert!(
+        planned < r.plan().unwrap().nodes.len(),
+        "{planned} {}",
+        r.plan().unwrap().nodes.len()
+    );
+}
