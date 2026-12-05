@@ -2372,6 +2372,38 @@ fn what_is_drawn_on_a_thing_is_stretched_with_it() {
     }
 }
 
+/// A part that is a person, and one that is a cup with a point to hold it by.
+fn person_and_cup() -> Json {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    json!({"person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}},
+        "cup": {"output": "c", "points": {"grip": [0, -2]}, "nodes": {"c": {"op": "shape", "params": {"size": [6, 6]}}}}})
+}
+
+/// What a figure does goes as well in a shot of a film's sequence, and in a
+/// cut-in (a second camera on the same scene).
+#[test]
+fn what_a_figure_does_goes_in_shots_in_a_film_and_in_cut_ins() {
+    let man = json!({"op": "person", "params": {"position": [500, 800]}, "items": [{"do": "pick_up", "what": "cup.grip", "at": 1}]});
+    let cup = json!({"op": "cup"});
+    let cup_at =
+        json!({"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [545, 560]}});
+    let shot = |source: &str| json!({"op": "sequence", "items": [{"source": source, "duration": 2}]});
+    let mut nested =
+        json!({"man": man, "cup": cup, "cup_at": cup_at, "all": {"op": "over", "inputs": ["man", "cup_at"]}});
+    nested["shot"] = shot("all");
+    nested["out"] = shot("shot");
+    assert_eq!(said(nested, person_and_cup()), Vec::<String>::new());
+    let cut_in = json!({"man": man, "cup": cup, "cup_at": cup_at,
+        "world": {"op": "scene2d", "items": [{"source": "cup_at"}, {"source": "man"}]},
+        "a": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 1}},
+        "b": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"zoom": 2, "look": [520, 650]}},
+        "shot": {"op": "sequence", "items": [{"source": "a", "duration": 0.5}, {"source": "b", "duration": 1.5, "from": 0.5}]},
+        "out": {"op": "sequence", "items": [{"id": "X", "source": "shot", "duration": 2}]}});
+    assert_eq!(said(cut_in, person_and_cup()), Vec::<String>::new());
+}
+
 /// What looks wrong with a walk is said, of the node written.
 #[test]
 fn a_walk_that_looks_wrong_is_said() {

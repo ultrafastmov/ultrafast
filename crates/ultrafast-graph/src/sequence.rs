@@ -330,7 +330,28 @@ impl Expander<'_> {
                 self.read(n, &format!("{named}/{id}"), own);
             }
         }
+        let nested = uses(&inside);
         self.graph(&mut inside, &format!("{named}/"), own.as_deref(), depth + 1);
+        // What a sequence in it shows went into that one's shots: a copy left
+        // here that nothing reads would be there twice, and a figure in it
+        // would do what it does twice.
+        if nested {
+            let written = inside.clone();
+            let kept = under(&inside, &[&output]);
+            inside.retain(|id, n| n.op == "audio" || snap::is_list(n) || kept.contains(id));
+            let lists: Vec<NodeId> = inside
+                .keys()
+                .filter(|id| snap::is_list(&inside[*id]))
+                .cloned()
+                .collect();
+            for id in lists {
+                let stays = |n: Option<&NodeId>| n.is_none_or(|n| inside.contains_key(n));
+                match lines_of(&inside[&id], &written, stays) {
+                    Some(list) => inside.insert(id, list),
+                    None => inside.remove(&id),
+                };
+            }
+        }
         let name = format!("sequence:{named}");
         self.made.insert(
             name.clone(),
