@@ -1475,6 +1475,7 @@ impl Rig {
         let how = How { ends: true, ..how };
         let asked = |b: usize| how.only.is_none_or(|o| o[b]);
         if late
+            && !Following::already(self)
             && self
                 .bones
                 .iter()
@@ -1489,6 +1490,9 @@ impl Rig {
     /// The same with bones that follow late: each keeps some of where what
     /// holds it pointed, and drags behind as it is carried along.
     fn follow(&self, t: f64, mut body: Body, how: How) -> Vec<Placed> {
+        // (What it reaches for may be drawn on it: asked where it was a
+        // moment before, it isn't late again, or that goes on for ever.)
+        let _following = Following::start(self);
         let now = self.solve(t, false, how);
         let root = |t: f64| {
             let (at, s) = self.root(t);
@@ -1758,6 +1762,37 @@ impl Rig {
         let f = smooth(x - k);
         let chatter = hash(k, self.seed + 5.0) * (1.0 - f) + hash(k + 1.0, self.seed + 5.0) * f;
         Some((told + talk * chatter).clamp(0.0, 1.0))
+    }
+}
+
+thread_local! {
+    /// The figures whose late bones are being worked out.
+    static FOLLOWING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While this is there, a figure's late bones are being worked out.
+struct Following(usize);
+
+impl Following {
+    fn start(rig: &Rig) -> Following {
+        let me = rig as *const Rig as usize;
+        FOLLOWING.with_borrow_mut(|all| all.push(me));
+        Following(me)
+    }
+
+    fn already(rig: &Rig) -> bool {
+        let me = rig as *const Rig as usize;
+        FOLLOWING.with_borrow(|all| all.contains(&me))
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        FOLLOWING.with_borrow_mut(|all| {
+            if let Some(i) = all.iter().rposition(|x| *x == self.0) {
+                all.remove(i);
+            }
+        });
     }
 }
 

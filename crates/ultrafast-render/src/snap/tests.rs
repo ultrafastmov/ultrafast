@@ -2515,3 +2515,25 @@ fn a_walk_that_looks_wrong_is_said() {
     );
     one(&found, &["man: it walks backwards"]);
 }
+
+/// A hand told to hold what is drawn on its own figure, which has a bone that
+/// follows late, is said to wait for itself; it doesn't ask on for ever. Told
+/// to hold the bone that is drawn on, it holds it.
+#[test]
+fn a_hand_on_what_its_own_figure_draws_is_said_not_asked_for_ever() {
+    let mut man = man();
+    let items = man["items"].as_array_mut().unwrap();
+    items.push(json!({"id": "hair", "parent": "head", "source": "body", "pivot": [-10, -300], "lag": 0.2}));
+    items.push(json!({"id": "horn", "parent": "head", "source": "horn_at", "pivot": [0, -280]}));
+    let nodes = |to: Json| {
+        json!({"body": art(), "arm": art(), "hand": art(), "dot": art(),
+            "horn_at": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": [60, -280]}},
+            "man": with(man.clone(), json!({"params": {"position": [700, 900], "turn_head": {"keys": [[0, 0], [3, 20]]}}})),
+            "out": {"op": "over", "inputs": ["man"]},
+            "holds": snap(json!([with(json!({"what": "man#hand_near"}), to)]))})
+    };
+    let found = said(nodes(json!({"to": "horn_at"})), json!({}));
+    assert!(found.iter().any(|m| m.contains("waits for itself")), "{found:?}");
+    let bone = said(nodes(json!({"to": "man#horn", "to_at": [60, -280]})), json!({}));
+    assert!(bone.iter().all(|m| !m.contains("waits for itself")), "{bone:?}");
+}
