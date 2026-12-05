@@ -338,3 +338,94 @@ fn a_frame_waits_for_other_programs_to_free_memory() {
     assert!(r.render_rgba8(&d, 2.5).is_err());
     assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
 }
+
+/// `figures` figures of four large overlapping parts each, each figure
+/// softened, all of them under a camera panning fast (as a crowd that a
+/// camera moves past): every part moves, and what composites a figure's
+/// parts holds still.
+fn crowd(figures: usize, motion_blur: bool) -> Document {
+    let mut n = json!({"bg": {"op": "solid", "params": {"color": "#182028"}}});
+    let mut under = "bg".to_string();
+    for f in 0..figures {
+        let (x, y) = ((37 * f) as f64 % 300.0 - 60.0, (23 * f) as f64 % 150.0 - 40.0);
+        let mut below = String::new();
+        for k in 0..4 {
+            let part = format!("f{f}p{k}");
+            n[&part] = json!({"op": "path", "params": {
+                "d": format!("M {} {} l 300 {} l -40 170 l -250 -12 Z", x + 9.0 * k as f64, y + 7.0 * k as f64, 20 + 3 * k),
+                "color": format!("#{:02x}{:02x}{:02x}", (40 + 9 * f) % 256, (90 + 37 * k) % 256, (200 - 5 * f) % 256)}});
+            below = match k {
+                0 => part,
+                _ => {
+                    n[format!("f{f}o{k}")] = json!({"op": "over", "inputs": {"fg": part, "bg": below}});
+                    format!("f{f}o{k}")
+                }
+            };
+        }
+        n[format!("f{f}soft")] = json!({"op": "blur", "inputs": {"source": below}, "params": {"radius": 1}});
+        n[format!("f{f}in")] = json!({"op": "over", "inputs": {"fg": format!("f{f}soft"), "bg": under}});
+        under = format!("f{f}in");
+    }
+    n["cam"] = json!({"op": "transform", "inputs": {"source": under}, "params": {"anchor": [0, 0],
+        "position": {"keys": [{"t": 0, "v": [0, 0]}, {"t": 2, "v": [-400, -150]}]}}});
+    let mut format = json!({"width": W, "height": H, "fps": 30, "duration": 2});
+    if motion_blur {
+        format["motion_blur"] = json!({"samples": 8, "shutter": 0.5});
+    }
+    Document::from_json(&json!({"version": 1, "format": format, "output": "cam", "nodes": n}).to_string()).unwrap()
+}
+
+/// GPU memory a frame of `d` at `t` needs, on its own.
+fn needs(r: &mut Renderer, d: &Document, t: f64) -> (u64, Vec<u8>, ultrafast_render::FrameReport) {
+    r.render_rgba8(d, t).unwrap();
+    r.release_gpu();
+    let base = r.device().memory_live();
+    r.device().reset_peak();
+    let (px, report) = r.render_rgba8(d, t).unwrap();
+    (r.device().memory_peak() - base, px, report)
+}
+
+/// Motion blur over a crowd under a moving camera takes about the memory the
+/// frame takes without it, however many layers move (it used to keep an
+/// average of every moving part until the frame was done: hundreds of
+/// frame-sized textures for a camera over a crowd, more than any GPU holds at
+/// 4K), and it blurs them as sampling everything would.
+#[test]
+fn motion_blur_holds_little_however_many_layers_move() {
+    let t = 1.0;
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.set_frugal();
+    let (sharp, ..) = needs(&mut r, &crowd(24, false), t);
+    let d = crowd(24, true);
+    let (blurred, px, report) = needs(&mut r, &d, t);
+    // Each part as it was: an average of each held to the end.
+    let mut old = Renderer::new(Device::new().unwrap()).unwrap();
+    old.set_frugal();
+    old.set_motion_blur_hold(usize::MAX);
+    let (each, _, kept) = needs(&mut old, &d, t);
+    eprintln!(
+        "sharp {} KiB, blurred {} KiB (held {}), each part averaged {} KiB (held {})",
+        sharp >> 10,
+        blurred >> 10,
+        report.mb_held,
+        each >> 10,
+        kept.mb_held
+    );
+    assert!(
+        kept.mb_held >= 96,
+        "the crowd is meant to hold an average of every part: {}",
+        kept.mb_held
+    );
+    assert!(each > 4 * sharp, "each part averaged {each}, sharp {sharp}");
+    assert_eq!(report.mb_samples, 8);
+    assert!(report.mb_held <= 16, "{}", report.mb_held);
+    // (Blurred layers cover more of the frame, and the output is averaged.)
+    assert!(2 * blurred <= 3 * sharp, "blurred {blurred}, sharp {sharp}");
+    // As sampling every layer blurs it.
+    let mut full = Renderer::new(Device::new().unwrap()).unwrap();
+    full.set_full_motion_blur(true);
+    let want = full.render_rgba8(&d, t).unwrap().0;
+    let worst = px.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "differs from sampling everything by {worst}");
+}
+

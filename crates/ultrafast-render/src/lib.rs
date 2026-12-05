@@ -229,6 +229,10 @@ pub struct FrameReport {
     pub mb_samples: u32,
     pub mb_split: usize,
     pub mb_once: usize,
+    /// Motion blur: textures the frame holds until it is done (an average
+    /// of each sampled group a later group reads, and a texture of its own
+    /// for each group that runs once and is read by sampled ones).
+    pub mb_held: usize,
     /// Images still decoding and videos whose frame for this time was not
     /// decoded yet (live mode draws what it has): a later frame at the same
     /// time will differ, so a paused player draws again.
@@ -759,6 +763,8 @@ pub struct Renderer {
     mb_sample: Option<(u32, u32, f64, f64)>,
     /// Sample everything every frame (reference renders; ULTRAFAST_MB_FULL=1).
     mb_full: bool,
+    /// Most averages (and pinned textures) a motion-blurred frame holds.
+    mb_hold: usize,
     /// The motion-blurred frame being encoded, its sampled groups' averages,
     /// and textures it used that go back to the pool next frame.
     mb_frame: Option<MbFrame>,
@@ -828,6 +834,9 @@ const RASTER_BUCKET: u32 = 64;
 /// Motion blur samples a composite reading at least this many moving
 /// layers instead of averaging each.
 const MB_SAMPLE_COMPOSITE: usize = 8;
+/// Most textures a motion-blurred frame holds until it is done (see
+/// [`Renderer::set_motion_blur_hold`]).
+const MB_HOLD: usize = 16;
 /// Largest raster region side, in pixels.
 const MAX_RASTER: i64 = 8192;
 /// A vector layer that several readers share is drawn finer than the view, for
@@ -926,6 +935,10 @@ impl Renderer {
             frame_t: 0.0,
             mb_sample: None,
             mb_full: std::env::var("ULTRAFAST_MB_FULL").is_ok(),
+            mb_hold: std::env::var("ULTRAFAST_MB_HOLD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(MB_HOLD),
             mb_frame: None,
             mb_acc: Vec::new(),
             mb_release: Vec::new(),
@@ -1220,6 +1233,17 @@ impl Renderer {
     /// moves (reference renders).
     pub fn set_full_motion_blur(&mut self, full: bool) {
         self.mb_full = full;
+    }
+
+    /// How many textures a motion-blurred frame may hold until it is done
+    /// (an average of a moving layer that later groups read, or a texture
+    /// of its own for a group that runs once and is read by sampled ones):
+    /// past that, what reads them is sampled too, so memory stays near
+    /// what the frame needs without motion blur, however many layers move,
+    /// and the frame takes longer. 0: average only the output (as sampling
+    /// every group does, but still drawing what holds still once).
+    pub fn set_motion_blur_hold(&mut self, most: usize) {
+        self.mb_hold = most;
     }
 
     /// Turns the document's motion blur on or off for the frames that
@@ -2477,48 +2501,99 @@ impl Renderer {
                 here[g] = moving_in >= MB_SAMPLE_COMPOSITE;
             }
         }
-        // Phases in plan order (inputs come first). A group that reads
-        // nothing moving: 0. One holding a moving node: odd, the wave of the
-        // sampled groups it reads, or the next one after anything else it
-        // reads (whose sampled inputs it then reads as averages). Any other
-        // group reading something moving: even, after what it reads.
-        let mut phase = vec![0u32; ng];
-        let mut affected = vec![false; ng];
-        for g in 0..ng {
-            let mut p = 0u32;
-            for ts in &plan.groups[g].textures {
-                let TexSource::Group(i) = *ts else { continue };
-                if !affected[i] {
-                    continue;
+        let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); ng];
+        for (c, gr) in plan.groups.iter().enumerate() {
+            for ts in &gr.textures {
+                if let TexSource::Group(s) = *ts {
+                    consumers[s].push(c);
                 }
-                let sampled_i = phase[i] % 2 == 1;
-                p = p.max(match (here[g], sampled_i) {
-                    (true, true) | (false, false) => phase[i],
-                    _ => phase[i] + 1,
-                });
             }
-            affected[g] = here[g] || p > 0;
-            phase[g] = match (affected[g], here[g]) {
-                (false, _) => 0,
-                (true, true) => p.max(1) | 1,
-                (true, false) => p.max(2),
+        }
+        // The groups that write each slot (a group pinned below must keep
+        // what it made from them).
+        let mut writers: Vec<Vec<usize>> = vec![Vec::new(); active.slots.len().max(plan.slot_count)];
+        for (k, gr) in plan.groups.iter().enumerate() {
+            let writes = matches!(
+                gr.kind,
+                GroupKind::Fused | GroupKind::Stack | GroupKind::Render3D | GroupKind::Sim
+            );
+            if writes && gr.output < writers.len() {
+                writers[gr.output].push(k);
+            }
+        }
+        // An average of every sampled group that a later phase reads, and a
+        // texture of its own for every group pinned below, last until the
+        // frame is done: with many layers moving (a camera over a crowd)
+        // that is more than a GPU holds, however few the samples. Past
+        // `hold` of them, what reads the averages is sampled too, a step
+        // nearer the output each time (a composite of k layers then holds
+        // one average where they held k), and then what is pinned; at the
+        // end only the output is averaged, and the frame needs what it
+        // needs without motion blur, taking longer. The same at any size,
+        // so a preview blurs as the export does.
+        let hold = self.mb_hold;
+        let mut promoted = 0;
+        let (phase, crosses, pinned) = loop {
+            let phase = mb_phases(plan, &here, &live);
+            let sampled = |g: usize| phase[g] % 2 == 1;
+            // Read by a later phase: what it makes must last until then.
+            let crosses: Vec<bool> = (0..ng)
+                .map(|g| consumers[g].iter().any(|&c| phase[c] > phase[g]))
+                .collect();
+            // A group that runs once and crosses, with a slot that another
+            // group writes while it is still needed, renders into a texture of
+            // its own this frame.
+            let pinned: Vec<usize> = (0..ng)
+                .filter(|&g| {
+                    let gr = &plan.groups[g];
+                    !sampled(g)
+                        && crosses[g]
+                        && live[g]
+                        && matches!(gr.kind, GroupKind::Fused | GroupKind::Stack)
+                        && !gr.is_static
+                        && writers.get(gr.output).is_some_and(|ws| {
+                            ws.iter()
+                                .any(|&k| k != g && (phase[k] > phase[g] || (phase[k] == phase[g] && k > g)))
+                        })
+                })
+                .collect();
+            let averaged = (0..ng).filter(|&g| live[g] && sampled(g) && crosses[g]).count();
+            if averaged + pinned.len() <= hold {
+                break (phase, crosses, pinned);
+            }
+            // (Composites, stacks and blurs: the same whenever they run. A
+            // 3D scene is drawn only as often as it moves itself, particles
+            // and simulations are stepped once a frame, and finishing looks
+            // run on the blurred image.)
+            let can = |c: usize| {
+                !here[c]
+                    && live[c]
+                    && !plan.post[c]
+                    && matches!(
+                        plan.groups[c].kind,
+                        GroupKind::Fused | GroupKind::Stack | GroupKind::Blur
+                    )
             };
-        }
-        // A moving vector layer (it reads nothing, and draws into a texture
-        // of its own) can be sampled in any wave: in the first that reads
-        // it, so that what reads it there takes its samples rather than its
-        // average.
-        let mut reader = vec![u32::MAX; ng];
-        for g in (0..ng).rev() {
-            if here[g] && plan.groups[g].kind == GroupKind::Raster && reader[g] != u32::MAX && reader[g] % 2 == 1 {
-                phase[g] = reader[g];
+            let readers: Vec<usize> = (0..ng)
+                .filter(|&c| {
+                    can(c)
+                        && plan.groups[c].textures.iter().any(
+                            |ts| matches!(*ts, TexSource::Group(i) if live[i] && sampled(i) && phase[i] < phase[c]),
+                        )
+                })
+                .collect();
+            let more = match readers.is_empty() {
+                false => readers,
+                true => pinned.iter().copied().filter(|&g| can(g)).collect(),
+            };
+            if more.is_empty() {
+                break (phase, crosses, pinned);
             }
-            for ts in &plan.groups[g].textures {
-                if let TexSource::Group(i) = *ts {
-                    reader[i] = reader[i].min(phase[g]);
-                }
+            promoted += more.len();
+            for g in more {
+                here[g] = true;
             }
-        }
+        };
         let sampled: Vec<bool> = phase.iter().map(|p| p % 2 == 1).collect();
         if !(0..ng).any(|g| sampled[g] && live[g]) {
             report.mb_samples = 1;
@@ -2541,46 +2616,10 @@ impl Renderer {
             .chain((0..n).map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64))
             .collect();
         self.needs = reach::needs(plan, doc, &times, self.frame_t, self.view.px as f64);
-        let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); ng];
-        for (c, gr) in plan.groups.iter().enumerate() {
-            for ts in &gr.textures {
-                if let TexSource::Group(s) = *ts {
-                    consumers[s].push(c);
-                }
-            }
-        }
-        // Read by a later phase: what it makes must last until then.
-        let crosses: Vec<bool> = (0..ng)
-            .map(|g| consumers[g].iter().any(|&c| phase[c] > phase[g]))
-            .collect();
-        // A group that runs once and crosses, with a slot that another
-        // group writes while it is still needed, renders into a texture of
-        // its own this frame.
-        let writes_slot = |k: usize| {
-            matches!(
-                plan.groups[k].kind,
-                GroupKind::Fused | GroupKind::Stack | GroupKind::Render3D | GroupKind::Sim
-            )
-        };
-        let pinned: Vec<usize> = (0..ng)
-            .filter(|&g| {
-                let gr = &plan.groups[g];
-                !sampled[g]
-                    && crosses[g]
-                    && live[g]
-                    && matches!(gr.kind, GroupKind::Fused | GroupKind::Stack)
-                    && !gr.is_static
-                    && (0..ng).any(|k| {
-                        k != g
-                            && writes_slot(k)
-                            && plan.groups[k].output == gr.output
-                            && (phase[k] > phase[g] || (phase[k] == phase[g] && k > g))
-                    })
-            })
-            .collect();
         report.mb_samples = n;
         report.mb_split = (0..ng).rev().find(|&g| sampled[g] && live[g]).unwrap_or(0);
         report.mb_once = (0..ng).filter(|&g| !sampled[g] && live[g]).count();
+        report.mb_held = (0..ng).filter(|&g| live[g] && sampled[g] && crosses[g]).count() + pinned.len();
         if std::env::var_os("ULTRAFAST_DEBUG_MB").is_some() {
             let names: Vec<&str> = moving
                 .iter()
@@ -2593,9 +2632,10 @@ impl Renderer {
                 .map(|g| format!("g{g}@{}", phase[g]))
                 .collect();
             eprintln!(
-                "t={t:.3} {} once ({} pinned), sampled {}; moving: {}",
+                "t={t:.3} {} once ({} pinned), {} held ({promoted} sampled to hold fewer), sampled {}; moving: {}",
                 report.mb_once,
                 pinned.len(),
+                report.mb_held,
                 per.join(" "),
                 names.join(" ")
             );
@@ -4663,6 +4703,62 @@ fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize]) -> Vec<bool> {
 /// The node the picture is.
 fn output_nodes(plan: &Plan) -> Vec<usize> {
     plan.nodes.len().checked_sub(1).into_iter().collect()
+}
+
+/// Each group's phase in a motion-blurred frame, in plan order (inputs come
+/// first), given the groups `here` that are sampled for what they hold and
+/// those `live` this frame. A group that reads nothing moving: 0. One
+/// sampled: odd, the wave of the sampled groups it reads, or the next one
+/// after anything else it reads (whose sampled inputs it then reads as
+/// averages). Any other group reading something moving: even, after what it
+/// reads. (One that does not run this frame is read as nothing: 0, so it
+/// keeps nothing waiting.)
+fn mb_phases(plan: &Plan, here: &[bool], live: &[bool]) -> Vec<u32> {
+    let ng = plan.groups.len();
+    let mut phase = vec![0u32; ng];
+    let mut affected = vec![false; ng];
+    for g in 0..ng {
+        if !live[g] {
+            continue;
+        }
+        let mut p = 0u32;
+        for ts in &plan.groups[g].textures {
+            let TexSource::Group(i) = *ts else { continue };
+            if !affected[i] {
+                continue;
+            }
+            let sampled_i = phase[i] % 2 == 1;
+            p = p.max(match (here[g], sampled_i) {
+                (true, true) | (false, false) => phase[i],
+                _ => phase[i] + 1,
+            });
+        }
+        affected[g] = here[g] || p > 0;
+        phase[g] = match (affected[g], here[g]) {
+            (false, _) => 0,
+            (true, true) => p.max(1) | 1,
+            (true, false) => p.max(2),
+        };
+    }
+    // A moving vector layer (it reads nothing, and draws into a texture
+    // of its own) can be sampled in any wave: in the first that reads
+    // it, so that what reads it there takes its samples rather than its
+    // average.
+    let mut reader = vec![u32::MAX; ng];
+    for g in (0..ng).rev() {
+        if !live[g] {
+            continue;
+        }
+        if here[g] && plan.groups[g].kind == GroupKind::Raster && reader[g] != u32::MAX && reader[g] % 2 == 1 {
+            phase[g] = reader[g];
+        }
+        for ts in &plan.groups[g].textures {
+            if let TexSource::Group(i) = *ts {
+                reader[i] = reader[i].min(phase[g]);
+            }
+        }
+    }
+    phase
 }
 
 /// The instants of a motion-blurred frame's samples.

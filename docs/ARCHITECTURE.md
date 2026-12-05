@@ -252,6 +252,15 @@ is sampled:
   finishing looks after the image every moving layer reaches (color, blurs
   and glows, shaders, overlays) run once on the blurred result, as on a
   camera's exposure. A frame where nothing moves renders once.
+- An average lasts until the frame is done, and so does a texture of its own
+  for a group that runs once and is read by sampled ones. A frame holds 16 of
+  them at most, whatever its size (a camera over a crowd would hold one for
+  each moving part: hundreds of frame-sized textures, more than a GPU has at
+  4K, however few the samples). Past that, what reads the averages is
+  sampled too (composites, stacks, blurs), a step nearer the output each
+  time, then what is held for sampled groups; at the end only the output is
+  averaged, and the frame needs about the memory it needs without motion
+  blur, taking longer. Groups that don't run this frame hold nothing up.
 - With `max_samples`, a frame takes one sample per 2 px its fastest layer
   moves (in output texels), never fewer than `samples`, so a whip pan blurs
   smoothly while slow frames stay cheap.
