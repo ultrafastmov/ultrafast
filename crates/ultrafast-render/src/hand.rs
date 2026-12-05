@@ -379,6 +379,30 @@ fn finger_of(name: &str) -> Option<usize> {
     }
 }
 
+/// A hand's named points over time, for what is stuck to it.
+pub(crate) struct Points {
+    hand: Hand,
+    offsets: Vec<[f64; 2]>,
+}
+
+impl Points {
+    pub(crate) fn of(n: &Node) -> Result<Points, String> {
+        let hand = Hand::of(n)?;
+        let offsets = hand.touch_offsets();
+        Ok(Points { hand, offsets })
+    }
+
+    /// Where `point` is at `t` (the hand's own time, px as it is drawn) and
+    /// the way it faces, degrees.
+    pub(crate) fn at(&self, t: f64, point: Point) -> ([f64; 2], f64) {
+        self.hand.point_way(t, &self.offsets, point)
+    }
+
+    pub(crate) fn moves(&self) -> bool {
+        self.hand.moves
+    }
+}
+
 // ---------------------------------------------------------------- vectors
 
 fn add(a: V3, b: V3) -> V3 {
@@ -901,13 +925,28 @@ struct Reach {
     pins: Vec<(usize, f64)>,
 }
 
-/// The point of the hand `position` puts.
+/// A named point of the hand: the one `position` puts, and those things are
+/// stuck to (`hand.grip`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Point {
+pub(crate) enum Point {
     Wrist,
     Palm,
     Grip,
     Tip(usize),
+}
+
+/// Its names, as `point` and a snap line's `to` take them.
+pub const POINTS: [&str; 8] = ["wrist", "palm", "grip", "thumb", "index", "middle", "ring", "little"];
+
+impl Point {
+    pub(crate) fn named(name: &str) -> Option<Point> {
+        match name {
+            "wrist" => Some(Point::Wrist),
+            "palm" => Some(Point::Palm),
+            "grip" => Some(Point::Grip),
+            o => finger_of(o).map(Point::Tip),
+        }
+    }
 }
 
 /// A finger's own number param: how much further it bends, or all its
@@ -1013,14 +1052,10 @@ impl Hand {
             "left" => -1.0,
             o => return Err(format!("`side`: `{o}` is not right or left")),
         };
-        let point = match text(p, "point").unwrap_or("wrist") {
-            "wrist" => Point::Wrist,
-            "palm" => Point::Palm,
-            "grip" => Point::Grip,
-            o => Point::Tip(finger_of(o).ok_or_else(|| {
-                format!("`point`: `{o}` is not wrist, palm, grip or a finger (thumb, index, middle, ring, little)")
-            })?),
-        };
+        let o = text(p, "point").unwrap_or("wrist");
+        let point = Point::named(o).ok_or_else(|| {
+            format!("`point`: `{o}` is not wrist, palm, grip or a finger (thumb, index, middle, ring, little)")
+        })?;
         let base = made_pose(text(p, "pose").unwrap_or("rest"), &BTreeMap::new())?;
         let own: Vec<Own> = FINGERS
             .iter()
@@ -1456,6 +1491,28 @@ impl Hand {
         out.push((-fa[1]).atan2(-fa[0]).to_degrees());
         out.extend([sz * fa[0].hypot(fa[1]).max(0.15), sz * self.mirror]);
         out
+    }
+
+    /// Where `point` is at `t` as it is drawn (px), and the way it faces
+    /// (degrees, clockwise from right): the wrist and palm along the middle
+    /// finger's bone in the palm, the grip across the fist out of its thumb's
+    /// side (as a marker held in it), a fingertip the way its finger points.
+    fn point_way(&self, t: f64, offsets: &[[f64; 2]], point: Point) -> ([f64; 2], f64) {
+        let r = self.turn(t);
+        let wrist = self.wrist_at(t, offsets);
+        let p = self.reached(t, self.tapped(t), wrist, &r);
+        let off = self.point_at(&p, &r, point);
+        let s = seen(&p, self.arm, self.mirror, &r);
+        let (a, b) = match point {
+            Point::Wrist | Point::Palm => {
+                let c = s.caps[piece("meta_middle")];
+                (c.a, c.b)
+            }
+            Point::Grip => (s.fingers[3][0], s.fingers[0][0]),
+            Point::Tip(f) => (s.fingers[f][2], s.fingers[f][3]),
+        };
+        let way = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
+        ([wrist[0] + off[0], wrist[1] + off[1]], way)
     }
 
     fn nodes(self, id: &str, n: &Node) -> Nodes {

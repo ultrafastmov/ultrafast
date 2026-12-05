@@ -2,7 +2,7 @@
 //! transforms each point is seen through once the film is laid out.
 
 use crate::ops::{self, Affine};
-use crate::schema;
+use crate::{hand, schema};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use ultrafast_graph::rig::Rig;
@@ -563,6 +563,12 @@ pub(crate) enum Step {
     },
     /// A figure, whatever its bones do.
     Figure { rig: Arc<Rig>, chain: Vec<Timing> },
+    /// A named point of a hand, facing its way.
+    Hand {
+        hand: Arc<hand::Points>,
+        point: hand::Point,
+        chain: Vec<Timing>,
+    },
     /// What it does to a point isn't known.
     Lost { id: NodeId, op: String },
 }
@@ -577,6 +583,10 @@ impl Step {
             },
             Step::Bone { rig, bone, chain } => Affine(rig.bone_at(*bone, local(chain, when.t))),
             Step::Figure { rig, chain } => Affine(rig.root_at(local(chain, when.t))),
+            Step::Hand { hand, point, chain } => {
+                let (p, way) = hand.at(local(chain, when.t), *point);
+                Affine::translate(p[0], p[1]).mul(Affine::rotate(way.to_radians()))
+            }
             Step::Lost { .. } => Affine::IDENTITY,
         }
     }
@@ -585,6 +595,7 @@ impl Step {
         match self {
             Step::Moved { node, chain, .. } => node.is_animated() || chain.iter().any(Timing::has_window),
             Step::Bone { rig, .. } | Step::Figure { rig, .. } => rig.moves(),
+            Step::Hand { hand, chain, .. } => hand.moves() || chain.iter().any(Timing::has_window),
             Step::Lost { .. } => false,
         }
     }
@@ -1136,6 +1147,28 @@ impl<'a> Laid<'a> {
                     bone,
                 }),
                 ..plain(vec![Step::Bone { rig, bone, chain }], None)
+            });
+        }
+        if let (hand::OP, Part::Item(name) | Part::Point(name)) = (n.op.as_str(), part)
+            && !schema::is_point(hand::OP, name)
+        {
+            let Some(point) = hand::Point::named(name) else {
+                let near = closest(name, hand::POINTS.iter().copied());
+                return Err(format!(
+                    "`{id}` is a hand: it has no `{name}`{near}; it has {}",
+                    hand::POINTS.join(", ")
+                ));
+            };
+            let hand = hand::Points::of(n).map_err(|_| format!("`{id}` can't be drawn (check says why)"))?;
+            let step = Step::Hand {
+                hand: Arc::new(hand),
+                point,
+                chain: scene.clock(g, id),
+            };
+            return Ok(Point {
+                at: at.unwrap_or_else(|| Spot::fixed([0.0; 2])),
+                angle: Some(0.0),
+                ..plain(vec![step], None)
             });
         }
         let source = n.inputs.get("source").filter(|s| scene.node(g, s).is_some());

@@ -194,6 +194,12 @@ lines where fingers touch, nails that face the camera).
   on their keys, a thumb on a phone's screen.
 - A thing in the hand: two `hand` nodes alike but for `layer` (`behind`, then
   the thing, then `in_front`: the thumb by default).
+- Its points hold things as it moves: the names `point` takes (`wrist`,
+  `palm`, `grip`, a fingertip). `{"what": "marker", "to": "rh.grip", "turn":
+  true}` keeps a marker in the fist and turns it with the hand: drawn along
+  +x, its +x end comes out on the thumb's side. With `turn`, the wrist and palm
+  face along the hand, a fingertip the way its finger points. A person's
+  forearm meets the hand at `rh.wrist`.
 - `sleeve` and `cuff` draw a plain sleeve that runs on past the elbow and out
   of the frame; draw your own (lace, buttons) in mm with the wrist at (0, 0)
   and the forearm toward -x, long enough to leave the frame, and give it as the

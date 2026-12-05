@@ -502,6 +502,91 @@ fn lines_turns_and_mirrors() {
     }
 }
 
+/// A hand's named points hold what is stuck to them as it turns and changes
+/// pose, and turn it with them.
+#[test]
+fn things_stick_to_a_hands_points() {
+    let mut nodes = serde_json::Map::new();
+    let mut items = Vec::new();
+    let mut layers = Vec::new();
+    for name in crate::hand::POINTS {
+        // `position` puts the same point, so it is there at every moment.
+        let hand = json!({"op": "hand", "params": {"size": 2.0, "pose": "grip", "point": name,
+            "position": [600, 500], "pitch": 20, "roll": 40, "yaw": {"keys": [[0, 0], [4, 90]]}},
+            "items": [{"pose": "open", "at": 3, "take": 1}]});
+        nodes.insert(format!("h_{name}"), hand);
+        nodes.insert(format!("d_{name}"), art());
+        items.push(json!({"what": format!("d_{name}"), "to": format!("h_{name}.{name}"), "turn": true}));
+        layers.extend([format!("h_{name}"), format!("d_{name}")]);
+    }
+    nodes.insert("holds".into(), snap(json!(items)));
+    nodes.insert("out".into(), json!({"op": "over", "inputs": layers}));
+    let flat = laid(&film(Json::Object(nodes), json!({})));
+    for name in crate::hand::POINTS {
+        let d = format!("d_{name}");
+        let way = |t: f64| {
+            let (a, b) = (lands(&flat, &d, [0.0, 0.0], t), lands(&flat, &d, [10.0, 0.0], t));
+            assert!((far(a, b) - 10.0).abs() < 1e-6, "{name} at {t}: drawn at its own size");
+            (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+        };
+        let first = way(0.0);
+        for k in 0..240 {
+            let t = k as f64 / 60.0;
+            let at = lands(&flat, &d, [0.0, 0.0], t);
+            assert!(far(at, [600.0, 500.0]) < 1e-6, "{name} at {t}: {at:?}");
+            // Before it changes pose, it turns as the hand turns on the screen.
+            if t <= 2.0 {
+                let turned = (way(t) - first - 22.5 * t).rem_euclid(360.0);
+                assert!(turned.min(360.0 - turned) < 1e-6, "{name} at {t}: {turned}");
+            }
+        }
+    }
+}
+
+/// A fingertip's point is on each key as the hand types (the hand goes there
+/// for it), and a grip follows a hand that is itself stuck to something.
+#[test]
+fn a_hands_points_follow_where_it_goes() {
+    let keys = [
+        (0.5, "index", [600.0, 700.0]),
+        (0.8, "middle", [660.0, 690.0]),
+        (1.05, "index", [540.0, 760.0]),
+    ];
+    let touches: Vec<Json> = keys
+        .iter()
+        .map(|(t, f, to)| json!({"touch": f, "at": t, "to": to}))
+        .collect();
+    let nodes = json!({
+        "typing": {"op": "hand", "params": {"size": 2.2, "yaw": 200, "pitch": 30, "pose": "type"}, "items": touches},
+        "dot": art(),
+        // A still hand that a moving thing carries.
+        "carrier": art(),
+        "carried": {"op": "transform", "inputs": {"source": "carrier"}, "params": {
+            "anchor": [0, 0], "position": {"keys": [[0, [300, 300]], [6, [1500, 800]]]}}},
+        "holding": {"op": "hand", "params": {"size": 2.0, "pose": "grip", "point": "grip", "yaw": 30}},
+        "cup": art(),
+        "holds": snap(json!([
+            {"what": "dot", "to": "typing.index"},
+            {"what": "holding.position", "to": "carried"},
+            {"what": "cup", "to": "holding.grip"}])),
+        "out": {"op": "over", "inputs": ["typing", "dot", "carried", "holding", "cup"]}});
+    let flat = laid(&film(nodes, json!({})));
+    for (t, f, to) in keys {
+        if f == "index" {
+            let at = lands(&flat, "dot", [0.0, 0.0], t);
+            assert!(far(at, to) < 0.5, "at {t}: {at:?} is not on {to:?}");
+        }
+    }
+    for k in 0..360 {
+        let t = k as f64 / 60.0;
+        let (cup, carrier) = (
+            lands(&flat, "cup", [0.0, 0.0], t),
+            lands(&flat, "carrier", [0.0, 0.0], t),
+        );
+        assert!(far(cup, carrier) < 1e-6, "at {t}: {cup:?} {carrier:?}");
+    }
+}
+
 /// Wrong names say so, and what is nearest to them.
 #[test]
 fn wrong_lines_say_so() {
@@ -529,11 +614,17 @@ fn wrong_lines_say_so() {
             "`body` is a `path`: it has no `middle`",
         ),
         (json!({"what": "sound", "to": "man"}), "that can't be stuck"),
+        (
+            json!({"what": "cup", "to": "rh.grap"}),
+            "`rh` is a hand: it has no `grap` (did you mean `grip`?)",
+        ),
+        (json!({"what": "cup", "to": "rh.little"}), ""),
     ] {
         let nodes = json!({
             "body": art(), "arm": art(), "hand": art(), "man": man(), "cup": {"op": "cup"}, "hidden": art(),
             "sound": {"op": "audio", "params": {"src": "none.wav"}},
-            "out": {"op": "over", "inputs": ["man", "cup", "body"]},
+            "rh": {"op": "hand", "params": {"pose": "grip"}},
+            "out": {"op": "over", "inputs": ["man", "cup", "body", "rh"]},
             "holds": snap(json!([line]))});
         let (_, bad) = lay(&film(nodes, cup.clone()));
         match why {

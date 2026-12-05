@@ -243,7 +243,7 @@ pub(super) const OPS: &[OpSchema] = &[
     },
     OpSchema {
         name: "hand",
-        summary: "a close-up hand drawn as one shape from a posed 3D skeleton (wrist, palm, three bones a finger, a thumb), turned and seen as the camera sees it: one outline under a `toon`, fingers always joined to the palm, lines where fingers touch, nails that face the camera. Items move it between poses, press its fingers and put a fingertip on a point. For hands bigger than about 60 px; people's own hands at a distance stay as they are",
+        summary: "a close-up hand drawn as one shape from a posed 3D skeleton (wrist, palm, three bones a finger, a thumb), turned and seen as the camera sees it: one outline under a `toon`, fingers always joined to the palm, lines where fingers touch, nails that face the camera. Items move it between poses, press its fingers and put a fingertip on a point. The names `point` takes are its points to stick things to (`hand.grip`), each facing its way for `turn`. For hands bigger than about 60 px; people's own hands at a distance stay as they are",
         ports: &["sleeve"],
         params: &[
             ("side", "enum(right|left)", "right", "which hand"),
