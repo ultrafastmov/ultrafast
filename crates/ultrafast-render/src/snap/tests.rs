@@ -1523,17 +1523,18 @@ fn jumps_and_things_left_in_the_air_are_named() {
             "out": {"op": "over", "inputs": ["man", "cup_at"]},
             "holds": snap(items)})
     };
-    // Taken from 120 px away, at once.
-    let found = said(
-        nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2}])),
-        json!({}),
-    );
-    one(
-        &found,
-        &[
-            "`cup_at` jumps 120 px as it is taken to `man.hand_near` at 2.0 s",
-            "`before`",
-        ],
+    // Taken from 120 px away, at once: the hand gets there first.
+    let at_once = json!([{"what": "cup_at", "to": "man.hand_near", "from": 2}]);
+    assert_eq!(said(nodes(at_once), json!({})), Vec::<String>::new());
+    // Out of its reach, it jumps.
+    let mut far = nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2}]));
+    far["cup_at"]["params"]["position"] = json!([1500, 300]);
+    let found = said(far, json!({}));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`cup_at` jumps") && m.contains("as it is taken to `man.hand_near` at 2.0 s")),
+        "{found:?}"
     );
     let slow = json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5}]);
     assert_eq!(said(nodes(slow), json!({})), Vec::<String>::new());
@@ -2424,6 +2425,66 @@ fn what_a_figure_does_goes_in_shots_in_a_film_and_in_cut_ins() {
         "shot": {"op": "sequence", "items": [{"source": "a", "duration": 0.5}, {"source": "b", "duration": 1.5, "from": 0.5}]},
         "out": {"op": "sequence", "items": [{"id": "X", "source": "shot", "duration": 2}]}});
     assert_eq!(said(cut_in, person_and_cup()), Vec::<String>::new());
+}
+
+/// A hand gets to what it is to take, and brings it to where it is left,
+/// whatever else its arm was told: nothing jumps. Its own reach, after,
+/// brings the point things hang from.
+#[test]
+fn a_hand_gets_to_what_it_takes_and_brings_it_where_it_is_left() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let nodes = json!({"dot": dot, "cup": dot,
+        "man": with(person(json!([500, 800]), json!([])), json!({"params": {"position": [500, 800], "gait": "idle",
+            "reach_arm_near": {"keys": [[0, [470, 640]], [6, [480, 650]]]}}})),
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [560, 690]}},
+        "out": {"op": "over", "inputs": ["man", "cup_at"]},
+        "holds": snap(json!([
+            {"what": "cup_at", "to": "man#hand_near", "from": 2, "until": 4, "offset": [6, 0]},
+            {"what": "cup_at", "to": [600, 650], "from": 4}]))});
+    let f = laid(&film(nodes.clone(), json!({})));
+    let cup = |t: f64| lands(&f, "cup", [0.0, 0.0], t);
+    // As it is taken and as it is left it moves no more than either side.
+    for t in [2.0, 4.0] {
+        let at = |k: f64| cup(t + k / 60.0);
+        let (step, usual) = (
+            far(at(-1.0), at(0.0)),
+            far(at(-2.0), at(-1.0)).max(far(at(0.0), at(1.0))),
+        );
+        assert!(step < 1.5 * usual + 0.5, "at {t}: {step} px against {usual}");
+    }
+    assert!(far(cup(1.0), [560.0, 690.0]) < 0.01);
+    assert!(far(cup(5.0), [600.0, 650.0]) < 0.01);
+    assert_eq!(said(nodes, json!({})), Vec::<String>::new());
+}
+
+/// A walking figure whose hand holds something doesn't swing that arm.
+#[test]
+fn an_arm_that_holds_something_does_not_swing_as_it_walks() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let walks = json!({"gait": "walk", "travel": {"keys": [[0, 0, "linear"], [6, 900]]}});
+    let mut man = with(person(json!([300, 800]), json!([])), json!({"params": walks}));
+    man["params"]["position"] = json!([300, 800]);
+    man["items"][6]["swing"] = json!(24);
+    man["items"][9]["swing"] = json!(-24);
+    let nodes = |holds: bool| {
+        let mut n = json!({"dot": dot, "cup": dot, "man": man, "out": {"op": "over", "inputs": ["man", "cup"]}});
+        if holds {
+            n["holds"] = snap(json!([{"what": "cup", "to": "man#hand_near"}]));
+        }
+        n
+    };
+    let swings = |holds: bool| {
+        let f = laid(&film(nodes(holds), json!({})));
+        let hand = |t: f64| lands_by(&f, "dot", "man/hand_near", [0.0, -176.0], t);
+        let shoulder = |t: f64| lands_by(&f, "dot", "man/arm_near", [0.0, -300.0], t);
+        let x: Vec<f64> = (0..120)
+            .map(|k| 2.0 + k as f64 / 60.0)
+            .map(|t| hand(t)[0] - shoulder(t)[0])
+            .collect();
+        x.iter().fold(f64::MIN, |a, b| a.max(*b)) - x.iter().fold(f64::MAX, |a, b| a.min(*b))
+    };
+    let (free, held) = (swings(false), swings(true));
+    assert!(free > 10.0 && held < 1.0, "{free} {held}");
 }
 
 /// What looks wrong with a walk is said, of the node written.

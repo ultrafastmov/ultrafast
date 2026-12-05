@@ -20,6 +20,7 @@
 
 mod acts;
 mod check;
+mod hands;
 mod places;
 mod solve;
 #[cfg(test)]
@@ -345,6 +346,13 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
     if !inspect && !used_by(doc) {
         return None;
     }
+    // Hands that things are stuck to are told so first.
+    let hands = {
+        let first = Scene::of(doc.clone());
+        let hands = hands::Hands::of(&first, written);
+        (hands.told(doc, &first), hands.lines)
+    };
+    let doc = hands.0.as_ref().unwrap_or(doc);
     let scene = Scene::of(doc.clone());
     let mut problems = Vec::new();
     let mut movers: Vec<Mover> = Vec::new();
@@ -384,6 +392,10 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                 lines.push((false, Some(k), graph, hold, Ok((g, what))));
             }
         }
+    }
+    for (g, hold) in hands.1 {
+        let what = scene.moved(g, &hold.what);
+        lines.push((false, None, g, hold, what));
     }
     for (touch, key, graph, hold, what) in lines {
         let bad = |message: String| Problem {

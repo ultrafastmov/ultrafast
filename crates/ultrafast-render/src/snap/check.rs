@@ -563,12 +563,15 @@ fn jumps(pair: &Pair, l: &Line, solved: &Solved) -> Vec<Problem> {
         let far = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]);
         let usual = far(a.0, b.0).max(far(c.0, d.0));
         let jump = far(b.0, c.0);
-        // (Something else may hold it by then.)
+        // (Something else may hold it by then.) A few px are seen.
         let here = solved.holding(When::at((f + 0.0) / fps));
-        if jump > 2.0 * usual + 2.0 * near(&fmt) && here != Stand::Free || jump > 4.0 * usual + 2.0 * near(&fmt) {
+        let seen = 0.4 * near(&fmt);
+        if jump > 2.0 * usual + seen && here != Stand::Free || jump > 4.0 * usual + 2.0 * near(&fmt) {
             let hint = match how {
-                "is taken to" => "`before` gives it time to get there",
-                _ => "`after` or the next line's `before` gives it time",
+                "is taken to" => "bring them nearer, so that the hand gets to it (`before` floats it there)",
+                _ => {
+                    "bring them nearer, so that the hand gets it there (`after` or the next line's `before` floats it)"
+                }
             };
             out.push(warning(
                 &l.hold.id,

@@ -5396,7 +5396,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "seconds it takes to get there, until `from`"
+                      "description": "seconds it takes to get there, until `from` (a thing a hand takes floats there: leave it out and the hand gets to it)"
                     },
                     "from": {
                       "anyOf": [
@@ -5410,7 +5410,7 @@
                           "$ref": "#/$defs/cue"
                         }
                       ],
-                      "description": "from when, seconds or a word cue"
+                      "description": "from when, seconds or a word cue; a hand it is stuck to gets to it by then, and brings it to where the next line puts it, so it doesn't jump"
                     },
                     "offset": {
                       "anyOf": [
@@ -5545,7 +5545,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "what is stuck: a thing (`cup`), a point of it (`cup.handle`), a bone (`man#hand_near`) or a param that is a point (`light.center`)"
+                      "description": "what is stuck: a thing (`cup`; a `transform` by its `anchor`), a point of it (`cup.handle`), a bone (`man#hand_near`) or a param that is a point (`light.center`)"
                     }
                   }
                 },
@@ -5620,7 +5620,7 @@
                           "$ref": "#/$defs/cue"
                         }
                       ],
-                      "description": "from when, seconds or a word cue"
+                      "description": "from when, seconds or a word cue; a hand it is stuck to gets to it by then, and brings it to where the next line puts it, so it doesn't jump"
                     },
                     "offset": {
                       "anyOf": [
@@ -5712,7 +5712,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "what is stuck: a thing (`cup`), a point of it (`cup.handle`), a bone (`man#hand_near`) or a param that is a point (`light.center`)"
+                      "description": "what is stuck: a thing (`cup`; a `transform` by its `anchor`), a point of it (`cup.handle`), a bone (`man#hand_near`) or a param that is a point (`light.center`)"
                     },
                     "within": {
                       "anyOf": [
