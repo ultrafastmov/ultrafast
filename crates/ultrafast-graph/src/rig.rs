@@ -9,9 +9,11 @@
 use crate::computed::Motion;
 use crate::{Item, Node, Param};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 
 mod acts;
 mod body;
+mod gait;
 mod things;
 
 pub use things::{GOES, THINGS, goes_by, handled, with_holds};
@@ -30,6 +32,16 @@ pub const PER_DRAPE: usize = 15;
 /// And after those, for each with other art while it holds something, the
 /// scale of its own art and of that.
 pub const PER_GRIP: usize = 4;
+
+/// Begins a param the engine gives a figure while a thing is stuck to one of
+/// its hands (`holds_arm_near`): 0..1, and that arm doesn't swing as it walks.
+pub const HOLDS: &str = "holds_";
+
+/// How tall a figure is taken to be (metres) unless it says (`tall`): a
+/// grown person, or an animal at the shoulder; and how much of that is leg
+/// (as figures are drawn: their heads are big).
+const TALL: (f64, f64) = (1.7, 1.2);
+const LEGGY: (f64, f64) = (0.47, 0.62);
 
 type P = [f64; 2];
 
@@ -113,30 +125,6 @@ impl Gait {
         ("trot", Gait::Trot),
         ("gallop", Gait::Gallop),
     ];
-
-    /// The share of a stride a foot is on the ground.
-    fn down(self, legs: usize) -> f64 {
-        match (self, legs) {
-            (Gait::Walk, 0..=2) => 0.6,
-            (Gait::Walk, _) => 0.66,
-            (Gait::Run, _) => 0.36,
-            (Gait::Trot, _) => 0.48,
-            (Gait::Gallop, _) => 0.3,
-            _ => 1.0,
-        }
-    }
-
-    /// A stride's length, and how high feet lift, over a leg's length.
-    fn size(self, legs: usize) -> (f64, f64) {
-        match (self, legs) {
-            (Gait::Walk, 0..=2) => (1.15, 0.12),
-            (Gait::Walk, _) => (1.05, 0.14),
-            (Gait::Run, _) => (2.2, 0.34),
-            (Gait::Trot, _) => (1.5, 0.22),
-            (Gait::Gallop, _) => (3.0, 0.34),
-            _ => (1.0, 0.0),
-        }
-    }
 
     /// When in the stride a leg lands.
     fn lands(self, leg: Leg) -> f64 {
@@ -266,6 +254,11 @@ pub struct Rig {
     gait: Gait,
     legs: usize,
     seed: f64,
+    /// For each arm (near, far), how much something stuck to its hand keeps
+    /// it from swinging.
+    held: [Option<Param>; 2],
+    /// Every step it takes as it travels, once it is asked.
+    steps: Arc<RwLock<Option<Arc<gait::Plan>>>>,
 }
 
 /// An arm or leg that reaches for something.
@@ -588,8 +581,14 @@ impl Rig {
             gait,
             legs,
             seed: number(&n.params, "seed").unwrap_or(1.0),
+            held: [None, None],
+            steps: Default::default(),
         };
         rig.parts = Parts::of(&rig.bones, &rig.child, |b| rig.lower(b));
+        for side in 0..2 {
+            let arm = rig.parts.arms[side].map(|b| rig.bones[b].id.clone());
+            rig.held[side] = arm.and_then(|a| n.params.get(&format!("{HOLDS}{a}")).cloned());
+        }
         for a in &rig.acts {
             if let Some(why) = rig.lacks(a) {
                 bad.push(wrong(&a.name, why, true));
@@ -894,23 +893,180 @@ impl Rig {
         first.and_then(of).unwrap_or(100.0).max(1.0)
     }
 
-    /// How far along its stride it is, and how much it steps at all (0
-    /// standing, 1 under way), with a stride's length in its own px.
-    fn stride(&self, t: f64) -> (f64, f64, f64) {
-        let (long, _) = self.gait.size(self.legs);
-        let stride = self.num("stride", t, long * self.leg_length()).max(1.0);
-        let scale = self.num("scale", t, 1.0).abs().max(1e-6);
-        let travel = |t: f64| self.num("travel", t, 0.0) / scale;
-        let step = travel(t) / stride;
-        // Under way by how fast it goes: a figure that stops puts its feet
-        // together.
-        let over = 0.1;
-        let speed = (travel(t + over) - travel(t - over)).abs() / (2.0 * over);
-        let moving = match self.gait {
-            Gait::None | Gait::Idle => 0.0,
-            _ => smooth(speed / (0.35 * stride)),
+    /// Every step it takes as it travels, known at least until `t`; none
+    /// while it doesn't step.
+    fn plan(&self, t: f64) -> Option<Arc<gait::Plan>> {
+        if matches!(self.gait, Gait::None | Gait::Idle) || self.parts.legs.is_empty() {
+            return None;
+        }
+        let travel = self.params.get("travel").filter(|p| p.is_animated())?;
+        let known = |p: &Option<Arc<gait::Plan>>| p.as_ref().filter(|p| t <= p.until).cloned();
+        if let Some(p) = self.steps.read().ok().and_then(|p| known(&p)) {
+            return Some(p);
+        }
+        let mut kept = self.steps.write().ok()?;
+        if let Some(p) = known(&kept) {
+            return Some(p);
+        }
+        // (A `travel` that never ends is worked out further each time.)
+        let until = kept.as_ref().map_or(t, |p| 2.0 * p.until.max(t));
+        let two = self.legs <= 2;
+        let (tall, leggy) = match two {
+            true => (TALL.0, LEGGY.0),
+            false => (TALL.1, LEGGY.1),
         };
-        (step, moving, stride)
+        // (Two feet drawn apart step in one line.)
+        let drawn: Vec<f64> = (self.parts.legs.iter())
+            .map(|b| self.lower(*b).map_or(0.0, |(_, end)| end[0]))
+            .collect();
+        let middle = drawn.iter().sum::<f64>() / drawn.len().max(1) as f64;
+        let told = gait::Told {
+            gait: self.gait,
+            two,
+            lands: (self.parts.legs.iter())
+                .map(|b| self.bones[*b].leg.map_or(0.0, |l| self.gait.lands(l)))
+                .collect(),
+            ahead: drawn.iter().map(|x| if two { x - middle } else { 0.0 }).collect(),
+            leg: self.tall(),
+            metres: number(&self.params, "tall").unwrap_or(tall).max(0.1) * leggy,
+            travel,
+            scale: self.params.get("scale"),
+            stride: self.params.get("stride"),
+        };
+        let plan = Arc::new(gait::Plan::new(&told, until));
+        *kept = Some(plan.clone());
+        Some(plan)
+    }
+
+    /// What looks wrong with how it walks or runs, at moments it is seen
+    /// (its own seconds, in order): a sentence each, saying what to do.
+    pub fn walk_notes(&self, seen: &[f64]) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(&last) = seen.last() else {
+            return out;
+        };
+        let Some(plan) = self.plan(last) else {
+            return out;
+        };
+        let two = self.legs <= 2;
+        let what = match self.gait {
+            Gait::Run => "runs",
+            Gait::Trot => "trots",
+            Gait::Gallop => "gallops",
+            _ => "walks",
+        };
+        // (Where it clearly goes.)
+        let going: Vec<f64> = seen.iter().copied().filter(|t| plan.froude(*t) > 0.012).collect();
+        if going.len() >= 3 {
+            let mut fast: Vec<f64> = going.iter().map(|t| plan.froude(*t)).collect();
+            fast.sort_by(f64::total_cmp);
+            let v = fast[fast.len() / 2];
+            let at = going[going.len() / 2];
+            let mps = v * (gait::G * plan.leg_metres()).sqrt();
+            let tall = number(&self.params, "tall").unwrap_or(if two { TALL.0 } else { TALL.1 });
+            // Px of `travel` a second at a speed (over √(g × leg)).
+            let px = |v: f64| v / (plan.leg_metres() / gait::G).sqrt() * self.tall() * self.num("scale", at, 1.0).abs();
+            let (least, most) = self.gait.range(two);
+            let usual = self.gait.usual(two);
+            if let Some(stride) = self.params.get("stride") {
+                let rate = |t: f64| (plan.phase(t + 0.05) - plan.phase(t - 0.05)) / 0.1;
+                let mut rates: Vec<f64> = going.iter().map(|t| rate(*t)).collect();
+                rates.sort_by(f64::total_cmp);
+                let made = rates[rates.len() / 2];
+                let natural = self.gait.rate(two, v) * (gait::G / plan.leg_metres()).sqrt();
+                let k = if two { 2.0 } else { 1.0 };
+                let unit = if two { "steps" } else { "strides" };
+                if made > 1.4 * natural || made < 0.7 * natural {
+                    let s = stride.eval(at).and_then(|v| v.first().copied()).unwrap_or(0.0);
+                    out.push(format!(
+                        "`stride` {s:.0} has it take {:.1} {unit} a second at {mps:.2} m/s, where it would take about {:.1}: leave `stride` out and it steps as fast as it goes",
+                        k * made,
+                        k * natural
+                    ));
+                }
+            }
+            if v < least {
+                out.push(format!(
+                    "it {what} only {mps:.2} m/s (taken as {tall} m tall), too slowly to look like it: about {:.0} px of `travel` a second looks natural here. Give it more `travel`, or let it stand (`gait: idle`)",
+                    px(usual)
+                ));
+            } else if v > most {
+                let instead = match (self.gait, two) {
+                    (Gait::Walk, true) => "make it run (`gait: run`)",
+                    (Gait::Walk, false) => "make it trot (`gait: trot`)",
+                    (Gait::Trot, _) => "make it gallop (`gait: gallop`)",
+                    _ => "slow it down",
+                };
+                out.push(format!(
+                    "it {what} {mps:.2} m/s (taken as {tall} m tall), faster than anything {what}: {instead}, or give it less `travel` (about {:.0} px a second looks natural)",
+                    px(usual)
+                ));
+            }
+        }
+        // Backwards.
+        let back: Vec<f64> = seen
+            .iter()
+            .copied()
+            .filter(|t| plan.speed(*t) < 0.0 && plan.froude(*t) > 0.04)
+            .collect();
+        if back.len() >= 3 {
+            out.push(format!(
+                "it {what} backwards from {:.1} to {:.1} s: `travel` goes down there. `travel` is px the way it faces: let it grow, and `flip` the figure to go the other way",
+                back[0],
+                back[back.len() - 1]
+            ));
+        }
+        // Moved by its position, its feet slide.
+        if let Some(p) = self.params.get("position").filter(|p| p.is_animated()) {
+            let xs: Vec<f64> = (going.iter())
+                .filter_map(|t| p.eval(*t).and_then(|v| v.first().copied()))
+                .collect();
+            let (lo, hi) = xs.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+            if !xs.is_empty() && hi - lo > 0.05 * self.tall() * self.num("scale", last, 1.0).abs() {
+                out.push(format!(
+                    "its `position` moves while it {what}, so its feet slide: keep `position` still and move it with `travel`"
+                ));
+            }
+        }
+        // A start or a stop at full speed, from one frame to the next.
+        let speed = |a: f64, b: f64| (self.went(b, &plan) - self.went(a, &plan)) / (b - a).max(1e-9);
+        let most = seen.windows(2).map(|w| speed(w[0], w[1]).abs()).fold(0.0, f64::max);
+        for w in seen.windows(3) {
+            let (a, b) = (speed(w[0], w[1]).abs(), speed(w[1], w[2]).abs());
+            let near = (w[2] - w[0]) < 0.1;
+            if near && most > 0.0 && plan.froude(w[1]).max(plan.froude(w[2])) > 0.1 {
+                if a < 0.05 * most && b > 0.5 * most {
+                    out.push(format!(
+                        "it sets off at full speed at {:.1} s, so its body jolts: ease `travel` in (\"in_out_sine\" on the key it sets off from)",
+                        w[1]
+                    ));
+                    break;
+                }
+                if a > 0.5 * most && b < 0.05 * most {
+                    out.push(format!(
+                        "it stops dead at {:.1} s, so its body jolts: ease `travel` out (\"in_out_sine\" on the key before it stops)",
+                        w[1]
+                    ));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// How high its hips are as it stands, own px: its leg and its foot.
+    fn tall(&self) -> f64 {
+        match self.parts.leg > 0.0 {
+            true => self.parts.leg + self.parts.ankle,
+            false => self.leg_length(),
+        }
+    }
+
+    /// Own px it has gone at `t` the way it faces, for its feet: what a
+    /// `travel` that starts over jumped taken out.
+    fn went(&self, t: f64, plan: &gait::Plan) -> f64 {
+        let scale = self.num("scale", t, 1.0).abs().max(1e-6);
+        self.num("travel", t, 0.0) / scale - plan.jumped(t)
     }
 
     /// How far ahead of and behind a leg's end its foot goes, for one whose
@@ -940,42 +1096,43 @@ impl Rig {
 
     /// Where a leg's foot is, from where it stands at rest (in its own
     /// space), whether it is on the ground, and the foot's pitch.
+    #[cfg(test)]
     fn foot(&self, b: usize, t: f64) -> (P, bool, f64) {
-        let Some(leg) = self.bones[b].leg else {
-            return ([0.0; 2], true, 0.0);
+        let (at, down, pitch, ..) = self.stepping(b, t);
+        (at, down, pitch)
+    }
+
+    /// The same, how much (0..1) a foot on the ground is about to lift, and
+    /// how much it holds the body down.
+    fn stepping(&self, b: usize, t: f64) -> (P, bool, f64, f64, f64) {
+        let (Some(_), Some(plan)) = (self.bones[b].leg, self.plan(t)) else {
+            return ([0.0; 2], true, 0.0, 0.0, 1.0);
         };
-        let (step, moving, stride) = self.stride(t);
-        if moving <= 0.0 {
-            return ([0.0; 2], true, 0.0);
-        }
-        let down = self.gait.down(self.legs);
-        let (_, high) = self.gait.size(self.legs);
-        let lift = self.num("lift", t, high * self.leg_length());
-        let u = (step - self.gait.lands(leg)).rem_euclid(1.0);
-        let half = stride * down / 2.0;
-        // It comes down on its heel, rolls, and goes up on its toes.
+        let Some(j) = self.parts.legs.iter().position(|l| *l == b) else {
+            return ([0.0; 2], true, 0.0, 0.0, 1.0);
+        };
+        let f = plan.foot(j, t, self.went(t, &plan));
+        // It comes down on its heel, rolls, and goes up on its toes: less so
+        // as it goes slowly.
         let (heel, toes) = match (self.gait, self.legs) {
             (Gait::Walk, 0..=2) => (-0.26, 0.6),
             (Gait::Run, 0..=2) => (-0.1, 0.8),
             (Gait::Walk, _) => (-0.1, 0.4),
             _ => (-0.1, 0.5),
         };
-        let from = |x: f64, pitch: f64| add([x, 0.0], self.rolled(b, pitch));
-        let (at, stands, pitch) = if u < down {
-            // On the ground, it goes back just as the body goes forward.
-            let w = u / down;
-            let pitch = heel * (1.0 - smooth(w / 0.16)) + toes * smooth((w - 0.66) / 0.34).powf(1.2);
-            (from(half - stride * u, pitch * moving), true, pitch)
-        } else {
-            let v = (u - down) / (1.0 - down);
-            let pitch = toes * (1.0 - smooth(v / 0.5)) + heel * smooth((v - 0.55) / 0.4);
-            let (a, z) = (from(-half, toes * moving), from(half, heel * moving));
-            let x = a[0] + (z[0] - a[0]) * smooth(v.powf(1.1));
-            let y = a[1] + (z[1] - a[1]) * smooth(v);
-            let up = lift * (std::f64::consts::PI * v.powf(0.8)).sin().max(0.0).powf(1.2);
-            ([x, y - up], false, pitch)
+        let much = 0.35 + 0.65 * plan.vigor(t).min(1.0);
+        let pitch = (heel * f.heel + toes * f.toes) * much;
+        let up = f.arc * self.num("lift", t, f.lift);
+        // (A leg with a foot comes up on its toes, and has let go of the
+        // ground once it lifts: one without lets go a little later.)
+        let footed = self.sole(b).is_some();
+        let lifts = if f.down && footed { f.toes } else { 0.0 };
+        let holds = match (f.down, footed) {
+            (true, _) => 1.0 - lifts,
+            (false, true) => 0.0,
+            (false, false) => 1.0 - smooth(f.swing / 0.3),
         };
-        ([at[0] * moving, at[1] * moving.min(1.0)], stands, pitch * moving)
+        (add([f.x, -up], self.rolled(b, pitch)), f.down, pitch, lifts, holds)
     }
 
     /// How far off the ground the whole figure is: only while no foot is on
@@ -987,20 +1144,14 @@ impl Rig {
             Gait::Trot => 0.03,
             _ => return 0.0,
         };
-        let (step, moving, _) = self.stride(t);
-        let down = self.gait.down(self.legs);
-        // Since the last foot left the ground, and until the next lands.
-        let (mut since, mut until) = (f64::MAX, f64::MAX);
-        for leg in self.bones.iter().filter_map(|b| b.leg) {
-            let u = (step - self.gait.lands(leg)).rem_euclid(1.0);
-            if u < down {
-                return 0.0;
-            }
-            since = since.min(u - down);
-            until = until.min(1.0 - u);
-        }
-        let up = (std::f64::consts::PI * since / (since + until).max(1e-9)).sin();
-        high * self.leg_length() * up * up * moving
+        let Some(plan) = self.plan(t) else {
+            return 0.0;
+        };
+        let Some((since, until)) = plan.flight(t) else {
+            return 0.0;
+        };
+        let up = (std::f64::consts::PI * (t - since) / (until - since).max(1e-9)).sin();
+        high * self.leg_length() * up * up * plan.vigor(t).min(1.0)
     }
 
     /// A body by its poses and its joints' own params, at `t`.
@@ -1031,22 +1182,151 @@ impl Rig {
                 shift[b] = two(s);
             }
         }
-        let (step, moving, _) = self.stride(t);
+        let plan = self.plan(t);
+        if let Some(plan) = &plan {
+            self.swing(t, plan, turn);
+        }
+        for a in turn.iter_mut() {
+            *a = a.to_radians();
+        }
+        if let Some(plan) = &plan {
+            let lean = self.leaning(t, plan);
+            if lean != 0.0 {
+                self.leans(&mut body, lean, 0.7, 0.8);
+            }
+        }
+        body
+    }
+
+    /// How its bones swing as it goes (degrees): its arms against its legs,
+    /// as much as it goes fast and they are free (not holding, reaching or
+    /// posed to); anything else that swings with its strides.
+    fn swing(&self, t: f64, plan: &gait::Plan, turn: &mut [f64]) {
+        use std::f64::consts::TAU;
+        let vigor = plan.vigor(t);
+        let going = smooth(vigor / 0.3);
+        let phase = plan.phase(t);
+        let run = self.gait == Gait::Run;
+        let much = match run {
+            true => (1.25 * vigor.powf(0.8)).min(1.6),
+            false => (0.75 * vigor.powf(1.3)).min(1.0),
+        };
+        let apart = self.apart(t, plan);
         for (b, bone) in self.bones.iter().enumerate() {
-            turn[b] += bone.swing * moving * (step * std::f64::consts::TAU).cos();
+            if bone.swing == 0.0 {
+                continue;
+            }
+            let side = self.parts.arms.iter().position(|a| *a == Some(b));
+            match (side, apart) {
+                (Some(side), Some(apart)) => {
+                    // (An arm posed to hold something or to point, its elbow
+                    // bent or the arm raised, is doing that.)
+                    let fore = self.child[b].map_or(0.0, |l| turn[l]);
+                    let posed = smooth((fore.abs() - 35.0) / 20.0).max(smooth((turn[b].abs() - 30.0) / 20.0));
+                    let free = (1.0 - self.arm_busy(side, b, t)) * (1.0 - posed);
+                    // Back as the leg on its side is forward, whichever way
+                    // its `swing` is written.
+                    let way = if side == 0 { 1.0 } else { -1.0 };
+                    let a = bone.swing.abs() * much * apart * way * free;
+                    turn[b] += a;
+                    // Its elbow bends as it swings forward; running, always.
+                    if let Some(low) = self.child[b] {
+                        let bent = if run { 75.0 } else { 6.0 } * going;
+                        turn[low] -= (0.45 * (-a).max(0.0) + bent) * free;
+                    }
+                }
+                _ => turn[b] += bone.swing * going * (phase * TAU).cos(),
+            }
         }
         // A gallop rocks the body.
         if self.gait == Gait::Gallop {
             for (b, bone) in self.bones.iter().enumerate() {
                 if bone.parent.is_none() {
-                    turn[b] += 4.0 * moving * ((step - 0.1) * std::f64::consts::TAU).sin();
+                    turn[b] += 4.0 * going * ((phase - 0.1) * TAU).sin();
                 }
             }
         }
-        for a in turn.iter_mut() {
-            *a = a.to_radians();
+    }
+
+    /// How far its near foot is ahead of its far one, over a step: -1..1, a
+    /// little more as it slows down. None without a near and a far leg.
+    fn apart(&self, t: f64, plan: &gait::Plan) -> Option<f64> {
+        let leg = |which: Leg| (self.parts.legs.iter()).position(|b| self.bones[*b].leg == Some(which));
+        let (near, far) = (leg(Leg::Near)?, leg(Leg::Far)?);
+        let went = self.went(t, plan);
+        let x = |j: usize| plan.foot(j, t, went).x;
+        let step = (0.5 * plan.stride(t)).max(0.12 * self.tall());
+        Some(((x(near) - x(far)) / step).clamp(-1.15, 1.15))
+    }
+
+    /// How much an arm is kept from swinging, 0..1: it holds something or is
+    /// on its way to, or it reaches for something.
+    fn arm_busy(&self, side: usize, arm: usize, t: f64) -> f64 {
+        let of = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
+        let held = self.held[side].as_ref().map_or(0.0, of);
+        // (A reach that a hold works out goes with its arm anyway.)
+        let reach = match &self.bones[arm].reach {
+            Some((p, mix)) if !matches!(p, Param::Computed(_)) => mix.as_ref().map_or(1.0, of),
+            _ => 0.0,
+        };
+        self.busy(side, t).max(held).max(reach).clamp(0.0, 1.0)
+    }
+
+    /// Degrees it leans forward as it walks or runs: more as it goes faster,
+    /// and as it speeds up (back as it slows down).
+    fn leaning(&self, t: f64, plan: &gait::Plan) -> f64 {
+        let vigor = plan.vigor(t);
+        let much = match (self.gait, self.legs) {
+            (Gait::Walk, 0..=2) => 2.5 * vigor.min(1.6),
+            (Gait::Run, 0..=2) => 5.0 + 3.0 * vigor.min(2.0),
+            _ => return 0.0,
+        };
+        let way = plan.speed(t).signum();
+        let speeding = (1.2 * plan.metres(plan.speeding(t)) * way).clamp(-3.0, 3.5);
+        (much + speeding) * way * smooth(vigor / 0.3)
+    }
+
+    /// How low its body goes as it steps (own px): as a foot comes down, as
+    /// low as its legs need it, and as high as soft knees let it between; as
+    /// much as it goes fast. A run comes down onto a bent leg.
+    fn bob(&self, t: f64, plan: &gait::Plan) -> f64 {
+        use std::f64::consts::{PI, TAU};
+        if self.legs > 2 {
+            return 0.0;
         }
-        body
+        let (tall, vigor) = (self.tall(), plan.vigor(t));
+        let (before, after) = plan.landings(t);
+        if !(before.is_finite() && after.is_finite()) || after - before > 1.5 {
+            return 0.0;
+        }
+        let u = ((t - before) / (after - before)).clamp(0.0, 1.0);
+        match self.gait {
+            Gait::Walk => {
+                let much = 0.035 * tall * vigor.clamp(0.0, 1.15).powf(1.5);
+                // (Its knees give a little; its legs do the rest as a foot
+                // comes down.)
+                let soft = |at: f64| (self.needs(at) - much).clamp(0.0, 0.025 * tall);
+                let knees = soft(before) + (soft(after) - soft(before)) * u;
+                knees + much * (0.5 + 0.5 * (TAU * u).cos())
+            }
+            Gait::Run => 0.05 * tall * smooth(vigor / 0.3) * (PI * (u / 0.75).min(1.0)).sin(),
+            _ => 0.0,
+        }
+    }
+
+    /// How far its hips must come down at `t` for its feet to stay where they
+    /// step, standing as drawn.
+    fn needs(&self, t: f64) -> f64 {
+        let mut sink = 0.0f64;
+        for &b in &self.parts.legs {
+            let Some((low, end)) = self.lower(b) else { continue };
+            let knee = self.bones[low].pivot;
+            let long = (length(sub(knee, self.bones[b].pivot)) + length(sub(end, knee))) * 0.999;
+            let (off, _, _, _, holds) = self.stepping(b, t);
+            let d = sub(add(end, off), self.bones[b].pivot);
+            sink = sink.max((d[1] - (long * long - d[0] * d[0]).max(0.0).sqrt()) * holds);
+        }
+        sink
     }
 
     /// How much its feet keep to the ground.
@@ -1064,11 +1344,14 @@ impl Rig {
         let of = |(b, bone): (usize, &Bone)| {
             bone.leg?;
             let (low, end) = self.lower(b)?;
-            let (off, stands, pitch) = self.foot(b, t);
+            let (off, stands, pitch, lifts, holds) = self.stepping(b, t);
             let air = if stands { 0.0 } else { self.air(t) };
             let step = Stand {
                 to: add(end, sub(off, [0.0, air])),
                 pitch,
+                down: stands,
+                lifts,
+                holds,
             };
             let Some(posed) = &posed else { return Some(step) };
             let at = &posed[low];
@@ -1077,6 +1360,9 @@ impl Rig {
             Some(Stand {
                 to: body::mid(as_posed, step.to, planted),
                 pitch: mixed(pitch, step.pitch, planted),
+                down: step.down,
+                lifts: step.lifts * planted,
+                holds: 1.0 - (1.0 - step.holds) * planted,
             })
         };
         self.bones.iter().enumerate().map(of).collect()
@@ -1101,6 +1387,9 @@ impl Rig {
         }
         let stands = self.stands(t, &body);
         self.act(t, &mut body, &stands);
+        // (A foot in the air as it walks bends its knee as it likes, unless
+        // what it does puts it somewhere.)
+        let told: Vec<bool> = body.ends.iter().map(Option::is_some).collect();
         let bent = self.lean(t, &mut body, reach);
         // Feet: from where they stand to where what it does puts them.
         for (b, stand) in stands.iter().enumerate() {
@@ -1129,6 +1418,7 @@ impl Rig {
                 let (Some(_), Some((low, end)), Some(foot)) = (bone.leg, self.lower(b), body.ends[b]) else {
                     continue;
                 };
+
                 let knee = self.bones[low].pivot;
                 let long = (length(sub(knee, bone.pivot)) + length(sub(end, knee))) * 0.999;
                 let to = match self.air(t) {
@@ -1137,10 +1427,39 @@ impl Rig {
                 };
                 let d = sub(to, up[b].at);
                 let most = (long * long - d[0] * d[0]).max(0.0).sqrt();
-                sink = f64::max(sink, d[1] - most);
+                // (A foot about to lift has its heel come up; one in the air
+                // bends its knee as it likes.)
+                let holds = stands[b].filter(|_| !told[b]).map_or(1.0, |s| s.holds);
+                sink = f64::max(sink, (d[1] - most) * holds);
+            }
+            // It rises and falls as it steps.
+            if let Some(plan) = self.plan(t) {
+                let bob = self.bob(t, &plan);
+                if bob > 0.0 {
+                    let soft = 0.01 * self.tall();
+                    sink = 0.5 * (sink + bob + ((sink - bob).powi(2) + soft * soft).sqrt());
+                }
             }
             sink -= self.air(t);
-            body.whole[1] += sink * planted * (1.0 - body.held_up);
+            let down = sink * planted * (1.0 - body.held_up);
+            body.whole[1] += down;
+            // A foot about to lift that its leg no longer reaches comes up on
+            // its toes where it is: it doesn't slide.
+            for (b, bone) in self.bones.iter().enumerate() {
+                let (Some(_), Some((low, end)), Some(foot)) = (bone.leg, self.lower(b), body.ends[b].as_mut()) else {
+                    continue;
+                };
+                if told[b] || stands[b].is_none_or(|s| s.lifts <= 0.0) {
+                    continue;
+                }
+                let knee = self.bones[low].pivot;
+                let long = (length(sub(knee, bone.pivot)) + length(sub(end, knee))) * 0.999;
+                let hip = add(up[b].at, [0.0, down]);
+                let d = sub(foot.to, hip);
+                if length(d) > long && d[0].abs() < long {
+                    foot.to[1] = hip[1] + (long * long - d[0] * d[0]).sqrt();
+                }
+            }
         }
         (body, stands, bent)
     }

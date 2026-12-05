@@ -15897,7 +15897,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "something it does, by the moment `at`"
+                      "description": "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps"
                     },
                     "drape": {
                       "anyOf": [
@@ -16124,7 +16124,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "a bone: degrees it swings with each stride (arms: 20 and -20)"
+                      "description": "a bone: degrees it swings with each stride; an arm swings against the legs, this far at a brisk walk, less slowly, not while it holds, reaches or is posed to (arms: 20)"
                     },
                     "tip": {
                       "anyOf": [
@@ -16421,7 +16421,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "how its legs step as it travels; idle: feet stay where they stand; none: legs are joints like any others. Default: none."
+                    "description": "how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none."
                   },
                   "in_place": {
                     "anyOf": [
@@ -16463,7 +16463,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "px feet lift. Default: by its gait and legs."
+                    "description": "px feet lift. Default: by its steps."
                   },
                   "look": {
                     "anyOf": [
@@ -16605,7 +16605,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "px a stride takes it, before `scale`. Default: by its gait and legs."
+                    "description": "px a stride (two steps) takes it, before `scale`; leave it out: it steps as people do at that speed. Default: as fast as it goes."
                   },
                   "talk": {
                     "anyOf": [
@@ -16621,6 +16621,20 @@
                     ],
                     "description": "0..1, how much its mouth chatters. Default: 0."
                   },
+                  "tall": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "metres it stands (four legs: at the shoulder), for how quickly it steps: a child about 1.2. Default: 1.7 (four legs: 1.2)."
+                  },
                   "travel": {
                     "anyOf": [
                       {
@@ -16633,7 +16647,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "px it has gone the way it faces; animate it, and feet stay where they land. Default: 0."
+                    "description": "px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0."
                   }
                 },
                 "type": "object"

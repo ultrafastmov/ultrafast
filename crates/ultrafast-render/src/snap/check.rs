@@ -267,6 +267,9 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
             if n.params.keys().any(|k| k.starts_with("reach_")) {
                 jobs.push(Job::Figure(g, id, lines));
             }
+            if steps(n) {
+                jobs.push(Job::Walk(g, id));
+            }
         }
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 6);
@@ -286,9 +289,18 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
     });
     let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
     found.sort_by_key(|(k, _)| *k);
+    // (A figure a shot shows through two cameras is said of once.)
+    let mut walks: BTreeSet<(String, String)> = BTreeSet::new();
     for p in found.into_iter().flat_map(|(_, said)| said) {
-        if !out.contains(&p) {
+        let own = p.node.rsplit('/').next().unwrap_or(&p.node).to_string();
+        let walk = p.message.starts_with(WALK);
+        if !out.contains(&p) && (!walk || walks.insert((own, p.message.clone()))) {
             out.push(p);
+        }
+    }
+    for p in &mut out {
+        if let Some(m) = p.message.strip_prefix(WALK) {
+            p.message = m.to_string();
         }
     }
     let mut rings: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -323,6 +335,8 @@ enum Job<'a> {
     Line(&'a Mover, usize),
     /// A figure whose limbs were told where to reach, but for these.
     Figure(usize, &'a String, Vec<usize>),
+    /// A figure that steps as it travels.
+    Walk(usize, &'a String),
 }
 
 impl Job<'_> {
@@ -331,8 +345,55 @@ impl Job<'_> {
             Job::Touch(l) => touch(laid, l),
             Job::Line(m, k) => line(laid, m, *k),
             Job::Figure(g, id, lines) => figure(laid, *g, id, lines),
+            Job::Walk(g, id) => walks(laid, *g, id),
         }
     }
+}
+
+/// Marks what is said of how a figure walks until it is said once.
+const WALK: &str = "\u{3}";
+
+/// Whether a node is a figure, or a part that is one, that steps as it
+/// travels.
+fn steps(n: &ultrafast_graph::Node) -> bool {
+    let gait =
+        matches!(n.params.get("gait"), Some(Param::Text(g)) if ["walk", "run", "trot", "gallop"].contains(&g.as_str()));
+    gait && n.params.get("travel").is_some_and(Param::is_animated)
+}
+
+/// What looks wrong with how a figure walks, where it is seen.
+fn walks(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
+    let scene = laid.scene;
+    let top = laid.top(g, id);
+    let Some(rig) = scene.rig(g, id).filter(|_| laid.seen(&top) > 0) else {
+        return Vec::new();
+    };
+    let chain = scene.clock(g, id);
+    let fmt = scene.doc.format;
+    let ways: Vec<Shows> = (0..laid.seen(&top)).map(|k| laid.shows(&[(&top, k)])).collect();
+    let seen: Vec<f64> = (0..fmt.frame_count())
+        .map(|f| When::at(fmt.time_of(f)))
+        .filter(|when| ways.iter().any(|w| w.at(*when)))
+        .map(|when| local(&chain, when.t))
+        .collect();
+    // Named as the film names it: a part that is a figure, by the part.
+    let part = scene.graphs[g]
+        .component
+        .as_ref()
+        .and_then(|c| scene.doc.components.get(c));
+    let whole = part.is_some_and(|c| c.rest.as_deref() == Some(id) || c.output == id);
+    let shot = scene.graphs[g]
+        .component
+        .as_ref()
+        .is_none_or(|c| c.starts_with("sequence:"));
+    let called = match &scene.graphs[g].of {
+        Some((up, at)) if whole && !shot => format!("{}{at}", scene.graphs[*up].prefix),
+        _ => format!("{}{id}", scene.graphs[g].prefix),
+    };
+    let called = called.strip_suffix('/').unwrap_or(&called).to_string();
+    (rig.walk_notes(&seen).into_iter())
+        .map(|m| warning(&called, format!("{WALK}{m}")))
+        .collect()
 }
 
 /// Px of the frame that are seen as touching.
@@ -633,7 +694,9 @@ pub(super) fn wanted(doc: &ultrafast_graph::Document) -> bool {
     // (What figures do asks for holds.)
     let does = |n: &ultrafast_graph::Node| ultrafast_graph::rig::names_things(&n.items);
     let any = |nodes: &std::collections::BTreeMap<String, ultrafast_graph::Node>| {
-        nodes.values().any(|n| super::used_by_node(n) || reaches(n) || does(n))
+        nodes
+            .values()
+            .any(|n| super::used_by_node(n) || reaches(n) || does(n) || steps(n))
     };
     any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
 }

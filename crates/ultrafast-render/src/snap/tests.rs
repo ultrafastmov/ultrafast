@@ -2371,3 +2371,32 @@ fn what_is_drawn_on_a_thing_is_stretched_with_it() {
         }
     }
 }
+
+/// What looks wrong with a walk is said, of the node written.
+#[test]
+fn a_walk_that_looks_wrong_is_said() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let parts = json!({"person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}}});
+    let walker = |more: Json| {
+        let mut p = json!({"position": [300, 900], "gait": "walk", "travel": {"keys": [[0, 0, "linear"], [6, 1200]]}});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        json!({"dot": dot, "man": {"op": "person", "params": p}, "out": {"op": "over", "inputs": ["man"]}})
+    };
+    assert_eq!(said(walker(json!({})), parts.clone()), Vec::<String>::new());
+    let found = said(walker(json!({"stride": 40})), parts.clone());
+    one(&found, &["man: ", "`stride` 40 has it take", "leave `stride` out"]);
+    let found = said(
+        walker(json!({"travel": {"keys": [[0, 0, "linear"], [6, 60]]}})),
+        parts.clone(),
+    );
+    one(&found, &["man: it walks only", "Give it more `travel`"]);
+    let found = said(
+        walker(json!({"travel": {"keys": [[0, 0, "linear"], [6, -1200]]}})),
+        parts,
+    );
+    one(&found, &["man: it walks backwards"]);
+}

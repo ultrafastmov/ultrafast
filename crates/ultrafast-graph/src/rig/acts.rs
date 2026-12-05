@@ -283,11 +283,17 @@ fn step(x: f64) -> (f64, f64) {
     (smooth((x / 0.92).min(1.0).powf(1.15)), bump(x.powf(0.8)).powi(2))
 }
 
-/// Where a leg stands by itself: its end, and the turn of its foot.
+/// Where a leg stands by itself: its end, and the turn of its foot; whether
+/// that is on the ground (not a step in the air), how much it is about to
+/// lift (its heel comes up), and how much it holds the body down to where it
+/// reaches (a foot that has just lifted still does, a little).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stand {
     pub to: P,
     pub pitch: f64,
+    pub down: bool,
+    pub lifts: f64,
+    pub holds: f64,
 }
 
 /// Where a hand is, by what it does.
@@ -615,7 +621,7 @@ impl Rig {
 
     /// Leans it `deg` forward; its head and arms keep `head` and `arms` of
     /// that back.
-    fn leans(&self, body: &mut Body, deg: f64, head: f64, arms: f64) {
+    pub(super) fn leans(&self, body: &mut Body, deg: f64, head: f64, arms: f64) {
         let r = deg.to_radians();
         body.tipped += r;
         for &(b, much) in &self.parts.spine {
@@ -1082,7 +1088,7 @@ impl Rig {
     }
 
     /// How much a hand holds something at `t`, or is on its way to: 0..1.
-    fn busy(&self, side: usize, t: f64) -> f64 {
+    pub(super) fn busy(&self, side: usize, t: f64) -> f64 {
         let mut on = 0.0;
         let mut goes = |to: f64, from: f64| on += (to - on) * smooth((t - from) / 0.25);
         for a in self.acts.iter().filter(|a| a.arms[side]) {

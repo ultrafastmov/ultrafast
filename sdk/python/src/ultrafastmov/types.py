@@ -1305,10 +1305,10 @@ class RigParams(TypedDict, total=False):
     blink: Union[float, Animated, ComponentParam]  # 1: it blinks now and then. Default: 0.
     breathe: Union[float, Animated, ComponentParam]  # how much it breathes; 1 is calm. Default: 0.
     flip: Union[bool, Animated, ComponentParam]  # it faces left. Default: false.
-    gait: Union[Literal['none', 'idle', 'walk', 'run', 'trot', 'gallop'], Animated, ComponentParam]  # how its legs step as it travels; idle: feet stay where they stand; none: legs are joints like any others. Default: none.
+    gait: Union[Literal['none', 'idle', 'walk', 'run', 'trot', 'gallop'], Animated, ComponentParam]  # how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none.
     in_place: Union[bool, Animated, ComponentParam]  # it steps, and `travel` does not move it. Default: false.
     lean: Union[float, Animated, ComponentParam]  # 0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm. Default: 1.
-    lift: Union[float, Animated, ComponentParam]  # px feet lift. Default: by its gait and legs.
+    lift: Union[float, Animated, ComponentParam]  # px feet lift. Default: by its steps.
     look: Union[float, Vec2, Animated, ComponentParam, PointName]  # the point of the scene its head and eyes turn to, px
     look_amount: Union[float, Animated, ComponentParam]  # 0..1. Default: 1.
     mouth: Union[float, Animated, ComponentParam]  # 0..1, how open its mouth is; drive it with {"audio": ...} to follow a voice. Default: 0.
@@ -1316,9 +1316,10 @@ class RigParams(TypedDict, total=False):
     position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where it stands px. Default: [0,0].
     scale: Union[float, Animated, ComponentParam]  # size. Default: 1.
     seed: Union[float, Animated, ComponentParam]  # other blinks and chatter. Default: 1.
-    stride: Union[float, Animated, ComponentParam]  # px a stride takes it, before `scale`. Default: by its gait and legs.
+    stride: Union[float, Animated, ComponentParam]  # px a stride (two steps) takes it, before `scale`; leave it out: it steps as people do at that speed. Default: as fast as it goes.
     talk: Union[float, Animated, ComponentParam]  # 0..1, how much its mouth chatters. Default: 0.
-    travel: Union[float, Animated, ComponentParam]  # px it has gone the way it faces; animate it, and feet stay where they land. Default: 0.
+    tall: Union[float, Animated, ComponentParam]  # metres it stands (four legs: at the shoulder), for how quickly it steps: a child about 1.2. Default: 1.7 (four legs: 1.2).
+    travel: Union[float, Animated, ComponentParam]  # px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0.
 
 
 class DropShadowParams(TypedDict, total=False):

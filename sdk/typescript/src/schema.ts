@@ -2950,13 +2950,13 @@ export interface RigParams {
   breathe?: Param<number>;
   /** it faces left. Default: false. */
   flip?: Param<boolean>;
-  /** how its legs step as it travels; idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
+  /** how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
   gait?: Param<"none" | "idle" | "walk" | "run" | "trot" | "gallop">;
   /** it steps, and `travel` does not move it. Default: false. */
   in_place?: Param<boolean>;
   /** 0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm. Default: 1. */
   lean?: Param<number>;
-  /** px feet lift. Default: by its gait and legs. */
+  /** px feet lift. Default: by its steps. */
   lift?: Param<number>;
   /** the point of the scene its head and eyes turn to, px */
   look?: Param<number | [number, number] | PointName>;
@@ -2972,11 +2972,13 @@ export interface RigParams {
   scale?: Param<number>;
   /** other blinks and chatter. Default: 1. */
   seed?: Param<number>;
-  /** px a stride takes it, before `scale`. Default: by its gait and legs. */
+  /** px a stride (two steps) takes it, before `scale`; leave it out: it steps as people do at that speed. Default: as fast as it goes. */
   stride?: Param<number>;
   /** 0..1, how much its mouth chatters. Default: 0. */
   talk?: Param<number>;
-  /** px it has gone the way it faces; animate it, and feet stay where they land. Default: 0. */
+  /** metres it stands (four legs: at the shoulder), for how quickly it steps: a child about 1.2. Default: 1.7 (four legs: 1.2). */
+  tall?: Param<number>;
+  /** px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0. */
   travel?: Param<number>;
   /** Keys matching `^grip_.+$`: grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself. */
   [key: `grip_${string}`]: Param<number>;
