@@ -1145,6 +1145,13 @@ impl<'a> Laid<'a> {
                 return Err(format!("`{id}` is not in the picture"));
             };
             if *part == Part::Itself {
+                // (A transform's own point is the anchor it says: the point
+                // of what it shows that it puts at its `position`.)
+                let anchor = n
+                    .params
+                    .get("anchor")
+                    .filter(|p| n.op == "transform" && !matches!(p, Param::Text(_)));
+                let at = at.or_else(|| anchor.map(|p| Spot::new(p, &scene.clock(g, id))));
                 return Ok(plain(steps, at));
             }
             let mut p = self.point_at(g, s, part, at, depth)?;

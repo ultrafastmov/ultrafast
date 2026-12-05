@@ -2372,6 +2372,28 @@ fn what_is_drawn_on_a_thing_is_stretched_with_it() {
     }
 }
 
+/// A transform is stuck by the point of what it shows that it puts at its
+/// `position`: its anchor, when it says one.
+#[test]
+fn a_transform_is_stuck_by_its_anchor() {
+    let bar = json!({"op": "path", "params": {"d": "M0 -10h200v20h-200Z", "fill": "#ffffff"}});
+    for (anchor, end) in [(json!([200, 0]), [200.0, 0.0]), (json!([0, 0]), [0.0, 0.0])] {
+        let nodes = json!({"bar": bar,
+            "bar_at": {"op": "transform", "inputs": {"source": "bar"}, "params": {"anchor": anchor, "position": [0, 0]}},
+            "out": {"op": "over", "inputs": ["bar_at"]},
+            "holds": snap(json!([{"what": "bar_at", "to": [540, 960]}]))});
+        let f = laid(&film(nodes, json!({})));
+        assert!(far(lands(&f, "bar", end, 1.0), [540.0, 960.0]) < 0.01, "{anchor}");
+    }
+    // Without one, by what it shows's own (0, 0), as before.
+    let nodes = json!({"bar": bar,
+        "bar_at": {"op": "transform", "inputs": {"source": "bar"}, "params": {"position": [300, 300]}},
+        "out": {"op": "over", "inputs": ["bar_at"]},
+        "holds": snap(json!([{"what": "bar_at", "to": [540, 960]}]))});
+    let f = laid(&film(nodes, json!({})));
+    assert!(far(lands(&f, "bar", [0.0, 0.0], 1.0), [540.0, 960.0]) < 0.01);
+}
+
 /// A part that is a person, and one that is a cup with a point to hold it by.
 fn person_and_cup() -> Json {
     let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
