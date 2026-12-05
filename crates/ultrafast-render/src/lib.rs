@@ -2478,7 +2478,12 @@ impl Renderer {
             true => vec![true; active.plan.nodes.len()],
             false => {
                 self.keep_stacks(&active.plan, doc, &shown)?;
-                self.moving_nodes(&active.plan, doc, &nodes, t0, t1)
+                // (Whatever fades, as it did before: it may still move.)
+                let now = match self.no_skip {
+                    true => None,
+                    false => Some(live_unless(&active.plan, t.into(), &output_nodes(&active.plan), |_| false).0),
+                };
+                self.moving_nodes(&active.plan, doc, &nodes, now.as_deref().unwrap_or(&nodes), t0, t1)
             }
         };
         let n = match mb.max_samples {
@@ -3210,7 +3215,8 @@ impl Renderer {
 
     /// Plan nodes whose image moves during [t0, t1], which motion blur
     /// samples: params animating to different values, particles and
-    /// simulations. (What appears or vanishes in the shutter is on screen
+    /// simulations; of those in their windows at the frame (`now`) only.
+    /// (What appears or vanishes in the shutter is on screen
     /// for all of the frame or none of it: see [`At`].) Time-driven content holds at
     /// the frame's time instead (footage and image-sequence frames, shader
     /// clocks: a camera already blurred its footage, and flicker or noise
@@ -3218,7 +3224,7 @@ impl Renderer {
     /// (colors, opacities, grades; a transform moving content less than
     /// half a pixel; a 3D scene moving less than 0.75 px). Overlay textures
     /// (grain) count as still.
-    fn moving_nodes(&self, plan: &Plan, doc: &Document, shown: &[bool], t0: f64, t1: f64) -> Vec<bool> {
+    fn moving_nodes(&self, plan: &Plan, doc: &Document, shown: &[bool], now: &[bool], t0: f64, t1: f64) -> Vec<bool> {
         let mut moving = vec![false; plan.nodes.len()];
         // A camera over particles is in the blur each draws of itself.
         let mut carried = vec![false; plan.nodes.len()];
@@ -3233,9 +3239,12 @@ impl Renderer {
                 continue;
             }
             // A stack is sampled for the shapes it shows; a transform copied
-            // onto many of them is looked at once.
-            if plan.stacked[i] && !self.stacks.looked_at(i, shown[i]) {
-                continue;
+            // onto many of them is looked at once, whichever show. Anything
+            // else out of its window (another shot of a long film) is no work.
+            match plan.stacked[i] {
+                true if !self.stacks.looked_at(i, shown[i]) => continue,
+                false if !now[i] => continue,
+                _ => {}
             }
             // Simulations step on the first sample (as seeks replay them),
             // so they stay with the sampled groups.

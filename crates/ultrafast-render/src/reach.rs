@@ -279,38 +279,122 @@ impl Reach {
 /// Where each group's output may be read at any of `times` (instants of the
 /// frame at `frame_t`). `px`: frame px per device texel.
 pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64) -> Reach {
+    SCRATCH.with_borrow_mut(|s| {
+        // (As it was left by a frame that ended half way, too.)
+        s.clear();
+        s.fit(plan.nodes.len());
+        let out = needs_in(s, plan, doc, times, frame_t, px);
+        s.clear();
+        out
+    })
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+}
+
+/// What [`needs`] works with, kept from frame to frame: a long film has
+/// hundreds of thousands of nodes, and a frame reads a few of them. Only
+/// what was read is put back.
+#[derive(Default)]
+struct Scratch {
+    /// Everything read of a node at any instant, and what is read for
+    /// itself rather than to be spread by a blur; and how much it is
+    /// enlarged.
+    all: Vec<Need>,
+    all_core: Vec<Need>,
+    all_zoom: Vec<f64>,
+    /// The same, at one of the instants.
+    need: Vec<Need>,
+    cores: Vec<Need>,
+    zoom: Vec<f64>,
+    /// Those read at the instant, and those read at all.
+    read: Vec<usize>,
+    seen: Vec<usize>,
+    /// Whether a node is among them.
+    in_read: Vec<bool>,
+    in_seen: Vec<bool>,
+    /// What is still to be looked at, the last first.
+    todo: std::collections::BinaryHeap<usize>,
+}
+
+impl Scratch {
+    fn fit(&mut self, n: usize) {
+        if self.need.len() != n {
+            *self = Scratch {
+                all: vec![Need::UNREAD; n],
+                all_core: vec![Need::UNREAD; n],
+                all_zoom: vec![0.0; n],
+                need: vec![Need::UNREAD; n],
+                cores: vec![Need::UNREAD; n],
+                zoom: vec![0.0; n],
+                in_read: vec![false; n],
+                in_seen: vec![false; n],
+                ..Scratch::default()
+            };
+        }
+    }
+
+    /// Nothing read at the instant.
+    fn next_instant(&mut self) {
+        for i in self.read.drain(..) {
+            (self.need[i], self.cores[i], self.zoom[i]) = (Need::UNREAD, Need::UNREAD, 0.0);
+            self.in_read[i] = false;
+        }
+        self.todo.clear();
+    }
+
+    /// Nothing read at all.
+    fn clear(&mut self) {
+        self.next_instant();
+        for i in self.seen.drain(..) {
+            (self.all[i], self.all_core[i], self.all_zoom[i]) = (Need::UNREAD, Need::UNREAD, 0.0);
+            self.in_seen[i] = false;
+        }
+    }
+
+    /// Node `i` is read at the instant, while node `from` is looked at: it
+    /// is looked at after it (if it is one that is looked at at all), as
+    /// every node before it in the plan is.
+    fn reads(&mut self, plan: &Plan, i: usize, from: usize) {
+        if !std::mem::replace(&mut self.in_read[i], true) {
+            self.read.push(i);
+            if i < from && plan.open.binary_search(&i).is_ok() {
+                self.todo.push(i);
+            }
+        }
+    }
+}
+
+fn needs_in(s: &mut Scratch, plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64) -> Reach {
     let n = plan.nodes.len();
     let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
     let vector = |i: Option<&usize>| {
         let g = i.and_then(|&i| plan.groups.get(plan.group_of[i]));
         g.is_some_and(|g| g.kind == GroupKind::Raster)
     };
-    let mut all = vec![Need::UNREAD; n];
-    let mut all_core = vec![Need::UNREAD; n];
-    let mut all_zoom = vec![0.0f64; n];
-    // Everything read of a node, and what is read for itself rather than to
-    // be spread by a blur, at one of the instants.
-    let mut need = vec![Need::UNREAD; n];
-    let mut cores = vec![Need::UNREAD; n];
-    let mut zoom = vec![0.0f64; n];
     for &t in times {
         let t = At { t, frame: frame_t };
-        for &i in &plan.open {
-            (need[i], cores[i], zoom[i]) = (Need::UNREAD, Need::UNREAD, 0.0);
-        }
+        s.next_instant();
         if let Some(last) = n.checked_sub(1) {
-            need[last] = Need::exact(frame);
-            cores[last] = Need::exact(frame);
-            zoom[last] = 1.0;
+            s.reads(plan, last, n);
+            s.need[last] = Need::exact(frame);
+            s.cores[last] = Need::exact(frame);
+            s.zoom[last] = 1.0;
         }
-        for &i in plan.open.iter().rev() {
-            let (ask, core) = (need[i], cores[i]);
+        // (Nodes come after what they read: each is looked at once all that
+        // reads it was.)
+        while let Some(i) = s.todo.pop() {
+            let (ask, core) = (s.need[i], s.cores[i]);
             if ask == Need::UNREAD {
                 continue;
             }
-            all[i].join(ask);
-            all_core[i].join(core);
-            all_zoom[i] = all_zoom[i].max(zoom[i]);
+            if !std::mem::replace(&mut s.in_seen[i], true) {
+                s.seen.push(i);
+            }
+            s.all[i].join(ask);
+            s.all_core[i].join(core);
+            s.all_zoom[i] = s.all_zoom[i].max(s.zoom[i]);
             let pn = &plan.nodes[i];
             let Some(node) = doc.nodes.get(&pn.id) else {
                 continue;
@@ -359,23 +443,25 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     let Some(k) = next else { break };
                     cur = c.inputs[k];
                     if plan.group_of[cur] < plan.groups.len() {
-                        need[cur].join(ask);
-                        cores[cur].join(core);
+                        s.reads(plan, cur, i);
+                        s.need[cur].join(ask);
+                        s.cores[cur].join(core);
                         break;
                     }
                 }
             }
             // What a kernel evaluates is drawn at the size the frame has.
-            let here = if fused || stack.is_some() { 1.0 } else { zoom[i] };
+            let here = if fused || stack.is_some() { 1.0 } else { s.zoom[i] };
             // A stack reads its pictures wherever it is drawn (what else is
             // in it is looked at nowhere).
             if let Some(g) = stack {
                 for t in &plan.groups[g].textures {
-                    let TexSource::Group(s) = t else { continue };
-                    let src = plan.groups[*s].root;
-                    need[src].join(at);
-                    cores[src].join(at_core);
-                    zoom[src] = zoom[src].max(here);
+                    let TexSource::Group(from) = t else { continue };
+                    let src = plan.groups[*from].root;
+                    s.reads(plan, src, i);
+                    s.need[src].join(at);
+                    s.cores[src].join(at_core);
+                    s.zoom[src] = s.zoom[src].max(here);
                 }
                 continue;
             }
@@ -393,8 +479,8 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                 }
                 let (want, want_core) = match (through, spread) {
                     (Some(_), _) => (at, at_core),
-                    (None, Some(s)) => {
-                        let far = blur_reach(s.reach() / 3.0, px);
+                    (None, Some(spread)) => {
+                        let far = blur_reach(spread.reach() / 3.0, px);
                         let spread = |n: Need| n.each(|r| Need::exact(grow(r, far, far)));
                         let core = if pn.under.is_empty() { at_core } else { spread(at_core) };
                         (spread(at), core)
@@ -412,8 +498,9 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                         (of(at), core)
                     }
                 };
-                need[src].join(want);
-                cores[src].join(want_core);
+                s.reads(plan, src, i);
+                s.need[src].join(want);
+                s.cores[src].join(want_core);
                 let shows = match (pn.def.form, moved) {
                     (Form::Map | Form::Displace, _) => here,
                     (Form::Warp, _) if pn.def.name == "wave" => here,
@@ -424,7 +511,7 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     (Form::Warp, None) if pn.def.name == "transform" => here,
                     _ => 1.0,
                 };
-                zoom[src] = zoom[src].max(shows);
+                s.zoom[src] = s.zoom[src].max(shows);
             }
         }
     }
@@ -438,21 +525,21 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     GroupKind::Blur => [0.0, 0.0],
                     _ => [frame[2], frame[3]],
                 };
-                all[g.root].drawn(past, &doc.format)
+                s.all[g.root].drawn(past, &doc.format)
             })
             .collect(),
         regions: plan
             .groups
             .iter()
             .map(|g| match g.kind {
-                GroupKind::Fused | GroupKind::Stack => elsewhere(all[g.root], all_core[g.root], &doc.format),
+                GroupKind::Fused | GroupKind::Stack => elsewhere(s.all[g.root], s.all_core[g.root], &doc.format),
                 _ => None,
             })
             .collect(),
         zooms: plan
             .groups
             .iter()
-            .map(|g| match all_zoom[g.root] {
+            .map(|g| match s.all_zoom[g.root] {
                 z if z > 0.0 && g.kind == GroupKind::Raster && plan.readers[g.root] > 1 => z,
                 _ => 1.0,
             })
@@ -466,7 +553,7 @@ pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px
                     times[0],
                     g.kind,
                     plan.nodes[g.root].id,
-                    all[g.root],
+                    s.all[g.root],
                     if out.regions[gi].is_some() { " drawn there" } else { "" }
                 );
             }
