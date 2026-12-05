@@ -16659,6 +16659,695 @@
           "if": {
             "properties": {
               "op": {
+                "const": "hand"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "inputs": {
+                "properties": {
+                  "sleeve": {
+                    "description": "id of the node on this port",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "items": {
+                "items": {
+                  "properties": {
+                    "at": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "pose: s it is there; tap, touch: s the finger is at the bottom"
+                    },
+                    "depth": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "tap, touch: how far it presses"
+                    },
+                    "down": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "tap, touch: s down"
+                    },
+                    "from": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "reach: s it begins"
+                    },
+                    "front": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "reach: mm the tip stays toward the camera from the wrist at least (on the face of a thing it holds)"
+                    },
+                    "pose": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "the hand comes to this pose by `at`, over `take`; the item's `index`..`thumb` change it as the params do"
+                    },
+                    "reach": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "thumb",
+                            "index",
+                            "middle",
+                            "ring",
+                            "little"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "that finger bends to put its tip on `to` from `from` until `until` (the hand stays): a thumb on a phone's key, fingers resting on their keys"
+                    },
+                    "take": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "s it takes to get there"
+                    },
+                    "tap": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "thumb",
+                            "index",
+                            "middle",
+                            "ring",
+                            "little"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "that finger presses: down to the bottom of a key at `at` (0.11 s down, 0.1 up)"
+                    },
+                    "to": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "number"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "touch, reach: the point px, in the space the hand is drawn in"
+                    },
+                    "touch": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "thumb",
+                            "index",
+                            "middle",
+                            "ring",
+                            "little"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "the hand goes so that this finger, pressed, lands on `to` at `at`: in place a little before, from one touch to the next between them, staying after the last. Typing is a touch for each key"
+                    },
+                    "toward": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "reach with the thumb: keep this angle (also radial, palmar, mcp, ip; a finger: mcp, pip, dip, spread): -60 turns a thumb's pad back to the palm and its nail to the camera"
+                    },
+                    "until": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "reach: s it ends"
+                    },
+                    "up": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "tap, touch: s back up"
+                    }
+                  }
+                },
+                "type": "array"
+              },
+              "params": {
+                "properties": {
+                  "arm": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "mm of forearm drawn back from the wrist. Default: 230."
+                  },
+                  "arrive": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "s it takes to come from `position` to its first `touch`. Default: 0.35."
+                  },
+                  "cuff": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "a band at the sleeve's end in this color"
+                  },
+                  "in_front": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2."
+                  },
+                  "index": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends"
+                  },
+                  "layer": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "all",
+                          "behind",
+                          "in_front"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "for a hand round a thing it holds: two `hand` nodes alike but for this, the thing between them; `in_front` draws only the pieces `in_front` names. Default: all."
+                  },
+                  "line": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the lines where fingers touch. Default: #6e3a30."
+                  },
+                  "lit_width": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px of its lit edge under a `toon`. Default: 2.5."
+                  },
+                  "little": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "as `index`"
+                  },
+                  "middle": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "as `index`"
+                  },
+                  "nail": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "its nails. Default: #f1c9b8."
+                  },
+                  "pitch": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees the fingers tip away from the camera, into the picture. Default: 0."
+                  },
+                  "point": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "wrist",
+                          "palm",
+                          "grip",
+                          "thumb",
+                          "index",
+                          "middle",
+                          "ring",
+                          "little"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, or a fingertip. Default: wrist."
+                  },
+                  "pose": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "rest",
+                          "type",
+                          "point",
+                          "press",
+                          "flat",
+                          "grip",
+                          "fist",
+                          "pinch",
+                          "hold",
+                          "open"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest."
+                  },
+                  "position": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      },
+                      {
+                        "$ref": "#/$defs/point_name"
+                      }
+                    ],
+                    "description": "where its `point` is px (with `touch` items and none: where they put it). Default: [0,0]."
+                  },
+                  "ring": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "as `index`"
+                  },
+                  "roll": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees it turns about the forearm: 90 the thumb side to the camera, 180 the palm. Default: 0."
+                  },
+                  "shade_width": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px of its shaded edge under a `toon`. Default: 5."
+                  },
+                  "side": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "right",
+                          "left"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "which hand. Default: right."
+                  },
+                  "size": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "px a millimetre: a hand is about 180 mm long, so 2 draws it about 360 px long. Default: 2."
+                  },
+                  "skin": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "its skin. Default: #d09a78."
+                  },
+                  "sleeve": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "a sleeve in this color from just short of the wrist on past the elbow and out of the frame (none: a bare arm). Or draw your own and give it as the `sleeve` input: drawn in mm with the wrist at (0, 0) and the forearm toward -x (it is about 56 mm across at the wrist), long enough to leave the frame, it rides the forearm"
+                  },
+                  "thumb": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "as `index`, five angles"
+                  },
+                  "tones": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/color"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the skin's lit and shaded colors, as a path's `tones`"
+                  },
+                  "wrist": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "[degrees it bends back, degrees it bends to the side]. Default: the pose's."
+                  },
+                  "yaw": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
                 "const": "drop_shadow"
               }
             },
@@ -18653,6 +19342,7 @@
                 "mist",
                 "steam",
                 "rig",
+                "hand",
                 "drop_shadow",
                 "glow",
                 "vignette",

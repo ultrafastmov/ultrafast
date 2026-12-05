@@ -344,6 +344,7 @@ export type OpName =
   | "mist"
   | "steam"
   | "rig"
+  | "hand"
   | "drop_shadow"
   | "glow"
   | "vignette"
@@ -452,6 +453,7 @@ export const OPS: readonly OpName[] = [
   "mist",
   "steam",
   "rig",
+  "hand",
   "drop_shadow",
   "glow",
   "vignette",
@@ -3003,6 +3005,71 @@ export interface RigNode {
   timing?: Timing;
 }
 
+/** Params of `hand`. */
+export interface HandParams {
+  /** mm of forearm drawn back from the wrist. Default: 230. */
+  arm?: Param<number>;
+  /** s it takes to come from `position` to its first `touch`. Default: 0.35. */
+  arrive?: Param<number>;
+  /** a band at the sleeve's end in this color */
+  cuff?: Param<Color>;
+  /** the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2. */
+  in_front?: Param<string>;
+  /** the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends */
+  index?: Param<number | number[]>;
+  /** for a hand round a thing it holds: two `hand` nodes alike but for this, the thing between them; `in_front` draws only the pieces `in_front` names. Default: all. */
+  layer?: Param<"all" | "behind" | "in_front">;
+  /** the lines where fingers touch. Default: #6e3a30. */
+  line?: Param<Color>;
+  /** px of its lit edge under a `toon`. Default: 2.5. */
+  lit_width?: Param<number>;
+  /** as `index` */
+  little?: Param<number | number[]>;
+  /** as `index` */
+  middle?: Param<number | number[]>;
+  /** its nails. Default: #f1c9b8. */
+  nail?: Param<Color>;
+  /** degrees the fingers tip away from the camera, into the picture. Default: 0. */
+  pitch?: Param<number>;
+  /** the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, or a fingertip. Default: wrist. */
+  point?: Param<"wrist" | "palm" | "grip" | "thumb" | "index" | "middle" | "ring" | "little">;
+  /** its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest. */
+  pose?: Param<"rest" | "type" | "point" | "press" | "flat" | "grip" | "fist" | "pinch" | "hold" | "open">;
+  /** where its `point` is px (with `touch` items and none: where they put it). Default: [0,0]. */
+  position?: Param<number | [number, number] | PointName>;
+  /** as `index` */
+  ring?: Param<number | number[]>;
+  /** degrees it turns about the forearm: 90 the thumb side to the camera, 180 the palm. Default: 0. */
+  roll?: Param<number>;
+  /** px of its shaded edge under a `toon`. Default: 5. */
+  shade_width?: Param<number>;
+  /** which hand. Default: right. */
+  side?: Param<"right" | "left">;
+  /** px a millimetre: a hand is about 180 mm long, so 2 draws it about 360 px long. Default: 2. */
+  size?: Param<number>;
+  /** its skin. Default: #d09a78. */
+  skin?: Param<Color>;
+  /** a sleeve in this color from just short of the wrist on past the elbow and out of the frame (none: a bare arm). Or draw your own and give it as the `sleeve` input: drawn in mm with the wrist at (0, 0) and the forearm toward -x (it is about 56 mm across at the wrist), long enough to leave the frame, it rides the forearm */
+  sleeve?: Param<Color>;
+  /** as `index`, five angles */
+  thumb?: Param<number | number[]>;
+  /** the skin's lit and shaded colors, as a path's `tones` */
+  tones?: Param<Color>;
+  /** [degrees it bends back, degrees it bends to the side]. Default: the pose's. */
+  wrist?: Param<number | [number, number]>;
+  /** degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0. */
+  yaw?: Param<number>;
+}
+
+/** A `hand` node. */
+export interface HandNode {
+  op: "hand";
+  params?: HandParams;
+  /** Port name to the id of the node feeding it. */
+  inputs?: { sleeve?: string };
+  timing?: Timing;
+}
+
 /** Params of `drop_shadow`. */
 export interface DropShadowParams {
   /** Default: #000000. */
@@ -3538,6 +3605,7 @@ export type Node =
   | MistNode
   | SteamNode
   | RigNode
+  | HandNode
   | DropShadowNode
   | GlowNode
   | VignetteNode
@@ -3646,6 +3714,7 @@ export interface OpParams {
   mist: MistParams;
   steam: SteamParams;
   rig: RigParams;
+  hand: HandParams;
   drop_shadow: DropShadowParams;
   glow: GlowParams;
   vignette: VignetteParams;

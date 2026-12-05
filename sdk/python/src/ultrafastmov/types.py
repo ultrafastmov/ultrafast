@@ -1322,6 +1322,36 @@ class RigParams(TypedDict, total=False):
     travel: Union[float, Animated, ComponentParam]  # px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0.
 
 
+class HandParams(TypedDict, total=False):
+    """Params of a `hand` node."""
+    arm: Union[float, Animated, ComponentParam]  # mm of forearm drawn back from the wrist. Default: 230.
+    arrive: Union[float, Animated, ComponentParam]  # s it takes to come from `position` to its first `touch`. Default: 0.35.
+    cuff: Union[Color, Animated, ComponentParam]  # a band at the sleeve's end in this color
+    in_front: Union[str, Animated, ComponentParam]  # the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2.
+    index: Union[float, Numbers, Animated, ComponentParam]  # the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends
+    layer: Union[Literal['all', 'behind', 'in_front'], Animated, ComponentParam]  # for a hand round a thing it holds: two `hand` nodes alike but for this, the thing between them; `in_front` draws only the pieces `in_front` names. Default: all.
+    line: Union[Color, Animated, ComponentParam]  # the lines where fingers touch. Default: #6e3a30.
+    lit_width: Union[float, Animated, ComponentParam]  # px of its lit edge under a `toon`. Default: 2.5.
+    little: Union[float, Numbers, Animated, ComponentParam]  # as `index`
+    middle: Union[float, Numbers, Animated, ComponentParam]  # as `index`
+    nail: Union[Color, Animated, ComponentParam]  # its nails. Default: #f1c9b8.
+    pitch: Union[float, Animated, ComponentParam]  # degrees the fingers tip away from the camera, into the picture. Default: 0.
+    point: Union[Literal['wrist', 'palm', 'grip', 'thumb', 'index', 'middle', 'ring', 'little'], Animated, ComponentParam]  # the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, or a fingertip. Default: wrist.
+    pose: Union[Literal['rest', 'type', 'point', 'press', 'flat', 'grip', 'fist', 'pinch', 'hold', 'open'], Animated, ComponentParam]  # its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest.
+    position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where its `point` is px (with `touch` items and none: where they put it). Default: [0,0].
+    ring: Union[float, Numbers, Animated, ComponentParam]  # as `index`
+    roll: Union[float, Animated, ComponentParam]  # degrees it turns about the forearm: 90 the thumb side to the camera, 180 the palm. Default: 0.
+    shade_width: Union[float, Animated, ComponentParam]  # px of its shaded edge under a `toon`. Default: 5.
+    side: Union[Literal['right', 'left'], Animated, ComponentParam]  # which hand. Default: right.
+    size: Union[float, Animated, ComponentParam]  # px a millimetre: a hand is about 180 mm long, so 2 draws it about 360 px long. Default: 2.
+    skin: Union[Color, Animated, ComponentParam]  # its skin. Default: #d09a78.
+    sleeve: Union[Color, Animated, ComponentParam]  # a sleeve in this color from just short of the wrist on past the elbow and out of the frame (none: a bare arm). Or draw your own and give it as the `sleeve` input: drawn in mm with the wrist at (0, 0) and the forearm toward -x (it is about 56 mm across at the wrist), long enough to leave the frame, it rides the forearm
+    thumb: Union[float, Numbers, Animated, ComponentParam]  # as `index`, five angles
+    tones: Union[Color, Animated, ComponentParam]  # the skin's lit and shaded colors, as a path's `tones`
+    wrist: Union[float, Vec2, Animated, ComponentParam]  # [degrees it bends back, degrees it bends to the side]. Default: the pose's.
+    yaw: Union[float, Animated, ComponentParam]  # degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0.
+
+
 class DropShadowParams(TypedDict, total=False):
     """Params of a `drop_shadow` node."""
     color: Union[Color, Animated, ComponentParam]  # Default: #000000.
@@ -1582,6 +1612,7 @@ Op = Literal[
     'mist',
     'steam',
     'rig',
+    'hand',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1689,6 +1720,7 @@ OPS: Tuple[str, ...] = (
     'mist',
     'steam',
     'rig',
+    'hand',
     'drop_shadow',
     'glow',
     'vignette',
@@ -1798,6 +1830,7 @@ PARAMS: Dict[str, Any] = {
     'mist': MistParams,
     'steam': SteamParams,
     'rig': RigParams,
+    'hand': HandParams,
     'drop_shadow': DropShadowParams,
     'glow': GlowParams,
     'vignette': VignetteParams,
@@ -1907,6 +1940,7 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     'mist': (),
     'steam': (),
     'rig': (),
+    'hand': ('sleeve',),
     'drop_shadow': ('source',),
     'glow': ('source',),
     'vignette': ('source',),
@@ -2052,6 +2086,7 @@ __all__ = [
     'MistParams',
     'SteamParams',
     'RigParams',
+    'HandParams',
     'DropShadowParams',
     'GlowParams',
     'VignetteParams',
