@@ -227,11 +227,16 @@ fn what_is_told_to_stop_gets_nothing_more() {
     // (What the GPU was given is drawn to its end, as anything is. On a card
     // the making is nearly all of a draw; on a driver on the CPU it is a fifth
     // or less. So the stop is aimed at the making, as long as the renderer says
-    // it took, and these outlines are long enough that it takes milliseconds
-    // in a release build: about 5 on a card and 8 on a driver on the CPU,
-    // where 32 short ones took half of one, less than a sleeping thread can be
-    // sure to land in.)
-    let film = boiling(64, 10_000);
+    // it took, and there are so many outlines that it takes tens of
+    // milliseconds in a release build: they are cut on every core, and while
+    // they are, the thread that tells the stop waits for one. On CI's macOS
+    // runners, of three cores, a thread asked to sleep 2 ms told it 8 ms late
+    // as a rule and up to 60; the draw then ended 5 to 14 ms later. Of 64
+    // outlines, made in 8 to 30 ms, a try was told in time 1 in 9, and no try
+    // of 20 in one run. Of 128, made in 20 to 60 ms, 4 in 10. Longer outlines
+    // make it no longer: it is their number that counts. (Not more: 256 need
+    // 321 MiB in one buffer, and Metal reads 256.))
+    let film = boiling(128, 10_000);
     let stacked = || {
         let mut r = renderer().unwrap();
         r.set_stacks(true);
