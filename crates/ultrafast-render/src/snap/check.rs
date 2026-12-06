@@ -376,7 +376,15 @@ fn walks(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
         .filter(|when| ways.iter().any(|w| w.at(*when)))
         .map(|when| local(&chain, when.t))
         .collect();
-    // Named as the film names it: a part that is a figure, by the part.
+    let called = called(laid, g, id);
+    (rig.walk_notes(&seen).into_iter())
+        .map(|m| warning(&called, format!("{WALK}{m}")))
+        .collect()
+}
+
+/// A figure named as the film names it: a part that is a figure, by the part.
+fn called(laid: &Laid, g: usize, id: &str) -> String {
+    let scene = laid.scene;
     let part = scene.graphs[g]
         .component
         .as_ref()
@@ -390,10 +398,7 @@ fn walks(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
         Some((up, at)) if whole && !shot => format!("{}{at}", scene.graphs[*up].prefix),
         _ => format!("{}{id}", scene.graphs[g].prefix),
     };
-    let called = called.strip_suffix('/').unwrap_or(&called).to_string();
-    (rig.walk_notes(&seen).into_iter())
-        .map(|m| warning(&called, format!("{WALK}{m}")))
-        .collect()
+    called.strip_suffix('/').unwrap_or(&called).to_string()
 }
 
 /// Px of the frame that are seen as touching.
@@ -673,13 +678,13 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
             }
         }
     }
-    let prefix = &scene.graphs[g].prefix;
+    let called = called(laid, g, id);
     let mut out = Vec::new();
     for (limb, apart) in by_limb {
         let off = stretches(&apart, near(&fmt), gap(&frames, fmt.fps));
         if let Some(px) = off.iter().map(|s| s.px).reduce(f64::max) {
             out.push(warning(
-                &format!("{prefix}{id}"),
+                &called,
                 format!(
                     "`{}` can't reach as far as it is told: {px:.0} px short {}",
                     rig.name(limb),
@@ -693,7 +698,9 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
 
 /// Whether anything in a document can be looked at here.
 pub(super) fn wanted(doc: &ultrafast_graph::Document) -> bool {
-    let reaches = |n: &ultrafast_graph::Node| n.op == "rig" && n.params.keys().any(|k| k.starts_with("reach_"));
+    // (Any node: a part, a pack's person among them, hands what it doesn't
+    // take itself on to its figure.)
+    let reaches = |n: &ultrafast_graph::Node| n.params.keys().any(|k| k.starts_with("reach_"));
     // (What figures do asks for holds.)
     let does = |n: &ultrafast_graph::Node| ultrafast_graph::rig::names_things(&n.items);
     let any = |nodes: &std::collections::BTreeMap<String, ultrafast_graph::Node>| {

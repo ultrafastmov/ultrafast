@@ -2408,6 +2408,26 @@ fn a_named_reach_is_looked_at_too() {
     );
 }
 
+/// A figure inside a part (a pack's person, say) told by the part's own param
+/// to reach too far says so, with nothing else in the film to look at.
+#[test]
+fn a_figure_in_a_part_says_when_it_cant_reach() {
+    let parts = json!({"person": {"output": "figure", "rest": "figure",
+        "nodes": {"body": art(), "arm": art(), "hand": art(), "figure": man()}}});
+    let nodes = |to: Json| {
+        json!({"who": {"op": "person", "params": {"position": [700, 900], "reach_arm_near": to}},
+            "out": {"op": "over", "inputs": ["who"]}})
+    };
+    assert_eq!(said(nodes(json!([790, 660])), parts.clone()), Vec::<String>::new());
+    let far = json!({"keys": [[0, [790, 660]], [6, [790, 100]]]});
+    let found = said(nodes(far), parts);
+    // (Named by the node the film wrote.)
+    one(
+        &found,
+        &["who: `arm_near` can't reach as far as it is told", " px short from "],
+    );
+}
+
 /// What a part doesn't take itself goes on to its figure, names too: they mean
 /// what they do where they were written.
 #[test]
