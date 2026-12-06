@@ -159,8 +159,11 @@ fn nodes(id: &str, n: &Node) -> Nodes {
     });
     let mut top: NodeId = format!("{id}/shape");
     if let Some(fill) = fill {
-        // The fill moves with the shape. Multiplied by the shape in white it
-        // takes the light the shape is under.
+        // The fill moves with the shape. Multiplied by the shape in white,
+        // colour and alpha, it is cut to the shape and takes the light the
+        // shape is under; where it is clear (rings on water, a picture's
+        // see-through parts) the shape is too. (A `multiply` blend laid the
+        // white shape wherever the fill was clear.)
         let mut moved = node("transform", [], [("source", fill)]);
         // (A path's own are the origin; a transform's the frame's center.)
         let origin = || Param::Vector(vec![0.0, 0.0]);
@@ -175,18 +178,16 @@ fn nodes(id: &str, n: &Node) -> Nodes {
             }
         }
         shape.params.insert("color".into(), Param::Text("#ffffff".into()));
-        let (moved_id, paint_id, cut_id) = (format!("{id}/fill"), format!("{id}/paint"), format!("{id}/cut"));
+        let (moved_id, paint_id) = (format!("{id}/fill"), format!("{id}/paint"));
         let paint = node(
-            "blend",
-            [("mode", Param::Text("multiply".into()))],
+            "composite",
+            [("operator", Param::Text("multiply".into()))],
             [("fg", top.clone()), ("bg", moved_id.clone())],
         );
-        let cut = node("mask", [], [("source", paint_id.clone()), ("matte", top.clone())]);
         out.insert(top, shape);
         out.insert(moved_id, clocked(moved));
-        out.insert(paint_id, clocked(paint));
-        out.insert(cut_id.clone(), clocked(cut));
-        top = cut_id;
+        out.insert(paint_id.clone(), clocked(paint));
+        top = paint_id;
     } else {
         out.insert(top.clone(), shape);
     }
@@ -231,8 +232,12 @@ mod tests {
         let n = expanded(json!({"g": {"op": "gradient"},
             "p": {"op": "path", "inputs": {"fill": "g"}, "params": {"kind": "circle", "position": [5, 6], "rotation": 30},
                 "timing": {"in": 1, "out": 2, "offset": 1}}}));
-        assert_eq!(n["p"].op, "mask");
-        assert_eq!(n["p"].inputs["matte"], "p/shape");
+        assert_eq!(n["p"].op, "composite");
+        assert_eq!(n["p"].params["operator"], Param::Text("multiply".into()));
+        assert_eq!(
+            (&n["p"].inputs["fg"], &n["p"].inputs["bg"]),
+            (&"p/shape".to_string(), &"p/fill".to_string())
+        );
         assert_eq!(n["p/fill"].params["position"], Param::Vector(vec![5.0, 6.0]));
         assert_eq!(n["p/fill"].params["rotation"], Param::Number(30.0));
         assert_eq!(n["p/fill"].params["anchor"], Param::Vector(vec![0.0, 0.0]));

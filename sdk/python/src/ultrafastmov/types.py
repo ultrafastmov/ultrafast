@@ -434,7 +434,7 @@ class BlendParams(TypedDict, total=False):
 
 class CompositeParams(TypedDict, total=False):
     """Params of a `composite` node."""
-    operator: Union[Literal['in', 'out', 'atop', 'xor', 'plus', 'over'], Animated, ComponentParam]  # operator. Default: over.
+    operator: Union[Literal['in', 'out', 'atop', 'xor', 'plus', 'over', 'multiply'], Animated, ComponentParam]  # operator. Default: over.
 
 
 class MaskParams(TypedDict, total=False):

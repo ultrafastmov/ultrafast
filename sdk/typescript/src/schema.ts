@@ -943,7 +943,7 @@ export interface BlendNode {
 /** Params of `composite`. */
 export interface CompositeParams {
   /** operator. Default: over. */
-  operator?: Param<"in" | "out" | "atop" | "xor" | "plus" | "over">;
+  operator?: Param<"in" | "out" | "atop" | "xor" | "plus" | "over" | "multiply">;
 }
 
 /** A `composite` node. */

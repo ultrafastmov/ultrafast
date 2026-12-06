@@ -436,7 +436,9 @@ float4 f_blend(Ctx c, float4 src, float4 dst, uint o) {
     return enc ? from_encoded(r) : r;
 }
 
-// composite [1]: Porter-Duff op (0 in, 1 out, 2 atop, 3 xor, 4 plus, 5 over)
+// composite [1]: Porter-Duff op (0 in, 1 out, 2 atop, 3 xor, 4 plus, 5 over),
+// or 6 multiply: each premultiplied channel and the alpha, s times d (what
+// both cover, in the colours of both)
 float4 f_composite(Ctx c, float4 s, float4 d, uint o) {
     switch (pi(o)) {
     case 0: return s * d.a;
@@ -444,6 +446,7 @@ float4 f_composite(Ctx c, float4 s, float4 d, uint o) {
     case 2: return s * d.a + d * (1.0 - s.a);
     case 3: return s * (1.0 - d.a) + d * (1.0 - s.a);
     case 4: return min(s + d, float4(1.0e4));
+    case 6: return s * d;
     default: return s + d * (1.0 - s.a);
     }
 }

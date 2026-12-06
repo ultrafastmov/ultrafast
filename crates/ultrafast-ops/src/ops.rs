@@ -348,7 +348,7 @@ pub fn pack(
         }
         "composite" => {
             let op = text(node, "operator").unwrap_or("over");
-            let i = ["in", "out", "atop", "xor", "plus", "over"]
+            let i = ["in", "out", "atop", "xor", "plus", "over", "multiply"]
                 .iter()
                 .position(|n| *n == op)
                 .ok_or_else(|| bad(id, "operator", format!("unknown operator `{op}`")))?;
@@ -736,7 +736,7 @@ pub fn bounds(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect], r
         },
         "over" | "blend" | "mix" => union(input(0), input(1)),
         "composite" => match text(node, "operator").unwrap_or("over") {
-            "in" => intersect(input(0), input(1)),
+            "in" | "multiply" => intersect(input(0), input(1)),
             "out" => input(0),
             "atop" => input(1),
             _ => union(input(0), input(1)),
@@ -847,7 +847,7 @@ pub fn opaque(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect]) -
         }
         "composite" => match text(node, "operator").unwrap_or("over") {
             "over" => larger(input(0), input(1)),
-            "in" => intersect(input(0), input(1)),
+            "in" | "multiply" => intersect(input(0), input(1)),
             "atop" => input(1),
             _ => EMPTY,
         },

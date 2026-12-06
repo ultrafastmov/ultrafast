@@ -116,6 +116,109 @@ fn a_fill_is_seen_through_the_shape_and_moves_with_it() {
     assert_eq!(at(&px, 150, 80), [0; 4]);
 }
 
+/// Where a path's fill is clear the path is clear too: ripples as a
+/// puddle's fill draw their rings on what is under it, as the same ripples
+/// cut to the puddle do. A `multiply` blend of the white shape over the fill
+/// laid the shape's white wherever the fill was clear: the puddle came out
+/// a plain white (Dexter's mansion shot).
+#[test]
+fn a_fill_clear_in_places_leaves_the_shape_clear_there() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let puddle = "M20 80C60 60 180 58 220 80C180 100 60 102 20 80Z";
+    let ripples = json!({"op": "ripples", "params": {"spacing": 20, "squash": 0.3, "radius": 12, "thickness": 1.6,
+        "color": "#c9daec", "opacity": 0.6, "seed": 3}});
+    let ground = json!({"op": "solid", "params": {"color": "#202838"}});
+    let filled = json!({"bg": ground, "rip": ripples,
+        "p": {"op": "path", "inputs": {"fill": "rip"}, "params": {"d": puddle, "toon": false}},
+        "o": {"op": "over", "inputs": ["bg", "p"]}});
+    let cut = json!({"bg": ground, "rip": ripples,
+        "shape": {"op": "path", "params": {"d": puddle, "toon": false}},
+        "p": {"op": "mask", "inputs": {"source": "rip", "matte": "shape"}},
+        "o": {"op": "over", "inputs": ["bg", "p"]}});
+    for t in [0.0, 0.7] {
+        let (a, b) = (draw(&mut r, filled.clone(), t), draw(&mut r, cut.clone(), t));
+        let off = a.iter().zip(&b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+        assert!(off <= 1, "at {t}: {off} levels from the ripples cut to the puddle");
+        let (mut rings, mut ground) = (0, 0);
+        for y in 66..94 {
+            for x in 40..200 {
+                let p = at(&a, x, y);
+                rings += (p[2] > 90) as usize;
+                ground += (p[..3] == [0x20, 0x28, 0x38]) as usize;
+            }
+        }
+        assert!(
+            rings > 20 && ground > 2000,
+            "at {t}: {rings} px of ring, {ground} of ground"
+        );
+    }
+    // A fill that fades out leaves the shape fading with it.
+    let fading = json!({"g": {"op": "gradient", "params": {"a": "#ff0000", "b": "#ff000000", "start": [-40, 0], "end": [40, 0]}},
+        "o": {"op": "path", "inputs": {"fill": "g"}, "params": {"d": BOX, "position": [100, 80], "toon": false}}});
+    let px = draw(&mut r, fading, 0.0);
+    let (l, m, e) = (at(&px, 62, 80), at(&px, 100, 80), at(&px, 138, 80));
+    assert!(l[0] > 240 && l[3] > 240, "{l:?}");
+    assert!(m[3].abs_diff(128) < 8 && m[1] == 0, "{m:?}");
+    assert!(e[3] < 8, "{e:?}");
+}
+
+/// A filled path under a light takes it: its fill is multiplied by the
+/// shape in white, lit, so a white fill shows the light's own tones and a
+/// half-clear one the same tones half clear.
+#[test]
+fn a_fill_takes_its_shapes_light() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let lit = |fill: Option<&str>| {
+        let mut p =
+            json!({"op": "path", "params": {"d": BOX, "position": [100, 80], "tones": "#800000 #000080 #008000"}});
+        let mut nodes = json!({"o": {"op": "toon", "inputs": {"source": "p"}, "params": {"angle": -90, "lit_width": 10, "shade_width": 10}}});
+        if let Some(color) = fill {
+            p["inputs"] = json!({"fill": "f"});
+            nodes["f"] = json!({"op": "solid", "params": {"color": color}});
+        }
+        nodes["p"] = p;
+        nodes
+    };
+    let plain = draw(&mut r, lit(None), 0.0);
+    let (white, half) = (
+        draw(&mut r, lit(Some("#ffffff")), 0.0),
+        draw(&mut r, lit(Some("#ffffff80")), 0.0),
+    );
+    for (x, y, tone) in [(100, 45, 1), (100, 80, 0), (100, 115, 2)] {
+        let (p, w, h) = (at(&plain, x, y), at(&white, x, y), at(&half, x, y));
+        assert!(p[tone] > 100, "{p:?}");
+        assert!(
+            p.iter().zip(w).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{x},{y}: {p:?} lit, {w:?} filled white"
+        );
+        assert!(
+            h[3].abs_diff(128) <= 2 && h[tone] > 60,
+            "{x},{y}: {h:?} filled half clear"
+        );
+        assert!((0..3).filter(|c| *c != tone).all(|c| h[c] < 10), "{x},{y}: {h:?}");
+    }
+}
+
+/// `composite` `multiply` multiplies each channel and the alpha, so it shows
+/// only where both are, in the colours of both.
+#[test]
+fn composite_multiply_takes_each_channel_and_alpha_of_both() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let px = draw(
+        &mut r,
+        json!({"a": {"op": "shape", "params": {"kind": "rect", "size": [100, 100], "center": [80, 80], "color": "#ffff00"}},
+            "b": {"op": "shape", "params": {"kind": "rect", "size": [100, 100], "center": [160, 80], "color": "#00ffff80"}},
+            "o": {"op": "composite", "params": {"operator": "multiply"}, "inputs": {"fg": "a", "bg": "b"}}}),
+        0.0,
+    );
+    // Yellow times half-clear cyan: half-clear green, where both are only.
+    let both = at(&px, 120, 80);
+    assert!(both[0] == 0 && both[2] == 0 && both[3].abs_diff(128) <= 1, "{both:?}");
+    assert!(both[1] > 180, "{both:?}");
+    assert_eq!(at(&px, 50, 80), [0; 4]);
+    assert_eq!(at(&px, 190, 80), [0; 4]);
+}
+
 #[test]
 fn fill_and_outline_soft_and_rough_edges() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();

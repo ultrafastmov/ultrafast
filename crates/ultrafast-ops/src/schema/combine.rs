@@ -41,9 +41,14 @@ pub(super) const OPS: &[OpSchema] = &[
     },
     OpSchema {
         name: "composite",
-        summary: "Porter-Duff operators",
+        summary: "Porter-Duff operators, and multiply: each channel and the alpha of fg times bg's (shows only where both are)",
         ports: &["fg", "bg"],
-        params: &[("operator", "enum(in|out|atop|xor|plus|over)", "over", "operator")],
+        params: &[(
+            "operator",
+            "enum(in|out|atop|xor|plus|over|multiply)",
+            "over",
+            "operator",
+        )],
         extra: &[],
         items: &[],
     },

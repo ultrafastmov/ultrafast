@@ -197,8 +197,8 @@ blend modes (W3C)
 - `space`: enum(linear|srgb) = linear - blend space
 
 ## composite(fg, bg)
-Porter-Duff operators
-- `operator`: enum(in|out|atop|xor|plus|over) = over - operator
+Porter-Duff operators, and multiply: each channel and the alpha of fg times bg's (shows only where both are)
+- `operator`: enum(in|out|atop|xor|plus|over|multiply) = over - operator
 
 ## mask(source, matte)
 track matte
@@ -316,7 +316,7 @@ shots one after another, each on a clock that starts at 0: moving a shot moves a
 part of a picture on its own clock: its `timing` (window, offset, speed, loop) reaches everything under it
 
 ## snap
-things that stay where they touch, a line each: a point of one stuck to a point of another (a cup in a hand, a foot on a rung, a shadow under its owner, a camera's look on a hoof) through any camera, depth and blur; nothing reads it
+things that stay where they touch, a line each: a point of one stuck to a point of another (a cup in a hand, a foot on a rung, a shadow under its owner, a camera's look on a hoof) through any camera, depth and blur; a hand that takes or leaves a thing gets there by itself, and doesn't swing while it holds; nothing reads it
 
 ## touch
 points that should meet, a line each: moves nothing, `check` says where and when one misses and by how many px; nothing reads it
@@ -955,4 +955,4 @@ copperplate engraving: tone to hatching, contours inked, dark backdrop left as p
 - `paper_r`: number = 0.93 
 - `spacing`: number = 6.0 
 
-Illustrated films (flat drawn figures, lit scenes) have 19 more ops: toon, relight, light_pool, cast_shadow, moon, milky_way, aurora, torch, embers, ripples, splashes, drip_curtain, lightning, spindrift, breath, frost, mist, steam, rig. `uf ops --pack illustrated` lists them.
+Illustrated films (flat drawn figures, lit scenes) have 20 more ops: toon, relight, light_pool, cast_shadow, moon, milky_way, aurora, torch, embers, ripples, splashes, drip_curtain, lightning, spindrift, breath, frost, mist, steam, rig, hand. `uf ops --pack illustrated` lists them.
