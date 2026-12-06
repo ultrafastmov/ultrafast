@@ -61,7 +61,7 @@ fn reads_type_where_a_corner_pin_puts_it() {
           "panel":{{"op":"shape","params":{{"kind":"rect","size":[180,270],"center":[390,135],"color":"#f4f1ea"}}}},
           "bg":{{"op":"over","inputs":{{"fg":"panel","bg":"dark"}}}},
           "label":{{"op":"text","params":{{"text":"Pinned","font":"{FONT}","size":40,"position":[30,70],"color":"#14141a"}}}},
-          "pinned":{{"op":"corner_pin","inputs":{{"source":"label"}},"params":{{"source_rect":[20,30,160,60],"corners":[310,105, 470,98, 470,165, 310,158]}}}},
+          "pinned":{{"op":"corner_pin","inputs":{{"source":"label"}},"params":{{"source_rect":[20,62,160,60],"corners":[310,105, 470,98, 470,165, 310,158]}}}},
           "out":{{"op":"over","inputs":{{"fg":"pinned","bg":"bg"}}}}}}}}"##
     );
     let k = kinds(&doc);

@@ -176,7 +176,7 @@ pub(super) const OPS: &[OpSchema] = &[
     },
     OpSchema {
         name: "corner_pin",
-        summary: "perspective: map the frame (or source_rect) to four corners",
+        summary: "perspective: map the frame (or source_rect) to four corners; only that shows, inside them",
         ports: &["source"],
         params: &[
             ("corners", "number[]", "frame corners", "[tl, tr, br, bl] as 8 numbers"),

@@ -615,7 +615,10 @@ Ctx w_transform(Ctx c, uint o) {
     return r;
 }
 
-// corner_pin [10]: inverse homography (row-major 3x3), footprint scale
+// corner_pin [22]: inverse homography (row-major 3x3), footprint scale, the
+// quad's four edges as lines (a, b, c: a*x + b*y + c is how far a point is
+// inside the edge, in frame px). The homography maps the whole plane, so
+// `cover_corner_pin` keeps what is drawn to the quad: the source rect.
 Ctx w_corner_pin(Ctx c, uint o) {
     float3 p = float3(c.pos, 1.0);
     float3 q = float3(dot(float3(P[o], P[o + 1], P[o + 2]), p),
@@ -626,6 +629,19 @@ Ctx w_corner_pin(Ctx c, uint o) {
     r.pos = q.z > 1e-6 ? q.xy / q.z : float2(-1e9);
     r.px = c.px * P[o + 9];
     return r;
+}
+
+// How much of the pixel at `c` the pin's quad covers, its edges smoothed
+// over a pixel (as a `crop`'s are). Beyond the quad the homography goes on
+// into the source around its rect, and toward its horizon (a quad nearly
+// edge-on has that in the picture) squeezes all of it into a sliver.
+float cover_corner_pin(Ctx c, uint o) {
+    float d = 1e30;
+    for (uint i = 0; i < 4; i++) {
+        uint e = o + 10 + 3 * i;
+        d = min(d, P[e] * c.pos.x + P[e + 1] * c.pos.y + P[e + 2]);
+    }
+    return saturate(0.5 + d / c.px);
 }
 
 // wave [4]: amplitude (px), wavelength (px), phase (rad), direction (rad)

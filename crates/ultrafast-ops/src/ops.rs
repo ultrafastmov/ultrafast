@@ -87,7 +87,7 @@ pub static OPS: &[OpDef] = &[
     op!("threshold", "threshold", Map, ["source"], 2),
     op!("crop", "crop", Map, ["source"], 5),
     op!("transform", "transform", Warp, ["source"], 7),
-    op!("corner_pin", "corner_pin", Warp, ["source"], 10),
+    op!("corner_pin", "corner_pin", Warp, ["source"], 22),
     op!("wave", "wave", Warp, ["source"], 4),
     op!("twirl", "twirl", Warp, ["source"], 4),
     op!("tile", "tile", Warp, ["source"], 4),
@@ -445,18 +445,27 @@ pub fn pack(
                 }
                 (a / 2.0).abs()
             };
-            // Homography dest -> source, so the shader maps output to input.
-            match homography(&to, &from) {
-                Some(hm) => {
+            // Homography dest -> source, so the shader maps output to input,
+            // and the quad's edges, which keep the pin to its source rect
+            // (the plane around it maps to the source around the rect).
+            match quad_edges(&to).and_then(|e| Some((homography(&to, &from)?, e))) {
+                Some((hm, edges)) => {
                     out.extend(hm.iter().map(|x| *x as f32));
                     out.push((area(&from) / area(&to).max(1e-6)).sqrt() as f32);
+                    out.extend(edges.iter().flatten().map(|x| *x as f32));
                 }
                 // Corners on one point or one line: no area, so nothing
-                // shows (a pin that unfolds from a point starts unseen). An
-                // all-zero homography maps every point behind it.
+                // shows (a pin that unfolds from a point starts unseen); nor
+                // for corners that are not a convex quad, which no rectangle
+                // in front of a camera looks like. An all-zero homography
+                // maps every point behind it, and every point is far
+                // outside the edges.
                 None => {
                     out.extend([0.0; 9]);
                     out.push(1.0);
+                    for _ in 0..4 {
+                        out.extend([0.0, 0.0, -1e9]);
+                    }
                 }
             }
         }
@@ -1207,6 +1216,36 @@ pub fn homography(from: &[[f64; 2]; 4], to: &[[f64; 2]; 4]) -> Option<[f64; 9]> 
     Some(h)
 }
 
+/// The edges of a convex quad (corners in order, either way round) as lines
+/// (a, b, c): a*x + b*y + c is how far (px) a point is inside that edge,
+/// negative outside it, so a point is in the quad where all four are
+/// positive. None when the corners are not a convex quad (crossed, dented,
+/// or three on a line): a rectangle seen in perspective, all of it in front
+/// of the eye, always is one.
+pub fn quad_edges(q: &[[f64; 2]; 4]) -> Option<[[f64; 3]; 4]> {
+    let side = |i: usize| [q[(i + 1) % 4][0] - q[i % 4][0], q[(i + 1) % 4][1] - q[i % 4][1]];
+    let turns = [0, 1, 2, 3].map(|i| {
+        let (a, b) = (side(i), side(i + 1));
+        a[0] * b[1] - a[1] * b[0]
+    });
+    let way = if turns.iter().all(|t| *t > 0.0) {
+        1.0
+    } else if turns.iter().all(|t| *t < 0.0) {
+        -1.0
+    } else {
+        return None;
+    };
+    let mut edges = [[0.0; 3]; 4];
+    for (i, e) in edges.iter_mut().enumerate() {
+        let d = side(i);
+        let len = d[0].hypot(d[1]);
+        // Its normal, turned toward the inside.
+        let n = [-d[1] * way / len, d[0] * way / len];
+        *e = [n[0], n[1], -(n[0] * q[i][0] + n[1] * q[i][1])];
+    }
+    edges.iter().flatten().all(|x| x.is_finite()).then_some(edges)
+}
+
 /// The middle of four points, and the scale that puts them 1 from it on
 /// average.
 struct Middle {
@@ -1427,6 +1466,95 @@ mod tests {
                     "{c:?} from {src:?}, point {p:?}: w {w}, at ({x}, {y})"
                 );
             }
+        }
+    }
+
+    /// A pin shows its source rect only, inside its quad: the packed edges
+    /// keep exactly the points the homography takes into the rect. It maps
+    /// the whole plane, so without them the source around the rect showed
+    /// around the quad, and a quad nearly edge-on squeezed all of it toward
+    /// its horizon, in the picture beside it (Dexter's print shot). Corners
+    /// that are no convex quad show nothing.
+    #[test]
+    fn a_pin_keeps_to_its_quad() {
+        let fmt = Format {
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            duration: 1.0,
+            motion_blur: None,
+        };
+        let packed = |c: [f64; 8], src: [f64; 4]| {
+            let node: Node = serde_json::from_value(serde_json::json!({"op":"corner_pin",
+                "params":{"corners":c,"source_rect":src}}))
+            .unwrap();
+            let mut out = Vec::new();
+            pack(resolve("n", &node).unwrap(), "n", &node, &fmt, 0.0, None, &mut out).unwrap();
+            out
+        };
+        // How far inside the quad's edges, and where in the source (w > 0),
+        // as the shader reads them, in f32.
+        let inside = |h: &[f32], x: f32, y: f32| {
+            (0..4)
+                .map(|i| h[10 + 3 * i] * x + h[11 + 3 * i] * y + h[12 + 3 * i])
+                .fold(f32::MAX, f32::min)
+        };
+        let maps = |h: &[f32], x: f32, y: f32| {
+            let q = [0, 3, 6].map(|r| h[r] * x + h[r + 1] * y + h[r + 2]);
+            (q[2] > 1e-6).then(|| (q[0] / q[2], q[1] / q[2]))
+        };
+        let src = [0.0, 0.0, 200.0, 300.0];
+        for c in [
+            // The print shot's page, turned a little.
+            [800.0, 300.0, 1010.0, 290.0, 1012.0, 610.0, 800.0, 600.0],
+            // Nearly edge-on, its horizon at x 710 (the ghost was between).
+            [800.0, 300.0, 830.0, 250.0, 830.0, 650.0, 800.0, 600.0],
+            // The same the other way round (its back), and a card lying flat.
+            [800.0, 300.0, 800.0, 600.0, 830.0, 650.0, 830.0, 250.0],
+            [420.0, 890.0, 640.0, 882.0, 668.0, 972.0, 398.0, 984.0],
+        ] {
+            let h = packed(c, src);
+            let (mut kept, mut ghost) = (0, 0);
+            for y in (0..1080).step_by(3) {
+                for x in (0..1920).step_by(3) {
+                    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let d = inside(&h, x, y);
+                    let into = maps(&h, x, y).map(|(u, v)| {
+                        let (u, v) = (u as f64, v as f64);
+                        (u - src[0])
+                            .min(src[0] + src[2] - u)
+                            .min(v - src[1])
+                            .min(src[1] + src[3] - v)
+                    });
+                    // (Within a hair of an edge either way will do.)
+                    if d.abs() < 0.05 || into.is_some_and(|i| i.abs() < 0.05) {
+                        continue;
+                    }
+                    let shows = into.is_some_and(|i| i > 0.0);
+                    assert_eq!(
+                        d > 0.0,
+                        shows,
+                        "{c:?} at ({x}, {y}): {d} inside, maps {:?}",
+                        maps(&h, x, y)
+                    );
+                    kept += shows as usize;
+                    ghost += into.is_some() as usize - shows as usize;
+                }
+            }
+            assert!(kept > 100 && ghost > 1000, "{c:?}: {kept} points kept, {ghost} cut");
+        }
+        // Crossed, dented, and with three corners on a line: nothing.
+        for c in [
+            [800.0, 300.0, 1010.0, 290.0, 800.0, 600.0, 1012.0, 610.0],
+            [800.0, 300.0, 1010.0, 290.0, 880.0, 380.0, 800.0, 600.0],
+            [800.0, 300.0, 900.0, 300.0, 1000.0, 300.0, 800.0, 600.0],
+        ] {
+            let h = packed(c, src);
+            assert_eq!(h.len(), 22);
+            assert!(
+                inside(&h, 900.0, 400.0) < -1e8 && maps(&h, 900.0, 400.0).is_none(),
+                "{c:?}: {h:?}"
+            );
         }
     }
 

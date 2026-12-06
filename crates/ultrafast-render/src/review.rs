@@ -488,31 +488,39 @@ fn op_map(pn: &crate::plan::PlanNode, doc: &Document, t: f64) -> Option<Hom> {
             let m = crate::ops::transform_affine(node, &doc.format, lt).0;
             Some([m[0], m[2], m[4], m[1], m[3], m[5], 0.0, 0.0, 1.0])
         }
-        "corner_pin" => {
-            let (w, h) = (doc.format.width as f64, doc.format.height as f64);
-            let vec = |k: &str, d: [f64; 8]| -> Vec<f64> {
-                node.params
-                    .get(k)
-                    .and_then(|p| p.eval(lt))
-                    .filter(|v| v.len() >= d.len().min(4))
-                    .unwrap_or_else(|| d.to_vec())
-            };
-            let c = vec("corners", [0.0, 0.0, w, 0.0, w, h, 0.0, h]);
-            let s = vec("source_rect", [0.0, 0.0, w, h, 0.0, 0.0, 0.0, 0.0]);
-            if c.len() < 8 || s.len() < 4 {
-                return None;
-            }
-            let from = [
-                [s[0], s[1]],
-                [s[0] + s[2], s[1]],
-                [s[0] + s[2], s[1] + s[3]],
-                [s[0], s[1] + s[3]],
-            ];
-            let to = [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]];
-            crate::ops::homography(&from, &to)
-        }
+        "corner_pin" => pin(node, doc, lt).map(|(m, _)| m),
         _ => None,
     }
+}
+
+/// A `corner_pin`'s map (its source rect onto its corners) and that rect
+/// (x0, y0, x1, y1), the only part of its source it shows. None when it
+/// shows nothing: corners with no area, or not a convex quad.
+fn pin(node: &ultrafast_graph::Node, doc: &Document, lt: f64) -> Option<(Hom, [f64; 4])> {
+    let (w, h) = (doc.format.width as f64, doc.format.height as f64);
+    let vec = |k: &str, d: [f64; 8]| -> Vec<f64> {
+        node.params
+            .get(k)
+            .and_then(|p| p.eval(lt))
+            .filter(|v| v.len() >= d.len().min(4))
+            .unwrap_or_else(|| d.to_vec())
+    };
+    let c = vec("corners", [0.0, 0.0, w, 0.0, w, h, 0.0, h]);
+    let s = vec("source_rect", [0.0, 0.0, w, h, 0.0, 0.0, 0.0, 0.0]);
+    if c.len() < 8 || s.len() < 4 {
+        return None;
+    }
+    let from = [
+        [s[0], s[1]],
+        [s[0] + s[2], s[1]],
+        [s[0] + s[2], s[1] + s[3]],
+        [s[0], s[1] + s[3]],
+    ];
+    let to = [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]];
+    crate::ops::quad_edges(&to)?;
+    let r = [from[0][0], from[0][1], from[2][0], from[2][1]];
+    let rect = [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])];
+    crate::ops::homography(&from, &to).map(|m| (m, rect))
 }
 
 /// The bounding rect of `rect` mapped by `m` (None if part of it falls
@@ -635,12 +643,24 @@ pub(crate) fn reaches_screen(
                 }
                 "opacity" => a *= num("opacity", 1.0),
                 "over" | "blend" if port == 0 => a *= num("opacity", 1.0),
-                "transform" | "corner_pin" => {
+                "transform" => {
                     if let Some(m) = op_map(pn, doc, t) {
                         match map_rect(&m, r) {
                             Some(m) => r = m,
                             None => continue,
                         }
+                    }
+                }
+                // A pin shows its source rect only.
+                "corner_pin" => {
+                    let Some((m, s)) = pin(node, doc, lt) else { continue };
+                    let kept = [r[0].max(s[0]), r[1].max(s[1]), r[2].min(s[2]), r[3].min(s[3])];
+                    if kept[0] >= kept[2] || kept[1] >= kept[3] {
+                        continue;
+                    }
+                    match map_rect(&m, kept) {
+                        Some(m) => r = m,
+                        None => continue,
                     }
                 }
                 _ => {}

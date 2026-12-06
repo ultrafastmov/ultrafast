@@ -866,3 +866,90 @@ fn a_corner_pin_draws_the_same_wherever_its_horizon_falls() {
         );
     }
 }
+
+/// How far (px) `p` is inside the convex quad `q`: the least of its
+/// distances inside the four edges, negative outside.
+fn inside_quad(q: [[f64; 2]; 4], p: [f64; 2]) -> f64 {
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let way = turn(q[0], q[1], q[2]).signum();
+    (0..4)
+        .map(|i| {
+            let (a, b) = (q[i], q[(i + 1) % 4]);
+            way * turn(a, b, p) / (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+/// Renders a `corner_pin` of `source_rect` [0, 0, 40, 40] onto `corners`
+/// (over black) from a source with a red square in that rect, a blue one
+/// beside it and green everywhere else, and checks that only the red shows,
+/// inside the quad: what is more than a pixel outside is black, what is
+/// well inside is red. Returns how many px are red.
+fn pin_shows_its_rect_only(corners: [f64; 8]) -> usize {
+    const W: usize = 160;
+    let doc = serde_json::json!({"version":1,"format":{"width":W,"height":W,"fps":30,"duration":1},
+        "output":"out","nodes":{
+          "bg":{"op":"solid","params":{"color":"#000000"}},
+          "around":{"op":"solid","params":{"color":"#00ff00"}},
+          "rect":{"op":"shape","params":{"kind":"rect","size":[40,40],"center":[20,20],"color":"#ff0000"}},
+          "beside":{"op":"shape","params":{"kind":"rect","size":[40,40],"center":[60,20],"color":"#0000ff"}},
+          "both":{"op":"over","inputs":["rect","beside"]},
+          "src":{"op":"over","inputs":["around","both"]},
+          "pin":{"op":"corner_pin","inputs":{"source":"src"},"params":{"source_rect":[0,0,40,40],"corners":corners}},
+          "out":{"op":"over","inputs":["bg","pin"]}}});
+    let doc = Document::from_json(&doc.to_string()).unwrap();
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let (px, _) = r.render_rgba8(&doc, 0.0).unwrap();
+    let q = [0, 1, 2, 3].map(|i| [corners[2 * i], corners[2 * i + 1]]);
+    let (mut red, mut stray) = (0, vec![]);
+    for y in 0..W {
+        for x in 0..W {
+            let p = &px[(y * W + x) * 4..(y * W + x) * 4 + 3];
+            let d = inside_quad(q, [x as f64 + 0.5, y as f64 + 0.5]);
+            red += (p[0] > 128) as usize;
+            // (At its edges the source's own red edge, smoothed over a
+            // pixel of the source, takes in some of the green round it.)
+            let wrong = (d < -1.0 && p.iter().any(|c| *c > 2)) || (d > 2.5 && (p[0] < 250 || p[1] > 2 || p[2] > 2));
+            if wrong {
+                stray.push((x, y, p.to_vec()));
+            }
+        }
+    }
+    assert!(
+        stray.is_empty(),
+        "{corners:?}: {} px off, the first {:?}",
+        stray.len(),
+        &stray[..stray.len().min(6)]
+    );
+    red
+}
+
+/// A `corner_pin` shows its `source_rect` and nothing of the source around
+/// it. Its homography maps the whole plane, so the rest of the source was
+/// drawn around the quad, extrapolated (Dexter's print shot: the blue half
+/// of its source beside the page).
+#[test]
+fn a_corner_pin_shows_only_its_source_rect() {
+    // A page turned a little, its near edge to the right.
+    let red = pin_shows_its_rect_only([40.0, 40.0, 100.0, 36.0, 101.0, 124.0, 40.0, 120.0]);
+    assert!((4600..5300).contains(&red), "{red} px red, the quad covers 4950");
+}
+
+/// A `corner_pin` nearly edge-on to the eye, its horizon (x 60) in the
+/// picture, shows its quad and nothing else: the source around its rect
+/// came out squeezed between the quad and the horizon (a ghost of the page
+/// beside the leaf turning in Dexter's print shot) and stretched across the
+/// rest of the frame. Its back, the corners the other way round, too.
+#[test]
+fn a_corner_pin_nearly_edge_on_draws_no_ghost() {
+    for corners in [
+        [70.0, 60.0, 80.0, 40.0, 80.0, 120.0, 70.0, 100.0],
+        [70.0, 60.0, 70.0, 100.0, 80.0, 120.0, 80.0, 40.0],
+    ] {
+        let red = pin_shows_its_rect_only(corners);
+        assert!(
+            (540..660).contains(&red),
+            "{corners:?}: {red} px red, the quad covers 600"
+        );
+    }
+}

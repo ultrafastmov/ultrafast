@@ -263,7 +263,7 @@ keep a rectangle
 - `skew`: number = 0 - degrees
 
 ## corner_pin(source)
-perspective: map the frame (or source_rect) to four corners
+perspective: map the frame (or source_rect) to four corners; only that shows, inside them
 - `corners`: number[] = frame corners - [tl, tr, br, bl] as 8 numbers
 - `source_rect`: vec4 = frame - [x,y,w,h] of the source mapped
 

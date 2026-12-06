@@ -486,7 +486,21 @@ impl Emitter<'_> {
                 self.vars += 1;
                 self.code += &format!("    Ctx {c} = w_{}({ctx}, {o});\n", def.func);
                 let child = s.children[0].clone();
-                self.child(&child, &c, false)
+                if def.func != "corner_pin" {
+                    return self.child(&child, &c, false);
+                }
+                // A pin shows its source rect only, inside its quad: the
+                // source is not even evaluated outside it (where some, like
+                // a `solid`, are something even behind the horizon).
+                let (k, kept) = (self.var(), self.var());
+                self.code += &format!(
+                    "    float {k} = cover_corner_pin({ctx}, {o});\n    float4 {kept} = float4(0.0);\n    if ({k} > 0.0) {{\n"
+                );
+                let saved = self.memo.clone();
+                let v = self.child(&child, &c, false);
+                self.memo = saved;
+                self.code += &format!("    {kept} = {v} * {k};\n    }}\n");
+                kept
             }
             Form::Displace => {
                 let (source, map) = (s.children[0].clone(), s.children[1].clone());
