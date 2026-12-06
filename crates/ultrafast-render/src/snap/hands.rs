@@ -248,17 +248,26 @@ impl Hands {
                     ));
                 }
                 // It leaves it on a place or a thing (not a hand, that takes
-                // it itself): its hand brings it there.
-                let next = mine
-                    .iter()
-                    .find(|o| (o.hold.when.from - until).abs() < 0.5 / fps && !std::ptr::eq(**o, *r));
-                let Some(next) = next.filter(|_| until.is_finite()) else {
+                // it itself): its hand brings it there. A line that puts it
+                // there while the hand still holds it (the later line counts)
+                // takes the hand along, and keeps it there while both hold.
+                let soon = 0.5 / fps;
+                let next = (mine.iter().copied())
+                    .filter(|o| {
+                        !std::ptr::eq(*o, *r) && o.hold.when.from > from + soon && o.hold.when.from < until + soon
+                    })
+                    .min_by(|a, b| a.hold.when.from.total_cmp(&b.hold.when.from));
+                let Some(next) = next.filter(|o| o.hold.when.from.is_finite()) else {
                     continue;
                 };
                 if next.hand.is_some() || !quick(next) || next.graph != r.graph {
                     continue;
                 }
-                let (a, b) = (offset(r, until), offset(next, until));
+                let (at, stays) = match (next.hold.when.from - until).abs() < soon {
+                    true => (until, until),
+                    false => (next.hold.when.from, until.min(next.hold.when.until)),
+                };
+                let (a, b) = (offset(r, at), offset(next, at));
                 let d = [b[0] - a[0], b[1] - a[1]];
                 // (Left by another point than it is held by, it is brought so
                 // that one gets there.)
@@ -275,7 +284,7 @@ impl Hands {
                         to: next.hold.to.clone(),
                         to_at: next.hold.to_at.clone(),
                         offset: (d != [0.0; 2]).then(|| Param::Vector(d.to_vec())),
-                        ..line(&next.hold.id, until, BRINGS)
+                        ..lasting(&next.hold.id, at, stays, BRINGS)
                     },
                     brings,
                 ));
@@ -299,6 +308,13 @@ impl Hands {
         }
         Some(d)
     }
+}
+
+/// [`line`], that keeps the hand there until `until`.
+fn lasting(id: &str, at: f64, until: f64, takes: f64) -> Hold {
+    let mut h = line(id, at, takes);
+    h.when.until = until.max(at);
+    h
 }
 
 /// A line that takes a hand to where it is by `at`, in `takes` seconds, and

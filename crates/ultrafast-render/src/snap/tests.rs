@@ -2612,6 +2612,42 @@ fn a_thing_left_by_another_point_than_it_was_held_by_does_not_jump() {
     }
 }
 
+/// A thing a hand still holds that a later line puts somewhere takes the hand
+/// with it, and the hand stays on it while both lines hold.
+#[test]
+fn a_hand_goes_with_what_it_holds_when_that_is_put_somewhere() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let man = with(
+        person(json!([500, 800]), json!([])),
+        json!({"params": {"position": [500, 800], "gait": "idle"}}),
+    );
+    let nodes = json!({"dot": dot, "cup": dot, "man": man,
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [530, 650]}},
+        "out": {"op": "over", "inputs": ["man", "cup_at"]},
+        "holds": snap(json!([
+            {"what": "cup_at", "to": "man#hand_near"},
+            {"what": "cup_at", "to": [580, 660], "from": 2}]))});
+    let f = laid(&film(nodes.clone(), json!({})));
+    let cup = |t: f64| lands(&f, "cup", [0.0, 0.0], t);
+    let hand = |t: f64| lands_by(&f, "dot", "man/hand_near", [0.0, -176.0], t);
+    let at = |t: f64| cup(t);
+    let (step, usual) = (
+        far(at(2.0 - 1.0 / 60.0), at(2.0)),
+        far(at(2.0 - 2.0 / 60.0), at(2.0 - 1.0 / 60.0)).max(far(at(2.0), at(2.0 + 1.0 / 60.0))),
+    );
+    assert!(step < 1.5 * usual + 0.5, "{step} px against {usual}");
+    for t in [3.0, 5.0] {
+        assert!(far(cup(t), [580.0, 660.0]) < 0.01, "{:?}", cup(t));
+        assert!(
+            far(hand(t), cup(t)) < 0.5,
+            "at {t}: hand {:?}, cup {:?}",
+            hand(t),
+            cup(t)
+        );
+    }
+    assert_eq!(said(nodes, json!({})), Vec::<String>::new());
+}
+
 /// A walking figure whose hand holds something doesn't swing that arm.
 #[test]
 fn an_arm_that_holds_something_does_not_swing_as_it_walks() {

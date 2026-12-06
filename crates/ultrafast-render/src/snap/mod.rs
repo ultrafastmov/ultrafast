@@ -866,11 +866,11 @@ fn apart(mut ways: Vec<Windows>) -> Vec<Windows> {
 }
 
 /// From the point a thing is left by to the point it is held by, as it is
-/// when it is let go (`until`, on the clock of graph `g`'s lists).
-fn between(laid: &Laid, g: usize, b: &hands::Brings, until: f64) -> Result<P, String> {
+/// when it is let go (`at`, on the clock of graph `g`'s lists).
+fn between(laid: &Laid, g: usize, b: &hands::Brings, at: f64) -> Result<P, String> {
     let scene = laid.scene;
     let clock = &scene.graphs[g].chain;
-    let when = When::at(places::film_time(clock, until));
+    let when = When::at(places::film_time(clock, at));
     let at = |(what, at): &(String, Option<Param>)| -> Result<P, String> {
         let (g, name) = scene.moved(g, what)?;
         let spot = at.as_ref().map(|p| Spot::new(p, clock));
@@ -957,7 +957,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
             Ok((to, top, look)) => {
                 let mut hold = l.hold.clone();
                 if let Some(b) = &l.brings {
-                    match between(laid, l.graph, b, hold.when.until) {
+                    match between(laid, l.graph, b, hold.when.from) {
                         Ok(v) => {
                             let d = hold.offset.as_ref().and_then(|p| p.eval(0.0)).unwrap_or_default();
                             let d = [d.first().copied().unwrap_or(0.0), d.get(1).copied().unwrap_or(0.0)];
