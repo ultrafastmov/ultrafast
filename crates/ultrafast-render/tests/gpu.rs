@@ -816,3 +816,53 @@ fn blur_reader_compiling_renders_the_same() {
     let off = cold.iter().zip(&warm).filter(|(a, b)| a != b).count();
     assert_eq!(off, 0, "{off} bytes differ between the cold and the warm frame");
 }
+
+/// A card lying flat under a `corner_pin` (narrower at its far edge, its
+/// horizon 40 px above it) draws the same wherever it sits in the frame. It
+/// drew nothing once its horizon came below the frame's top-left corner,
+/// and with the horizon through that corner (Reel 04's book cover on a desk).
+#[test]
+fn a_corner_pin_draws_the_same_wherever_its_horizon_falls() {
+    const W: usize = 160;
+    let lying = |dy: f64| {
+        let doc = serde_json::json!({"version":1,"format":{"width":W,"height":W,"fps":30,"duration":1},
+            "output":"out","nodes":{
+              "bg":{"op":"solid","params":{"color":"#000000"}},
+              "card":{"op":"shape","params":{"kind":"rect","size":[40,40],"center":[20,20],"color":"#ffffff"}},
+              "band":{"op":"shape","params":{"kind":"rect","size":[40,10],"center":[20,5],"color":"#ff0000"}},
+              "face":{"op":"over","inputs":["card","band"]},
+              "pin":{"op":"corner_pin","inputs":{"source":"face"},"params":{"source_rect":[0,0,40,40],
+                "corners":[60,80.0+dy, 100,80.0+dy, 120,120.0+dy, 40,120.0+dy]}},
+              "out":{"op":"over","inputs":["bg","pin"]}}});
+        Document::from_json(&doc.to_string()).unwrap()
+    };
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    // Horizon above the frame (drew), through its corner, inside it.
+    let shots: Vec<(usize, Vec<u8>)> = [-60.0, -40.0, 0.0]
+        .into_iter()
+        .map(|dy| ((dy + 60.0) as usize, r.render_rgba8(&lying(dy), 0.0).unwrap().0))
+        .collect();
+    let (_, high) = &shots[0];
+    let at = |px: &[u8], x: usize, y: usize| px[(y * W + x) * 4..(y * W + x) * 4 + 3].to_vec();
+    // The card spans rows 20-60 up there: red band at the far edge.
+    let lit = high.chunks(4).filter(|p| p[0] > 128).count();
+    assert!((2200..2600).contains(&lit), "{lit} px lit, the card covers 2400");
+    assert_eq!(at(high, 80, 22), vec![255, 0, 0]);
+    assert_eq!(at(high, 80, 55), vec![255, 255, 255]);
+    for (down, px) in &shots[1..] {
+        let mut worst = (0, 0, 0);
+        for y in 0..W - down {
+            for x in 0..W {
+                let (a, b) = (at(high, x, y), at(px, x, y + down));
+                let d = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                worst = worst.max((d, x, y + down));
+            }
+        }
+        assert!(
+            worst.0 <= 2,
+            "{down} px down: off by {} at {:?}",
+            worst.0,
+            (worst.1, worst.2)
+        );
+    }
+}

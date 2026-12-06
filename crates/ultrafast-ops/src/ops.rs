@@ -1148,9 +1148,20 @@ impl Packer<'_> {
     }
 }
 
-/// Homography mapping 4 `from` points to 4 `to` points, row-major 3x3.
+/// Homography mapping 4 `from` points to 4 `to` points, row-major 3x3,
+/// scaled so that w is 1 at the middle of `from` (the mean of its points).
+/// Over a convex `from` quad w is then positive everywhere: all of it is in
+/// front of the projection, wherever the quad sits in the frame.
 pub fn homography(from: &[[f64; 2]; 4], to: &[[f64; 2]; 4]) -> Option<[f64; 9]> {
-    // Solve the 8x8 linear system with h33 = 1.
+    // Each quad is moved to its middle and scaled to a size near 1, and the
+    // 8x8 system is solved there with h33 = 1. Solved in frame px instead,
+    // h33 = 1 fixes w = 1 at the frame's top-left corner, so w's sign over a
+    // quad in perspective depended on which side of the quad's horizon that
+    // corner lay: a book lying low in the frame, its horizon above it but
+    // below the corner, came out wholly behind (drawn as nothing), and with
+    // the horizon through the corner there was no solution.
+    let (fm, tm) = (Middle::of(from)?, Middle::of(to)?);
+    let (from, to) = (from.map(|p| fm.to(p)), to.map(|p| tm.to(p)));
     let mut m = [[0.0f64; 9]; 8];
     for i in 0..4 {
         let (x, y) = (from[i][0], from[i][1]);
@@ -1178,7 +1189,42 @@ pub fn homography(from: &[[f64; 2]; 4], to: &[[f64; 2]; 4]) -> Option<[f64; 9]> 
         h[i] = m[i][8] / m[i][i];
     }
     h[8] = 1.0;
+    // Back to frame px: `from`'s move and scale come first, then the
+    // inverse of `to`'s (an affine, so w keeps its value).
+    let (s, [cx, cy]) = (fm.scale, fm.at);
+    for r in 0..3 {
+        let (a, b) = (h[r * 3], h[r * 3 + 1]);
+        h[r * 3] = a * s;
+        h[r * 3 + 1] = b * s;
+        h[r * 3 + 2] -= s * (cx * a + cy * b);
+    }
+    let (s, [cx, cy]) = (tm.scale, tm.at);
+    for k in 0..3 {
+        let w = h[6 + k];
+        h[k] = h[k] / s + cx * w;
+        h[3 + k] = h[3 + k] / s + cy * w;
+    }
     Some(h)
+}
+
+/// The middle of four points, and the scale that puts them 1 from it on
+/// average.
+struct Middle {
+    at: [f64; 2],
+    scale: f64,
+}
+
+impl Middle {
+    /// None for points all in one place (no area).
+    fn of(q: &[[f64; 2]; 4]) -> Option<Middle> {
+        let at = [0, 1].map(|k| q.iter().map(|p| p[k]).sum::<f64>() / 4.0);
+        let r = q.iter().map(|p| (p[0] - at[0]).hypot(p[1] - at[1])).sum::<f64>() / 4.0;
+        (r > 0.0 && r.is_finite()).then(|| Middle { at, scale: 1.0 / r })
+    }
+
+    fn to(&self, p: [f64; 2]) -> [f64; 2] {
+        [(p[0] - self.at[0]) * self.scale, (p[1] - self.at[1]) * self.scale]
+    }
 }
 
 #[cfg(test)]
@@ -1324,6 +1370,63 @@ mod tests {
             let u = (h[0] * x + h[1] * y + h[2]) / w;
             let v = (h[3] * x + h[4] * y + h[5]) / w;
             assert!((u - to[i][0]).abs() < 1e-9 && (v - to[i][1]).abs() < 1e-9);
+        }
+    }
+
+    /// A pin in perspective packs a homography that puts all of its quad in
+    /// front (w > 0, as the shader asks) and inside the source, wherever the
+    /// quad's horizon falls. Solved in frame px with h33 = 1, a card lying
+    /// flat with its horizon below the frame's top-left corner came out
+    /// wholly behind (Reel 04's book cover, horizon at y 882), and with the
+    /// horizon through that corner there was no solution.
+    #[test]
+    fn a_pin_is_in_front_wherever_its_horizon_falls() {
+        let fmt = Format {
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            duration: 1.0,
+            motion_blur: None,
+        };
+        let book = [420.0, 1290.0, 640.0, 1282.0, 668.0, 1372.0, 398.0, 1384.0];
+        // Sides meeting 40 px above the far edge: the horizon is y 0 at dy -40.
+        let card = [60.0, 80.0, 100.0, 80.0, 120.0, 120.0, 40.0, 120.0];
+        let mut quads = vec![];
+        for dy in [-990.0, -400.0, 0.0, 300.0] {
+            quads.push((book, [0.0, 0.0, 260.0, 330.0], dy));
+        }
+        for dy in [-60.0, -40.0, 0.0, 1000.0] {
+            quads.push((card, [0.0, 0.0, 40.0, 40.0], dy));
+        }
+        // A source rect away from the frame's origin.
+        quads.push((book, [500.0, 700.0, 260.0, 330.0], 0.0));
+        for (c, src, dy) in quads {
+            let c: Vec<f64> = c.iter().enumerate().map(|(i, v)| v + dy * (i % 2) as f64).collect();
+            let node: Node = serde_json::from_value(serde_json::json!({"op":"corner_pin",
+                "params":{"corners":c,"source_rect":src}}))
+            .unwrap();
+            let mut h = Vec::new();
+            pack(resolve("n", &node).unwrap(), "n", &node, &fmt, 0.0, None, &mut h).unwrap();
+            // As the shader reads it, in f32.
+            let at = |x: f32, y: f32| {
+                let q = [0, 3, 6].map(|r| h[r] * x + h[r + 1] * y + h[r + 2]);
+                (q[2], q[0] / q[2], q[1] / q[2])
+            };
+            let mid = [0, 1].map(|k| (0..4).map(|i| c[i * 2 + k]).sum::<f64>() / 4.0);
+            for i in 0..5 {
+                // Each corner (pulled in a little) and the middle.
+                let p = match i {
+                    4 => mid,
+                    _ => [0, 1].map(|k| mid[k] + (c[i * 2 + k] - mid[k]) * 0.98),
+                };
+                let (w, x, y) = at(p[0] as f32, p[1] as f32);
+                let inside = (src[0]..=src[0] + src[2]).contains(&(x as f64))
+                    && (src[1]..=src[1] + src[3]).contains(&(y as f64));
+                assert!(
+                    w > 1e-6 && inside,
+                    "{c:?} from {src:?}, point {p:?}: w {w}, at ({x}, {y})"
+                );
+            }
         }
     }
 
