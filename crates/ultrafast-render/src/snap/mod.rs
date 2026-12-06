@@ -28,7 +28,7 @@ mod tests;
 
 use crate::looks::node;
 use crate::schema::{self, may_name};
-use places::{Beside, Laid, Point, Scene, Spot, When};
+use places::{Beside, Laid, P, Point, Scene, Spot, When};
 use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -281,6 +281,9 @@ struct Line {
     graph: usize,
     /// What of the thing it moves.
     part: Part,
+    /// A hand's line that brings a thing it holds by one point where it is
+    /// left by another.
+    brings: Option<hands::Brings>,
 }
 
 /// What a name moves.
@@ -370,7 +373,15 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
     let mut movers: Vec<Mover> = Vec::new();
     let mut index: HashMap<(usize, NodeId, Kind), usize> = HashMap::new();
     let mut touches = Vec::new();
-    let mut lines: Vec<(bool, Option<&String>, usize, Hold, Result<(usize, Name), String>)> = Vec::new();
+    type Read<'a> = (
+        bool,
+        Option<&'a String>,
+        usize,
+        Hold,
+        Result<(usize, Name), String>,
+        Option<hands::Brings>,
+    );
+    let mut lines: Vec<Read> = Vec::new();
     for g in 0..scene.graphs.len() {
         let prefix = scene.graphs[g].prefix.clone();
         for (id, n) in scene.nodes(g) {
@@ -383,7 +394,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                 }));
                 for h in holds {
                     let what = scene.moved(g, &h.what);
-                    lines.push((n.op == "touch", None, g, h, what));
+                    lines.push((n.op == "touch", None, g, h, what, None));
                 }
             }
             for (k, s) in named(n) {
@@ -401,15 +412,15 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                     node: id.clone(),
                     part: Part::Point(k.clone()),
                 };
-                lines.push((false, Some(k), graph, hold, Ok((g, what))));
+                lines.push((false, Some(k), graph, hold, Ok((g, what)), None));
             }
         }
     }
-    for (g, hold) in hands.1 {
+    for (g, hold, brings) in hands.1 {
         let what = scene.moved(g, &hold.what);
-        lines.push((false, None, g, hold, what));
+        lines.push((false, None, g, hold, what, brings));
     }
-    for (touch, key, graph, hold, what) in lines {
+    for (touch, key, graph, hold, what, brings) in lines {
         let bad = |message: String| Problem {
             node: hold.id.clone(),
             message,
@@ -427,6 +438,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
             key: key.cloned(),
             graph,
             part: name.part.clone(),
+            brings,
         };
         if touch {
             touches.push(line);
@@ -853,6 +865,25 @@ fn apart(mut ways: Vec<Windows>) -> Vec<Windows> {
     ways
 }
 
+/// From the point a thing is left by to the point it is held by, as it is
+/// when it is let go (`until`, on the clock of graph `g`'s lists).
+fn between(laid: &Laid, g: usize, b: &hands::Brings, until: f64) -> Result<P, String> {
+    let scene = laid.scene;
+    let clock = &scene.graphs[g].chain;
+    let when = When::at(places::film_time(clock, until));
+    let at = |(what, at): &(String, Option<Param>)| -> Result<P, String> {
+        let (g, name) = scene.moved(g, what)?;
+        let spot = at.as_ref().map(|p| Spot::new(p, clock));
+        let p = laid.own_point(g, &name.node, &name.part, spot, 0)?;
+        Ok(places::apply(
+            places::product(&p.steps, &scene.doc.format, when),
+            p.at.at(when),
+        ))
+    };
+    let (held, left) = (at(&b.held)?, at(&b.left)?);
+    Ok([held[0] - left[0], held[1] - left[1]])
+}
+
 /// What a mover needs to know. None when it is not in the picture, or no line
 /// of it can be read.
 fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Option<Solved> {
@@ -923,7 +954,23 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
         // nothing.)
         let left_out = |to: &To| matches!(to, To::Named(s) if scene.counts_elsewhere(l.graph, &l.hold.what, s));
         match found {
-            Ok((to, top, look)) => read.push((l.hold.clone(), by, to, top, look)),
+            Ok((to, top, look)) => {
+                let mut hold = l.hold.clone();
+                if let Some(b) = &l.brings {
+                    match between(laid, l.graph, b, hold.when.until) {
+                        Ok(v) => {
+                            let d = hold.offset.as_ref().and_then(|p| p.eval(0.0)).unwrap_or_default();
+                            let d = [d.first().copied().unwrap_or(0.0), d.get(1).copied().unwrap_or(0.0)];
+                            hold.offset = Some(Param::Vector(vec![d[0] + v[0], d[1] + v[1]]));
+                        }
+                        Err(why) => {
+                            bad(format!("`what`: {why}"));
+                            continue;
+                        }
+                    }
+                }
+                read.push((hold, by, to, top, look))
+            }
             Err(_) if l.key.is_none() && left_out(&l.hold.to) => {}
             Err(why) => match acts::missing(laid, m, l, me, why) {
                 Some((key, why)) => bad(format!("`{}`: {why}", key.or(l.key.as_deref()).unwrap_or("to"))),

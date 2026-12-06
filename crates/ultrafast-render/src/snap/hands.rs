@@ -78,8 +78,17 @@ pub(super) struct Hands {
     /// and whether a param written there stays.
     params: Vec<(usize, NodeId, String, Param, bool)>,
     /// Lines that take a hand to a thing, or a thing to where it is left, in
-    /// the graph of the list that has the thing.
-    pub lines: Vec<(usize, Hold)>,
+    /// the graph of the list that has the thing; and for one that brings it,
+    /// the points it is held by and left by when they are not the same.
+    pub lines: Vec<(usize, Hold, Option<Brings>)>,
+}
+
+/// A thing a hand holds by one point (`what` and `at` of a line) and leaves
+/// by another: the hand brings the first where the second will put it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Brings {
+    pub held: (String, Option<Param>),
+    pub left: (String, Option<Param>),
 }
 
 impl Hands {
@@ -235,6 +244,7 @@ impl Hands {
                             offset: (o != [0.0; 2]).then(|| Param::Vector(vec![-o[0], -o[1]])),
                             ..line(&r.hold.id, from, TAKES)
                         },
+                        None,
                     ));
                 }
                 // It leaves it on a place or a thing (not a hand, that takes
@@ -245,11 +255,18 @@ impl Hands {
                 let Some(next) = next.filter(|_| until.is_finite()) else {
                     continue;
                 };
-                if next.hand.is_some() || !quick(next) || next.hold.at != r.hold.at || next.graph != r.graph {
+                if next.hand.is_some() || !quick(next) || next.graph != r.graph {
                     continue;
                 }
                 let (a, b) = (offset(r, until), offset(next, until));
                 let d = [b[0] - a[0], b[1] - a[1]];
+                // (Left by another point than it is held by, it is brought so
+                // that one gets there.)
+                let point = |o: &Read| (o.hold.what.clone(), o.hold.at.clone());
+                let brings = (point(r) != point(next)).then(|| Brings {
+                    held: point(r),
+                    left: point(next),
+                });
                 self.lines.push((
                     r.graph,
                     Hold {
@@ -260,6 +277,7 @@ impl Hands {
                         offset: (d != [0.0; 2]).then(|| Param::Vector(d.to_vec())),
                         ..line(&next.hold.id, until, BRINGS)
                     },
+                    brings,
                 ));
             }
         }

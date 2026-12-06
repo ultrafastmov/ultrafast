@@ -2566,6 +2566,52 @@ fn a_hand_gets_to_what_it_takes_and_brings_it_where_it_is_left() {
     assert_eq!(said(nodes, json!({})), Vec::<String>::new());
 }
 
+/// A thing held by one of its points and left by another is brought so that
+/// the second gets where it is left: it doesn't jump by the space between
+/// them. Points written by `at`, and a part's own points, the same.
+#[test]
+fn a_thing_left_by_another_point_than_it_was_held_by_does_not_jump() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let bag = json!({"bag": {"output": "b", "params": {"position": [0, 0]}, "points": {"grip": [0, -30], "foot": [0, 0]},
+        "nodes": {"dot": dot, "b": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": "$position"}}}}});
+    let man = with(
+        person(json!([500, 800]), json!([])),
+        json!({"params": {"position": [500, 800], "gait": "idle"}}),
+    );
+    let lines = [
+        (
+            json!({"what": "cup_at", "at": [0, -30], "to": "man#hand_near", "from": 2, "until": 4}),
+            json!({"what": "cup_at", "to": [600, 650], "from": 4}),
+            "cup",
+        ),
+        (
+            json!({"what": "cup_at.grip", "to": "man#hand_near", "from": 2, "until": 4}),
+            json!({"what": "cup_at.foot", "to": [600, 650], "from": 4}),
+            "cup_at/dot",
+        ),
+    ];
+    for (held, left, drawn) in lines {
+        let cup = match drawn {
+            "cup" => {
+                json!({"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [530, 650]}})
+            }
+            _ => json!({"op": "bag", "params": {"position": [530, 650]}}),
+        };
+        let nodes = json!({"dot": dot, "cup": dot, "man": man, "cup_at": cup,
+            "out": {"op": "over", "inputs": ["man", "cup_at"]},
+            "holds": snap(json!([held, left]))});
+        let f = laid(&film(nodes.clone(), bag.clone()));
+        let at = |t: f64| lands(&f, drawn, [0.0, 0.0], t);
+        let (step, usual) = (
+            far(at(4.0 - 1.0 / 60.0), at(4.0)),
+            far(at(4.0 - 2.0 / 60.0), at(4.0 - 1.0 / 60.0)).max(far(at(4.0), at(4.0 + 1.0 / 60.0))),
+        );
+        assert!(step < 1.5 * usual + 0.5, "{drawn}: {step} px against {usual}");
+        assert!(far(at(5.0), [600.0, 650.0]) < 0.01, "{drawn}: {:?}", at(5.0));
+        assert_eq!(said(nodes, bag.clone()), Vec::<String>::new(), "{drawn}");
+    }
+}
+
 /// A walking figure whose hand holds something doesn't swing that arm.
 #[test]
 fn an_arm_that_holds_something_does_not_swing_as_it_walks() {
