@@ -1041,6 +1041,17 @@ impl<'a> Laid<'a> {
         place(p[i].0).cmp(&place(q[i].0)).then(p[i].0.cmp(&q[i].0))
     }
 
+    /// Whether `a`, by its way `wa`, is drawn over `b` by its way `wb`.
+    pub fn drawn_over(&self, a: &str, wa: usize, b: &str, wb: usize) -> bool {
+        let (Some(&i), Some(&j)) = (self.index.get(a), self.index.get(b)) else {
+            return false;
+        };
+        if wa >= self.ways[i].len() || wb >= self.ways[j].len() {
+            return false;
+        }
+        self.above(&self.path(i, wa), &self.path(j, wb)).is_gt()
+    }
+
     /// How many of `steps` go down to the last camera's layer.
     pub fn depth(&self, steps: &[Step]) -> usize {
         let layer = |s: &Step| matches!(s, Step::Moved { id, .. } if self.layers.contains(id));

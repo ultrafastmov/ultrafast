@@ -25,9 +25,14 @@ struct Pair<'a> {
     others: Vec<(usize, Way)>,
     by: Point,
     to: Point,
+    /// The nodes that show the thing and what it is stuck to.
+    me: String,
+    other: Option<String>,
 }
 
 struct Way {
+    /// Which of the thing's ways it is.
+    mine: usize,
     beside: Beside,
     /// When both ends are on screen.
     shows: Shows,
@@ -72,7 +77,7 @@ impl<'a> Pair<'a> {
                 let mut both = vec![(me.as_str(), k)];
                 both.extend(other.as_ref().map(|o| (o.as_str(), beside.way)));
                 let shows = laid.shows(&both);
-                Way { beside, shows }
+                Way { mine: k, beside, shows }
             };
             let when = || moments(&l.hold, clock, &scene.doc.format);
             let all = match &other {
@@ -97,6 +102,8 @@ impl<'a> Pair<'a> {
             others,
             by,
             to,
+            me,
+            other,
         })
     }
 
@@ -289,17 +296,17 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
     });
     let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
     found.sort_by_key(|(k, _)| *k);
-    // (A figure a shot shows through two cameras is said of once.)
-    let mut walks: BTreeSet<(String, String)> = BTreeSet::new();
+    // (A figure or a line a shot shows through two cameras is said of once.)
+    let mut said: BTreeSet<(String, String)> = BTreeSet::new();
     for p in found.into_iter().flat_map(|(_, said)| said) {
         let own = p.node.rsplit('/').next().unwrap_or(&p.node).to_string();
-        let walk = p.message.starts_with(WALK);
-        if !out.contains(&p) && (!walk || walks.insert((own, p.message.clone()))) {
+        let once = p.message.starts_with(ONCE);
+        if !out.contains(&p) && (!once || said.insert((own, p.message.clone()))) {
             out.push(p);
         }
     }
     for p in &mut out {
-        if let Some(m) = p.message.strip_prefix(WALK) {
+        if let Some(m) = p.message.strip_prefix(ONCE) {
             p.message = m.to_string();
         }
     }
@@ -350,8 +357,9 @@ impl Job<'_> {
     }
 }
 
-/// Marks what is said of how a figure walks until it is said once.
-const WALK: &str = "\u{3}";
+/// Marks what is said only once of a figure, or of a line, however many
+/// cameras show its shot (how it walks, what it holds behind its body).
+const ONCE: &str = "\u{3}";
 
 /// Whether a node is a figure, or a part that is one, that steps as it
 /// travels.
@@ -378,7 +386,7 @@ fn walks(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
         .collect();
     let called = called(laid, g, id);
     (rig.walk_notes(&seen).into_iter())
-        .map(|m| warning(&called, format!("{WALK}{m}")))
+        .map(|m| warning(&called, format!("{ONCE}{m}")))
         .collect()
 }
 
@@ -534,8 +542,54 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     }
     if m.kind == Kind::Drawing {
         out.extend(left(&pair, l, solved));
+        let held: Vec<When> = frames
+            .iter()
+            .filter(|f| counts(f))
+            .map(|f| When::at(fmt.time_of(*f)))
+            .collect();
+        out.extend(in_front(laid, &pair, l, &held));
     }
     out
+}
+
+/// Whether a thing hangs from a hand its holder's own body hides, and is
+/// drawn over the holder all the same: there it floats in front of the body
+/// with no hand on it. (`held`: moments the line holds it.)
+fn in_front(laid: &Laid, pair: &Pair, l: &Line, held: &[When]) -> Option<Problem> {
+    let (To::Named(to), Some(bone), Some(other)) = (&l.hold.to, &pair.to.bone, &pair.other) else {
+        return None;
+    };
+    let scene = laid.scene;
+    let rig = scene.rig(bone.graph, &bone.rig_id)?;
+    if !rig.behind_body(bone.bone) {
+        return None;
+    }
+    let over = |w: &Way| laid.drawn_over(&pair.me, w.mine, other, w.beside.way);
+    pair.ways
+        .iter()
+        .find(|w| held.iter().any(|when| w.seen(*when)) && over(w))?;
+    let (_, holder) = scene.find(l.graph, to).ok()?;
+    let holder = holder.node;
+    // (The same point of the hand drawn in front, when it has one.)
+    let near = to.rfind(['.', '#']).and_then(|i| {
+        let other = format!("{}{}", &to[..i], to[i..].replace("far", "near"));
+        let (g, n) = scene.find(l.graph, &other).ok().filter(|_| other != *to)?;
+        let b = laid.point(g, &n.node, &n.part, None).ok()?.bone?;
+        let r = scene.rig(b.graph, &b.rig_id)?;
+        (!r.behind_body(b.bone)).then_some(other)
+    });
+    let instead = match near {
+        Some(n) => format!("hold it in the hand drawn in front (`{n}`)"),
+        None => "hold it in a hand drawn in front of the body".to_string(),
+    };
+    Some(warning(
+        &l.hold.id,
+        format!(
+            "{ONCE}`{}` hangs from `{to}`, which `{holder}` draws behind its body, but it is drawn over `{holder}`: \
+             it floats in front of the body with no hand on it. Draw it under `{holder}` (before it in their `over`), or {instead}",
+            l.hold.what
+        ),
+    ))
 }
 
 /// Where it jumps as it is taken or let go.

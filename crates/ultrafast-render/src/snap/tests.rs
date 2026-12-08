@@ -2728,3 +2728,48 @@ fn a_hand_on_what_its_own_figure_draws_is_said_not_asked_for_ever() {
     let bone = said(nodes(json!({"to": "man#horn", "to_at": [60, -280]})), json!({}));
     assert!(bone.iter().all(|m| !m.contains("waits for itself")), "{bone:?}");
 }
+
+/// A thing that hangs from a hand the holder draws behind its body, drawn
+/// over the holder, floats in front of the body with no hand on it: that is
+/// said. Drawn under it, or held in the hand drawn in front, it is not.
+#[test]
+fn a_thing_in_a_hand_behind_the_body_drawn_over_it_is_said() {
+    // (A pack's person: its far arm drawn first, behind the torso.)
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let items = figure["items"].as_array_mut().unwrap();
+    let far: Vec<Json> = items.drain(9..12).collect();
+    items.splice(1..1, far);
+    let rig = figure.clone();
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let parts = json!({
+        "person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}, "points": {
+            "hand_near": {"on": "figure#hand_near", "at": [0, -176]},
+            "hand_far": {"on": "figure#hand_far", "at": [0, -176]}}},
+        "purse": {"output": "p", "points": {"grip": [0, -8]}, "nodes": {"p": {"op": "shape", "params": {"size": [10, 16]}}}}});
+    let nodes = |man: Json, to: &str, order: [&str; 2]| {
+        json!({"dot": dot, "man": man, "purse": {"op": "purse"},
+            "held": snap(json!([{"what": "purse.grip", "to": to}])),
+            "out": {"op": "over", "inputs": order}})
+    };
+    let part = json!({"op": "person", "params": {"position": [900, 800]}});
+    let found = said(nodes(part.clone(), "man.hand_far", ["man", "purse"]), parts.clone());
+    one(
+        &found,
+        &[
+            "held#0: `purse.grip` hangs from `man.hand_far`, which `man` draws behind its body, but it is drawn over `man`",
+            "it floats in front of the body with no hand on it",
+            "Draw it under `man` (before it in their `over`), or hold it in the hand drawn in front (`man.hand_near`)",
+        ],
+    );
+    for (to, order) in [("man.hand_far", ["purse", "man"]), ("man.hand_near", ["man", "purse"])] {
+        let quiet = said(nodes(part.clone(), to, order), parts.clone());
+        assert_eq!(quiet, Vec::<String>::new(), "{to} {order:?}");
+    }
+    // A figure of its own, named by its bones.
+    let rig = with(rig, json!({"params": {"position": [900, 800]}}));
+    one(
+        &said(nodes(rig, "man#hand_far", ["man", "purse"]), parts),
+        &["which `man` draws behind its body", "(`man#hand_near`)"],
+    );
+}

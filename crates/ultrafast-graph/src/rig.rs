@@ -679,6 +679,22 @@ impl Rig {
         by_name.or_else(by_tip).map(|p| p.1)
     }
 
+    /// Whether bone `b` is on an arm or leg drawn behind the body it hangs
+    /// from (a far arm, drawn before the torso): where they overlap, the
+    /// body hides it.
+    pub fn behind_body(&self, b: usize) -> bool {
+        let Some(top) = self.limb(b) else {
+            return false;
+        };
+        // (The first bone up from it that has art of its own.)
+        let mut body = self.bones[top].parent;
+        while let Some(k) = body.filter(|k| self.bones[*k].source.is_none()) {
+            body = self.bones[k].parent;
+        }
+        // (Bones are drawn in their order.)
+        body.is_some_and(|k| b < k)
+    }
+
     /// Where what is drawn on bone `b` (rest px) is at `t` in the scene the
     /// figure stands in, as a transform `[a, b, c, d, e, f]`: (x, y) goes to
     /// (a x + c y + e, b x + d y + f). Asks only for what that bone depends
