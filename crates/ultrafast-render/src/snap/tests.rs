@@ -2773,3 +2773,52 @@ fn a_thing_in_a_hand_behind_the_body_drawn_over_it_is_said() {
         &["which `man` draws behind its body", "(`man#hand_near`)"],
     );
 }
+
+/// A thing held in a hand of a figure that a part lights and places (a room
+/// with a light, a fade and a mirroring scale, as pack rooms are) is in that
+/// hand, and the arm reaches just where it does in a plain transform.
+#[test]
+fn a_hand_holds_a_thing_the_same_in_a_lit_room() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let mut figure = person(json!([0, 0]), json!([]));
+    figure["params"].as_object_mut().unwrap().remove("position");
+    let parts = json!({
+        "person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure},
+            "points": {"hand_near": {"on": "figure#hand_near", "at": [0, -176]}}},
+        "purse": {"output": "p", "points": {"grip": [0, -8]}, "nodes": {"p": {"op": "shape", "params": {"size": [10, 16]}}}},
+        "room": {"output": "placed", "inputs": ["people"], "params": {"scale": 1, "flip": false, "position": [0, 0]},
+            "nodes": {"wall": {"op": "shape", "params": {"size": [3000, 800], "color": "#e0d5bc"}},
+                "crew": {"op": "opacity", "params": {"opacity": 1}, "inputs": {"source": "$people"}},
+                "all": {"op": "over", "inputs": ["wall", "crew"]},
+                "light": {"op": "toon", "params": {"kind": "point", "light": [300, -240], "reach": 1500}, "inputs": {"source": "all"}},
+                "placed": {"op": "transform", "inputs": {"source": "light"}, "params": {"anchor": [0, 0], "position": "$position",
+                    "scale": {"expr": ["$scale * (1 - 2 * $flip)", "$scale"]}}}}}});
+    let nodes = |room: bool| {
+        let around = match room {
+            true => json!({"op": "room", "params": {"position": [1050, 880]}, "inputs": {"people": "crew"}}),
+            false => {
+                json!({"op": "transform", "inputs": {"source": "crew"}, "params": {"anchor": [0, 0], "position": [1050, 880]}})
+            }
+        };
+        json!({"dot": dot, "purse": {"op": "purse", "params": {"position": [112, -128]}},
+            "man": {"op": "person", "params": {"position": [100, 70], "reach_arm_near": [112, -128]}},
+            "held": snap(json!([{"what": "purse.grip", "to": "man.hand_near"}])),
+            "crew": {"op": "over", "inputs": ["man", "purse"]}, "around": around,
+            "out": {"op": "transform", "inputs": {"source": "around"}, "params": {"anchor": [1200, 780], "position": [960, 540], "scale": 3}}})
+    };
+    let palm = |f: &Flat| lands_by(f, "man/dot", "man/figure/hand_near", [0.0, -176.0], 0.5);
+    let (plain, room) = (
+        laid(&film(nodes(false), parts.clone())),
+        laid(&film(nodes(true), parts)),
+    );
+    // Where the arm reaches: 112 px along and 128 up from where the room is.
+    let want = [
+        960.0 + 3.0 * (1050.0 + 112.0 - 1200.0),
+        540.0 + 3.0 * (880.0 - 128.0 - 780.0),
+    ];
+    for f in [&plain, &room] {
+        assert!(far(palm(f), want) < 0.01, "{:?}", palm(f));
+        let grip = lands(f, "purse/p", [0.0, -8.0], 0.5);
+        assert!(far(grip, want) < 0.01, "{grip:?}");
+    }
+}
