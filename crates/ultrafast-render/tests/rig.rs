@@ -208,6 +208,50 @@ fn cloth_goes_with_the_legs() {
 }
 
 #[test]
+fn a_long_skirt_sits() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    // A skirt to the ground that hangs, as long skirts do, and isn't cloth over
+    // the legs (`drape`).
+    let rig = |acts: Value| {
+        let mut items = person(0.0, acts);
+        let skirt = items
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|i| i["id"] == "skirt")
+            .unwrap();
+        skirt.as_object_mut().unwrap().remove("drape");
+        skirt
+            .as_object_mut()
+            .unwrap()
+            .extend(json!({"hang": 0.85, "tip": [0, 0]}).as_object().unwrap().clone());
+        let mut nodes = dressed();
+        nodes["skirt"]["params"]["d"] = json!("M-14 -110h28l16 110h-60Z");
+        with(
+            nodes,
+            json!({"o": {"op": "rig", "params": {"position": [160, 190]}, "items": items}}),
+        )
+    };
+    let count = |px: &[u8], c: [u8; 3], ys: std::ops::Range<usize>| {
+        ys.flat_map(|y| (0..W).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(px, x, y)[..3].iter().zip(&c).all(|(a, b)| a.abs_diff(*b) < 40))
+            .count()
+    };
+    let (green, legs) = ([0, 255, 0], [255, 255, 255]);
+    // Until it sits, it hangs as it always did.
+    let stands = draw(&mut r, rig(json!([])), 1.0);
+    let sits = json!([{"do": "sit", "at": 2, "until": 3, "to": [130, 140]}]);
+    assert!(draw(&mut r, rig(sits.clone()), 1.0) == stands);
+    // Sat, it lies over the thighs and falls from the knees to the ground:
+    // the legs are under it, and none of it is under the ground.
+    let px = draw(&mut r, rig(sits), 2.5);
+    assert!(count(&px, green, 120..140) > 300, "over the thighs");
+    assert!(count(&px, legs, 0..H) < 40, "the legs show: {}", count(&px, legs, 0..H));
+    assert_eq!(count(&px, green, 191..H), 0, "under the ground");
+    assert!(count(&px, green, 180..190) > 100, "its hem");
+}
+
+#[test]
 fn a_hand_is_a_fist_while_it_holds() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let nodes = with(

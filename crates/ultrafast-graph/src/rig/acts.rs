@@ -422,7 +422,7 @@ impl Rig {
                 _ if there <= 0.0 || back >= 1.0 => {}
                 Does::Sit => self.sit(a, t, body, stands),
                 Does::Crouch => {
-                    let much = 0.62 * a.size * soft(there) * (1.0 - soft(back));
+                    let much = 0.62 * a.size * Rig::crouching(a, t);
                     body.bends = body.bends.or(Bend::fold(much, 1.0));
                 }
                 Does::PickUp | Does::PutDown | Does::Climb | Does::Throw => {}
@@ -454,6 +454,43 @@ impl Rig {
         let down = (smooth(there / 0.85), soft((there - 0.06) / 0.94));
         let up = (smooth((back - 0.2) / 0.7), soft((back - 0.16) / 0.84));
         (down.0 * (1.0 - up.0), down.1 * (1.0 - up.1))
+    }
+
+    /// How far down a crouch is, 0..1.
+    fn crouching(a: &Act, t: f64) -> f64 {
+        let (there, back) = a.on_its_way(t);
+        soft(there) * (1.0 - soft(back))
+    }
+
+    /// How much it sits or crouches, 0..1: how much a skirt lies over its
+    /// thighs.
+    pub(super) fn laps(&self, t: f64) -> f64 {
+        let crouched = self.acts.iter().filter(|a| a.does == Does::Crouch);
+        crouched.map(|a| Rig::crouching(a, t)).fold(self.sits(t), f64::max)
+    }
+
+    /// Whether it sits or crouches at all.
+    fn ever_sits(&self) -> bool {
+        self.acts.iter().any(|a| matches!(a.does, Does::Sit | Does::Crouch))
+    }
+
+    /// Whether bone `b` is a skirt: cloth (it hangs, but not all the way, as
+    /// a sword does) from about its hips, straight down over its thighs.
+    /// Sat in, or as it crouches, it lies over them, and a long one falls
+    /// from the knees (only on a figure that does so at all: standing, it
+    /// hangs as drawn).
+    pub(super) fn skirt(&self, b: usize) -> bool {
+        let (bone, p) = (&self.bones[b], &self.parts);
+        let Some((thigh, _)) = p.legs.first().and_then(|l| self.leg_bones(*l)) else {
+            return false;
+        };
+        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0;
+        let hips = (-thigh..0.5 * thigh).contains(&(bone.pivot[1] - p.hip[1]));
+        let down = |tip: P| {
+            let d = sub(tip, bone.pivot);
+            tip[1] > p.hip[1] + 0.5 * thigh && d[0].abs() < 0.25 * d[1]
+        };
+        cloth && hips && bone.tip.is_some_and(down) && self.ever_sits()
     }
 
     /// Where its hips are once it sits, own px.
@@ -1668,6 +1705,45 @@ mod tests {
         close(spot(&r, "hips", [0.0, -100.0], 0.0), [0.0, -73.0], 0.1);
         for foot in feet(&r, 0.0) {
             assert!(foot[0] > 35.0 && foot[1].abs() < 0.1, "{foot:?}");
+        }
+    }
+
+    #[test]
+    fn a_skirt_lies_over_the_thighs_as_it_sits_or_crouches() {
+        let skirt = r#"{"id":"skirt","parent":"hips","pivot":[0,-105],"tip":[0,0],"hang":0.85,"source":"a"}"#;
+        // Standing, it is only what it is drawn as.
+        assert_eq!(does("", skirt).draped().count(), 0);
+        let r = does(
+            "",
+            &format!(r#"{skirt},{{"do":"sit","at":2,"until":4,"to":[-48,-50]}}"#),
+        );
+        let k = r.bones().position(|b| b.0 == "skirt").unwrap();
+        assert_eq!(r.draped().collect::<Vec<_>>(), [k]);
+        // How much it follows the legs, and falls from the knees.
+        let much = |r: &Rig, t: f64| {
+            let all = r.at(t);
+            let d = &all[ROOT + PER_BONE * r.bones().count()..][..PER_DRAPE];
+            (d[13], d[14])
+        };
+        for t in [0.0, 1.0, 5.0] {
+            assert_eq!(much(&r, t), (0.0, 0.0), "at {t}");
+        }
+        for t in [2.0, 3.0, 4.0] {
+            assert_eq!(much(&r, t), (1.0, 1.0), "at {t}");
+        }
+        let (down, _) = much(&r, 1.5);
+        assert!(down > 0.0 && down < 1.0, "{down}");
+        let r = does("", &format!(r#"{skirt},{{"do":"crouch","at":1,"until":2}}"#));
+        assert_eq!(much(&r, 1.5), (1.0, 1.0));
+        // A sword that hangs from the hips, or cloth from the shoulders, isn't
+        // a skirt.
+        let not = [
+            r#"{"id":"sword","parent":"hips","pivot":[0,-105],"tip":[-10,-20],"hang":1,"source":"a"}"#,
+            r#"{"id":"cape","parent":"torso","pivot":[0,-155],"tip":[0,0],"hang":0.7,"source":"a"}"#,
+        ];
+        for item in not {
+            let r = does("", &format!(r#"{item},{{"do":"sit","to":[-48,-50]}}"#));
+            assert_eq!(r.draped().count(), 0, "{item}");
         }
     }
 

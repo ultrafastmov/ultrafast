@@ -172,7 +172,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "hang",
                 "number",
                 "0",
-                "a bone: 0..1, how much it hangs straight down however what holds it leans (a cape, a braid, a sword)",
+                "a bone: 0..1, how much it hangs straight down however what holds it leans (a cape, a braid, a sword); a skirt that hangs from the hips (under 1) lies over the thighs as the figure sits or crouches",
             ),
             ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
             (

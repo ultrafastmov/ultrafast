@@ -2041,7 +2041,7 @@ impl Rig {
     /// The bones that are cloth over the legs, as their numbers come.
     pub fn draped(&self) -> impl Iterator<Item = usize> {
         let legs = !self.parts.legs.is_empty();
-        (0..self.bones.len()).filter(move |b| legs && self.bones[*b].drape > 0.0)
+        (0..self.bones.len()).filter(move |b| legs && (self.bones[*b].drape > 0.0 || self.skirt(*b)))
     }
 
     /// How cloth hangs: where its front and its back go.
@@ -2087,17 +2087,28 @@ impl Rig {
             back[0] + (under(&upper) - back[0]) * sits,
             back[1] + (under(&lower) - back[1]) * sits,
         ];
+        // A skirt that hangs (see `skirt`) is cloth over the legs only as
+        // much as it sits or crouches; below the knees it falls, as far
+        // forward as a shin takes it.
+        let (much, falls) = match bone.drape > 0.0 {
+            true => (bone.drape, 0.0),
+            false => (self.laps(t), self.laps(t)),
+        };
+        let front = [front[0], front[1] + (front[1].max(hang) - front[1]) * falls];
+        let back = [back[0], back[1] + (hang - back[1]) * falls];
+        let hip = self.parts.hip;
+        // (Over the knee that is furthest out.)
+        let out = knees.iter().map(|k| length(sub(k.1, hip))).fold(thigh, f64::max);
+        let thigh = thigh + (out - thigh) * falls;
         // The ground (y 0), in the px it is drawn in.
         let n = turned([0.0, 1.0], -at.turn);
         let c = {
             let o = into([0.0, 0.0]);
             n[0] * o[0] + n[1] * o[1]
         };
-        let hip = self.parts.hip;
         let (half, thick) = (0.2 * self.parts.leg, 0.13 * self.parts.leg);
         [
-            hip[0], hip[1], thigh, front[0], front[1], back[0], back[1], sits, half, thick, n[0], n[1], c, bone.drape,
-            0.0,
+            hip[0], hip[1], thigh, front[0], front[1], back[0], back[1], sits, half, thick, n[0], n[1], c, much, falls,
         ]
     }
 
