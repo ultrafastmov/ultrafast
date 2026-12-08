@@ -1580,12 +1580,15 @@ impl Rig {
             let down = sink * planted * (1.0 - body.held_up);
             body.whole[1] += down;
             // A foot about to lift that its leg no longer reaches comes up on
-            // its toes where it is: it doesn't slide.
+            // its toes where it is: it doesn't slide. Once it has lifted, it
+            // goes on from there the same way: it doesn't snap to where the
+            // leg would reach toward its step.
             for (b, bone) in self.bones.iter().enumerate() {
                 let (Some(_), Some((low, end)), Some(foot)) = (bone.leg, self.lower(b), body.ends[b].as_mut()) else {
                     continue;
                 };
-                if told[b] || stands[b].is_none_or(|s| s.lifts <= 0.0) {
+                let footed = self.sole(b).is_some();
+                if told[b] || stands[b].is_none_or(|s| if s.down { s.lifts <= 0.0 } else { !footed }) {
                     continue;
                 }
                 let knee = self.bones[low].pivot;

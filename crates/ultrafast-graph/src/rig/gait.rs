@@ -1094,6 +1094,20 @@ mod tests {
             let r = beast(gait, v);
             let jolt = worst_jolt(&r, 4.0, 8.0);
             assert!(jolt <= most, "{gait}: its speed changes {jolt:.2} px a frame at once");
+            // Nor does a hoof jump as it lifts (its speed changing by more
+            // than its usual swing does).
+            for hoof in ["fore_n3", "fore_f3", "hind_n3", "hind_f3"] {
+                let b = r.bone(hoof).unwrap();
+                let at = |k: usize| spot(&r, hoof, r.pivot(b), 4.0 + k as f64 / 60.0);
+                let ps: Vec<[f64; 2]> = (0..240).map(at).collect();
+                let worst = (ps.windows(3))
+                    .map(|w| {
+                        let a = [w[2][0] - 2.0 * w[1][0] + w[0][0], w[2][1] - 2.0 * w[1][1] + w[0][1]];
+                        a[0].hypot(a[1])
+                    })
+                    .fold(0.0, f64::max);
+                assert!(worst < 7.0, "{gait}: {hoof} jolts {worst:.2} px a frame");
+            }
         }
     }
 }
