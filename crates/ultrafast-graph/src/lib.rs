@@ -314,6 +314,21 @@ impl Param {
         }
     }
 
+    /// Of keys that go straight from one to the next (no `interp` or
+    /// `space`): the values of the keys either side of `t`, and how far it
+    /// has gone from the one to the other, 0..1 as their ease goes.
+    pub fn between(&self, t: f64) -> Option<(&[f64], &[f64], f64)> {
+        match self {
+            Param::Animated {
+                keys,
+                repeat,
+                interp: None,
+                space: None,
+            } => curve::between(keys, repeated(keys, *repeat, t)),
+            _ => None,
+        }
+    }
+
     pub fn eval(&self, t: f64) -> Option<Vec<f64>> {
         match self {
             Param::Number(n) => Some(vec![*n]),

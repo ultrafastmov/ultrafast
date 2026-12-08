@@ -356,6 +356,17 @@ fn place(keys: &[Key], t: f64) -> Option<Place> {
     Some(Place::After(i, if span > 0.0 { (t - keys[i].t) / span } else { 1.0 }))
 }
 
+/// The values of the keys either side of `t`, and how far the value has gone
+/// from the one to the other (0..1, as their ease goes), for values that go
+/// straight between keys: the same key twice before the first or after the
+/// last.
+pub(crate) fn between(keys: &[Key], t: f64) -> Option<(&[f64], &[f64], f64)> {
+    Some(match place(keys, t)? {
+        Place::On(i) => (&keys[i].v[..], &keys[i].v[..], 0.0),
+        Place::After(i, u) => (&keys[i].v[..], &keys[i + 1].v[..], eased(&keys[i], &keys[i + 1], u)),
+    })
+}
+
 /// How far the value is from key `a` to key `b`, `u` of the way in time.
 fn eased(a: &Key, b: &Key, u: f64) -> f64 {
     let u = a.ease.apply(u);

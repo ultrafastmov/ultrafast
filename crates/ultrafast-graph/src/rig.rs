@@ -47,6 +47,11 @@ const LEGGY: (f64, f64) = (0.47, 0.62);
 const LANDS: f64 = 0.5;
 /// How much higher than something thrown up goes a figure leaps as it runs.
 const LOFT: f64 = 2.0;
+/// How near its neck (of its leg's length) a point it looks at turns its head
+/// less than its direction would; and how far short of where a neck stops
+/// bending the head begins to ease into that (radians).
+const NEAR: f64 = 0.75;
+const STOPS: f64 = 0.15;
 
 type P = [f64; 2];
 
@@ -1416,6 +1421,27 @@ impl Rig {
         sink
     }
 
+    /// How far a head tilts (radians; down is over 0) to look along `d` from
+    /// its neck. A point near the neck turns it less than its direction
+    /// would, so one that goes over or close by doesn't swing it from stop to
+    /// stop; and it eases into how far a neck bends, up or down, rather than
+    /// halting there.
+    fn tilt(&self, d: P) -> f64 {
+        let near = NEAR * self.tall();
+        let a = 0.7 * d[1].atan2(d[0].hypot(near));
+        let stop = |x: f64, most: f64| {
+            let soft = most - STOPS;
+            match x <= soft {
+                true => x,
+                false => most - STOPS * (-(x - soft) / STOPS).exp(),
+            }
+        };
+        match a >= 0.0 {
+            true => stop(a, 0.5),
+            false => -stop(-a, 0.6),
+        }
+    }
+
     /// How much its feet keep to the ground.
     fn planted(&self, t: f64) -> f64 {
         match self.gait {
@@ -1631,7 +1657,17 @@ impl Rig {
         let mut folds: Vec<[Option<(f64, f64)>; 3]> = held.clone();
         let breathe = self.num("breathe", t, 0.0);
         let breath = (t * std::f64::consts::TAU / 3.4 + self.seed).sin();
-        let look = self.two("look", t).map(|p| self.inward(p, t));
+        // (A keyed look turns the head from where one key has it to where
+        // the next does, as the keys ease, not wherever the point between
+        // them is: one that goes over or behind it doesn't throw it back.)
+        let look = self.two("look", t).map(|p| {
+            let keys = self.params.get("look").and_then(|l| l.between(t));
+            let two = |v: &[f64]| Some([*v.first()?, *v.get(1)?]);
+            match keys.and_then(|(a, b, u)| Some((two(a)?, two(b)?, u))) {
+                Some((a, b, u)) => (self.inward(a, t), self.inward(b, t), u),
+                None => (self.inward(p, t), self.inward(p, t), 0.0),
+            }
+        });
         let much = self.num("look_amount", t, 1.0);
         let blink = self.num("blink", t, 0.0) * self.lids(t);
         let mouth = self.open(t);
@@ -1663,17 +1699,25 @@ impl Rig {
             // (What it does looks elsewhere for a moment.)
             let all: f64 = body.looks.iter().map(|l| l.1).sum();
             let own = look.map(|p| (p, much * (1.0 - all.min(1.0))));
-            let acts = body.looks.iter().map(|(p, w)| (*p, w / all.max(1.0)));
-            for (p, much) in own.into_iter().chain(acts) {
-                let d = sub(p, at);
+            let acts = body.looks.iter().map(|(p, w)| ((*p, *p, 0.0), w / all.max(1.0)));
+            for ((a, b, u), much) in own.into_iter().chain(acts) {
                 match bone.looks {
                     Looks::Head => {
-                        let a = d[1].atan2(d[0].abs().max(1.0));
-                        facing += (a * 0.7).clamp(-0.6, 0.5) * much;
+                        let (from, to) = (self.tilt(sub(a, at)), self.tilt(sub(b, at)));
+                        facing += (from + (to - from) * u) * much;
                     }
                     Looks::Eyes(far) => {
-                        let l = length(d).max(1e-6);
-                        at = add(at, [d[0] / l * far * much, d[1] / l * far * much]);
+                        // (Toward a point over or behind it, they come round
+                        // through the middle: they don't dart.)
+                        let e = 0.1 * self.tall();
+                        let way = |p: P| {
+                            let d = sub(p, at);
+                            let l = (d[0] * d[0] + d[1] * d[1] + e * e).sqrt();
+                            [d[0] / l, d[1] / l]
+                        };
+                        let (from, to) = (way(a), way(b));
+                        let w = [from[0] + (to[0] - from[0]) * u, from[1] + (to[1] - from[1]) * u];
+                        at = add(at, [w[0] * far * much, w[1] * far * much]);
                     }
                     Looks::No => {}
                 }
@@ -2421,6 +2465,37 @@ mod tests {
             r.at(0.0)[ROOT + PER_BONE * head + 2]
         };
         assert!(turn(-400.0) < -20.0 && turn(0.0) > 20.0 && turn(-160.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_head_turns_as_its_look_keys_ease_and_eases_into_its_stops() {
+        let head = |r: &Rig| r.bones().position(|b| b.0 == "head").unwrap();
+        let turns = |look: &str, to: f64| {
+            let r = rig(&format!(r#""look":{look}"#));
+            let h = head(&r);
+            (0..=100)
+                .map(|k| r.at(to * k as f64 / 100.0)[ROOT + PER_BONE * h + 2])
+                .collect::<Vec<f64>>()
+        };
+        // A point that goes from in front of it to behind it, just over its
+        // neck (at [0, -160]), where both keys have it look the same way: its
+        // head stays as it is, not thrown back as the point goes over.
+        let over = turns(r#"{"keys":[[0,[220,-186],"in_out_sine"],[1,[-220,-186]]]}"#, 1.0);
+        let most = over.iter().map(|a| (a - over[0]).abs()).fold(0.0, f64::max);
+        assert!(most < 0.5, "{most} degrees");
+        // The same point moving by itself, as a figure walks under it: a
+        // little up as it goes over, never to the stop.
+        let by = turns(r#"{"expr":["220 - 440 * t","-186"]}"#, 1.0);
+        let most = by.iter().map(|a| a.abs()).fold(0.0, f64::max);
+        assert!(most < 15.0, "{most} degrees");
+        // A point that goes up and up: it slows into its stop rather than
+        // halting there at once.
+        let up = turns(r#"{"keys":[[0,[400,-160]],[1,[400,-2400]]]}"#, 1.0);
+        let steps: Vec<f64> = up.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+        for w in steps.windows(2) {
+            assert!(w[0] < 0.05 || w[1] > 0.6 * w[0], "{steps:?}");
+        }
+        assert!(up[100] < -25.0 && up[100] > -34.4, "{}", up[100]);
     }
 
     #[test]
