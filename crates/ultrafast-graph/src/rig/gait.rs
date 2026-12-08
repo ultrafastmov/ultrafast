@@ -596,7 +596,9 @@ impl Plan {
             lift,
             down: false,
             heel: smooth((v - 0.55) / 0.4),
-            toes: 1.0 - smooth(v / 0.5),
+            // (Its toes come up soon after it lifts: a foot left pointing
+            // down as it swings reads as pointing back.)
+            toes: 1.0 - smooth(v / 0.25),
             swing: v,
             lined: s.lined + (next.lined - s.lined) * on,
             lands: next.down,
