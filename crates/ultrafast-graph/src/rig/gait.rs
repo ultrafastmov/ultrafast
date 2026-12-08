@@ -70,6 +70,9 @@ pub(super) struct Step {
     pub up: f64,
     /// Where, own px along the way it goes.
     pub at: f64,
+    /// How much of how far its foot is drawn `ahead` that takes out: 1 as it
+    /// goes, 0 where it stands as drawn.
+    pub lined: f64,
 }
 
 /// Where a foot is at a moment.
@@ -87,6 +90,11 @@ pub(super) struct Foot {
     pub toes: f64,
     /// How far through its step in the air it is, 0..1.
     pub swing: f64,
+    /// How much it steps in one line with the other feet (0: as drawn).
+    pub lined: f64,
+    /// When it next comes down, while it is in the air (infinite when it
+    /// doesn't).
+    pub lands: f64,
 }
 
 /// A time a leg comes down, as the plan is worked out: when in its strides
@@ -423,6 +431,7 @@ impl Plan {
                         down: f64::NEG_INFINITY,
                         up,
                         at,
+                        lined: 0.0,
                     };
                 }
                 let down = self.time_at(d.at).unwrap_or(end);
@@ -430,8 +439,9 @@ impl Plan {
                 // that.
                 let mid = self.time_at(d.at + OVER * d.duty).unwrap_or(end);
                 let going = self.vhat(self.speed[d.k]) > STILL;
-                let at = self.went_at(mid.min(still(d.k))) - if going { ahead } else { 0.0 };
-                Step { down, up, at }
+                let lined = if going { 1.0 } else { 0.0 };
+                let at = self.went_at(mid.min(still(d.k))) - ahead * lined;
+                Step { down, up, at, lined }
             })
             .collect();
         // (In the air where what it knows ends.)
@@ -441,6 +451,7 @@ impl Plan {
                 down: f64::INFINITY,
                 up: f64::INFINITY,
                 at,
+                lined: out.last().map_or(0.0, |s| s.lined),
             });
         }
         out
@@ -530,6 +541,8 @@ impl Plan {
                 heel: 0.0,
                 toes: 0.0,
                 swing: 0.0,
+                lined: 0.0,
+                lands: f64::INFINITY,
             };
         };
         let i = steps.partition_point(|s| s.down <= t).saturating_sub(1);
@@ -556,6 +569,8 @@ impl Plan {
                 heel,
                 toes,
                 swing: 0.0,
+                lined: s.lined,
+                lands: f64::INFINITY,
             };
         }
         let Some(next) = steps.get(i + 1).filter(|n| n.down.is_finite()) else {
@@ -567,10 +582,13 @@ impl Plan {
                 heel: 0.0,
                 toes: 0.0,
                 swing: 0.0,
+                lined: s.lined,
+                lands: f64::INFINITY,
             };
         };
         let v = ((t - s.up) / (next.down - s.up).max(1e-9)).clamp(0.0, 1.0);
-        let x = s.at + (next.at - s.at) * smooth(v.powf(1.1));
+        let on = smooth(v.powf(1.1));
+        let x = s.at + (next.at - s.at) * on;
         let lift = self.gait.lift(self.two, (next.at - s.at).abs() / self.leg) * self.leg;
         Foot {
             x: x - went,
@@ -580,6 +598,8 @@ impl Plan {
             heel: smooth((v - 0.55) / 0.4),
             toes: 1.0 - smooth(v / 0.5),
             swing: v,
+            lined: s.lined + (next.lined - s.lined) * on,
+            lands: next.down,
         }
     }
 
@@ -971,5 +991,107 @@ mod tests {
             ),
             "sets off at full speed at 1.0 s",
         );
+    }
+
+    /// Where the hips of `r` are, every 60th of a second from `from` to `to`.
+    fn hips_by_frame(r: &Rig, from: f64, to: f64) -> Vec<f64> {
+        let n = ((to - from) * 60.0) as usize;
+        (0..=n)
+            .map(|k| spot(r, "hips", [0.0, -100.0], from + k as f64 / 60.0)[1])
+            .collect()
+    }
+
+    /// How far it sinks as each leg comes down (near 0, far 1): from the
+    /// highest it was in the step before to the lowest just after.
+    fn dips(r: &Rig, from: f64, to: f64) -> [Vec<f64>; 2] {
+        let ys = hips_by_frame(r, from, to);
+        let at = |t: f64| (((t - from) * 60.0).round().max(0.0) as usize).min(ys.len() - 1);
+        let lands = landings(r, from, to);
+        let mut out = [Vec::new(), Vec::new()];
+        for w in lands.windows(2) {
+            let ((was, _), (t, leg)) = (w[0], w[1]);
+            let high = ys[at(was)..=at(t)].iter().fold(f64::MAX, |a, b| a.min(*b));
+            let low = ys[at(t - 0.1)..=at(t + 0.15)].iter().fold(f64::MIN, |a, b| a.max(*b));
+            out[leg].push(low - high);
+        }
+        out
+    }
+
+    /// The most its hips' speed changes from one frame to the next (px a
+    /// frame, each frame): a jolt, where a body that goes smoothly changes
+    /// little.
+    fn worst_jolt(r: &Rig, from: f64, to: f64) -> f64 {
+        let ys = hips_by_frame(r, from, to);
+        ys.windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn legs_drawn_apart_step_alike_and_a_landing_never_drops_the_body_at_once() {
+        // Hips drawn 20 px apart, as figures turned a little toward us are:
+        // stepping its feet in one line must not make one leg reach further.
+        let apart = |gait: &str, v: f64| {
+            let n: crate::Node = serde_json::from_str(&format!(
+                r#"{{"op":"rig","params":{{"gait":"{gait}","travel":{{"keys":[[0,0,"linear"],[20,{}]]}}}},"items":[
+                {{"id":"hips","pivot":[0,-100],"source":"a"}},
+                {{"id":"torso","parent":"hips","pivot":[0,-100],"source":"a"}},
+                {{"id":"thigh_n","parent":"hips","pivot":[10,-100],"leg":"near","source":"a"}},
+                {{"id":"shin_n","parent":"thigh_n","pivot":[11,-50],"source":"a"}},
+                {{"id":"foot_n","parent":"shin_n","pivot":[12,0],"source":"a"}},
+                {{"id":"thigh_f","parent":"hips","pivot":[-10,-100],"leg":"far","source":"a"}},
+                {{"id":"shin_f","parent":"thigh_f","pivot":[-9,-50],"source":"a"}},
+                {{"id":"foot_f","parent":"shin_f","pivot":[-8,0],"source":"a"}}]}}"#,
+                px(v) * 20.0
+            ))
+            .unwrap();
+            Rig::of(&n).0.unwrap()
+        };
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        for (gait, v) in [("walk", 1.45), ("walk", 0.8), ("run", 3.5)] {
+            let r = apart(gait, v);
+            let [near, far] = dips(&r, 4.0, 8.0);
+            assert!(near.len() >= 2 && far.len() >= 2, "{gait} {v}: {near:?} {far:?}");
+            let (near, far) = (mean(&near), mean(&far));
+            assert!(
+                (near - far).abs() <= 0.15 * near.max(far) + 0.3,
+                "{gait} {v}: near {near:.2} far {far:.2}"
+            );
+            // (Its leg is 100 px. A run's landings are harder.)
+            let most = if gait == "run" { 4.5 } else { 1.0 };
+            let jolt = worst_jolt(&r, 4.0, 8.0);
+            assert!(
+                jolt <= most,
+                "{gait} {v}: its speed changes {jolt:.2} px a frame at once"
+            );
+        }
+    }
+
+    #[test]
+    fn four_legs_come_down_without_jolting_the_body() {
+        // Its far legs drawn further forward than its near ones, as animals
+        // turned a little toward us are; hooves, as they have.
+        let beast = |gait: &str, v: f64| {
+            let n: crate::Node = serde_json::from_str(&format!(
+                r#"{{"op":"rig","params":{{"gait":"{gait}","tall":1.5,"travel":{{"keys":[[0,0,"linear"],[20,{}]]}}}},"items":[
+                {{"id":"hips","pivot":[0,-100]}},
+                {{"id":"fore_n","parent":"hips","pivot":[60,-100],"leg":"near_fore"}},{{"id":"fore_n2","parent":"fore_n","pivot":[60,-50]}},
+                {{"id":"fore_n3","parent":"fore_n2","pivot":[60,0]}},
+                {{"id":"fore_f","parent":"hips","pivot":[55,-100],"leg":"far_fore"}},{{"id":"fore_f2","parent":"fore_f","pivot":[62,-50]}},
+                {{"id":"fore_f3","parent":"fore_f2","pivot":[70,0]}},
+                {{"id":"hind_n","parent":"hips","pivot":[-60,-100],"leg":"near_hind"}},{{"id":"hind_n2","parent":"hind_n","pivot":[-60,-50]}},
+                {{"id":"hind_n3","parent":"hind_n2","pivot":[-60,0]}},
+                {{"id":"hind_f","parent":"hips","pivot":[-65,-100],"leg":"far_hind"}},{{"id":"hind_f2","parent":"hind_f","pivot":[-58,-50]}},
+                {{"id":"hind_f3","parent":"hind_f2","pivot":[-50,0]}}]}}"#,
+                px(v) * 20.0
+            ))
+            .unwrap();
+            Rig::of(&n).0.unwrap()
+        };
+        for (gait, v, most) in [("walk", 1.5, 3.5), ("trot", 3.5, 6.0)] {
+            let r = beast(gait, v);
+            let jolt = worst_jolt(&r, 4.0, 8.0);
+            assert!(jolt <= most, "{gait}: its speed changes {jolt:.2} px a frame at once");
+        }
     }
 }

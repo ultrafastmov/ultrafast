@@ -42,6 +42,11 @@ pub const HOLDS: &str = "holds_";
 /// (as figures are drawn: their heads are big).
 const TALL: (f64, f64) = (1.7, 1.2);
 const LEGGY: (f64, f64) = (0.47, 0.62);
+/// How far through its swing a foot begins to take the body down to where it
+/// lands.
+const LANDS: f64 = 0.5;
+/// How much higher than something thrown up goes a figure leaps as it runs.
+const LOFT: f64 = 2.0;
 
 type P = [f64; 2];
 
@@ -915,18 +920,35 @@ impl Rig {
             true => (TALL.0, LEGGY.0),
             false => (TALL.1, LEGGY.1),
         };
-        // (Two feet drawn apart step in one line.)
+        // (Two feet drawn apart step in one line, and their hips come
+        // together: see `hips_in_line`. Four legs step each from its own
+        // top, a pair alike, however far apart its feet are drawn.)
         let drawn: Vec<f64> = (self.parts.legs.iter())
             .map(|b| self.lower(*b).map_or(0.0, |(_, end)| end[0]))
             .collect();
         let middle = drawn.iter().sum::<f64>() / drawn.len().max(1) as f64;
+        let fore = |b: usize| matches!(self.bones[b].leg, Some(Leg::NearFore | Leg::FarFore));
+        let hind = |b: usize| matches!(self.bones[b].leg, Some(Leg::NearHind | Leg::FarHind));
+        // (From where its tops are told to be, as it sets off: the plan is
+        // the same whichever moment asks for it first.)
+        let reach: Vec<f64> = (self.parts.legs.iter().zip(&drawn))
+            .map(|(b, x)| x - self.moved(*b, 0.0)[0])
+            .collect();
+        let paired = |j: usize| {
+            let b = self.parts.legs[j];
+            let same = |k: &usize| fore(self.parts.legs[*k]) == fore(b) && hind(self.parts.legs[*k]) == hind(b);
+            let pair: Vec<f64> = (0..reach.len()).filter(same).map(|k| reach[k]).collect();
+            reach[j] - pair.iter().sum::<f64>() / pair.len().max(1) as f64
+        };
         let told = gait::Told {
             gait: self.gait,
             two,
             lands: (self.parts.legs.iter())
                 .map(|b| self.bones[*b].leg.map_or(0.0, |l| self.gait.lands(l)))
                 .collect(),
-            ahead: drawn.iter().map(|x| if two { x - middle } else { 0.0 }).collect(),
+            ahead: (drawn.iter().enumerate())
+                .map(|(j, x)| if two { x - middle } else { paired(j) })
+                .collect(),
             leg: self.tall(),
             metres: number(&self.params, "tall").unwrap_or(tall).max(0.1) * leggy,
             travel,
@@ -1135,6 +1157,20 @@ impl Rig {
         (add([f.x, -up], self.rolled(b, pitch)), f.down, pitch, lifts, holds)
     }
 
+    /// Of a leg whose foot is coming down: where it lands (as `stepping`
+    /// says, at the moment it lands) and how much the body already goes down
+    /// for it, 0..1.
+    fn coming_down(&self, b: usize, t: f64) -> Option<(P, f64)> {
+        let plan = self.plan(t)?;
+        let j = self.parts.legs.iter().position(|l| *l == b)?;
+        let f = plan.foot(j, t, self.went(t, &plan));
+        if f.down || !f.lands.is_finite() {
+            return None;
+        }
+        let much = smooth((f.swing - LANDS) / (1.0 - LANDS));
+        (much > 0.0).then(|| (self.stepping(b, f.lands).0, much))
+    }
+
     /// How far off the ground the whole figure is: only while no foot is on
     /// it.
     fn air(&self, t: f64) -> f64 {
@@ -1151,7 +1187,11 @@ impl Rig {
             return 0.0;
         };
         let up = (std::f64::consts::PI * (t - since) / (until - since).max(1e-9)).sin();
-        high * self.leg_length() * up * up * plan.vigor(t).min(1.0)
+        // (No higher than something thrown up for that long goes, a little
+        // more: a short time in the air is a small hop, not a jolt.)
+        let thrown = gait::G * (until - since).powi(2) / 8.0 * LOFT;
+        let high = (high * plan.leg_metres()).min(thrown);
+        high / plan.leg_metres() * self.leg_length() * up * up * plan.vigor(t).min(1.0)
     }
 
     /// A body by its poses and its joints' own params, at `t`.
@@ -1185,6 +1225,9 @@ impl Rig {
         let plan = self.plan(t);
         if let Some(plan) = &plan {
             self.swing(t, plan, turn);
+            for (j, &b) in self.parts.legs.iter().enumerate() {
+                shift[b][0] += self.hips_in_line(j, t, plan);
+            }
         }
         for a in turn.iter_mut() {
             *a = a.to_radians();
@@ -1321,16 +1364,53 @@ impl Rig {
         }
     }
 
+    /// Own px the top of leg `j` goes along as it steps: two legs drawn apart
+    /// step in one line, and their hips come together to the middle as they
+    /// do, so that each foot lands as far from its own hip as the other.
+    /// (From where they are told to be: hips moved together already stay.)
+    fn hips_in_line(&self, j: usize, t: f64, plan: &gait::Plan) -> f64 {
+        if self.legs != 2 {
+            return 0.0;
+        }
+        let x = |b: &usize| self.moved(*b, t)[0];
+        let middle = self.parts.legs.iter().map(x).sum::<f64>() / 2.0;
+        let lined = plan.foot(j, t, self.went(t, plan)).lined;
+        (middle - x(&self.parts.legs[j])) * lined
+    }
+
+    /// Where bone `b` turns at `t`: where it is drawn, moved as it is told.
+    fn moved(&self, b: usize, t: f64) -> P {
+        let at = self.bones[b].pivot;
+        match self.bones[b].shift.as_ref().and_then(|p| p.eval(t)) {
+            Some(v) => add(
+                at,
+                [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)],
+            ),
+            None => at,
+        }
+    }
+
+    /// Where the top of leg `j` (bone `b`) is at `t`, before the body sinks
+    /// or leans: where it is drawn, moved as it is told and as it steps.
+    fn hip(&self, j: usize, b: usize, t: f64, plan: Option<&gait::Plan>) -> P {
+        let mut at = self.moved(b, t);
+        if let Some(plan) = plan {
+            at[0] += self.hips_in_line(j, t, plan);
+        }
+        at
+    }
+
     /// How far its hips must come down at `t` for its feet to stay where they
     /// step, standing as drawn.
     fn needs(&self, t: f64) -> f64 {
         let mut sink = 0.0f64;
-        for &b in &self.parts.legs {
+        let plan = self.plan(t);
+        for (j, &b) in self.parts.legs.iter().enumerate() {
             let Some((low, end)) = self.lower(b) else { continue };
             let knee = self.bones[low].pivot;
             let long = (length(sub(knee, self.bones[b].pivot)) + length(sub(end, knee))) * 0.999;
             let (off, _, _, _, holds) = self.stepping(b, t);
-            let d = sub(add(end, off), self.bones[b].pivot);
+            let d = sub(add(end, off), self.hip(j, b, t, plan.as_deref()));
             sink = sink.max((d[1] - (long * long - d[0] * d[0]).max(0.0).sqrt()) * holds);
         }
         sink
@@ -1438,6 +1518,13 @@ impl Rig {
                 // bends its knee as it likes.)
                 let holds = stands[b].filter(|_| !told[b]).map_or(1.0, |s| s.holds);
                 sink = f64::max(sink, (d[1] - most) * holds);
+                // A foot coming down takes the body down to where it will
+                // land as it comes, not all at once as it lands.
+                if let Some((off, much)) = self.coming_down(b, t).filter(|_| !told[b]) {
+                    let d = sub(add(end, off), up[b].at);
+                    let most = (long * long - d[0] * d[0]).max(0.0).sqrt();
+                    sink = f64::max(sink, (d[1] - most) * much);
+                }
             }
             // It rises and falls as it steps.
             if let Some(plan) = self.plan(t) {
