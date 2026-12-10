@@ -52,13 +52,14 @@ struct Curve {
 }
 
 impl Curve {
-    fn new(d: &Drape, way: [f64; 2], down_to: f64, late: f64) -> Curve {
+    fn new(d: &Drape, way: [f64; 2], down_to: f64, late: f64, early: f64) -> Curve {
         // It bends over some of its length at the hips (`late` px lower) and
-        // the knees; sharply only where it lies on a leg.
+        // the knees (`early` px sooner); sharply only where it lies on a leg.
         let on = d.sits.max(smooth(way[0].abs() / 1.2));
         let (b, k) = (0.3 * d.thigh, (0.5 - 0.34 * on) * d.thigh);
+        let knee = d.thigh - early;
         let angle = |s: f64| {
-            way[0] * smooth((s - late + b) / (2.0 * b)) + (way[1] - way[0]) * smooth((s - d.thigh + k) / (2.0 * k))
+            way[0] * smooth((s - late + b) / (2.0 * b)) + (way[1] - way[0]) * smooth((s - knee + k) / (2.0 * k))
         };
         let (from, step) = (-b, d.thigh / 40.0);
         let n = ((down_to - from) / step).ceil().clamp(1.0, 400.0) as usize;
@@ -105,6 +106,13 @@ impl Drape {
         })
     }
 
+    /// How much sooner than the knees the back of a long skirt sat in leaves
+    /// the thighs to fall: it hangs from the front of the seat, filling the
+    /// space under them, as a skirt does (not round the legs, as trousers).
+    fn early(&self) -> f64 {
+        0.45 * self.thigh * self.falls * self.sits
+    }
+
     /// Where a point of the cloth goes.
     fn moved(&self, p: Point, front: &Curve, back: &Curve) -> Point {
         let down = p.y - self.hip.y;
@@ -128,8 +136,10 @@ impl Drape {
                 ),
                 false => (1.1, smooth(down / (0.6 * t))),
             };
-            // (Hanging free below the knees, as much as it does.)
-            let free = self.falls * smooth((down - 0.95 * t) / (0.4 * t)) * if x > 0.0 { 0.4 } else { 0.85 };
+            // (Hanging free below the knees, as much as it does: its back from
+            // where it leaves the seat.)
+            let early = if x > 0.0 { 0.0 } else { self.early() };
+            let free = self.falls * smooth((down - 0.95 * t + early) / (0.4 * t)) * if x > 0.0 { 0.4 } else { 0.85 };
             let lies = lies * (1.0 - free);
             let e = x + (close(x, most * self.thick) - x) * lies * curve.on.max(sat);
             c + e * Vec2::new(a.cos(), -a.sin())
@@ -181,8 +191,8 @@ impl Drape {
         // (A skirt sat in is sat on: its back goes down to the seat first.)
         let late = 0.3 * self.thigh * self.falls * self.sits;
         let (front, back) = (
-            Curve::new(self, self.front, deep, 0.0),
-            Curve::new(self, self.back, deep, late),
+            Curve::new(self, self.front, deep, 0.0, 0.0),
+            Curve::new(self, self.back, deep, late, self.early()),
         );
         let step = (self.thigh / FINE).max(length / MOST).max(1e-3);
         let moved = |p: Point| self.moved(p, &front, &back);

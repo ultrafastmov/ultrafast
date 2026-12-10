@@ -249,6 +249,13 @@ fn a_long_skirt_sits() {
     assert!(count(&px, legs, 0..H) < 40, "the legs show: {}", count(&px, legs, 0..H));
     assert_eq!(count(&px, green, 191..H), 0, "under the ground");
     assert!(count(&px, green, 180..190) > 100, "its hem");
+    // From the front of the seat it falls, as skirts do, and nothing shows
+    // under the thighs (trousers would leave a gap there).
+    let under = (158..178)
+        .flat_map(|y| (130..150).map(move |x| (x, y)))
+        .filter(|&(x, y)| at(&px, x, y)[1] > 200 && at(&px, x, y)[0] < 60)
+        .count();
+    assert!(under > 380, "under the thighs: {under} of 400");
 }
 
 #[test]
