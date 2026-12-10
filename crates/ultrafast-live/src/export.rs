@@ -163,6 +163,9 @@ pub struct ExportReport {
 pub struct ExportTiming {
     /// CPU encoding frames: planning, params, geometry, recording commands.
     pub render_cpu: f64,
+    /// Of `render_cpu`, handing the GPU pieces of long frames while it was
+    /// far behind: waiting for the GPU, not work.
+    pub handing: f64,
     /// GPU execution of the frames (timestamp queries).
     pub gpu: f64,
     /// Waiting for frames the GPU had not finished.
@@ -195,8 +198,8 @@ impl Costs {
         }
         let Costs(t, r) = self;
         eprintln!(
-            "frame: t={t:.4} cpu {:.2} ms (plan {:.2}), submit {:.2} ms, gpu {gpu_ms:.2} ms, samples {}, kernels {}, once {}",
-            r.cpu_encode_ms, r.plan_ms, r.submit_ms, r.mb_samples, r.kernels_run, r.mb_once
+            "frame: t={t:.4} cpu {:.2} ms (plan {:.2}, handing {:.2}), submit {:.2} ms, gpu {gpu_ms:.2} ms, samples {}, kernels {}, once {}",
+            r.cpu_encode_ms, r.plan_ms, r.handing_ms, r.submit_ms, r.mb_samples, r.kernels_run, r.mb_once
         );
     }
 }
@@ -206,9 +209,10 @@ impl ExportTiming {
     pub fn summary(&self, frames: u64) -> String {
         let ms = |s: f64| s * 1000.0 / frames.max(1) as f64;
         format!(
-            "per frame: cpu {:.1} ms (media {:.1} ms, of it images {:.1} ms), gpu {:.1} ms, waiting on gpu {:.1} ms, \
-             encoder {:.1} ms (waiting on it {:.1} ms), uploads {:.2} MB",
+            "per frame: cpu {:.1} ms (handing the gpu more {:.1} ms; media {:.1} ms, of it images {:.1} ms), gpu {:.1} ms, \
+             waiting on gpu {:.1} ms, encoder {:.1} ms (waiting on it {:.1} ms), uploads {:.2} MB",
             ms(self.render_cpu),
+            ms(self.handing),
             ms(self.media_wait),
             ms(self.image_wait),
             ms(self.gpu),
@@ -221,6 +225,7 @@ impl ExportTiming {
 
     fn add(&mut self, o: &ExportTiming) {
         self.render_cpu += o.render_cpu;
+        self.handing += o.handing;
         self.gpu += o.gpu;
         self.gpu_wait += o.gpu_wait;
         self.encode += o.encode;
@@ -1152,10 +1157,11 @@ fn export_ffmpeg(
                 break;
             }
             let c0 = Instant::now();
-            let (px, _) = renderer
+            let (px, report) = renderer
                 .render_readback(doc, clock.time(i), readback, !v.alpha)
                 .map_err(|e| Stop::Ours(e.to_string()))?;
             timing.render_cpu += c0.elapsed().as_secs_f64();
+            timing.handing += report.handing_ms / 1000.0;
             let e0 = Instant::now();
             stdin.write_all(&px).map_err(|e| Stop::Pipe(e.to_string()))?;
             timing.encode += e0.elapsed().as_secs_f64();
@@ -1334,7 +1340,7 @@ mod metal {
                 }
                 let frame = writer.frame().map_err(|e| e.to_string())?;
                 let c0 = Instant::now();
-                let (sub, _) = renderer
+                let (sub, report) = renderer
                     .submit_frame_with(doc, clock.time(i), |o| {
                         let mut p = o.header.to_vec();
                         p.extend(o.origin);
@@ -1345,6 +1351,7 @@ mod metal {
                     })
                     .map_err(|e| e.to_string())?;
                 timing.render_cpu += c0.elapsed().as_secs_f64();
+                timing.handing += report.handing_ms / 1000.0;
                 inflight.push_back((sub, frame, i));
                 while inflight.len() >= IN_FLIGHT {
                     let (sub, frame, idx) = inflight.pop_front().unwrap();
@@ -1795,6 +1802,7 @@ mod nvenc {
                         })
                         .map_err(|e| e.to_string())?;
                     timing.render_cpu += c0.elapsed().as_secs_f64();
+                    timing.handing += report.handing_ms / 1000.0;
                     inflight.push_back((sub, slot, Costs(clock.time(i), report)));
                     progress(encoded.load(Ordering::Relaxed), total);
                 }

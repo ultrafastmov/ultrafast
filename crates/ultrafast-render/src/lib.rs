@@ -236,6 +236,10 @@ pub struct FrameReport {
     pub retried: bool,
     pub cpu_encode_ms: f64,
     pub plan_ms: f64,
+    /// Of `cpu_encode_ms`, handing the GPU pieces of a long frame while it
+    /// was recorded: the driver holds them while the GPU is far behind, so
+    /// this is waiting for the GPU rather than work.
+    pub handing_ms: f64,
     /// Handing the frame's commands to the GPU (a long list waits there for
     /// the GPU to take it in).
     pub submit_ms: f64,
@@ -1874,6 +1878,7 @@ impl Renderer {
             header: [t as f32, 1.0, v.w as f32, v.h as f32],
         });
         report.cpu_encode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        report.handing_ms = list.handing().as_secs_f64() * 1000.0;
         report.media_pending = self.media_pending;
         self.images.end_frame();
         let handing = Instant::now();

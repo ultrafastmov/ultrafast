@@ -1100,6 +1100,12 @@ impl CommandList {
         self.failed.as_ref()
     }
 
+    /// How long handing the GPU pieces of the list took (a list is handed
+    /// over whole here: none).
+    pub fn handing(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     /// Hands the list to the GPU. What keeps it from executing (recording
     /// ran out of memory) is the error of waiting for it.
     pub fn submit(mut self) -> Submitted {

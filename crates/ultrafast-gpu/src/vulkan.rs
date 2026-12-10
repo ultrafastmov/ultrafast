@@ -1857,6 +1857,7 @@ impl Device {
             commands: 0,
             handed: 0,
             pieces: 0,
+            handing: std::time::Duration::ZERO,
             submitted: false,
             retained: Vec::new(),
             #[cfg(windows)]
@@ -2347,6 +2348,9 @@ pub struct CommandList {
     commands: usize,
     handed: usize,
     pieces: u32,
+    /// The time handing those pieces took: the driver holds a piece there
+    /// while the GPU is far behind.
+    handing: std::time::Duration,
     submitted: bool,
     /// What recording ran into (no room for a frame's data): the list is
     /// not executed (what is left of it, when the GPU was handed pieces),
@@ -2459,6 +2463,7 @@ impl CommandList {
             self.fresh += fresh;
             return;
         }
+        let handing = std::time::Instant::now();
         let handed = unsafe {
             if timed {
                 let (done, start) = (self.pieces * 2 + 1, self.pieces * 2 + 2);
@@ -2480,6 +2485,7 @@ impl CommandList {
                     .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX)),
             })
         };
+        self.handing += handing.elapsed();
         self.cb = next;
         match handed {
             Ok(()) => {
@@ -2903,6 +2909,12 @@ impl CommandList {
     /// What recording ran into, if it did.
     pub fn failed(&self) -> Option<&GpuError> {
         self.failed.as_ref()
+    }
+
+    /// How long handing the GPU the pieces of a long list took so far (see
+    /// `count`): recording waits there while the GPU is far behind.
+    pub fn handing(&self) -> std::time::Duration {
+        self.handing
     }
 
     /// Hands the list to the GPU. What keeps it from executing (recording
