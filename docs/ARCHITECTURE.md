@@ -263,7 +263,9 @@ is sampled:
   blur, taking longer. Groups that don't run this frame hold nothing up.
 - With `max_samples`, a frame takes one sample per 2 px its fastest layer
   moves (in output texels), never fewer than `samples`, so a whip pan blurs
-  smoothly while slow frames stay cheap.
+  smoothly while slow frames stay cheap. Motion blur is on only with
+  `samples` 2 or more: one sample is the frame drawn once, whatever
+  `max_samples` says (`uf check` warns of it).
 - Particles drawn once smear along their paths over the shutter. A 3D scene
   renders again only after about 1.5 px of motion; samples in between reuse
   its last render. Simulations step on the first sample.

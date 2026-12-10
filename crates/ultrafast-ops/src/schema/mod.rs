@@ -543,6 +543,22 @@ pub fn check(doc: &Document) -> Vec<Issue> {
             message: unread_message(doc, u),
         });
     }
+    // (One sample a frame is the frame drawn once: no motion blur, and none
+    // for `max_samples` to add to.)
+    if let Some(mb) = doc.format.motion_blur
+        && mb.samples <= 1
+        && mb.max_samples.is_some_and(|most| most > 1)
+    {
+        out.push(Issue {
+            node: String::new(),
+            severity: "warning",
+            message: format!(
+                "`format.motion_blur`: `samples` {} draws each frame once, without motion blur, and `max_samples` \
+                 adds none; for blur only where things move fast, give `samples` 2 or more with `max_samples`",
+                mb.samples
+            ),
+        });
+    }
     for t in doc.pack_troubles() {
         out.push(Issue {
             node: t.node.clone(),
@@ -1434,6 +1450,36 @@ mod tests {
         assert!(has("u", "stays on from `in` to the end: give it `out`"), "{said:?}");
         assert!(has("u", "has no `delay` (did you mean `offset`?)"), "{said:?}");
         assert!(has("o", "a node has no `input` (did you mean `inputs`?)"), "{said:?}");
+    }
+
+    /// `samples` 1 with `max_samples` reads as blur where things move fast,
+    /// and draws none: it is said.
+    #[test]
+    fn one_sample_with_more_for_fast_moves_is_warned_about() {
+        let said = |mb: &str| -> Vec<String> {
+            let doc = Document::from_json(&format!(
+                r#"{{"version":1,"format":{{"width":64,"height":64,"fps":30,"duration":1,"motion_blur":{mb}}},
+                "output":"o","nodes":{{"o":{{"op":"solid"}}}}}}"#
+            ))
+            .unwrap();
+            check(&doc)
+                .into_iter()
+                .filter(|i| i.message.contains("max_samples"))
+                .map(|i| i.message)
+                .collect()
+        };
+        let warned = said(r#"{"samples": 1, "max_samples": 8}"#);
+        assert!(
+            warned.len() == 1 && warned[0].contains("without motion blur"),
+            "{warned:?}"
+        );
+        for fine in [
+            r#"{"samples": 2, "max_samples": 8}"#,
+            r#"{"samples": 8}"#,
+            r#"{"samples": 1}"#,
+        ] {
+            assert!(said(fine).is_empty(), "{fine}: {:?}", said(fine));
+        }
     }
 
     #[test]

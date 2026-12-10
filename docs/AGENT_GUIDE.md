@@ -160,7 +160,8 @@ that return frames and contact sheets as images ([MCP.md](MCP.md)).
   `"max_samples": 32` for whips and fast pans: a frame then takes one
   sample per 2 px its fastest layer moves over the shutter (at least
   `samples`, at most `max_samples`), so fast motion blurs smooth instead
-  of in steps and slow frames stay cheap.
+  of in steps and slow frames stay cheap. `samples` 1 is no motion blur at
+  all, `max_samples` or not: give 2 or more.
 - Cuts stay clean under motion blur: a timing window opens and closes
   between frames, so the first frame of a shot holds only that shot.
 
