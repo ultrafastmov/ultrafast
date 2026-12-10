@@ -813,6 +813,9 @@ pub struct Renderer {
     /// The shots of a long film that frames are drawn from now (see
     /// [`Renderer::window_at`]), for the document and revision they are of.
     window: Option<((u64, u64), Shots)>,
+    /// The frame being drawn begins other shots of a long film: what frames
+    /// still in flight hold of the ones before goes as soon as they are done.
+    next_shots: bool,
     /// Frames are rendered once each, in order (an export): no seeking
     /// back, so simulations keep no checkpoints.
     pub(crate) sequential: bool,
@@ -873,6 +876,11 @@ const MAX_RASTER: i64 = 8192;
 const SHARED_TEXELS: f64 = 4.0;
 /// Frames of an image sequence decoded ahead of the playhead.
 const SEQUENCE_AHEAD: usize = 12;
+/// What a frame keeps of earlier frames' layers that it doesn't show, at
+/// least, before it gives that back to draw its own (see
+/// [`Renderer::let_go_of_unseen`]): a cut to other shots, not a layer that
+/// fades out.
+const UNSEEN_LEAST: u64 = 256 << 20;
 /// How much of a long film is planned at once (seconds): it is drawn from
 /// windows this long, one after another from its start. A film no longer is
 /// planned whole, as ever.
@@ -1011,6 +1019,7 @@ impl Renderer {
             slot_budget: 0,
             held_at: None,
             window: None,
+            next_shots: false,
             frame_took: 0,
             sequential: false,
             out_size: None,
@@ -1973,6 +1982,7 @@ impl Renderer {
             self.release_document();
             (self.export, self.diagnostics) = (export, said);
             give_back();
+            self.next_shots = true;
         }
         self.window = Some((key, w));
         shown
@@ -2005,6 +2015,13 @@ impl Renderer {
         let chains = flat.as_ref().map(|f| &f.chains);
         report.replanned = self.ensure_plan(doc, chains)?;
         report.plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+        // The frames in flight hold what the last shots kept (up to a third
+        // of the GPU) until each of their ring slots is reused, two or three
+        // frames on: it goes before these shots take their own, so the two
+        // are not held at once. (They were drawn while this was planned.)
+        if std::mem::take(&mut self.next_shots) {
+            self.device.reclaim();
+        }
         self.media_pending = 0;
         self.room_near_limit(doc, t, report.replanned);
         // Under memory pressure (zooming layers replace big textures every
@@ -2067,6 +2084,15 @@ impl Renderer {
 
         let mut active = self.active.take().expect("plan");
         self.trim_slots(&mut active);
+        // A cut to other shots leaves much of what was kept unseen: it goes
+        // (and what the frames in flight hold of it, once they are done)
+        // before this frame takes its own, so the shots on either side of
+        // the cut are not held at once. (A 4K cut of the Dexter film held
+        // 9 GiB of one shot and 16 of the next.)
+        let least = (self.slot_budget / 8).max(UNSEEN_LEAST);
+        if self.let_go_of_unseen(&mut active, doc, t, least) > 0 {
+            self.device.reclaim();
+        }
         self.frame_t = t;
         self.needs.clear();
         let result = self.sim_catch_up(&mut active, doc, t, list, report).and_then(|_| {
@@ -2279,7 +2305,7 @@ impl Renderer {
             return;
         }
         let Some(mut active) = self.active.take() else { return };
-        let gone = self.let_go_of_unseen(&mut active, doc, t);
+        let gone = self.let_go_of_unseen(&mut active, doc, t, 0);
         self.active = Some(active);
         if gone > 0 {
             self.pool.clear();
@@ -2290,8 +2316,9 @@ impl Renderer {
 
     /// Gives back resident slots and kept raster textures that nothing drawn
     /// at `t` uses, as [`Renderer::trim_slots`] gives back cold ones (not
-    /// simulations': they go on unseen). The bytes given back.
-    fn let_go_of_unseen(&mut self, active: &mut Active, doc: &Document, t: f64) -> u64 {
+    /// simulations': they go on unseen), if they come to `least` bytes or
+    /// more. The bytes given back.
+    fn let_go_of_unseen(&mut self, active: &mut Active, doc: &Document, t: f64, least: u64) -> u64 {
         let live = match self.no_skip {
             true => live_groups(&active.plan, At { t, frame: t }),
             false => {
@@ -2301,6 +2328,17 @@ impl Renderer {
         };
         let kept = |g: usize| live[g] || active.plan.groups[g].kind == GroupKind::Sim;
         let slot_bytes = tex_bytes(active.slot_desc);
+        let unseen_slot = |s: usize| active.resident[s] && !active.slot_groups[s].iter().any(|&g| kept(g));
+        let unseen_raster = |g: usize| !kept(g) && !active.borrowed[g];
+        let unseen: u64 = (0..active.slots.len()).filter(|&s| unseen_slot(s)).count() as u64 * slot_bytes
+            + (0..active.raster.len())
+                .filter(|&g| unseen_raster(g))
+                .filter_map(|g| active.raster[g].as_ref())
+                .map(|p| tex_bytes(p.tex.desc()))
+                .sum::<u64>();
+        if unseen == 0 || unseen < least {
+            return 0;
+        }
         let mut gone = 0;
         for s in 0..active.slots.len() {
             if active.resident[s] && !active.slot_groups[s].iter().any(|&g| kept(g)) {
