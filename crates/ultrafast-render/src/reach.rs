@@ -314,6 +314,9 @@ struct Scratch {
     /// Whether a node is among them.
     in_read: Vec<bool>,
     in_seen: Vec<bool>,
+    /// Where a node that was seen is among those looked up (set as it is
+    /// seen first).
+    slot: Vec<u32>,
     /// What is still to be looked at, the last first.
     todo: std::collections::BinaryHeap<usize>,
 }
@@ -330,6 +333,7 @@ impl Scratch {
                 zoom: vec![0.0; n],
                 in_read: vec![false; n],
                 in_seen: vec![false; n],
+                slot: vec![0; n],
                 ..Scratch::default()
             };
         }
@@ -373,6 +377,11 @@ fn needs_in(s: &mut Scratch, plan: &Plan, doc: &Document, times: &[f64], frame_t
         let g = i.and_then(|&i| plan.groups.get(plan.group_of[i]));
         g.is_some_and(|g| g.kind == GroupKind::Raster)
     };
+    // Each node seen is looked up once for all the instants, and a camera's
+    // params found once (a long film's names are long, and a camera pushed
+    // down onto every layer is thousands of them, each read at every sample
+    // of the blur).
+    let mut looked: Vec<(Option<&Node>, Option<ops::Transform>)> = Vec::new();
     for &t in times {
         let t = At { t, frame: frame_t };
         s.next_instant();
@@ -389,14 +398,20 @@ fn needs_in(s: &mut Scratch, plan: &Plan, doc: &Document, times: &[f64], frame_t
             if ask == Need::UNREAD {
                 continue;
             }
+            let pn = &plan.nodes[i];
             if !std::mem::replace(&mut s.in_seen[i], true) {
                 s.seen.push(i);
+                s.slot[i] = looked.len() as u32;
+                let node = doc.nodes.get(&pn.id);
+                let camera = pn.def.form == Form::Warp && pn.def.name == "transform";
+                let moves = node.filter(|_| camera).map(|n| ops::Transform::of(n, &doc.format));
+                looked.push((node, moves));
             }
             s.all[i].join(ask);
             s.all_core[i].join(core);
             s.all_zoom[i] = s.all_zoom[i].max(s.zoom[i]);
-            let pn = &plan.nodes[i];
-            let Some(node) = doc.nodes.get(&pn.id) else {
+            let (node, moves) = &looked[s.slot[i] as usize];
+            let Some(node) = *node else {
                 continue;
             };
             let (lt, on) = local_time(pn, t);
@@ -468,8 +483,7 @@ fn needs_in(s: &mut Scratch, plan: &Plan, doc: &Document, times: &[f64], frame_t
             // Outside its window only the input it passes through shows.
             let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
             // A move is worked out once for all that depends on it here.
-            let moved = (pn.def.form == Form::Warp && pn.def.name == "transform" && through.is_none())
-                .then(|| ops::transform_affine(node, &doc.format, lt));
+            let moved = moves.as_ref().filter(|_| through.is_none()).map(|m| m.at(lt));
             let back = moved.and_then(|m| m.inverse());
             for (port, &src) in pn.inputs.iter().enumerate() {
                 if let Some(k) = through
