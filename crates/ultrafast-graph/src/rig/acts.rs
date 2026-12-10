@@ -475,22 +475,70 @@ impl Rig {
     }
 
     /// Whether bone `b` is a skirt: cloth (it hangs, but not all the way, as
-    /// a sword does) from about its hips, straight down over its thighs.
-    /// Sat in, or as it crouches, it lies over them, and a long one falls
-    /// from the knees (only on a figure that does so at all: standing, it
-    /// hangs as drawn).
+    /// a sword does) from about its hips, straight down past its knees, and
+    /// not open in front of its legs (see `open_in_front`). Sat in, or as it
+    /// crouches, it lies over the thighs and falls from the knees (only on a
+    /// figure that does so at all: standing, it hangs as drawn). A coat's
+    /// skirts, that end at the knees or leave the legs bare in front, keep
+    /// hanging as drawn.
     pub(super) fn skirt(&self, b: usize) -> bool {
         let (bone, p) = (&self.bones[b], &self.parts);
-        let Some((thigh, _)) = p.legs.first().and_then(|l| self.leg_bones(*l)) else {
+        let Some((leg, knee, shin)) = self.knee() else {
             return false;
         };
-        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0;
+        let thigh = length(sub(knee, self.bones[leg].pivot));
+        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0 && !bone.open;
         let hips = (-thigh..0.5 * thigh).contains(&(bone.pivot[1] - p.hip[1]));
         let down = |tip: P| {
             let d = sub(tip, bone.pivot);
-            tip[1] > p.hip[1] + 0.5 * thigh && d[0].abs() < 0.25 * d[1]
+            tip[1] > knee[1] + 0.1 * shin && d[0].abs() < 0.25 * d[1]
         };
         cloth && hips && bone.tip.is_some_and(down) && self.ever_sits()
+    }
+
+    /// The first leg's top bone, its knee (rest px) and how long its shin is.
+    fn knee(&self) -> Option<(usize, P, f64)> {
+        let leg = *self.parts.legs.first()?;
+        let (low, _) = self.lower(leg)?;
+        let (_, shin) = self.leg_bones(leg)?;
+        Some((leg, self.bones[low].pivot, shin))
+    }
+
+    /// How far forward cloth over the legs reaches, as drawn, to be over the
+    /// front of them: at heights (rest px) from halfway down the thighs to
+    /// nearly the knees, each a little past the leg furthest forward there.
+    pub fn front_of_legs(&self) -> Vec<P> {
+        let Some((leg, knee, _)) = self.knee() else {
+            return Vec::new();
+        };
+        let top = self.bones[leg].pivot;
+        let past = 0.1 * self.parts.leg;
+        let at = |l: usize, s: f64| {
+            let (low, _) = self.lower(l)?;
+            let (a, b) = (self.bones[l].pivot, self.bones[low].pivot);
+            Some(a[0] + s * (b[0] - a[0]))
+        };
+        let legs = &self.parts.legs;
+        [0.5, 0.6, 0.7, 0.8, 0.9]
+            .into_iter()
+            .filter_map(|s| {
+                let x = legs.iter().filter_map(|l| at(*l, s)).reduce(f64::max)?;
+                Some([x + past, top[1] + s * (knee[1] - top[1])])
+            })
+            .collect()
+    }
+
+    /// The bones that would lie over its legs as it sits or crouches.
+    pub fn skirts(&self) -> impl Iterator<Item = usize> {
+        (0..self.bones.len()).filter(|b| self.skirt(*b))
+    }
+
+    /// Says that bone `b` is cloth open in front of the legs, as drawn (a
+    /// coat's skirts, that hang behind): sat in, it hangs as drawn.
+    pub fn open_in_front(&mut self, b: usize) {
+        if let Some(bone) = self.bones.get_mut(b) {
+            bone.open = true;
+        }
     }
 
     /// Where its hips are once it sits, own px.
@@ -1744,6 +1792,21 @@ mod tests {
         for item in not {
             let r = does("", &format!(r#"{item},{{"do":"sit","to":[-48,-50]}}"#));
             assert_eq!(r.draped().count(), 0, "{item}");
+        }
+        // Nor are a coat's skirts: ones that end at the knees (here at -50),
+        // or that leave the legs bare in front, as its art shows them.
+        let coat = r#"{"id":"skirt","parent":"hips","pivot":[0,-105],"tip":[0,-48],"hang":0.85,"source":"a"}"#;
+        let r = does("", &format!(r#"{coat},{{"do":"sit","to":[-48,-50]}}"#));
+        assert_eq!(r.draped().count(), 0);
+        let mut r = does("", &format!(r#"{skirt},{{"do":"sit","to":[-48,-50]}}"#));
+        r.open_in_front(k);
+        assert_eq!(r.draped().count(), 0);
+        // In front of the legs is a tenth of a leg forward of them, from
+        // halfway down the thighs to near the knees.
+        let front = r.front_of_legs();
+        assert_eq!(front.len(), 5);
+        for (f, y) in front.iter().zip([-75.0, -70.0, -65.0, -60.0, -55.0]) {
+            assert!((f[1] - y).abs() < 1e-9 && f[0] > 5.0 && f[0] < 15.0, "{f:?}");
         }
     }
 

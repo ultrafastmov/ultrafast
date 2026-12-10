@@ -252,6 +252,44 @@ fn a_long_skirt_sits() {
 }
 
 #[test]
+fn a_coat_sat_in_hangs_as_drawn() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    // Coat tails behind the legs, to the shins, that hang as a skirt does.
+    let rig = |acts: Value, tip: bool| {
+        let mut items = person(0.0, acts);
+        let coat = items
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|i| i["id"] == "skirt")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        coat.remove("drape");
+        coat.insert("hang".into(), json!(0.85));
+        if tip {
+            coat.insert("tip".into(), json!([-14, -20]));
+        }
+        let mut nodes = dressed();
+        nodes["skirt"]["params"]["d"] = json!("M-14 -110h10l-4 90h-16Z");
+        with(
+            nodes,
+            json!({"o": {"op": "rig", "params": {"position": [160, 190]}, "items": items}}),
+        )
+    };
+    // Sat, it hangs as drawn, as cloth that isn't a skirt does: not over the
+    // thighs.
+    let sits = json!([{"do": "sit", "at": 0, "until": 3, "to": [130, 140]}]);
+    for t in [0.5, 1.5, 2.5] {
+        let (coat, not) = (
+            draw(&mut r, rig(sits.clone(), true), t),
+            draw(&mut r, rig(sits.clone(), false), t),
+        );
+        assert!(coat == not, "at {t}");
+    }
+}
+
+#[test]
 fn a_hand_is_a_fist_while_it_holds() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let nodes = with(

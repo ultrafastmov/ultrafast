@@ -207,6 +207,8 @@ struct Bone {
     drape: f64,
     /// How much it hangs straight down, however what holds it is turned.
     hang: f64,
+    /// Cloth open in front of the legs, as drawn (see `open_in_front`).
+    open: bool,
     swing: f64,
     lag: f64,
     looks: Looks,
@@ -471,6 +473,7 @@ impl Rig {
                 hang: number(p, "hang")
                     .unwrap_or(on(p, "hang").unwrap_or(false) as u8 as f64)
                     .clamp(0.0, 1.0),
+                open: false,
                 swing: number(p, "swing").unwrap_or(0.0),
                 lag: number(p, "lag").unwrap_or(0.0).clamp(0.0, 4.0),
                 looks,

@@ -4,6 +4,7 @@
 
 use crate::expand::Expansion;
 use crate::looks::{Nodes, clear, node};
+use kurbo::{BezPath, PathEl, Point};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
@@ -82,7 +83,98 @@ fn cloth(
     name
 }
 
-fn nodes(id: &str, n: &Node, rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
+/// A number param of `n` at `t`.
+fn number(n: &Node, name: &str, t: f64) -> Option<f64> {
+    n.params.get(name)?.eval(t)?.first().copied()
+}
+
+/// Puts the outlines of what shows under `id` at `t` (not see-through, nor
+/// only lines) in `out`, as drawn. None when there is art there that isn't
+/// plain paths shown or hidden.
+fn drawn(id: &str, all: &BTreeMap<NodeId, Node>, t: f64, out: &mut Vec<BezPath>, depth: usize) -> Option<()> {
+    let n = all.get(id).filter(|_| depth < 64)?;
+    let shown = number(n, "opacity", t).unwrap_or(1.0) >= 0.5;
+    match n.op.as_str() {
+        _ if !shown => {}
+        "path" => {
+            let moved = ["to", "morph", "kind", "position", "anchor", "scale", "rotation"];
+            if moved.iter().any(|k| n.params.contains_key(*k)) {
+                return None;
+            }
+            if number(n, "stroke", t).unwrap_or(0.0) <= 0.0 {
+                let Some(Param::Text(d)) = n.params.get("d") else {
+                    return None;
+                };
+                out.push(BezPath::from_svg(d).ok()?);
+            }
+        }
+        "over" | "opacity" => {
+            for s in n.inputs.values() {
+                drawn(s, all, t, out, depth + 1)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// How far forward outlines reach at height `y`.
+fn reach(paths: &[BezPath], y: f64) -> Option<f64> {
+    let mut most: Option<f64> = None;
+    let mut cross = |a: Point, b: Point| {
+        if (a.y <= y && y < b.y) || (b.y <= y && y < a.y) {
+            let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
+            most = Some(most.map_or(x, |m| m.max(x)));
+        }
+    };
+    for p in paths {
+        // (Filled, so each outline closes.)
+        let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+        kurbo::flatten(p, 0.25, |el| match el {
+            PathEl::MoveTo(q) => {
+                cross(last, start);
+                (start, last) = (q, q);
+            }
+            PathEl::LineTo(q) => {
+                cross(last, q);
+                last = q;
+            }
+            PathEl::ClosePath => {
+                cross(last, start);
+                last = start;
+            }
+            _ => {}
+        });
+        cross(last, start);
+    }
+    most
+}
+
+/// Cloth that would lie over the legs as the figure sits, but whose art
+/// leaves the front of the legs bare (a coat's skirts, behind them), hangs
+/// as drawn. Art that can't be read here stays a skirt.
+fn coats(rig: &mut Rig, all: &BTreeMap<NodeId, Node>) {
+    let skirts: Vec<usize> = rig.skirts().collect();
+    if skirts.is_empty() {
+        return;
+    }
+    let front = rig.front_of_legs();
+    let sources: Vec<Option<NodeId>> = rig.bones().map(|(_, s, _)| s.cloned()).collect();
+    for b in skirts {
+        let Some(source) = &sources[b] else { continue };
+        let mut paths = Vec::new();
+        if drawn(source, all, 0.0, &mut paths, 0).is_none() {
+            continue;
+        }
+        let over = front.iter().filter(|f| reach(&paths, f[1]).is_some_and(|x| x >= f[0]));
+        if 2 * over.count() < front.len() {
+            rig.open_in_front(b);
+        }
+    }
+}
+
+fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Nodes {
+    coats(&mut rig, all);
     let names = names_apart(rig.bones().map(|(name, ..)| name));
     let bones: Vec<(String, Option<NodeId>, [f64; 2])> = names
         .into_iter()
