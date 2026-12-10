@@ -465,6 +465,7 @@ impl Paint {
     /// How plan node `rn` is painted, when it is lit or textured: `device` is
     /// the map from frame px to device texels, `transforms` what the path
     /// absorbed, `color` its own, as packed. None for flat paint.
+    #[allow(clippy::too_many_arguments)]
     pub fn of(
         plan: &Plan,
         doc: &Document,
@@ -473,6 +474,7 @@ impl Paint {
         device: ops::Affine,
         when: At,
         color: [f32; 4],
+        keys: &mut raster::Keys,
     ) -> Option<Paint> {
         let pn = &plan.nodes[rn];
         let (lt, on) = local_time(pn, when);
@@ -481,7 +483,7 @@ impl Paint {
             .mul(absorbed(plan, doc, transforms, when))
             .mul(geom::placement_affine(path, lt));
         let texture = texture::Texture::of(path, lt, local);
-        let mut paint = match Self::lit(plan, doc, rn, transforms, device, when, color) {
+        let mut paint = match Self::lit(plan, doc, rn, transforms, device, when, color, keys) {
             Some(lit) => lit,
             None if texture.is_some() => Self::flat(color),
             None => return None,
@@ -516,6 +518,7 @@ impl Paint {
     }
 
     /// The light of a path. None when nothing lights it now.
+    #[allow(clippy::too_many_arguments)]
     fn lit(
         plan: &Plan,
         doc: &Document,
@@ -524,6 +527,7 @@ impl Paint {
         device: ops::Affine,
         when: At,
         color: [f32; 4],
+        keys: &mut raster::Keys,
     ) -> Option<Paint> {
         let pn = &plan.nodes[rn];
         let lit = pn.lit.as_ref()?;
@@ -592,7 +596,7 @@ impl Paint {
                 continue;
             };
             let outer = to_device.mul(product(under, doc, when));
-            limb.push((p.id.clone(), outer, plt, geom::geometry_key(n, plt, &outer)));
+            limb.push((p.id.clone(), outer, plt, keys.geometry(n, plt, &outer)));
         }
         let mut paint = Paint {
             kind: point as u8 as f32,

@@ -24,6 +24,57 @@ pub(crate) struct Built {
     cuts: Vec<(i32, u64, Arc<geom::Cut>)>,
 }
 
+/// The keys of what nodes draw ([`geom::geometry_key`], [`geom::content_key`]),
+/// each worked out once while a frame is drawn: a lit figure's limb asks for
+/// those of its every part again for each part, and a key reads all of a
+/// node's path data. Nodes go by their place in memory, which holds while the
+/// frame's document is drawn and no longer: they are kept from
+/// [`Keys::begin`] to [`Keys::end`] only, and worked out afresh outside.
+#[derive(Default)]
+pub(crate) struct Keys {
+    on: bool,
+    geometry: HashMap<(usize, u64, [u64; 6]), u64>,
+    content: HashMap<(usize, u64), u64>,
+}
+
+impl Keys {
+    /// A frame begins: keys are kept until it ends.
+    pub(crate) fn begin(&mut self) {
+        self.end();
+        self.on = true;
+    }
+
+    /// The frame is done (or failed): nothing it kept is used again.
+    pub(crate) fn end(&mut self) {
+        self.on = false;
+        self.geometry.clear();
+        self.content.clear();
+    }
+
+    pub(crate) fn geometry(&mut self, node: &ultrafast_graph::Node, t: f64, outer: &ops::Affine) -> u64 {
+        if !self.on {
+            return geom::geometry_key(node, t, outer);
+        }
+        let at = (
+            std::ptr::from_ref(node) as usize,
+            t.to_bits(),
+            outer.0.map(f64::to_bits),
+        );
+        *self
+            .geometry
+            .entry(at)
+            .or_insert_with(|| geom::geometry_key(node, t, outer))
+    }
+
+    pub(crate) fn content(&mut self, node: &ultrafast_graph::Node, t: f64) -> u64 {
+        if !self.on {
+            return geom::content_key(node, t);
+        }
+        let at = (std::ptr::from_ref(node) as usize, t.to_bits());
+        *self.content.entry(at).or_insert_with(|| geom::content_key(node, t))
+    }
+}
+
 impl Renderer {
     /// Flattened geometry for a raster node, rebuilt only when its key
     /// changes, on texels `px` frame px wide.
@@ -65,7 +116,7 @@ impl Renderer {
         // is the same whichever frames were drawn before it, and one that only
         // moves, turns or zooms a little is not cut again.
         let node = &doc.nodes[id];
-        let content = geom::content_key(node, t);
+        let content = self.keys.content(node, t);
         let step = geom::size_step(outer.stretch().0);
         let strike = geom::strike_step(step);
         let kept = self.built.get(id).and_then(|all| {
@@ -533,6 +584,46 @@ fn lines_in(geo: &geom::Geometry, region: [i64; 4]) -> std::borrow::Cow<'_, [f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys kept during a frame are the keys worked out afresh, and none is
+    /// kept past it: a node that changes between frames (where the one before
+    /// was) gets its own.
+    #[test]
+    fn keys_are_kept_for_a_frame_only() {
+        let node = |d: &str| {
+            let mut n = ultrafast_graph::Node {
+                op: "path".into(),
+                ..Default::default()
+            };
+            n.params.insert("d".into(), ultrafast_graph::Param::Text(d.into()));
+            n
+        };
+        let outer = ops::Affine::scale(2.0, 2.0);
+        let mut keys = Keys::default();
+        let mut a = node("M0 0L10 0L10 10Z");
+        keys.begin();
+        let first = keys.geometry(&a, 0.5, &outer);
+        assert_eq!(first, geom::geometry_key(&a, 0.5, &outer));
+        assert_eq!(keys.content(&a, 0.5), geom::content_key(&a, 0.5));
+        assert_eq!(keys.geometry(&a, 0.5, &outer), first);
+        let larger = ops::Affine::scale(3.0, 3.0);
+        assert_ne!(
+            keys.geometry(&a, 0.5, &larger),
+            first,
+            "another placement is another key"
+        );
+        keys.end();
+        a.params
+            .insert("d".into(), ultrafast_graph::Param::Text("M0 0L20 0L20 20Z".into()));
+        for on in [false, true] {
+            if on {
+                keys.begin();
+            }
+            assert_eq!(keys.geometry(&a, 0.5, &outer), geom::geometry_key(&a, 0.5, &outer));
+            assert_ne!(keys.geometry(&a, 0.5, &outer), first);
+            assert_eq!(keys.content(&a, 0.5), geom::content_key(&a, 0.5));
+        }
+    }
 
     /// Lines with the bounds of each block, as [`geom::Cut::placed`] makes them.
     fn blocked(segments: Vec<f32>) -> geom::Geometry {

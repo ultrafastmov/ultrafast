@@ -734,6 +734,8 @@ pub struct Renderer {
     /// The outlines of each node it is placed from, and their cuts: see
     /// [`Renderer::geometry_as`].
     built: HashMap<NodeId, Vec<raster::Built>>,
+    /// Keys worked out while a frame is drawn.
+    keys: raster::Keys,
     /// How many outlines were ever worked out, and how many were cut into
     /// lines (see [`Renderer::outlines_made`]).
     made: u64,
@@ -966,6 +968,7 @@ impl Renderer {
             base_dir: PathBuf::from("."),
             geometry: HashMap::new(),
             built: HashMap::new(),
+            keys: raster::Keys::default(),
             made: 0,
             cuts: 0,
             bounds: HashMap::new(),
@@ -2009,7 +2012,10 @@ impl Renderer {
             self.device.reclaim();
         }
         let mut list = self.device.begin()?;
+        // (Its document holds still while it is drawn.)
+        self.keys.begin();
         let encoded = self.encode_into(doc, t, &mut list, report);
+        self.keys.end();
         self.pool.trim();
         self.debug_memory(t);
         match encoded {
@@ -3901,7 +3907,16 @@ impl Renderer {
                 {
                     let d = 1.0 / texel as f64;
                     let color = [4, 5, 6, 7].map(|i| self.scratch[i]);
-                    light::Paint::of(plan, doc, rn, &rc.transforms, ops::Affine::scale(d, d), when, color)
+                    light::Paint::of(
+                        plan,
+                        doc,
+                        rn,
+                        &rc.transforms,
+                        ops::Affine::scale(d, d),
+                        when,
+                        color,
+                        &mut self.keys,
+                    )
                 }
                 _ => None,
             };
