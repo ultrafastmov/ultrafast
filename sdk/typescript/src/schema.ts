@@ -2088,7 +2088,7 @@ export interface RaymarchParams {
   orbit?: Param<number | [number, number, number]>;
   /** render scale. Default: 1. */
   resolution?: Param<number>;
-  /** rays per pixel (1..8), jittered. Default: 2. */
+  /** rays per pixel (1..8), jittered; a pixel that meets glass takes 16, and the export's quality level sets both (draft: as asked, high: 8 and 64, master: 32 and 256). Default: 2. */
   samples?: Param<number>;
   /** Slang: float2 map(float3 p) (+ optional void material(float id, float3 p, float3 n, inout float3 albedo, inout float metallic, inout float roughness)); helpers sdSphere, sdBox, sdCylinder, sdTorus, sdCapsule, sdBand, sdPlane, smin, opU, rotX/Y/Z, fbm3, knob(i), layerDistance + extrude (any ultrafast layer as a 3D solid), presetMaterial (ids 0 matte, 1 brass, 2 polished brass, 3 steel, 4 gold, 5 copper, 6 black lacquer, 7 ceramic, 8 rubber, 9 clear glass, 10 chrome; metallic < 0 makes glass); input(i, px) reads in0..in3 */
   scene?: Param<string>;

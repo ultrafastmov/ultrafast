@@ -10727,7 +10727,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "rays per pixel (1..8), jittered. Default: 2."
+                    "description": "rays per pixel (1..8), jittered; a pixel that meets glass takes 16, and the export's quality level sets both (draft: as asked, high: 8 and 64, master: 32 and 256). Default: 2."
                   },
                   "scene": {
                     "anyOf": [
