@@ -668,6 +668,11 @@ pub struct Document {
     /// [`Document::to_json`] writes its keys that way too. Not content.
     #[serde(skip)]
     pub short_keys: bool,
+    /// What a `raymarch` takes, set by an export's quality level and never
+    /// read from the film: at least `.0` samples a pixel, and `.1` a pixel
+    /// that meets glass (0: no more than the rest). None: 16 for glass.
+    #[serde(skip)]
+    pub raymarch_samples: Option<(u32, u32)>,
 }
 
 /// Writes a document as it was read: without what it has from packs.
@@ -1064,6 +1069,7 @@ impl Document {
             instance: 0,
             unread: Vec::new(),
             short_keys: false,
+            raymarch_samples: None,
         }
     }
 

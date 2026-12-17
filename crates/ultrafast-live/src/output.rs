@@ -69,6 +69,21 @@ impl Quality {
     }
 }
 
+impl Quality {
+    /// What a `raymarch` takes at this level: at least `.0` samples a pixel
+    /// (0: as the film asks), and `.1` a pixel that meets glass (0: no more
+    /// than the rest). Light leaving glass by a thin rim draws lines far
+    /// thinner than a pixel, which few samples draw as rows of dots.
+    pub fn raymarch_samples(self) -> (u32, u32) {
+        match self {
+            Quality::Draft => (0, 0),
+            Quality::Standard => (0, 16),
+            Quality::High => (8, 64),
+            Quality::Master => (32, 256),
+        }
+    }
+}
+
 impl std::str::FromStr for Quality {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {

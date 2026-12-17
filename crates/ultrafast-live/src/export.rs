@@ -681,16 +681,25 @@ impl Aside<'_> {
     }
 }
 
-/// `doc` with the motion blur `target`'s quality level renders it with
-/// (None: as it is).
+/// `doc` with the motion blur and the raymarch samples `target`'s quality
+/// level renders it with (None: as it is).
 pub(crate) fn tuned(doc: &Document, target: &Target) -> Option<Document> {
     let fmt = doc.format;
     let mb = target.quality.motion_blur(fmt.motion_blur);
-    (mb != fmt.motion_blur.filter(|m| m.samples > 1)).then(|| {
-        let mut d = doc.fork();
-        d.format.motion_blur = mb;
-        d
-    })
+    let samples = Some(target.quality.raymarch_samples());
+    let marches = doc.nodes.values().any(|n| n.op == "raymarch");
+    let samples = if marches && samples != Some(crate::output::Quality::Standard.raymarch_samples()) {
+        samples
+    } else {
+        doc.raymarch_samples
+    };
+    if mb == fmt.motion_blur.filter(|m| m.samples > 1) && samples == doc.raymarch_samples {
+        return None;
+    }
+    let mut d = doc.fork();
+    d.format.motion_blur = mb;
+    d.raymarch_samples = samples;
+    Some(d)
 }
 
 fn export_target_as(
@@ -2712,6 +2721,39 @@ mod tests {
         let mut r = Ramp::new(8);
         assert!(!r.another(10.0, 900, 1.0, 2, 3, room));
         assert!(!r.another(20.0, 1900, 2.0, 3, 3, room));
+    }
+
+    #[test]
+    fn the_quality_level_sets_what_a_raymarch_takes_and_the_film_cannot() {
+        use crate::output::Quality;
+        let film = |extra: &str| {
+            Document::from_json(&format!(
+                r#"{{"version": 1, "format": {{"width": 64, "height": 64, "fps": 30, "duration": 1}}, "output": "m",
+                "nodes": {{"m": {{"op": "raymarch", "params": {{"scene": "float2 map(float3 p) {{ return float2(length(p) - 1.0, 9.0); }}"{extra}}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let at = |q: Quality, doc: &Document| {
+            let mut t = Target::of(&doc.format);
+            t.quality = q;
+            tuned(doc, &t).map(|d| d.raymarch_samples)
+        };
+        let doc = film("");
+        // Standard is what a frame looked at takes: the film as it is.
+        assert_eq!(at(Quality::Standard, &doc), None);
+        assert_eq!(at(Quality::Draft, &doc), Some(Some((0, 0))));
+        assert_eq!(at(Quality::High, &doc), Some(Some((8, 64))));
+        assert_eq!(at(Quality::Master, &doc), Some(Some((32, 256))));
+        // A film that writes such a param gets nothing from it.
+        let own = film(r#", "glass_samples": 256, "min_samples": 64"#);
+        assert_eq!(own.raymarch_samples, None);
+        assert_eq!(at(Quality::Standard, &own), None);
+        // A film with no raymarch is not copied for it.
+        let flat = Document::from_json(
+            r#"{"version": 1, "format": {"width": 64, "height": 64, "fps": 30, "duration": 1}, "output": "s", "nodes": {"s": {"op": "solid"}}}"#,
+        )
+        .unwrap();
+        assert!(at(Quality::Master, &flat).is_none());
     }
 
     #[test]

@@ -206,6 +206,8 @@ float3 env(float3 d) {
 }
 
 const LIT: &str = r#"
+// Set by glassAt: whether the samples of a pixel met glass anywhere.
+static bool SAW_GLASS = false;
 // ---- shading -------------------------------------------------------------
 float3 lightPos() { return float3(param(7), param(8), param(9)); }
 // A surface lit simply (no glass, no traced bounce): what glass and
@@ -245,6 +247,7 @@ float3 glassLeaves(float3 pos, float3 rd, float3 ne, float rough) {
   return col;
 }
 float3 glassAt(float3 p, float3 n, float3 v, float3 tint, float rough) {
+  SAW_GLASS = true;
   float3 rd = refract(-v, n, 1.0 / GLASS_IOR);
   float3 pos = p;
   float travel = 0.0;
@@ -336,13 +339,22 @@ float4 shade(float2 pos, float px) {
   float focal = 1.0 / tan(radians(param(6)) * 0.5);
   float3 acc = float3(0.0, 0.0, 0.0);
   float cover = 0.0;
-  for (int s = 0; s < SAMPLES; s++) {
+  // A pixel that sees glass, directly, at its edge or in a reflection, is
+  // drawn again with GLASS_SAMPLES: light leaving a glass disc by its rim
+  // draws lines far thinner than a pixel, which a few samples catch at
+  // intervals and draw as rows of dots. The rest keep SAMPLES.
+  int count = SAMPLES;
+  for (int pass = 0; pass < 2; pass++) {
+  SAW_GLASS = false;
+  acc = float3(0.0, 0.0, 0.0);
+  cover = 0.0;
+  for (int s = 0; s < count; s++) {
     // Sub-pixel positions on a golden-angle (Vogel) spiral that fills the
     // pixel's disc evenly for any count, turned by the clock when the scene
     // moves, so the motion-blur samples of a frame antialias too.
     float a = float(s) * 2.3999632 + JITTER;
-    float rr = 0.5 * sqrt((float(s) + 0.5) / float(SAMPLES));
-    float2 q = (pos + (SAMPLES > 1 ? float2(cos(a), sin(a)) * rr : float2(0.0, 0.0)) - sz * 0.5) / (sz.y * 0.5);
+    float rr = 0.5 * sqrt((float(s) + 0.5) / float(count));
+    float2 q = (pos + (count > 1 ? float2(cos(a), sin(a)) * rr : float2(0.0, 0.0)) - sz * 0.5) / (sz.y * 0.5);
     float3 rd = normalize(fw * focal + rt * q.x - up * q.y);
     float2 hit = march(eye, rd, MAXD);
     // Each sample is tone-mapped before the samples are averaged. Averaging
@@ -357,10 +369,13 @@ float4 shade(float2 pos, float px) {
       cover += 1.0;
     }
   }
-  float3 c = acc / float(SAMPLES);
+  if (pass > 0 || !SAW_GLASS || SAMPLES < 2 || GLASS_SAMPLES <= SAMPLES) break;
+  count = GLASS_SAMPLES;
+  }
+  float3 c = acc / float(count);
   // Misses add nothing when the background is transparent, so the average
   // is already premultiplied by coverage.
-  float alpha = OPAQUE ? 1.0 : cover / float(SAMPLES);
+  float alpha = OPAQUE ? 1.0 : cover / float(count);
   return float4(c, alpha);
 }
 "#;
@@ -434,7 +449,11 @@ pub fn expand(doc: &Document) -> (Document, Vec<(String, String)>) {
             ));
         }
         let env_kind = text(&node, "environment").unwrap_or("studio");
-        let samples = num(&node, "samples", 2.0).clamp(1.0, 8.0) as i32;
+        // A film asks for 1 to 8 samples; an export's quality level may ask
+        // for more and sets what a pixel that meets glass takes.
+        let (least, glass_samples) = doc.raymarch_samples.unwrap_or((0, 16));
+        let samples = (num(&node, "samples", 2.0).clamp(1.0, 8.0) as i32).max(least.min(256) as i32);
+        let glass_samples = glass_samples.min(256) as i32;
         let light = color3(&node, "light_color", [1.0, 0.95, 0.88]);
         let li = num(&node, "light_intensity", 40.0);
         let bg = text(&node, "background").unwrap_or("environment");
@@ -450,7 +469,7 @@ pub fn expand(doc: &Document) -> (Document, Vec<(String, String)>) {
         // stays static (rendered once, then cached).
         let moving = node.is_animated() || scene.contains("time(");
         let header = format!(
-            "#define SAMPLES {samples}\n#define MAXD {:.2}\n#define BOUNCE {}\n#define OPAQUE {}\n#define JITTER {}\n#define BACKGROUND ({background})\nstatic const float3 LIGHTC = float3({:.5}, {:.5}, {:.5});\n#define GLASS_IOR {:.4}\n#define GLASS_DISPERSION {:.4}\n",
+            "#define SAMPLES {samples}\n#define GLASS_SAMPLES {glass_samples}\n#define MAXD {:.2}\n#define BOUNCE {}\n#define OPAQUE {}\n#define JITTER {}\n#define BACKGROUND ({background})\nstatic const float3 LIGHTC = float3({:.5}, {:.5}, {:.5});\n#define GLASS_IOR {:.4}\n#define GLASS_DISPERSION {:.4}\n",
             num(&node, "max_distance", 80.0),
             if matches!(node.params.get("bounce"), Some(Param::Bool(false))) {
                 "false"

@@ -340,6 +340,40 @@ fn raymarch_glass_facets_are_not_painted_one_pure_colour() {
 }
 
 #[test]
+fn raymarch_glass_is_sampled_alike_whatever_the_samples_asked() {
+    // Light leaving a thin glass lens by its rim draws lines far thinner
+    // than a pixel; a few samples caught them at intervals and drew rows of
+    // white dots. A pixel that sees glass takes its own many samples, so
+    // the lens comes out the same at 2 samples as at 8.
+    let doc = |samples: u32| {
+        Document::from_json(&format!(
+            r##"{{"version":1,"format":{{"width":96,"height":96,"fps":30,"duration":1}},"output":"rm",
+            "nodes":{{"rm":{{"op":"raymarch","params":{{
+              "scene":"float2 map(float3 p) {{ return float2(max(max(length(p - float3(0,0,3.15)) - 3.25, length(p + float3(0,0,3.15)) - 3.25), length(p.xy) - 0.8), 9.0); }}",
+              "orbit":[70,8,2.6],"fov":40,"environment":"lightbox","background":"transparent","samples":{samples}}}}}}}}}"##
+        ))
+        .unwrap()
+    };
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let (few, _) = r.render_rgba8(&doc(2), 0.0).unwrap();
+    let (many, _) = r.render_rgba8(&doc(8), 0.0).unwrap();
+    // Inside the lens's outline, where both renders cover the pixel whole.
+    let inside: Vec<_> = few
+        .chunks(4)
+        .zip(many.chunks(4))
+        .filter(|(a, b)| a[3] == 255 && b[3] == 255)
+        .collect();
+    assert!(inside.len() > 300, "the lens is drawn: {} pixels", inside.len());
+    let worst = inside
+        .iter()
+        .flat_map(|(a, b)| (0..3).map(move |i| a[i].abs_diff(b[i])))
+        .max()
+        .unwrap();
+    assert!(worst <= 2, "the most a channel differs: {worst}");
+    assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
+}
+
+#[test]
 fn raymarch_extrudes_a_2d_layer_into_a_solid() {
     // A white disc drawn in ultrafast, softened, becomes a 3D puck seen head on:
     // solid where the disc was, see-through outside it.

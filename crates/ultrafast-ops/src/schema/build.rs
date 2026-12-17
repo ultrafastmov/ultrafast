@@ -44,7 +44,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "brightness of an environment background",
             ),
             ("exposure", "number", "1", "before tone mapping"),
-            ("samples", "number", "2", "rays per pixel (1..8), jittered"),
+            (
+                "samples",
+                "number",
+                "2",
+                "rays per pixel (1..8), jittered; a pixel that meets glass takes 16, and the export's quality level sets both (draft: as asked, high: 8 and 64, master: 32 and 256)",
+            ),
             (
                 "bounce",
                 "bool",

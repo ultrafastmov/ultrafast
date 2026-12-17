@@ -122,6 +122,7 @@ impl Document {
             structure_revision: self.structure_revision,
             instance: self.instance,
             short_keys: self.short_keys,
+            raymarch_samples: self.raymarch_samples,
             cues: self.cues.clone(),
             mix: self.mix.clone(),
             in_use: self.in_use.clone(),
