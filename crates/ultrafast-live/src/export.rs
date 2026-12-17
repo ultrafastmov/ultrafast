@@ -687,7 +687,9 @@ pub(crate) fn tuned(doc: &Document, target: &Target) -> Option<Document> {
     let fmt = doc.format;
     let mb = target.quality.motion_blur(fmt.motion_blur);
     let samples = Some(target.quality.raymarch_samples());
-    let marches = doc.nodes.values().any(|n| n.op == "raymarch");
+    // (A raymarch inside a component, a pack's part included, counts too.)
+    let inner = doc.components.values().flat_map(|c| c.nodes.values());
+    let marches = doc.nodes.values().chain(inner).any(|n| n.op == "raymarch");
     let samples = if marches && samples != Some(crate::output::Quality::Standard.raymarch_samples()) {
         samples
     } else {
@@ -2754,6 +2756,15 @@ mod tests {
         )
         .unwrap();
         assert!(at(Quality::Master, &flat).is_none());
+        // A raymarch inside a component takes the level too.
+        let inner = Document::from_json(
+            r#"{"version": 1, "format": {"width": 64, "height": 64, "fps": 30, "duration": 1}, "output": "l",
+            "components": {"lens": {"output": "m", "nodes": {"m": {"op": "raymarch", "params": {"scene": "float2 map(float3 p) { return float2(length(p) - 1.0, 9.0); }"}}}}},
+            "nodes": {"l": {"op": "lens"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(at(Quality::Master, &inner), Some(Some((32, 256))));
+        assert_eq!(at(Quality::Draft, &inner), Some(Some((0, 0))));
     }
 
     #[test]

@@ -374,6 +374,37 @@ fn raymarch_glass_is_sampled_alike_whatever_the_samples_asked() {
 }
 
 #[test]
+fn a_raymarch_in_a_component_takes_what_the_quality_level_sets() {
+    // An export's quality level sets what a raymarch takes, on its own copy
+    // of the document; a raymarch inside a component is drawn with it too.
+    let lens = r##"{"op":"raymarch","params":{
+      "scene":"float2 map(float3 p) { return float2(max(max(length(p - float3(0,0,3.15)) - 3.25, length(p + float3(0,0,3.15)) - 3.25), length(p.xy) - 0.8), 9.0); }",
+      "orbit":[70,8,2.6],"fov":40,"environment":"lightbox","background":"transparent","samples":2}}"##;
+    let head = r#""version":1,"format":{"width":96,"height":96,"fps":30,"duration":1}"#;
+    let top = Document::from_json(&format!(r#"{{{head},"output":"rm","nodes":{{"rm":{lens}}}}}"#)).unwrap();
+    let inner = Document::from_json(&format!(
+        r#"{{{head},"output":"l","components":{{"lens":{{"output":"rm","nodes":{{"rm":{lens}}}}}}},"nodes":{{"l":{{"op":"lens"}}}}}}"#
+    ))
+    .unwrap();
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut drawn = |doc: &Document, samples: Option<(u32, u32)>| {
+        let mut d = doc.fork();
+        d.raymarch_samples = samples;
+        r.render_rgba8(&d, 0.0).unwrap().0
+    };
+    let worst = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+    // A draft's two rays a pixel, glass or not, inside the component as at
+    // the top; not the 16 a pixel that meets glass takes otherwise.
+    let draft = Some((0, 0));
+    let (at_top, inside) = (drawn(&top, draft), drawn(&inner, draft));
+    let off = worst(&at_top, &inside);
+    assert!(off <= 2, "inside the component, a channel differs by {off}");
+    let standard = drawn(&inner, None);
+    assert!(worst(&inside, &standard) > 40, "the draft is drawn as the standard is");
+    assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
+}
+
+#[test]
 fn raymarch_extrudes_a_2d_layer_into_a_solid() {
     // A white disc drawn in ultrafast, softened, becomes a 3D puck seen head on:
     // solid where the disc was, see-through outside it.

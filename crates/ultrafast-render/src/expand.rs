@@ -190,8 +190,13 @@ fn expand_everywhere(
     used_by: fn(&Document) -> bool,
     expand: fn(&Document) -> Expansion,
 ) -> Option<Expansion> {
-    let as_doc =
-        |c: &ultrafast_graph::Component| Document::of_graph(doc.version, doc.format, c.output.clone(), c.nodes.clone());
+    // (What an export's quality level set for raymarches holds inside
+    // components too.)
+    let as_doc = |c: &ultrafast_graph::Component| {
+        let mut d = Document::of_graph(doc.version, doc.format, c.output.clone(), c.nodes.clone());
+        d.raymarch_samples = doc.raymarch_samples;
+        d
+    };
     let inner: Vec<&String> = doc
         .components
         .iter()
