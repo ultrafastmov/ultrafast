@@ -43,8 +43,21 @@ float tx_paper(float2 p, float px) {
         + 0.3 * tx_grainy(p + 37.0, float2(64.0), px);
 }
 
+// Specks 1.5 px across, one random shade each. Over two texels wide they
+// would show as squares, so by four they are drawn as smooth noise of the
+// same size, as strong.
 float tx_grain(float2 p, float px) {
-    return (tx_hash(p / 1.5) * 2.0 - 1.0) * tx_shown(1.5, px) * 0.8 + 0.2 * tx_grainy(p, float2(5.0), px);
+    float s = tx_hash(p / 1.5) * 2.0 - 1.0;
+    float k = smoothstep(2.0, 4.0, 1.5 / max(px, 1e-4));
+    if (k > 0.0) {
+        // Two lattices turned apart, so no square shows through.
+        float2 q = p / 1.5;
+        float a = tx_noise(q + 17.0);
+        float b = tx_noise(float2(0.8 * q.x - 0.6 * q.y, 0.6 * q.x + 0.8 * q.y) + 41.0);
+        // (Halfway, two unrelated patterns mixed are weaker than either.)
+        s = (s * (1.0 - k) + (a + b - 1.0) * 1.9 * k) / sqrt((1.0 - k) * (1.0 - k) + k * k);
+    }
+    return s * tx_shown(1.5, px) * 0.8 + 0.2 * tx_grainy(p, float2(5.0), px);
 }
 
 // Streaks along x, broken now and then.

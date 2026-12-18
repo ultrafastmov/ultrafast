@@ -297,3 +297,45 @@ fn a_soft_edge_scales_with_its_path() {
     let under = draw(&mut r, moved(d, json!({"feather": 20}), by), 0.0);
     assert!(apart(&own, &under) <= 3, "{}", apart(&own, &under));
 }
+
+/// Grain shown far bigger than it is drawn: its specks are shown smooth, not
+/// as squares, and as strong on the way there.
+#[test]
+fn grain_shown_big_has_no_squares() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let grain = |scale: f64, texture_scale: f64| {
+        json!({"o": {"op": "path", "params": {"d": BOX, "color": "#a06040", "position": [120, 80], "scale": scale,
+            "texture": "grain", "texture_scale": texture_scale, "texture_amount": 1.5}}})
+    };
+    // Neighbours along a row that are the same color; and how far colors
+    // spread.
+    let patch = |px: &[u8]| {
+        let (mut same, mut pairs, mut sum, mut sq) = (0, 0, 0.0, 0.0);
+        for y in 60..100 {
+            for x in 100..140 {
+                let (p, q) = (at(px, x, y), at(px, x + 1, y));
+                same += usize::from(p == q);
+                pairs += 1;
+                let v = p[0] as f64;
+                (sum, sq) = (sum + v, sq + v * v);
+            }
+        }
+        let n = pairs as f64;
+        (same as f64 / n, (sq / n - (sum / n).powi(2)).sqrt())
+    };
+    // Specks 9 texels wide, and 3 (half way to smooth).
+    let (_, smooth) = patch(&draw(&mut r, grain(1.0, 6.0), 0.0));
+    let (_, half) = patch(&draw(&mut r, grain(1.0, 2.0), 0.0));
+    assert!((half / smooth - 1.0).abs() < 0.2, "{half} half way, {smooth} smooth");
+    for (scale, texture_scale) in [(1.0, 6.0), (2.5, 3.0), (6.0, 1.0)] {
+        let (same, spread) = patch(&draw(&mut r, grain(scale, texture_scale), 0.0));
+        assert!(
+            same < 0.25,
+            "scale {scale}, texture_scale {texture_scale}: {same} of neighbours alike"
+        );
+        assert!(
+            (spread / smooth - 1.0).abs() < 0.2,
+            "scale {scale}, texture_scale {texture_scale}: spread {spread}, {smooth}"
+        );
+    }
+}
