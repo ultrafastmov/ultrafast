@@ -369,6 +369,17 @@ struct TexturePool {
     /// size, last week's shot) to keep the ones every frame uses.
     clock: u64,
     last_used: HashMap<TextureDesc, u64>,
+    /// The layers' textures this frame gave back as soon as nothing more
+    /// read them (see [`Early`]): kept for the next frame past the limits
+    /// above, as they were kept by their layers before, so it draws into
+    /// them rather than making them all again while the frames in flight
+    /// still hold these.
+    early: std::collections::HashSet<usize>,
+    /// Those of the free textures that a layer gave back: one a whole frame
+    /// went by without goes, as a layer's own texture did once no frame
+    /// drew it (what the pool holds would otherwise keep a burst of layers
+    /// in every frame after it).
+    from_layers: std::collections::HashSet<usize>,
     /// While a frame is recorded: what it gives back is kept whatever the
     /// limits above, which [`TexturePool::trim`] applies once it is done.
     /// Its commands keep every texture they use alive until the GPU has
@@ -389,6 +400,7 @@ impl TexturePool {
         match self.free.get_mut(&desc).and_then(Vec::pop) {
             Some(t) => {
                 self.free_bytes -= tex_bytes(desc);
+                self.from_layers.remove(&t.id());
                 Ok(t)
             }
             None => device.create_texture(desc).or_else(|e| {
@@ -402,8 +414,17 @@ impl TexturePool {
         }
     }
 
+    /// Gives back a layer's texture once nothing more reads it this frame
+    /// (see [`TexturePool::early`]).
+    fn give_back_early(&mut self, tex: Texture) {
+        self.early.insert(tex.id());
+        self.from_layers.insert(tex.id());
+        self.give_back(tex);
+    }
+
     /// Lets go of every free texture.
     fn clear(&mut self) {
+        self.from_layers.clear();
         self.free.clear();
         self.last_used.clear();
         self.free_bytes = 0;
@@ -460,7 +481,33 @@ impl TexturePool {
                 self.free_bytes -= tex_bytes(t.desc());
             }
         }
+        let early = std::mem::take(&mut self.early);
+        let mut again = 0;
+        let stale = |t: &Texture| self.from_layers.contains(&t.id()) && !early.contains(&t.id());
+        let mut gone = Vec::new();
+        for list in self.free.values_mut() {
+            list.retain(|t| match stale(t) {
+                true => {
+                    gone.push(t.id());
+                    self.free_bytes -= tex_bytes(t.desc());
+                    false
+                }
+                false => {
+                    if early.contains(&t.id()) {
+                        again += tex_bytes(t.desc());
+                    }
+                    true
+                }
+            });
+        }
+        for id in gone {
+            self.from_layers.remove(&id);
+        }
+        self.free.retain(|_, l| !l.is_empty());
+        let most = self.max_free_bytes;
+        self.max_free_bytes = most + again;
         self.make_room(0, None);
+        self.max_free_bytes = most;
     }
 }
 
@@ -571,6 +618,111 @@ struct Active {
     /// How finely each vector group was drawn last, and in which frame (its
     /// motion-blur samples share that).
     fine: Vec<(u64, f64)>,
+}
+
+/// Groups that always draw into a texture of their own size, never a slot.
+fn draws_apart(g: &plan::Group) -> bool {
+    matches!(g.kind, GroupKind::Raster | GroupKind::Blur | GroupKind::Particles)
+}
+
+/// When the textures of a pass's vector layers and blurs are given back:
+/// once the last group reading them (or reading what shows them as they
+/// are) has run, rather than when the frame is done. A frame of many large
+/// layers (a camera close on a crowd) then holds a few at a time.
+struct Early {
+    /// Per group: the last group that reads it, or what shows it as it is
+    /// (`usize::MAX`: kept, the pass's output or read by none).
+    until: Vec<usize>,
+    /// Per group: those whose `until` was this group when it was set.
+    at: Vec<Vec<usize>>,
+    /// Bytes the groups' textures of their own hold now, and the most that
+    /// is kept for later frames: past it, what nothing more reads goes.
+    held: u64,
+    budget: u64,
+    /// The group being drawn, and what its own texture held before.
+    drawing: Option<(usize, u64)>,
+    /// Per group: drawn again in this pass because what it shows changed,
+    /// so the next frame draws it again too: what it holds is kept for
+    /// nothing (the pool keeps the texture itself for the next frame).
+    changes: Vec<bool>,
+    /// Per group: the group whose texture it holds, showing it as it is.
+    shows: Vec<Option<usize>>,
+}
+
+/// The bytes of a group's texture of its own (none when it shows
+/// another's).
+fn own_bytes(raster: &[Option<Placed>], borrowed: &[bool], g: usize) -> u64 {
+    match (&raster[g], borrowed[g]) {
+        (Some(p), false) => tex_bytes(p.tex.desc()),
+        _ => 0,
+    }
+}
+
+impl Early {
+    /// Group `gi` is about to be drawn (after the last one is settled).
+    fn drawing(&mut self, gi: usize, raster: &[Option<Placed>], borrowed: &[bool]) {
+        self.settle(raster, borrowed);
+        self.drawing = Some((gi, own_bytes(raster, borrowed, gi)));
+    }
+
+    /// What the group drawn last holds now is counted.
+    fn settle(&mut self, raster: &[Option<Placed>], borrowed: &[bool]) {
+        if let Some((g, before)) = self.drawing.take() {
+            self.held = (self.held + own_bytes(raster, borrowed, g)).saturating_sub(before);
+        }
+    }
+
+    fn of(plan: &Plan, out: usize, raster: &[Option<Placed>], borrowed: &[bool], budget: u64) -> Early {
+        let ng = plan.groups.len();
+        let mut until = vec![usize::MAX; ng];
+        for (k, g) in plan.groups.iter().enumerate() {
+            for ts in &g.textures {
+                if let TexSource::Group(s) = *ts
+                    && s < ng
+                {
+                    until[s] = match until[s] {
+                        usize::MAX => k,
+                        u => u.max(k),
+                    };
+                }
+            }
+        }
+        until[out.min(ng - 1)] = usize::MAX;
+        let mut at = vec![Vec::new(); ng];
+        for (s, &u) in until.iter().enumerate() {
+            if u < ng {
+                at[u].push(s);
+            }
+        }
+        Early {
+            until,
+            at,
+            held: (0..raster.len()).map(|g| own_bytes(raster, borrowed, g)).sum(),
+            budget,
+            drawing: None,
+            changes: vec![false; ng],
+            shows: vec![None; ng],
+        }
+    }
+
+    /// Group `gi` shows `src` as it is (`borrows`: by holding its texture):
+    /// what reads `gi` reads the texture `src`, or what `src` shows, holds.
+    fn reads_through(&mut self, src: usize, gi: usize, borrows: bool, alias: &[Option<usize>]) {
+        if borrows {
+            self.shows[gi] = Some(src);
+        }
+        let u = self.until[gi];
+        let mut f = Some(src);
+        while let Some(g) = f {
+            if self.until[g] != usize::MAX && (u == usize::MAX || u > self.until[g]) {
+                self.until[g] = u;
+                if u < self.at.len() {
+                    self.at[u].push(g);
+                }
+            }
+            f = alias[g].or(self.shows[g]);
+        }
+    }
 }
 
 /// A motion-blurred frame's schedule, for the passes that run it.
@@ -724,6 +876,12 @@ pub struct Renderer {
     /// ULTRAFAST_NO_FRAMED: rasterize off-frame content even when nothing reads
     /// it (a reference for checking [`Renderer::needs`]).
     no_framed: bool,
+    /// Layers keep their textures to the end of the frame, for what looks at
+    /// them once it is drawn (the review's text probes).
+    keep_layers: bool,
+    /// The groups whose textures the frame being drawn gave back as soon as
+    /// nothing more read them, and their bytes (see [`Early`]).
+    freed: Vec<(usize, u64)>,
     /// Per group, this frame: where its output may be read (frame px; see
     /// [`reach::needs`]), or None for anywhere. Empty until the frame's
     /// times are known.
@@ -963,6 +1121,8 @@ impl Renderer {
                 max_free_bytes: 1 << 30,
                 clock: 0,
                 last_used: HashMap::new(),
+                early: Default::default(),
+                from_layers: Default::default(),
                 in_frame: false,
             },
             images: ImageCache::new(),
@@ -975,6 +1135,8 @@ impl Renderer {
             profile: None,
             no_skip: std::env::var_os("ULTRAFAST_NO_SKIP").is_some(),
             no_framed: std::env::var_os("ULTRAFAST_NO_FRAMED").is_some(),
+            keep_layers: false,
+            freed: Vec::new(),
             needs: Default::default(),
             wait_fused: true,
             fonts: geom::Fonts::new(),
@@ -2109,10 +2271,13 @@ impl Renderer {
         list: &mut CommandList,
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
+        // (Kept whatever the limits until the frame is recorded: given back
+        // outside one, each would push out what the pool kept for it.)
+        self.pool.in_frame = true;
+        self.freed.clear();
         for tex in std::mem::take(&mut self.mb_release) {
             self.pool.give_back(tex);
         }
-        self.pool.in_frame = true;
         // Frames older than the in-flight window are no longer read by the GPU.
         self.frame_no += 1;
         self.stacks.next_frame();
@@ -2402,17 +2567,31 @@ impl Renderer {
         gone
     }
 
-    /// What the layers drawn now hold of GPU memory: (node or nodes, bytes),
-    /// largest first. Frame-sized outputs go to the last group that wrote
-    /// them.
+    /// What the layers drawn now hold of GPU memory: (node or nodes,
+    /// bytes), largest first. Frame-sized outputs go to the last group that
+    /// wrote them. Layers the last frame drew and gave back as soon as
+    /// nothing more read them are said "while drawn", with the most one of
+    /// that name took (they were not all held at once).
     pub fn memory_by_layer(&self) -> Vec<(String, u64)> {
         let Some(a) = &self.active else { return Vec::new() };
         let mut out: Vec<(String, u64)> = Vec::new();
+        let mut drawn: Vec<(String, u64)> = Vec::new();
+        for &(g, b) in &self.freed {
+            if g >= a.raster.len() || a.raster[g].is_some() {
+                continue;
+            }
+            let label = format!("{} while drawn", group_label(&a.plan, &a.plan.groups[g]));
+            match drawn.iter_mut().find(|(l, _)| *l == label) {
+                Some((_, most)) => *most = (*most).max(b),
+                None => drawn.push((label, b)),
+            }
+        }
         for (g, gr) in a.plan.groups.iter().enumerate() {
             if let (Some(p), false) = (&a.raster[g], a.borrowed[g]) {
                 out.push((group_label(&a.plan, gr), tex_bytes(p.tex.desc())));
             }
         }
+        out.extend(drawn);
         for (s, groups) in a.slot_groups.iter().enumerate() {
             if let (true, Some(&g)) = (a.resident[s], groups.iter().max_by_key(|&&g| a.group_used[g])) {
                 out.push((group_label(&a.plan, &a.plan.groups[g]), tex_bytes(a.slot_desc)));
@@ -3769,6 +3948,7 @@ impl Renderer {
         }
         let content = bounds;
         let collect = self.mb_sample.is_some() && !self.mb_acc.is_empty();
+        let mut early = Early::of(plan, last, raster, borrowed, self.slot_budget);
         for (gi, g) in plan.groups.iter().enumerate() {
             // Motion blur: the group before, as its readers see it, joins
             // its average (before anything later can write its slot).
@@ -3777,10 +3957,15 @@ impl Renderer {
                 self.encoding = Some(gi - 1);
                 self.mb_collect(gi - 1, out, content[gi - 1], doc, list)?;
             }
+            early.settle(raster, borrowed);
+            if gi > 0 {
+                self.free_early(&mut early, gi - 1, plan, &live, last, raster, borrowed, drawn, cache);
+            }
             if !live[gi] {
                 report.groups_skipped += 1;
                 continue;
             }
+            early.drawing(gi, raster, borrowed);
             self.encoding = Some(gi);
             content[gi] = ops::UNBOUNDED;
             // Resolve input textures (placed) and resource sizes.
@@ -4000,6 +4185,10 @@ impl Renderer {
                             // readers' kernels.
                             return p.scale == px;
                         }
+                        // (A texture of its own given back already.)
+                        if draws_apart(&plan.groups[f]) {
+                            return false;
+                        }
                         if crossing {
                             return false;
                         }
@@ -4010,6 +4199,10 @@ impl Renderer {
                             .unwrap_or(gi);
                         !(gi + 1..=last_use).any(|k| plan.groups[k].output == slot)
                     });
+                // What reads this one reads the source's texture.
+                if let Some(src) = alias[gi] {
+                    early.reads_through(src, gi, false, alias);
+                }
                 if let Some(src) = alias[gi] {
                     if std::env::var_os("ULTRAFAST_DEBUG_ALIAS").is_some() {
                         eprintln!("t={t:.3} g{gi} -> g{src} (last g{last})");
@@ -4205,6 +4398,8 @@ impl Renderer {
                         report.groups_cached += 1;
                         continue;
                     }
+                    // (Drawn differently from last time: it moves.)
+                    early.changes[gi] = drawn[gi] != 0;
                     drawn[gi] = paint;
                     let prev = raster[gi].take();
                     // Color glyphs keep their own colors and fade with the
@@ -4348,6 +4543,9 @@ impl Renderer {
                             }
                             raster[gi] = Some(src);
                             borrowed[gi] = true;
+                            if let Some(TexSource::Group(from)) = g.textures.first() {
+                                early.reads_through(*from, gi, true, alias);
+                            }
                         }
                         content[gi] = src_bounds;
                     }
@@ -4366,7 +4564,15 @@ impl Renderer {
                     let held = if keep {
                         held
                     } else {
-                        self.mb_release.extend(held.map(|p| p.tex));
+                        // (One a later phase may still read lasts the frame.)
+                        match self.mb_frame.as_ref().is_some_and(|f| f.crosses[gi]) {
+                            true => self.mb_release.extend(held.map(|p| p.tex)),
+                            false => {
+                                if let Some(p) = held {
+                                    self.pool.give_back(p.tex);
+                                }
+                            }
+                        }
                         None
                     };
                     raster[gi] = match (region, held) {
@@ -4448,7 +4654,66 @@ impl Renderer {
             self.encoding = Some(gl - 1);
             self.mb_collect(gl - 1, out, content[gl - 1], doc, list)?;
         }
+        early.settle(raster, borrowed);
+        if gl > 0 {
+            self.free_early(&mut early, gl - 1, plan, &live, last, raster, borrowed, drawn, cache);
+        }
         Ok(placed_of(raster, alias, last))
+    }
+
+    /// Group `k` has run: the vector layers and blurs nothing after it reads
+    /// in this pass give their textures back to the pool, for the groups
+    /// after to draw in. (Not one a later phase of a motion-blurred frame
+    /// reads, nor one that shows another's texture.)
+    #[allow(clippy::too_many_arguments)]
+    fn free_early(
+        &mut self,
+        early: &mut Early,
+        k: usize,
+        plan: &Plan,
+        live: &[bool],
+        out: usize,
+        raster: &mut [Option<Placed>],
+        borrowed: &[bool],
+        drawn: &mut [u64],
+        cache: &mut [Option<StaticKey>],
+    ) {
+        if self.keep_layers {
+            return;
+        }
+        for s in std::mem::take(&mut early.at[k]) {
+            let g = &plan.groups[s];
+            // Kept, while there is room, unless it is drawn anew each frame:
+            // a layer that changed, a blur or composite that isn't still.
+            let anew = match g.kind {
+                GroupKind::Raster => early.changes[s],
+                _ => !g.is_static && self.ran[s],
+            };
+            if early.held <= early.budget && !anew {
+                continue;
+            }
+            let crosses = self.mb_frame.as_ref().is_some_and(|f| f.crosses[s]);
+            if early.until[s] != k
+                || s == out
+                || !live[s]
+                || borrowed[s]
+                || crosses
+                || !matches!(
+                    g.kind,
+                    GroupKind::Raster | GroupKind::Blur | GroupKind::Fused | GroupKind::Stack
+                )
+            {
+                continue;
+            }
+            if let Some(p) = raster[s].take() {
+                let bytes = tex_bytes(p.tex.desc());
+                early.held = early.held.saturating_sub(bytes);
+                self.freed.push((s, bytes));
+                self.pool.give_back_early(p.tex);
+                drawn[s] = 0;
+                cache[s] = None;
+            }
+        }
     }
 
     /// While profiling, runs what is recorded (group `gi`) and adds up how

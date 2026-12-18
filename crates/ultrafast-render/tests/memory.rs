@@ -444,12 +444,30 @@ fn motion_blur_holds_little_however_many_layers_move() {
     assert!(worst <= 1, "differs from sampling everything by {worst}");
 }
 
+/// `n` large turning layers laid at once (one kernel reads them all): a
+/// frame needs all of them together, however soon each is given back.
+fn at_once(n: usize) -> Document {
+    let mut nodes = json!({"bg": {"op": "solid", "params": {"color": "#182028"}}});
+    let mut all = vec![json!("bg")];
+    for i in 0..n {
+        nodes[format!("p{i}")] = json!({"op": "path", "params": {
+            "d": "M -100 -100 L 620 -60 L 600 400 L -80 380 Z",
+            "color": format!("#{:02x}6040", 40 + 15 * i)}});
+        nodes[format!("t{i}")] = json!({"op": "transform", "inputs": {"source": format!("p{i}")},
+            "params": {"anchor": [256, 144], "position": [256, 144], "rotation": {"expr": format!("t * {}", 5 + i)}}});
+        all.push(json!(format!("t{i}")));
+    }
+    nodes["out"] = json!({"op": "over", "inputs": all});
+    doc(nodes, "out", false)
+}
+
 /// A frame that had taken more of the GPU than other programs hold when it
 /// ran out is not waited for: their letting go would not make room for it.
 #[test]
 fn a_frame_larger_than_what_others_hold_does_not_wait() {
     use std::time::{Duration, Instant};
-    let d = crowd(24, false);
+    // (Layers it can let go of on the way would make room for it.)
+    let d = at_once(12);
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     r.set_frugal();
     let (needs, ..) = needs(&mut r, &d, 1.0);
@@ -508,4 +526,80 @@ fn still_soft_paths_hold_only_what_they_cover() {
         each < frame / 4,
         "{one} and {many} bytes, {each} a path: a frame is {frame}"
     );
+}
+
+/// A camera moving fast past a crowd of large parts: a frame gives each
+/// part's texture back once what reads it has run, so a figure more costs
+/// little more than its outlines (each held every texture to its end, about
+/// three frames' worth a figure here: a camera close on a crowd took more
+/// than a GPU has at 4K).
+#[test]
+fn a_frame_needs_little_more_for_more_large_layers() {
+    let of = |figures: usize| {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        r.set_frugal();
+        needs(&mut r, &crowd(figures, false), 1.0).0
+    };
+    let (some, many) = (of(24), of(96));
+    let frame = W as u64 * H as u64 * 8;
+    let each = many.saturating_sub(some) / 72;
+    eprintln!(
+        "24 figures {} KiB, 96 figures {} KiB: {} KiB a figure",
+        some >> 10,
+        many >> 10,
+        each >> 10
+    );
+    assert!(each < frame / 2, "{each} bytes a figure: a frame is {frame}");
+}
+
+/// Large parts that hold still under a camera that moves over them (a wide
+/// blur keeps it off them): kept from frame to frame while there is room,
+/// given back as soon as nothing more reads them when there is none, and
+/// drawn the same either way.
+#[test]
+fn still_layers_are_kept_while_there_is_room() {
+    let mut n = json!({"bg": {"op": "solid", "params": {"color": "#182028"}}});
+    let mut under = "bg".to_string();
+    for f in 0..24 {
+        let (x, y) = ((37 * f) as f64 % 300.0 - 60.0, (23 * f) as f64 % 150.0 - 40.0);
+        n[format!("f{f}")] = json!({"op": "path", "params": {
+            "d": format!("M {x} {y} l 300 20 l -40 170 l -250 -12 Z"),
+            "color": format!("#{:02x}{:02x}{:02x}", (40 + 9 * f) % 256, (90 + 31 * f) % 256, (200 - 5 * f) % 256)}});
+        n[format!("f{f}soft")] = json!({"op": "blur", "inputs": {"source": format!("f{f}")}, "params": {"radius": 6}});
+        n[format!("f{f}in")] = json!({"op": "over", "inputs": {"fg": format!("f{f}soft"), "bg": under}});
+        under = format!("f{f}in");
+    }
+    n["cam"] = json!({"op": "transform", "inputs": {"source": under}, "params": {"anchor": [0, 0],
+        "position": {"keys": [{"t": 0, "v": [0, 0]}, {"t": 2, "v": [-200, -80]}]}}});
+    let d = doc(n, "cam", false);
+    let run = |frugal: bool| {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        if frugal {
+            r.set_frugal();
+        }
+        let mut pictures = Vec::new();
+        let mut most = 0;
+        for t in [0.5, 0.55, 0.6, 1.2] {
+            r.device().reset_peak();
+            let base = r.device().memory_live();
+            pictures.push(r.render_rgba8(&d, t).unwrap().0);
+            most = most.max(r.device().memory_peak().saturating_sub(base));
+        }
+        (pictures, r.raster_bytes(), most)
+    };
+    let (kept, kept_held, _) = run(false);
+    let (given, given_held, _) = run(true);
+    eprintln!(
+        "held between frames: {} KiB with room, {} KiB without",
+        kept_held >> 10,
+        given_held >> 10
+    );
+    assert!(
+        given_held * 4 < kept_held,
+        "held {given_held} bytes without room, {kept_held} with"
+    );
+    for (k, (a, b)) in kept.iter().zip(&given).enumerate() {
+        let worst = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert_eq!(worst, 0, "frame {k} differs by {worst}");
+    }
 }

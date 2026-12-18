@@ -583,6 +583,16 @@ rasters). Two things use it:
   happens whenever less than a sixteenth of the GPU is free, whoever holds the
   rest (VK_EXT_memory_budget counts other programs). Layers faded out
   entirely are not drawn.
+  Within a frame, a vector layer's, blur's or off-frame composite's texture
+  goes back to the pool as soon as the last group reading it (or reading what
+  shows it as it is) has run, when it is drawn anew each frame (it moved) or
+  the kept textures are past the budget; later groups draw into it. A camera
+  close on a crowd then holds a few of its parts' textures at a time rather
+  than all of them to the frame's end (a camera low past a crowd's legs at 4K:
+  from more than a 32 GB card has to 14 GiB). What a frame gave back that way
+  is kept for the next frame past the pool's cap, so the next one draws into
+  the same textures rather than making them again while the frames in flight
+  still hold the old ones; one a whole frame went by without goes.
   The pool's free lists are capped in bytes. A raster covers its layer's
   bounds only as far past the frame as anything reading it looks, worked
   out each frame from its readers: nothing for composites (they draw into

@@ -22,14 +22,16 @@ fn burst(layers: usize, then: usize) -> Document {
     let mut nodes = json!({"paper": {"op": "solid", "params": {"color": "#303030"}}});
     let mut below = "paper".to_string();
     // (Only the shapes' own names say what they are.)
-    let hills = (0..layers).map(|i| (["hill", "move", "lay"], i, 13.5, 13.6));
-    let rocks = (0..then).map(|i| (["rock", "turn", "put"], i, 13.62, 13.7));
-    for ([shape, move_, lay], i, from, to) in hills.chain(rocks) {
+    let hills = (0..layers).map(|i| (["hill", "move", "lay"], i, 13.5, 13.6, 0));
+    let rocks = (0..then).map(|i| (["rock", "turn", "put"], i, 13.62, 13.7, 1 + i));
+    for ([shape, move_, lay], i, from, to, turn) in hills.chain(rocks) {
         let id = |k: &str| format!("{k}{i}");
-        // Moving, so every one is drawn in its own texture.
+        // Every one drawn in its own texture. The hills hold still, so the
+        // frame after them begins with theirs (a moving layer's goes as soon
+        // as what reads it has run).
         nodes[id(shape)] = json!({"op": "path", "params": {"d": "M -2000 -2000 L 4000 -2000 L 4000 4000 L -2000 4000 Z", "color": "#208040"}});
         nodes[id(move_)] = json!({"op": "transform", "inputs": {"source": id(shape)},
-            "params": {"rotation": {"expr": format!("t * {}", 1 + i)}}});
+            "params": {"rotation": {"expr": format!("t * {turn}")}}});
         nodes[id(lay)] = json!({"op": "over", "inputs": {"fg": id(move_), "bg": below},
             "timing": {"in": from, "out": to}});
         below = id(lay);
@@ -91,11 +93,12 @@ fn the_heaviest_frame_is_found_and_named() {
 
 #[test]
 fn what_the_heaviest_frame_begins_with_is_named() {
-    // The first frame of the rocks begins holding the hills of the frame
-    // before it, and lets go of them only once it is under way: the hills
-    // are part of its peak, and named with it. (Looked for around the burst:
-    // its layers are a texture each, and over all twenty seconds frames that
-    // hold the `over`s' slots come out as heavy in the first samples.)
+    // The first frame of the rocks begins holding the still hills of the
+    // frame before it, and lets go of them only once it is under way: they
+    // are part of its peak as an export draws it, beside the rocks it is
+    // named by. (Looked for around the burst: its layers are a texture each,
+    // and over all twenty seconds frames that hold the `over`s' slots come
+    // out as heavy in the first samples.)
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let opts = Options {
         samples: 16,
@@ -106,7 +109,8 @@ fn what_the_heaviest_frame_begins_with_is_named() {
     };
     let m = estimate(&mut r, &burst(12, 12), &opts).unwrap().memory.unwrap();
     assert!((13.45..13.7).contains(&m.at), "{m:?}");
-    assert!(m.largest.iter().any(|l| l.0.contains("hill")), "{m:?}");
+    assert!(m.largest.iter().any(|l| l.0.contains("rock")), "{m:?}");
+    assert!(m.worker_bytes > m.least_bytes, "{m:?}");
 }
 
 /// Four one-second shots of `layers` turning layers over a still one each,

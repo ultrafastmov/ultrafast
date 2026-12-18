@@ -131,8 +131,10 @@ impl Renderer {
         // flattened over black where the document draws nothing: straight
         // colour there would make a glow's faint edge read as bright ground.
         let framed = std::mem::replace(&mut self.no_framed, true);
+        let kept = std::mem::replace(&mut self.keep_layers, true);
         let rendered = self.render_opaque_rgba8(doc, t);
         self.no_framed = framed;
+        self.keep_layers = kept;
         let (frame, _) = rendered?;
         let flat = if crate::needs_flat(doc) {
             Some(self.flattened(doc)?)
