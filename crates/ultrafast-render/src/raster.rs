@@ -362,14 +362,24 @@ impl Renderer {
     /// and the texture size limit. Layers zoomed far past the frame then cost
     /// a frame plus what their readers reach, not nine.
     /// `past`: texels around the geometry that are drawn too (a limb's
-    /// light is cut by its other parts).
-    pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64, px: f32) -> [i64; 4] {
+    /// light is cut by its other parts). `grown`: frame px `need` was grown
+    /// by on each side past what reads it (a lit edge's margin), which the
+    /// three frames leave out, as they do the rounding out to whole texels.
+    pub(crate) fn raster_region(
+        &self,
+        geo: &geom::Geometry,
+        need: Option<ops::Rect>,
+        grown: f64,
+        past: f64,
+        px: f32,
+    ) -> [i64; 4] {
         let Some(r) = self.raster_wanted(geo, need, past, px) else {
             return [0, 0, 1, 1];
         };
         let around = self.around(px);
+        let slack = (2.0 * grown / px as f64).ceil() as i64 + 2;
         let side = |k: usize, size: u32| match (r[k], r[k + 2]) {
-            (lo, hi) if hi - lo <= 3 * size as i64 => (lo, hi),
+            (lo, hi) if hi - lo <= 3 * size as i64 + slack => (lo, hi),
             (lo, hi) => (lo.max(around[k]), hi.min(around[k + 2])),
         };
         let ((x0, x1), (y0, y1)) = (side(0, self.view.w), side(1, self.view.h));

@@ -4094,7 +4094,8 @@ impl Renderer {
                     need
                 };
                 let holds = spread.grow(src);
-                let window = reach::window(ask, spread.reach(), Some(holds), &doc.format);
+                let room = reach::source_reach(spread.reach(), self.view.px as f64);
+                let window = reach::window(ask, spread.reach(), room, Some(holds), &doc.format);
                 (src, intersect(holds, window), spread)
             });
             if g.is_static {
@@ -4179,15 +4180,10 @@ impl Renderer {
                         Arc::new(geom::Geometry::default())
                     };
                     // A lit edge is cut by coverage a little past it.
-                    let need = need.map(|r| match &lit {
-                        Some(l) => {
-                            let m = l.margin(texel as f64);
-                            [r[0] - m, r[1] - m, r[2] + m, r[3] + m]
-                        }
-                        None => r,
-                    });
+                    let m = lit.as_ref().map_or(0.0, |l| l.margin(texel as f64));
+                    let need = need.map(|r| [r[0] - m, r[1] - m, r[2] + m, r[3] + m]);
                     let past = lit.as_ref().map_or(0.0, light::Paint::past);
-                    let region = self.raster_region(&geo, need, past, texel);
+                    let region = self.raster_region(&geo, need, m, past, texel);
                     // The same geometry in the same paint over the same
                     // region as last time: its texture still holds it (text
                     // that has settled, shapes between keys, motion-blur

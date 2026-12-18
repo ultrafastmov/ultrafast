@@ -132,6 +132,12 @@ fn blur_reach(sigma: f64, px: f64) -> f64 {
     3.0 * sigma + 4.0 + 32.0 * px.max(1.0)
 }
 
+/// How far past where it is drawn a blur that reaches `pad` px reads what
+/// it blurs, `px` frame px a device texel.
+pub(crate) fn source_reach(pad: f64, px: f64) -> f64 {
+    blur_reach(pad / 3.0, px)
+}
+
 /// The frame, and as far past it as a blur that reaches `pad` px spreads.
 fn near(pad: f64, fmt: &Format) -> Rect {
     grow([0.0, 0.0, fmt.width as f64, fmt.height as f64], pad, pad)
@@ -142,22 +148,29 @@ fn near(pad: f64, fmt: &Format) -> Rect {
 /// wherever else it is read. What it makes there (all of it lies in `holds`,
 /// as far as that is known) is no more than three frames each way: when that
 /// is too far apart, only where it is read, and when that is too wide, around
-/// the frame.
-pub(crate) fn window(ask: Option<Rect>, pad: f64, holds: Option<Rect>, fmt: &Format) -> Rect {
+/// the frame. The frame and where it is read elsewhere are drawn together
+/// only when what is blurred, read `room` px past them (see
+/// [`source_reach`]), is no wider than a vector layer is drawn, three frames:
+/// a wider one is cut around the frame, away from where it is read (see
+/// `Renderer::raster_region`).
+pub(crate) fn window(ask: Option<Rect>, pad: f64, room: f64, holds: Option<Rect>, fmt: &Format) -> Rect {
     let (w, h) = (fmt.width as f64, fmt.height as f64);
     let near = near(pad, fmt);
     let Some(r) = ask else { return near };
     let both = union(Some(near), Some(r)).expect("two rects");
-    let fits = |r: Rect| {
+    if both == near {
+        return near;
+    }
+    let fits = |r: Rect, past: f64| {
         let wide = |k: usize| match holds {
             Some(of) => r[k + 2].min(of[k + 2]) - r[k].max(of[k]),
             None => r[k + 2] - r[k],
         };
-        wide(0) <= 3.0 * w + 2.0 * pad && wide(1) <= 3.0 * h + 2.0 * pad
+        wide(0) <= 3.0 * w + past && wide(1) <= 3.0 * h + past
     };
-    if fits(both) {
+    if fits(both, -2.0 * room) {
         both
-    } else if fits(r) {
+    } else if fits(r, 2.0 * pad) {
         r
     } else {
         near
@@ -431,7 +444,7 @@ fn needs_in(s: &mut Scratch, plan: &Plan, doc: &Document, times: &[f64], frame_t
                 Some(GroupKind::Blur) if on => {
                     let reach = spread.expect("blur").reach();
                     let asked = ask.drawn([0.0, 0.0], &doc.format);
-                    let r = match window(asked, reach, None, &doc.format) {
+                    let r = match window(asked, reach, source_reach(reach, px), None, &doc.format) {
                         // Too wide for any other picture; a vector layer is
                         // drawn only as far as it goes.
                         r if r == near(reach, &doc.format) && vector(pn.inputs.first()) => {
@@ -494,7 +507,7 @@ fn needs_in(s: &mut Scratch, plan: &Plan, doc: &Document, times: &[f64], frame_t
                 let (want, want_core) = match (through, spread) {
                     (Some(_), _) => (at, at_core),
                     (None, Some(spread)) => {
-                        let far = blur_reach(spread.reach() / 3.0, px);
+                        let far = source_reach(spread.reach(), px);
                         let spread = |n: Need| n.each(|r| Need::exact(grow(r, far, far)));
                         let core = if pn.under.is_empty() { at_core } else { spread(at_core) };
                         (spread(at), core)

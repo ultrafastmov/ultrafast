@@ -671,3 +671,29 @@ fn a_camera_finds_a_blurred_mark_far_outside_the_frame() {
         );
     }
 }
+
+/// A soft-edged ground several frames wide under a camera that pans along
+/// it: the ground is in every frame of the pan.
+#[test]
+fn a_soft_ground_wider_than_three_frames_stays_under_a_panning_camera() {
+    let nodes = json!({
+        "sky": {"op": "path", "params": {"d": "M -400 -100 H 2000 V 300 H -400 Z", "color": "#000000"}},
+        "ground": {"op": "path", "params": {"d": "M -300 120 H 1700 V 300 H -300 Z", "color": "#ffffff", "feather": 10}},
+        "world": {"op": "scene2d", "items": [{"source": "sky"}, {"source": "ground"}]},
+        "cam": {"op": "camera2d", "inputs": {"scene": "world"},
+                "params": {"look": {"keys": [[0, [160, 90]], [4, [1400, 90]]]}, "zoom": 1}},
+    });
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let d = doc_with(nodes, "cam", None);
+    for step in 0..=80 {
+        let t = step as f64 * 0.05;
+        let px = r.render_rgba8(&d, t).unwrap().0;
+        let dark: Vec<usize> = (0..W).filter(|&x| px[(160 * W + x) * 4] < 200).collect();
+        assert!(
+            dark.is_empty(),
+            "at {t} s the ground is missing at x {:?}..{:?}",
+            dark.first(),
+            dark.last()
+        );
+    }
+}
