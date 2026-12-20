@@ -14,6 +14,8 @@ mod spirv;
 use libloading::{Library, Symbol};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 /// Shader stage of an entry point.
@@ -544,6 +546,53 @@ unsafe fn open(path: &Path) -> Result<Library, libloading::Error> {
     unsafe { Library::new(path) }
 }
 
+/// Slang's sessions are made and compile side by side, on as many threads as
+/// there are, but each ends alone, while nothing else in libslang runs.
+/// Sessions ending at once on several threads corrupted libslang's heap: a
+/// renderer's compile threads end theirs together when it is dropped, and an
+/// export's workers drop their renderers together as the film is done. The
+/// process then crashed after its work was done (SIGSEGV, or SIGABRT where
+/// malloc noticed), on macOS most of all.
+static SESSIONS: RwLock<()> = RwLock::new(());
+
+/// Making a session, or compiling with one: side by side.
+fn alongside() -> Alongside {
+    let guard = SESSIONS.read().unwrap_or_else(PoisonError::into_inner);
+    RUNNING.fetch_add(1, Ordering::SeqCst);
+    Alongside { _shared: guard }
+}
+
+/// What [`alongside`] lets run, until it is dropped.
+struct Alongside {
+    _shared: RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for Alongside {
+    fn drop(&mut self) {
+        // (Before the lock is let go.)
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Ending one: alone.
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    SESSIONS.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What runs in libslang now: made or compiling with a session, and
+/// sessions ending. The most that ever ran as a session ended, that one
+/// included (see [`ends_alone`]).
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+static ENDING: AtomicUsize = AtomicUsize::new(0);
+static MOST_AT_AN_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether every Slang session so far ended alone: none while another ended,
+/// was made or compiled. (Tests check it.)
+#[doc(hidden)]
+pub fn ends_alone() -> bool {
+    MOST_AT_AN_END.load(Ordering::SeqCst) <= 1
+}
+
 impl Drop for Slang {
     /// Gives back what its session holds (some 150 MB, and more for all that
     /// was compiled with it). A renderer that is made anew makes one for each
@@ -553,9 +602,13 @@ impl Drop for Slang {
         if let Some(destroy) = self.destroy_session
             && !self.session.is_null()
         {
+            let _alone = alone();
+            let now = ENDING.fetch_add(1, Ordering::SeqCst) + 1 + RUNNING.load(Ordering::SeqCst);
+            MOST_AT_AN_END.fetch_max(now, Ordering::SeqCst);
             // SAFETY: this library made it (see `load`), and a request is
             // destroyed as soon as it is done (see `compile`).
             unsafe { destroy(self.session) };
+            ENDING.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -589,7 +642,10 @@ impl Slang {
                 compile: sym!("spCompile", SpCompile),
                 diagnostics: sym!("spGetDiagnosticOutput", SpGetDiagnostics),
                 get_code: sym!("spGetCompileRequestCode", SpGetCode),
-                session: create_session(std::ptr::null()),
+                session: {
+                    let _alongside = alongside();
+                    create_session(std::ptr::null())
+                },
                 _lib: lib,
             };
             if s.session.is_null() {
@@ -602,6 +658,8 @@ impl Slang {
     fn compile(&self, source: &str, entries: &[(&str, Stage)], target: Target) -> Result<Vec<u8>, CompileError> {
         let src = CString::new(source).map_err(|e| CompileError::Compile(e.to_string()))?;
         let path = c"ultrafast_generated.slang";
+        // (Until the request is destroyed too: `_g` below drops first.)
+        let _alongside = alongside();
         unsafe {
             let req = (self.create_request)(self.session);
             struct Guard<'a>(&'a Slang, *mut c_void);
