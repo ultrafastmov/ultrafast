@@ -925,7 +925,7 @@ mod tests {
                 let ty = param["type"].as_str().unwrap();
                 let fits = match kind {
                     "C" => ty == "color" || ty.contains("color") || ty.starts_with("text"),
-                    "W" => ty.contains("enum") || ty == "text",
+                    "W" => ty.contains("enum") || ty.split('|').any(|t| t == "text"),
                     "P" | "M" | "T" | "F" | "X" => ty == "text",
                     _ => false,
                 };
@@ -949,6 +949,16 @@ mod tests {
             }
         }
         assert!(words > 100, "{words}");
+        // A setting of theirs that takes words and isn't on it was forgotten:
+        // a pack that uses it can't be read.
+        for (op, list) in allowed::OPS {
+            let known: Vec<&str> = list.split(' ').filter_map(|w| Some(w.split_once(':')?.0)).collect();
+            for p in find(op).unwrap()["params"].as_array().unwrap() {
+                let (key, ty) = (p["name"].as_str().unwrap(), p["type"].as_str().unwrap());
+                let takes = ["text", "enum", "color"].iter().any(|k| ty.contains(k));
+                assert!(!takes || known.contains(&key), "`{op}.{key}` ({ty}) isn't on the list");
+            }
+        }
         // Every setting that names a file is known to the service, too.
         for o in vocabulary.as_array().unwrap() {
             let op = o["op"].as_str().unwrap();

@@ -177,7 +177,7 @@ pub const OPS: &[(&str, &str)] = &[
     ("halftone", ""),
     (
         "hand",
-        "cuff:C in_front:W layer:W line:C nail:C point:W pose:W side:W skin:C sleeve:C tones:C tones_in:W",
+        "cuff:C in_front:W layer:W limb:W line:C nail:C point:W pose:W side:W skin:C sleeve:C tones:C tones_in:W",
     ),
     ("image", "fit:W space:W src:X"),
     ("instances", "along:P colors:C inside:P"),
@@ -198,7 +198,7 @@ pub const OPS: &[(&str, &str)] = &[
     ("over", "space:W"),
     (
         "particles",
-        "blend:W color_end:C color_start:C emitter:P landing:W shape:W",
+        "blend:W box:W color_end:C color_start:C emitter:P landing:W shape:W",
     ),
     (
         "path",
@@ -207,7 +207,7 @@ pub const OPS: &[(&str, &str)] = &[
     ("rain", "color:C"),
     ("relight", "color:C"),
     ("repeater", ""),
-    ("rig", "gait:W"),
+    ("rig", "elbows:W gait:W"),
     ("ripples", "color:C"),
     ("scene2d", ""),
     ("shape", "color:C kind:W limb:W tones:C tones_in:W"),
