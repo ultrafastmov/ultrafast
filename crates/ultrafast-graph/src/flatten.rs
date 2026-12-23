@@ -47,6 +47,16 @@ pub struct Component {
         serialize_with = "crate::points::write"
     )]
     pub points: BTreeMap<String, Point>,
+    /// How large what it draws is there, px across, by the name of a point (a
+    /// head's skull; whose head a hat was drawn for): two things that meet at
+    /// points which both say so are made to fit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sizes: BTreeMap<String, f64>,
+    /// How a hand has it by its `grip`, in a word (`cup`, `pen`): a figure
+    /// that takes it has its setting `cup_near` (of its near hand) at 1 for
+    /// as long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// A document with every component instance expanded.

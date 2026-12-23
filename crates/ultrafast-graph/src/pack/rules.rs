@@ -180,6 +180,8 @@ pub fn refused(part: &Part, inner: &mut dyn FnMut(&str) -> Slots) -> Vec<(String
         presets: _,
         rest: _,
         points: _,
+        sizes: _,
+        held: _,
     } = &part.component;
     misnamed(part, &mut out);
     for (id, n) in nodes {
@@ -361,6 +363,8 @@ fn misnamed(part: &Part, out: &mut Vec<(String, String)>) {
         .keys()
         .chain(c.presets.keys())
         .chain(c.points.keys())
+        .chain(c.sizes.keys())
+        .chain(&c.held)
         .chain(&c.inputs);
     for k in names.filter(|k| !is_setting_name(k)) {
         out.push((
@@ -375,6 +379,7 @@ fn misnamed(part: &Part, out: &mut Vec<(String, String)>) {
         ("settings", c.params.len()),
         ("presets", c.presets.len()),
         ("points", c.points.len()),
+        ("sizes", c.sizes.len()),
         ("inputs", c.inputs.len()),
         ("lines about its settings", a.docs.len()),
     ] {

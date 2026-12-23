@@ -197,12 +197,18 @@ struct Bone {
     /// The node it shows, and the one it shows while it holds something.
     source: Option<String>,
     with: Option<String>,
+    /// No bone but a place among them: what is on these points (or bones) of
+    /// the figure is drawn there. It turns nothing and nothing turns it.
+    slot: Option<Vec<String>>,
     /// How much it holds something, when that is told.
     grip: Option<Param>,
     parent: Option<usize>,
     pivot: P,
     /// Where it ends, for the bones of an arm or leg.
     tip: Option<P>,
+    /// The way what is on its end faces, degrees at rest (a hand: where its
+    /// thumb points along what it holds).
+    faces: Option<f64>,
     /// Its middle joint bends forward (+1) or back (-1).
     bend: Option<f64>,
     leg: Option<Leg>,
@@ -228,6 +234,40 @@ struct Bone {
     /// The point of it that its limb brings to what it reaches (rest px),
     /// when that is not where the limb ends.
     reach_at: Option<Param>,
+}
+
+impl Bone {
+    /// A place among the bones, at rest where the figure is.
+    fn slot(id: &str, item: &Item) -> Bone {
+        Bone {
+            id: id.to_string(),
+            source: item.source.clone(),
+            with: None,
+            slot: Some(slot_names(item).map(String::from).collect()),
+            grip: None,
+            parent: None,
+            pivot: [0.0; 2],
+            tip: None,
+            faces: None,
+            bend: None,
+            leg: None,
+            arm: None,
+            toe: None,
+            drape: 0.0,
+            hang: 0.0,
+            open: false,
+            swing: 0.0,
+            lag: 0.0,
+            looks: Looks::No,
+            blinks: false,
+            mouth: false,
+            breath: 0.0,
+            turn: None,
+            shift: None,
+            reach: None,
+            reach_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,9 +376,12 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
-    "parent", "pivot", "tip", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink", "mouth",
-    "breath",
+    "parent", "pivot", "tip", "angle", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink",
+    "mouth", "breath",
 ];
+/// The key of an item that is a place for what the figure has: the points (or
+/// bones) that things are on, in words.
+pub const SLOT: &str = "slot";
 const POSE_KEYS: &[&str] = &["pose", "shift"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
 const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_"];
@@ -389,8 +432,18 @@ pub fn mark_things(items: &mut [Item], prefix: &str) {
     }
 }
 
+/// Whether an item is a place for what the figure has.
+pub fn is_slot(i: &Item) -> bool {
+    i.params.contains_key(SLOT)
+}
+
 fn is_bone(i: &Item) -> bool {
-    !is_pose(i) && !is_act(i)
+    !is_pose(i) && !is_act(i) && !is_slot(i)
+}
+
+/// The points (or bones) whose things an item of a rig is the place of.
+pub fn slot_names(i: &Item) -> impl Iterator<Item = &str> {
+    text(&i.params, SLOT).into_iter().flat_map(str::split_whitespace)
 }
 
 impl Rig {
@@ -398,13 +451,15 @@ impl Rig {
     /// it.
     pub fn of(n: &Node) -> (Option<Rig>, Vec<Wrong>) {
         let mut bad: Vec<Wrong> = Vec::new();
-        let bones: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, i)| is_bone(i)).collect();
+        // (Slots are drawn among the bones, and are none.)
+        let drawn = |i: &Item| is_bone(i) || is_slot(i);
+        let bones: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, i)| drawn(i)).collect();
         let ids: Vec<String> = bones.iter().map(|(k, i)| i.name(*k)).collect();
         let mut place: HashMap<&str, usize> = HashMap::new();
-        for (b, id) in ids.iter().enumerate() {
+        for (b, id) in ids.iter().enumerate().filter(|(b, _)| is_bone(bones[*b].1)) {
             place.entry(id).or_insert(b);
         }
-        if bones.is_empty() {
+        if place.is_empty() {
             bad.push(wrong(
                 "",
                 "a `rig` needs bones: items with an `id`, a `pivot` and a `source`",
@@ -420,6 +475,14 @@ impl Rig {
         let mut out: Vec<Bone> = Vec::new();
         for ((_, item), id) in bones.iter().zip(&ids) {
             let p = &item.params;
+            if is_slot(item) {
+                if slot_names(item).next().is_none() {
+                    let why = "`slot`: the points whose things are drawn here, as text (`grip_near`)";
+                    bad.push(wrong(id, why, true));
+                }
+                out.push(Bone::slot(id, item));
+                continue;
+            }
             let parent = match text(p, "parent") {
                 None => None,
                 Some(name) => {
@@ -466,10 +529,12 @@ impl Rig {
                 id: id.clone(),
                 source: item.source.clone(),
                 with: item.with.clone(),
+                slot: None,
                 grip: of("grip_"),
                 parent,
                 pivot,
                 tip: pair(p, "tip"),
+                faces: number(p, "angle"),
                 bend,
                 leg,
                 arm,
@@ -626,6 +691,9 @@ impl Rig {
         if is_act(item) {
             return acts::KEYS.contains(&k);
         }
+        if is_slot(item) {
+            return k == SLOT;
+        }
         match is_pose(item) {
             true => POSE_KEYS.contains(&k) || n.items.iter().enumerate().any(|(i, b)| is_bone(b) && b.name(i) == k),
             false => BONE_KEYS.contains(&k),
@@ -647,7 +715,13 @@ impl Rig {
 
     /// The bone named `id`.
     pub fn bone(&self, id: &str) -> Option<usize> {
-        self.bones.iter().position(|b| b.id == id)
+        self.bones.iter().position(|b| b.id == id && b.slot.is_none())
+    }
+
+    /// Whether what is in its place in the order they are drawn is no bone but
+    /// a place for what the figure has.
+    pub fn is_slot(&self, b: usize) -> bool {
+        self.bones[b].slot.is_some()
     }
 
     /// Where a bone ends, at rest: its `tip`, else where the next bone turns,
@@ -655,6 +729,15 @@ impl Rig {
     pub fn end(&self, b: usize) -> P {
         let next = || self.child[b].map(|c| self.bones[c].pivot);
         self.bones[b].tip.or_else(next).unwrap_or(self.bones[b].pivot)
+    }
+
+    /// The way what is on a bone's end faces, degrees at rest: as told, else
+    /// the way the bone goes (none, when it is a point).
+    pub fn faces(&self, b: usize) -> Option<f64> {
+        let (from, end) = (self.bones[b].pivot, self.end(b));
+        let long = length(sub(end, from)) > 1e-9;
+        let goes = || long.then(|| (end[1] - from[1]).atan2(end[0] - from[0]).to_degrees());
+        self.bones[b].faces.or_else(goes)
     }
 
     /// Where a bone turns, at rest.
@@ -847,6 +930,11 @@ impl Rig {
     pub fn hand(&self, side: usize) -> Option<&str> {
         let arm = *self.parts.arms.get(side)?;
         Some(self.name(self.last(arm?)?))
+    }
+
+    /// Whether `b` is the top of its far arm.
+    pub fn is_far(&self, b: usize) -> bool {
+        self.parts.arms[1] == Some(b)
     }
 
     /// The last bone of the arm or leg whose top is `b`: its hand or foot, or

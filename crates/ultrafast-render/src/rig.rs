@@ -181,6 +181,7 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
         .zip(rig.bones())
         .map(|(name, (_, source, pivot))| (name, source.cloned(), pivot))
         .collect();
+    let slots: Vec<bool> = (0..bones.len()).map(|b| rig.is_slot(b)).collect();
     let draped: Vec<usize> = rig.draped().collect();
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
     // (from, len) of the numbers a param is.
@@ -212,6 +213,11 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let gripping = drapes + PER_DRAPE * draped.len();
     for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
         let Some(mut source) = source else { continue };
+        // (What a figure has is drawn in its place, as it is.)
+        if slots[b] {
+            shown.push(source);
+            continue;
+        }
         let at = ROOT + PER_BONE * b;
         if let Some(k) = draped.iter().position(|d| *d == b) {
             let hangs = of(drapes + PER_DRAPE * k, PER_DRAPE);
@@ -309,6 +315,22 @@ mod tests {
                 assert!(order.iter().any(|n| n == art), "{name}: {art} is not in {order:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_slot_shows_what_is_in_it_among_the_bones() {
+        let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
+            "output": "o", "nodes": {"a": {"op": "solid"}, "b": {"op": "solid"}, "cup": {"op": "solid"},
+                "o": {"op": "rig", "items": [
+                    {"id": "body", "pivot": [0, 0], "source": "a"},
+                    {"id": "in_hand", "slot": "grip hand", "source": "cup"},
+                    {"id": "on_back", "slot": "back"},
+                    {"id": "hand", "parent": "body", "pivot": [0, -10], "source": "b"}]}}});
+        let (d, problems) = expand(&Document::from_json(&text.to_string()).unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        let figure = &d.nodes["o/__figure"];
+        let drawn: Vec<&str> = figure.inputs.values().map(String::as_str).collect();
+        assert_eq!(drawn, ["o/body", "cup", "o/hand"]);
     }
 
     #[test]

@@ -112,6 +112,18 @@ pub(super) const OPS: &[OpSchema] = &[
                 "the lower bone of an arm or leg: where it ends (wrist, sole) px; a hand: its palm; the hips: the point they sit on",
             ),
             (
+                "angle",
+                "number",
+                "the way it goes",
+                "a bone with a `tip`: the way what is there faces, degrees at rest; a hand: where its thumb points along what it holds (facing right, arms down: 0)",
+            ),
+            (
+                "slot",
+                "text",
+                "",
+                "no bone but a place among them, for what the figure has: what is stuck to these points of it (`\"grip_near hand_near\"`: names of the component's points, or bones) is drawn here, over the items before it and under those after, however far from the figure it is in the film's own layers; its `source`, when it has one, is drawn here too (`\"$holds\"`: what the component is given), and is stuck there by itself: by its `grip` in a hand, else by its point of the slot's own name",
+            ),
+            (
                 "bend",
                 "enum(forward|back)",
                 "legs forward, arms back",

@@ -97,6 +97,8 @@ export interface Bus {
 export type Color = HexColor | [number, number, number] | [number, number, number, number];
 
 export interface Component {
+  /** how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long */
+  held?: string;
   /** image input port names */
   inputs?: string[];
   nodes: Record<string, AnyNode>;
@@ -111,6 +113,8 @@ export interface Component {
   presets?: Record<string, Record<string, Value>>;
   /** the node inside that takes params the component has none of */
   rest?: string;
+  /** px across what it draws at some of its points: two things that meet at points which both say so are made to fit (a hat, and the head it is on) */
+  sizes?: Record<string, number>;
 }
 
 /** inside a component: the value of the component's param of this name */

@@ -108,6 +108,20 @@ impl Component {
     /// the component an op names.
     pub fn point_problems<'a>(&self, component: &dyn Fn(&str) -> Option<&'a Component>) -> Vec<(String, String)> {
         let mut out = Vec::new();
+        for (name, px) in &self.sizes {
+            if !self.points.contains_key(name) {
+                let have: Vec<&str> = self.points.keys().map(String::as_str).collect();
+                out.push((
+                    name.clone(),
+                    format!("`sizes`: there is no such point ({})", have.join(", ")),
+                ));
+            } else if !px.is_finite() || *px <= 0.0 {
+                out.push((name.clone(), "`sizes`: px across, more than 0".into()));
+            }
+        }
+        if let Some(word) = self.held.as_ref().filter(|w| !is_name(w)) {
+            out.push((word.clone(), "`held`: one word, of letters, digits and _".into()));
+        }
         for (name, p) in &self.points {
             let mut bad = |why: String| out.push((name.clone(), why));
             if !is_name(name) {
@@ -189,5 +203,19 @@ mod tests {
         assert_eq!(names, ["a b", "flat", "foot", "gone", "wick"]);
         assert!(bad[2].1.contains("no item `foot`") && bad[2].1.contains("hand_near"));
         assert!(bad[4].1.contains("no point `wick` (flame)"));
+    }
+
+    #[test]
+    fn a_size_is_a_points_and_held_is_a_word() {
+        let c = component(
+            r#"{"nodes":{"a":{"op":"solid"}},"output":"a","points":{"head":[0,0],"grip":[0,9]},"sizes":{"head":76.0},"held":"cup"}"#,
+        );
+        assert_eq!((c.sizes["head"], c.held.as_deref()), (76.0, Some("cup")));
+        assert!(c.point_problems(&|_| None).is_empty());
+        let c = component(
+            r#"{"nodes":{"a":{"op":"solid"}},"output":"a","points":{"head":[0,0]},"sizes":{"head":0,"neck":5},"held":"a cup"}"#,
+        );
+        let names: Vec<String> = c.point_problems(&|_| None).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["head", "neck", "a cup"]);
     }
 }

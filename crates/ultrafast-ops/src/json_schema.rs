@@ -272,6 +272,12 @@ pub fn json_schema() -> Value {
                         "description": "named points of what it draws, for what is attached to it",
                         "additionalProperties": { "$ref": "#/$defs/point" },
                     },
+                    "sizes": {
+                        "type": "object",
+                        "description": "px across what it draws at some of its points: two things that meet at points which both say so are made to fit (a hat, and the head it is on)",
+                        "additionalProperties": num,
+                    },
+                    "held": { "type": "string", "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long" },
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "image input port names" },
                     "optional": { "type": "array", "items": { "type": "string" }, "description": "those of its inputs an instance can do without" },
                 },

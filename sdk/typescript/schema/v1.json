@@ -272,6 +272,10 @@
     },
     "component": {
       "properties": {
+        "held": {
+          "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long",
+          "type": "string"
+        },
         "inputs": {
           "description": "image input port names",
           "items": {
@@ -322,6 +326,13 @@
         "rest": {
           "description": "the node inside that takes params the component has none of",
           "type": "string"
+        },
+        "sizes": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "px across what it draws at some of its points: two things that meet at points which both say so are made to fit (a hat, and the head it is on)",
+          "type": "object"
         }
       },
       "required": [
@@ -15745,6 +15756,17 @@
                       ],
                       "description": "a `do`: s it takes to be back"
                     },
+                    "angle": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a bone with a `tip`: the way what is there faces, degrees at rest; a hand: where its thumb points along what it holds (facing right, arms down: 0)"
+                    },
                     "apart": {
                       "anyOf": [
                         {
@@ -16115,6 +16137,20 @@
                         }
                       ],
                       "description": "crouch, throw, startle: how much (a startle under 0.3 stays where it is, over that it jumps back for good)"
+                    },
+                    "slot": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "no bone but a place among them, for what the figure has: what is stuck to these points of it (`\"grip_near hand_near\"`: names of the component's points, or bones) is drawn here, over the items before it and under those after, however far from the figure it is in the film's own layers; its `source`, when it has one, is drawn here too (`\"$holds\"`: what the component is given), and is stuck there by itself: by its `grip` in a hand, else by its point of the slot's own name"
                     },
                     "swing": {
                       "anyOf": [

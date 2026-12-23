@@ -170,6 +170,7 @@ Point = Union[Vec2, "PointAlong"]
 
 
 class Component(TypedDict, total=False):
+    held: str  # how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long
     inputs: List[str]  # image input port names
     nodes: Dict[str, Node]
     optional: List[str]  # those of its inputs an instance can do without
@@ -178,6 +179,7 @@ class Component(TypedDict, total=False):
     points: Dict[str, Point]  # named points of what it draws, for what is attached to it
     presets: Dict[str, Dict[str, Value]]  # named sets of its params; an instance's `preset` names one or several
     rest: str  # the node inside that takes params the component has none of
+    sizes: Dict[str, float]  # px across what it draws at some of its points: two things that meet at points which both say so are made to fit (a hat, and the head it is on)
 
 
 #: inside a component: the value of the component's param of this name
