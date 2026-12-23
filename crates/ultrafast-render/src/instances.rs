@@ -141,7 +141,8 @@ fn places(node: &Node, t: f64) -> Result<Vec<Place>, (String, String)> {
     let bad = |param: &str, why: String| (param.to_string(), why);
     let seed = r.n("seed", 1.0) as u32;
     let h = |i: u32, k: u32| hash(seed ^ 0x1f35, i, k);
-    let count = |default: f64| (r.n("count", default).max(0.0) as usize).min(MOST);
+    let most = (r.n("most", MOST as f64).max(0.0) as usize).min(MOST);
+    let count = |default: f64| (r.n("count", default).max(0.0) as usize).min(most);
     let jitter = r.two("jitter", [0.0; 2]);
     let flips = r.n("flip", 0.0);
     let sizes = r.two("scale", [1.0; 2]);
@@ -177,7 +178,7 @@ fn places(node: &Node, t: f64) -> Result<Vec<Place>, (String, String)> {
         let spacing = r.two("spacing", [100.0; 2])[0].max(0.5);
         let n = match node.params.contains_key("count") {
             true => count(0.0),
-            false => ((length / spacing).floor().max(1.0) as usize).min(MOST),
+            false => ((length / spacing).floor().max(1.0) as usize).min(most),
         };
         let speed = r.n("speed", 0.0);
         let (face, turn) = (r.on("face", true), r.on("turn", false));
@@ -190,7 +191,7 @@ fn places(node: &Node, t: f64) -> Result<Vec<Place>, (String, String)> {
             add(i, at, [dir[0] * speed, dir[1] * speed], facing, along);
         }
     } else if let Some(p) = r.v("points") {
-        for (i, p) in p.chunks_exact(2).take(MOST).enumerate() {
+        for (i, p) in p.chunks_exact(2).take(most).enumerate() {
             add(i, [p[0], p[1]], [0.0; 2], None, 0.0);
         }
     } else if let Some(d) = r.text("inside") {
@@ -212,7 +213,7 @@ fn places(node: &Node, t: f64) -> Result<Vec<Place>, (String, String)> {
         );
         let gap = r.two("spacing", [100.0; 2]);
         let from = r.two("position", [0.0; 2]);
-        for i in 0..(cols * rows).min(MOST) {
+        for i in 0..cols.saturating_mul(rows).min(most) {
             let at = [
                 from[0] + (i % cols) as f64 * gap[0],
                 from[1] + (i / cols) as f64 * gap[1],
@@ -986,6 +987,23 @@ mod tests {
         let p = places(&node(r#""points":[1,2,3,4]"#), 0.0).unwrap();
         assert_eq!((p.len(), p[1].at), (2, [3.0, 4.0]));
         assert!(places(&node(""), 0.0).is_err());
+        // No more than are allowed, whatever says how many there are.
+        for (many, given) in [
+            (5, r#""scatter":[0,0,9,9],"count":60"#),
+            (5, r#""inside":"M0 0H9V9H0Z","count":60"#),
+            (5, r#""grid":{"expr":["4 + 5","2"]},"spacing":9"#),
+            (5, r#""along":"M0 0H1000","spacing":10"#),
+            (3, r#""points":[1,2,3,4,5,6]"#),
+        ] {
+            let given = format!(r#"{given},"most":5"#);
+            assert_eq!(places(&node(&given), 0.0).unwrap().len(), many, "{given}");
+        }
+    }
+
+    #[test]
+    fn a_grid_of_any_size_is_cut_off() {
+        let g = places(&node(r#""grid":[1e300,1e300],"spacing":9,"most":7"#), 0.0).unwrap();
+        assert_eq!(g.len(), 7);
     }
 
     #[test]

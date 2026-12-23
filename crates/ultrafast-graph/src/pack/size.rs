@@ -23,8 +23,8 @@ pub struct Size {
     pub pieces: u64,
     /// Effects that draw much by themselves: weather, smoke, blurs.
     pub effects: u64,
-    /// What it draws point by point: fills and shapes, gradients for 3,
-    /// effects for 6.
+    /// What it draws point by point: fills and shapes, what goes once over
+    /// a picture, gradients for 3, effects for 6.
     pub points: u64,
     /// Letters of its texts.
     pub letters: u64,
@@ -72,6 +72,10 @@ const LIGHT: &[&str] = &[
     "scene2d",
     "camera2d",
 ];
+
+/// Ops that go over what they are given once, and look at one point of each
+/// for a point: they cost what a fill does.
+const ONE_PASS: &[&str] = &["composite", "blend", "mix", "adjust", "color_matrix", "corner_pin"];
 
 /// Ops that draw letters.
 const LIGHT_WORDS: &[&str] = &["text", "block"];
@@ -132,10 +136,11 @@ impl Size {
             Param::Text(t) => t.chars().count() as u64,
             _ => 0,
         };
+        let once = ONE_PASS.contains(&n.op.as_str());
         let mut s = Size {
             nodes: 1 + 2 * n.items.len() as u64,
             layers: 1,
-            effects: !LIGHT.contains(&n.op.as_str()) as u64,
+            effects: !(once || LIGHT.contains(&n.op.as_str())) as u64,
             values: held(n),
             ..Size::default()
         };
@@ -170,6 +175,7 @@ impl Size {
         s.points = match n.op.as_str() {
             "solid" | "shape" => 1,
             "gradient" => 3,
+            _ if once => 1,
             _ => s.effects.saturating_mul(6),
         };
         s
@@ -389,8 +395,10 @@ fn most(n: &Node, key: &str) -> Option<f64> {
     }
 }
 
-/// How many copies an `instances` node makes at most.
+/// How many copies an `instances` node makes at most. (`most` says it where a
+/// formula or a setting decides.)
 fn copies(n: &Node) -> u64 {
+    let allowed = most(n, "most").unwrap_or(MOST_COPIES).min(MOST_COPIES);
     let given = |k: &str| n.params.get(k);
     let counted = match given("count") {
         None => Some(40.0),
@@ -408,6 +416,9 @@ fn copies(n: &Node) -> u64 {
     } else if let Some(p) = given("points") {
         match p {
             Param::Vector(v) => Some(v.len() as f64 / 2.0),
+            // (A formula is one number of the list.)
+            Param::Expr { expr } => Some(expr.sources().len() as f64 / 2.0),
+            Param::Animated { .. } => Some(held_in(p) / 2.0),
             _ => None,
         }
     } else if given("inside").is_some() {
@@ -420,7 +431,7 @@ fn copies(n: &Node) -> u64 {
     } else {
         counted
     };
-    count.unwrap_or(MOST_COPIES).clamp(1.0, MOST_COPIES) as u64
+    count.unwrap_or(MOST_COPIES).min(allowed).max(1.0) as u64
 }
 
 /// The lines and curves a path is drawn with.
@@ -643,6 +654,10 @@ mod tests {
         };
         assert_eq!(drawn(r#"{"op": "snowfall"}"#), (1, 6));
         assert_eq!(drawn(r#"{"op": "gradient"}"#), (0, 3));
+        assert_eq!(drawn(r#"{"op": "composite"}"#), (0, 1));
+        assert_eq!(drawn(r#"{"op": "corner_pin"}"#), (0, 1));
+        assert_eq!(drawn(r#"{"op": "mask"}"#), (0, 0));
+        assert_eq!(drawn(r#"{"op": "blur"}"#), (1, 6));
         assert_eq!(drawn(r#"{"op": "shape"}"#), (0, 1));
         assert_eq!(drawn(r#"{"op": "path", "params": {"d": "M0 0h9"}}"#), (0, 0));
         let rig = size(r#"{"op": "rig", "items": [{"id": "a"}, {"id": "b"}]}"#);
@@ -677,6 +692,19 @@ mod tests {
             (12, r#"{"grid": [3, 4], "spacing": 9}"#),
             (3, r#"{"points": [0, 0, 1, 1, 2, 2]}"#),
             (20_000, r#"{"points": "$points"}"#),
+            (3, r#"{"points": {"expr": ["0", "$sag", "9", "$sag * 2", "18", "0"]}}"#),
+            (2, r#"{"points": {"keys": [[0, [0, 0, 1, 1]], [1, [0, 0, 9, 9]]]}}"#),
+            (
+                30,
+                r#"{"grid": {"expr": ["$length / 9", "1"]}, "spacing": 9, "most": 30}"#,
+            ),
+            (30, r#"{"scatter": [0, 0, 9, 9], "count": "$many", "most": 30}"#),
+            (7, r#"{"scatter": [0, 0, 9, 9], "count": 7, "most": 30}"#),
+            (
+                20_000,
+                r#"{"scatter": [0, 0, 9, 9], "count": "$many", "most": "$most"}"#,
+            ),
+            (20_000, r#"{"scatter": [0, 0, 9, 9], "count": 1e6, "most": 1e9}"#),
             (20_000, r#"{"grid": "$grid", "spacing": 9}"#),
             (20_000, r#"{"along": "$line"}"#),
             (20_000, r#"{"along": "M0 0H1000", "spacing": "$gap"}"#),
