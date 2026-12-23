@@ -191,8 +191,8 @@ fn places(node: &Node, t: f64) -> Result<Vec<Place>, (String, String)> {
             add(i, at, [dir[0] * speed, dir[1] * speed], facing, along);
         }
     } else if let Some(p) = r.v("points") {
-        for (i, p) in p.chunks_exact(2).take(most).enumerate() {
-            add(i, [p[0], p[1]], [0.0; 2], None, 0.0);
+        for (i, p) in p.as_chunks().0.iter().take(most).enumerate() {
+            add(i, *p, [0.0; 2], None, 0.0);
         }
     } else if let Some(d) = r.text("inside") {
         let shape = Emitter::inside(d).map_err(|why| bad("inside", why))?;
