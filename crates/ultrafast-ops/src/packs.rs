@@ -5,10 +5,12 @@
 
 use crate::schema::Issue;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use ultrafast_graph::pack::rules::{is_setting_name, line_of};
 use ultrafast_graph::pack::{Entry, MANIFEST, PARTS, Pack, SHEETS, Store, is_name, split};
 use ultrafast_graph::settings::PRESET;
+use ultrafast_graph::used::GRIP;
 use ultrafast_graph::{Document, Format, Param};
 
 pub use ultrafast_graph::pack::rules::{FILE_PARAMS, is_family_name};
@@ -20,6 +22,12 @@ pub const WORDS: &str =
 /// The placing settings a part takes: nothing needs saying about them in
 /// each part.
 const PLACING: &[&str] = &["position", "scale", "flip", "rotation"];
+
+/// Whether a name (of a setting, a pose, a bone, a point) is a part's own
+/// business: `_so`. Its presets and what is in it use them; nobody is told.
+fn is_own(name: &str) -> bool {
+    name.starts_with('_')
+}
 
 /// What is wrong with a pack. Errors keep it from being used.
 pub fn check(pack: &Pack) -> Vec<Issue> {
@@ -71,7 +79,7 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
             say(name, "warning", "no `bounds`: pictures can't frame it".into());
         }
         for k in part.component.params.keys() {
-            if !a.docs.contains_key(k) && !PLACING.contains(&k.as_str()) && !a.hidden {
+            if !a.docs.contains_key(k) && !PLACING.contains(&k.as_str()) && !a.hidden && !is_own(k) {
                 say(name, "warning", format!("`docs` says nothing of its param `{k}`"));
             }
         }
@@ -373,7 +381,7 @@ pub fn detail(pack: &Pack, name: &str) -> Result<String, String> {
         md += &format!("- input `{k}`: {}\n", line_of(d));
     }
     let mut placing = Vec::new();
-    for (k, v) in &c.params {
+    for (k, v) in c.params.iter().filter(|(k, _)| !is_own(k)) {
         let v = serde_json::to_value(v).unwrap_or_default();
         let (ty, default) = kind(&v);
         match a.docs.get(k) {
@@ -397,14 +405,20 @@ pub fn detail(pack: &Pack, name: &str) -> Result<String, String> {
     if let Some(n) = c.rest.as_ref().and_then(|r| c.nodes.get(r)) {
         md += &format!("- and everything `{}` takes\n", n.op);
         if n.op == "rig" {
+            let does: Vec<&str> = ultrafast_graph::rig::acts().collect();
+            md += &format!(
+                "- what it does, in `items` (`{{\"do\": \"walk\", \"to\": \"house.door\", \"at\": 4}}`): {}\n",
+                does.join(", ")
+            );
             let named = |poses: bool| {
                 let of = n.items.iter().filter(|i| i.params.contains_key("pose") == poses);
                 let name = |i: &ultrafast_graph::Item| match i.params.get("pose") {
                     Some(Param::Text(t)) => t.clone(),
                     _ => i.id.clone().unwrap_or_default(),
                 };
-                let names: Vec<String> = of.map(name).filter(|n| is_setting_name(n)).collect();
-                names.join(", ")
+                let of = of.filter(|i| !ultrafast_graph::rig::is_slot(i));
+                let names = of.map(name).filter(|n| is_setting_name(n) && !is_own(n));
+                names.collect::<Vec<String>>().join(", ")
             };
             let poses = named(true);
             if !poses.is_empty() {
@@ -424,14 +438,36 @@ pub fn detail(pack: &Pack, name: &str) -> Result<String, String> {
             }
         }
     }
-    if !c.points.is_empty() {
-        let place = |(name, p): (&String, &ultrafast_graph::points::Point)| match (&p.on, p.along.is_some()) {
-            (Some(on), _) => format!("{name} (moves with `{}`)", on.rsplit('#').next().unwrap_or(on)),
-            (None, true) => format!("{name} (a line)"),
-            (None, false) => format!("{name} [{:.0}, {:.0}]", p.at[0], p.at[1]),
+    if let Some(held) = &c.held {
+        let by = match c.points.contains_key(GRIP) {
+            true => format!(" at its `{GRIP}`"),
+            false => String::new(),
         };
-        let points: Vec<String> = c.points.iter().map(place).collect();
-        md += &format!("- points, around its (0, 0): {}\n", points.join(", "));
+        md += &format!("- in a hand it is held like a {held}{by}\n");
+    }
+    if !c.sizes.is_empty() {
+        let sizes: Vec<String> = c.sizes.iter().map(|(k, v)| format!("{k} {v}")).collect();
+        md += &format!(
+            "- px across there, for what is worn on it or wears it: {}\n",
+            sizes.join(", ")
+        );
+    }
+    if c.points.keys().any(|k| !is_own(k)) {
+        // Those that stay are told by where; the others by what they go with.
+        let (mut still, mut with) = (Vec::new(), BTreeMap::<&str, Vec<&str>>::new());
+        for (name, p) in c.points.iter().filter(|(k, _)| !is_own(k)) {
+            match (&p.on, p.along.is_some()) {
+                (Some(on), _) => with.entry(on.rsplit('#').next().unwrap_or(on)).or_default().push(name),
+                (None, true) => still.push(format!("{name} (a line)")),
+                (None, false) => still.push(format!("{name} [{:.0}, {:.0}]", p.at[0], p.at[1])),
+            }
+        }
+        let mut all = Vec::from_iter((!still.is_empty()).then(|| still.join(", ")));
+        all.extend(
+            with.iter()
+                .map(|(on, names)| format!("on `{on}`: {}", names.join(", "))),
+        );
+        md += &format!("- points, around its (0, 0): {}\n", all.join("; "));
     }
     Ok(md)
 }
@@ -611,6 +647,46 @@ mod tests {
             "{d}"
         );
         assert!(detail(&pack, "bal").unwrap_err().contains("did you mean `ball`?"));
+    }
+
+    #[test]
+    fn a_figure_and_what_it_holds_say_how_they_go_together() {
+        let f = Folder::new("who");
+        f.part(
+            "man",
+            r##"{"about": "a man", "group": "round", "bounds": [-10, -40, 10, 0], "docs": {"cup_near": "0..1, a cup in its hand", "plays": "x"},
+                "params": {"cup_near": 0, "_beat": 1}, "inputs": ["plays"], "optional": ["plays"], "sizes": {"head": 9}, "rest": "r",
+                "points": {"head": {"on": "r#head", "at": [0, -30]}, "eye": {"on": "r#head", "at": [3, -30]}, "_own": [1, 1], "foot": [0, 0]},
+                "nodes": {"a": {"op": "shape"}, "r": {"op": "rig", "items": [{"id": "hips", "pivot": [0, -20], "source": "a"},
+                    {"id": "head", "parent": "hips", "pivot": [0, -28], "source": "a"}, {"id": "_play", "parent": "head", "pivot": [0, -28], "source": "a"},
+                    {"id": "in_mouth", "slot": "mouth", "source": "$plays"}, {"pose": "nod", "head": 10}, {"pose": "_beats", "head": 9}]}},
+                "output": "r"}"##,
+        );
+        f.part(
+            "mug",
+            r##"{"about": "a mug", "group": "round", "bounds": [-5, -10, 5, 0], "held": "cup", "points": {"grip": [4, -5], "foot": [0, 0]},
+                "nodes": {"a": {"op": "shape"}}, "output": "a"}"##,
+        );
+        assert!(f.issues().is_empty(), "{:?}", f.issues());
+        let pack = Pack::open(&f.0).unwrap();
+        let d = detail(&pack, "man").unwrap();
+        for has in [
+            "- `cup_near`: number = 0 - 0..1, a cup in its hand\n",
+            "): walk, run, trot, gallop, turn, sit, ",
+            "- poses (`pose_<name>`, 0..1, several add up): nod\n",
+            "- bones (`turn_<bone>` degrees): hips, head\n",
+            "- px across there, for what is worn on it or wears it: head 9\n",
+            "- points, around its (0, 0): foot [0, 0]; on `head`: eye, head\n",
+        ] {
+            assert!(d.contains(has), "{has}{d}");
+        }
+        // What is only its own isn't told.
+        assert!(
+            !d.contains("_beat") && !d.contains("_play") && !d.contains("_own") && !d.contains("in_mouth"),
+            "{d}"
+        );
+        let d = detail(&pack, "mug").unwrap();
+        assert!(d.contains("- in a hand it is held like a cup at its `grip`\n"), "{d}");
     }
 
     /// A large pack is a list of groups; each is listed when asked for, with

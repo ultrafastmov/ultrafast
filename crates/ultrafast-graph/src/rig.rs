@@ -454,6 +454,14 @@ fn is_act(i: &Item) -> bool {
     i.params.contains_key("do")
 }
 
+/// What is said of a `do` among a node's params.
+pub const NOT_A_PARAM: &str = "what a figure does goes in the node's `items`, beside its `params`: \"items\": [{\"do\": \"sit\", \"to\": \"chair\"}]";
+
+/// All that a figure can do (`do`), by name.
+pub fn acts() -> impl Iterator<Item = &'static str> {
+    acts::Does::NAMES.iter().map(|n| n.0)
+}
+
 /// Whether a node is a figure that goes somewhere by itself.
 pub fn goes(n: &Node) -> bool {
     let does = |i: &Item| text(&i.params, "do").and_then(acts::Does::named);

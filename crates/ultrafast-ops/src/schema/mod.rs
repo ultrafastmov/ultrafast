@@ -270,12 +270,18 @@ pub fn unknown_param(doc: &Document, op: &str, k: &str) -> Option<String> {
         let of_rest = of_rest
             .into_iter()
             .flat_map(|s| all_params(s).map(|p| p.0.trim_end_matches('*')));
+        if k == "do" && rest.is_some_and(|n| n.op == "rig") {
+            return Some(format!("param `do`: {}", ultrafast_graph::rig::NOT_A_PARAM));
+        }
         return Some(format!(
             "component `{op}` has no param `{k}`{}",
             hint(&mut c.params.keys().map(String::as_str).chain(of_rest))
         ));
     }
     let s = find(op)?;
+    if k == "do" && op == "rig" {
+        return Some(format!("param `do`: {}", ultrafast_graph::rig::NOT_A_PARAM));
+    }
     op_param(s, k)
         .is_none()
         .then(|| format!("`{op}` has no param `{k}`{}", hint(&mut all_params(s).map(|p| p.0))))
@@ -1532,6 +1538,24 @@ mod tests {
         );
         let msgs: Vec<String> = check(&doc).into_iter().map(|i| i.message).collect();
         assert_eq!(msgs, ["component `card` has no param `sise` (did you mean `size`?)"]);
+    }
+
+    #[test]
+    fn what_a_figure_does_belongs_in_its_items() {
+        let film = |given: &str| {
+            Document::from_json(&format!(
+                r#"{{"version":1,"format":{{"width":100,"height":100,"fps":30,"duration":1}},"output":"man",
+                "components":{{"figure":{{"output":"all","rest":"all","nodes":{{
+                    "all":{{"op":"rig","items":[{{"bone":"leg","length":40}}]}}}}}}}},
+                "nodes":{{"man":{{"op":"figure","params":{{{given}}}}}}}}}"#
+            ))
+        };
+        let doc = film(r#""do":"sit""#).unwrap();
+        let said = unknown_param(&doc, "figure", "do").unwrap();
+        assert!(said.contains("goes in the node's `items`"), "{said}");
+        assert_eq!(unknown_param(&doc, "rig", "do"), Some(said));
+        let said = film(r#""do":[{"do":"sit"}]"#).unwrap_err().to_string();
+        assert!(said.contains("goes in the node's `items`"), "{said}");
     }
 
     #[test]

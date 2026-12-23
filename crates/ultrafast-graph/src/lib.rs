@@ -866,6 +866,16 @@ fn next_instance() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Why a param can't be `value`.
+fn no_value(param: &str, value: &str) -> String {
+    match param {
+        "do" => rig::NOT_A_PARAM.into(),
+        _ => format!(
+            "{value} is not a param value (a number, vector, color or other text, bool, keys, expr, wiggle, oscillate or audio)"
+        ),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DocumentError {
     #[error("parse error: {0}")]
@@ -899,9 +909,7 @@ pub enum DocumentError {
     #[error("component: {0}")]
     Component(String),
     /// A param value that is none of the param forms, located.
-    #[error(
-        "{at} param `{param}`: {value} is not a param value (a number, vector, color or other text, bool, keys, expr, wiggle, oscillate or audio)"
-    )]
+    #[error("{at} param `{param}`: {}", no_value(.param, .value))]
     BadParam { at: String, param: String, value: String },
     /// A param's keys parse but for one key, located.
     #[error("{at} param `{param}`: key {key} of its `keys`: {why}")]
