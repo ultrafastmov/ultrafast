@@ -6,13 +6,15 @@
 //! Variables: `t` (the node's local time, seconds), `pi`, `tau`, `e`, and
 //! `@name`: a named cue (see [`crate::cues`]) on the same clock. Inside a
 //! component, `$name` is one of its settings (`$at.y` the second number of
-//! it), read when an instance gives it a value.
+//! it), read when an instance gives it a value: numbers, or the name of a
+//! place (`cup.lip`), read as where that is.
 //! Operators: `+ - * / %`, `^` (power), unary `-`, comparisons `< > <= >=`
 //! (1 or 0), parentheses. Functions: sin cos tan asin acos atan atan2 abs
 //! sign floor ceil round fract sqrt exp ln log10 pow min max clamp mix
 //! smoothstep step saw tri square noise (smooth value noise, about -1..1)
 //! hash (0..1) wiggle(freq, amp[, seed]).
 
+use crate::snap::unscoped;
 use crate::{Param, Vals};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -247,7 +249,9 @@ impl Expr {
                             return;
                         }
                     },
-                    Param::Text(t) => {
+                    // (The name of a place around the component: where that
+                    // is, is known once the film is laid out.)
+                    Param::Text(t) if unscoped(t).is_none() => {
                         wrong = Some(format!("`${name}` is the text \"{t}\", not a number"));
                         return;
                     }
@@ -299,6 +303,47 @@ impl Expr {
     fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Ast)) {
         for a in self.ast.iter().flatten() {
             a.each(f);
+        }
+    }
+
+    /// The names of places it reads (`$to.x`, where `to` is `cup.lip`).
+    pub fn names(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        self.held(&mut |p| {
+            let more = match p {
+                Param::Text(s) => vec![s.as_str()],
+                Param::Expr { expr } => expr.names(),
+                _ => Vec::new(),
+            };
+            for s in more {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        });
+        out
+    }
+
+    /// Reads `at` where it read the place called `name`.
+    pub fn place(&mut self, name: &str, at: &Param) {
+        let mut any = false;
+        self.held_mut(&mut |p| match p {
+            Param::Text(s) if s == name => {
+                *p = at.clone();
+                any = true;
+            }
+            Param::Expr { expr } if expr.names().contains(&name) => {
+                expr.place(name, at);
+                any = true;
+            }
+            _ => {}
+        });
+        // (The text tells expressions apart.)
+        if any {
+            let at = serde_json::to_string(at).unwrap_or_default();
+            for s in &mut self.src {
+                *s = format!("{s} at {at}");
+            }
         }
     }
 

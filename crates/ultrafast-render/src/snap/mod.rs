@@ -136,9 +136,42 @@ impl<'a> Settings<'a> {
         let Some(c) = self.doc.components.get(component) else {
             return false;
         };
-        let takes = |n: &Node| n.params.iter().any(|(p, v)| taken(v) == Some(k) && ends(&n.op, p));
+        let takes = |n: &Node| {
+            // (A formula of what draws reads where it is.)
+            let draws = !self.doc.components.contains_key(&n.op);
+            let of = |(p, v): (&String, &Param)| match reads(v, k) {
+                true => draws || ends(&n.op, p),
+                false => taken(v) == Some(k) && ends(&n.op, p),
+            };
+            n.params.iter().any(of) || draws && n.items.iter().flat_map(|i| i.params.values()).any(|v| reads(v, k))
+        };
         c.nodes.values().any(takes) || self.rest(component, k).is_some_and(|(_, n)| ends(&n.op, k))
     }
+}
+
+/// Whether a formula reads the setting `k`.
+fn reads(p: &Param, k: &str) -> bool {
+    matches!(p, Param::Expr { expr } if expr.settings().contains(&k))
+}
+
+/// The params of a node and of its items.
+fn all_params(n: &Node) -> impl Iterator<Item = (&String, &Param)> {
+    n.params.iter().chain(n.items.iter().flat_map(|i| &i.params))
+}
+
+/// The places the formulas of `n` read by their names: each with a param that
+/// does.
+fn in_formulas(n: &Node) -> Vec<(&String, &str)> {
+    let mut out: Vec<(&String, &str)> = Vec::new();
+    for (k, p) in all_params(n) {
+        let Param::Expr { expr } = p else { continue };
+        for s in expr.names() {
+            if !out.iter().any(|o| o.1 == s) {
+                out.push((k, s));
+            }
+        }
+    }
+    out
 }
 
 impl Given {
@@ -156,7 +189,11 @@ impl Given {
             let mut more = Vec::new();
             let mut look = |inside: Option<&str>, nodes: &BTreeMap<NodeId, Node>| {
                 for n in nodes.values().filter(|n| doc.components.contains_key(&n.op)) {
-                    let by = |v: &Param| taken(v).zip(inside).is_some_and(|(p, c)| has(&texts, c, p));
+                    let given = |p: &str| inside.is_some_and(|c| has(&texts, c, p));
+                    let by = |v: &Param| match v {
+                        Param::Expr { expr } => expr.settings().into_iter().any(given),
+                        v => taken(v).is_some_and(given),
+                    };
                     let of = n.params.iter().filter(|(_, v)| text(v) || by(v));
                     more.extend(of.map(|(k, _)| (n.op.clone(), k.clone())));
                 }
@@ -189,6 +226,9 @@ impl Given {
             .params
             .iter()
             .any(|(k, v)| schema::can_follow(&n.op, k) && taken(v).is_some_and(has));
+        let formula =
+            |(_, v): (&String, &Param)| matches!(v, Param::Expr { expr } if expr.settings().into_iter().any(has));
+        let mine = mine || all_params(n).any(formula);
         let c = &doc.components[component];
         let rest = || {
             let of = self.0.iter().filter(|(c, _)| c == component);
@@ -222,7 +262,7 @@ fn named(n: &Node) -> impl Iterator<Item = (&String, &String)> {
 
 /// Whether a node is a list of holds, or names a point.
 pub(crate) fn used_by_node(n: &Node) -> bool {
-    snap::is_list(n) || named(n).next().is_some()
+    snap::is_list(n) || named(n).next().is_some() || !in_formulas(n).is_empty()
 }
 
 /// Whether anything in `doc` is stuck, or should touch.
@@ -252,6 +292,8 @@ enum Kind {
     /// The limb whose top is this bone.
     Limb(usize),
     Param(String),
+    /// What its formulas read as the place of this name.
+    Formula(String),
     /// A camera's look.
     Look,
     /// Where a figure's head and eyes turn.
@@ -442,6 +484,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         Hold,
         Result<(usize, Name), String>,
         Option<hands::Brings>,
+        Option<Kind>,
     );
     let mut lines: Vec<Read> = Vec::new();
     for g in 0..scene.graphs.len() {
@@ -456,27 +499,40 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                 }));
                 for h in holds {
                     let what = scene.moved(g, &h.what);
-                    lines.push((n.op == "touch", None, g, h, what, None));
+                    lines.push((n.op == "touch", None, g, h, what, None, None));
                 }
             }
-            for (k, s) in named(n) {
-                // (Named from outside, messages name it from there.)
-                let (graph, to, called) = match unscoped(s) {
-                    Some((p, name)) => {
-                        let of = scene.graphs.iter().position(|x| x.prefix == p);
-                        (of.unwrap_or(g), name, format!("{prefix}{id}.{k}"))
-                    }
-                    None => (g, s.as_str(), format!("{id}.{k}")),
+            // (Named from outside, messages name it from there.)
+            let of = |s: &str, k: &str| match unscoped(s) {
+                Some((p, name)) => {
+                    let of = scene.graphs.iter().position(|x| x.prefix == p);
+                    (of.unwrap_or(g), name.to_string(), format!("{prefix}{id}.{k}"))
+                }
+                None => (g, s.to_string(), format!("{id}.{k}")),
+            };
+            // (An instance only hands them on.)
+            let draws = !scene.doc.components.contains_key(&n.op);
+            for (k, s) in in_formulas(n).into_iter().filter(|_| draws) {
+                let (graph, to, called) = of(s, k);
+                let hold = Hold::always(&format!("{prefix}{id}"), &called, &to);
+                let what = Name {
+                    node: id.clone(),
+                    part: Part::Point(k.clone()),
                 };
+                let kind = Some(Kind::Formula(s.to_string()));
+                lines.push((false, Some(k), graph, hold, Ok((g, what)), None, kind));
+            }
+            for (k, s) in named(n) {
+                let (graph, to, called) = of(s, k);
                 let of = acts::called(format!("{prefix}{id}"), n, k);
-                let hold = Hold::always(&of, &called, to);
+                let hold = Hold::always(&of, &called, &to);
                 let what = Name {
                     node: id.clone(),
                     part: Part::Point(k.clone()),
                 };
                 let (along, brings) = leaves(&scene, g, id, k);
                 let hold = Hold { along, ..hold };
-                lines.push((false, Some(k), graph, hold, Ok((g, what)), brings));
+                lines.push((false, Some(k), graph, hold, Ok((g, what)), brings, None));
             }
             // (A place it says itself needs the same when what it leaves
             // there is left by another point than it is held by.)
@@ -497,15 +553,15 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                     node: id.clone(),
                     part: Part::Point(k.clone()),
                 };
-                lines.push((false, Some(k), g, hold, Ok((g, what)), Some(brings)));
+                lines.push((false, Some(k), g, hold, Ok((g, what)), Some(brings), None));
             }
         }
     }
     for (g, hold, brings) in hands.1 {
         let what = scene.moved(g, &hold.what);
-        lines.push((false, None, g, hold, what, brings));
+        lines.push((false, None, g, hold, what, brings, None));
     }
-    for (touch, key, graph, hold, what, brings) in lines {
+    for (touch, key, graph, hold, what, brings, kind) in lines {
         let bad = |message: String| Problem {
             node: hold.id.clone(),
             message,
@@ -539,7 +595,13 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
             touches.push(line);
             continue;
         }
-        let what = match kind_of(&scene, g, &name, 0) {
+        let known = kind.map(|kind| What {
+            graph: g,
+            id: name.node.clone(),
+            kind,
+            limb: None,
+        });
+        let what = match known.map_or_else(|| kind_of(&scene, g, &name, 0), Ok) {
             Ok(x) => x,
             Err(why) => {
                 problems.push(bad(format!("`what`: {why}")));
@@ -714,6 +776,7 @@ fn mover(scene: &Scene, what: &What, name: &str) -> Mover {
             (own, vec![0.0; BROUGHT])
         }
         Kind::Param(k) => (told(k, "").map(|p| (p, None)), vec![0.0; 2]),
+        Kind::Formula(_) => (None, vec![0.0; 2]),
         Kind::Look => (told("look", "").map(|p| (p, None)), middle),
         Kind::Gaze => (told("look", "").map(|p| (p, None)), vec![0.0; 3]),
     };
@@ -890,6 +953,16 @@ fn edit(d: &mut Document, scene: &Scene, m: &Mover) {
         Kind::Param(k) => {
             if let Some(n) = nodes.get_mut(&m.id) {
                 n.params.insert(k.clone(), numbers(POINT));
+            }
+        }
+        Kind::Formula(name) => {
+            let Some(n) = nodes.get_mut(&m.id) else { return };
+            let at = numbers(POINT);
+            let of_items = n.items.iter_mut().flat_map(|i| i.params.values_mut());
+            for p in n.params.values_mut().chain(of_items) {
+                if let Param::Expr { expr } = p {
+                    expr.place(name, &at);
+                }
             }
         }
         Kind::Look => {
@@ -1170,7 +1243,7 @@ fn solve(
         let by = match &m.kind {
             Kind::Drawing => laid.own_point(m.graph, &m.id, &l.part, spot(&l.hold.at), 0),
             Kind::Limb(_) => by_limb(laid, m, l, spot(&l.hold.at)),
-            Kind::Param(_) | Kind::Look | Kind::Gaze => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
+            _ => Ok(solve::place(&Param::Vector(vec![0.0, 0.0]), &[])),
         };
         let by = match by {
             Ok(p) => p,
@@ -1313,7 +1386,7 @@ fn solve(
                     .collect(),
                 chain: scene.clock(m.graph, &m.id),
             },
-            Kind::Param(_) => Moves::Param,
+            Kind::Param(_) | Kind::Formula(_) => Moves::Param,
             Kind::Gaze => Moves::Gaze {
                 amount: m.amount.clone(),
             },

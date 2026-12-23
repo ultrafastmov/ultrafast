@@ -322,6 +322,68 @@ fn params_take_the_place_of_points() {
     assert!((0.2..0.8).contains(&mid(4.5)), "{}", mid(4.5));
 }
 
+/// A part's formulas read where a place is that it is given by name, in its
+/// own px, however deep it is and whatever moves it; and a place of its own.
+#[test]
+fn formulas_read_where_a_named_place_is() {
+    let between = |x: &str, y: &str| json!({"expr": [format!("0.5 * ($from.x + $to.x){x}"), format!("0.5 * ($from.y + $to.y){y}")]});
+    let rope = json!({"output": "all", "params": {"from": [0, 0], "to": [300, 0]}, "points": {"middle": {"on": "bow"}}, "nodes": {
+        "line": {"op": "path", "params": {"kind": "polyline", "stroke": 4, "color": "#804020",
+            "points": {"expr": ["$from.x", "$from.y", "$to.x", "$to.y"]}}},
+        "bow": with(art(), json!({"op": "path", "params": {"kind": "circle", "radius": 4, "position": between("", " + 60")}})),
+        "all": {"op": "over", "inputs": ["line", "bow"]}}});
+    let tackle = json!({"output": "all", "params": {"load": [0, 0], "own": "hook.position"}, "nodes": {
+        "hook": with(art(), json!({"op": "path", "params": {"kind": "circle", "radius": 4, "position": {"keys": [[0, [70, -300]], [6, [90, -200]]]}}})),
+        "long": {"op": "rope", "params": {"from": [10, -400], "to": "$load"}},
+        "turned": {"op": "transform", "inputs": {"source": "long"}, "params": {
+            "anchor": [0, 0], "position": [-30, 80], "rotation": 20, "scale": 0.7}},
+        "next": {"op": "rope", "params": {"from": "$load", "to": {"expr": ["$load.x + 40", "$load.y"]}}},
+        "self": {"op": "path", "params": {"kind": "polyline", "stroke": 4, "color": "#804020",
+            "points": {"expr": ["$own.x", "$own.y", "0", "0"]}}},
+        "all": {"op": "over", "inputs": ["hook", "turned", "next", "self"]}}});
+    let nodes = json!({
+        "cup": {"op": "cup"},
+        "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0],
+            "position": {"keys": [[0, [600, 700]], [6, [1200, 300]]]}, "rotation": {"keys": [[0, 0], [6, 200]]}}},
+        "crane": {"op": "tackle", "params": {"load": "cup_at.lip"}},
+        "crane_at": {"op": "transform", "inputs": {"source": "crane"}, "params": {"anchor": [0, 0],
+            "position": {"keys": [[0, [900, 900]], [6, [700, 800]]]}, "rotation": -15, "scale": [-1.2, 1.4]}},
+        "flag": art(),
+        "world": {"op": "scene2d", "items": [{"id": "far", "source": "cup_at", "parallax": 0.6}, {"id": "near", "source": "crane_at"}]},
+        "seen": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {"look": {"keys": [[0, [960, 540]], [6, [1200, 640]]]}, "zoom": 1.3}},
+        "out": {"op": "over", "inputs": ["seen", "flag"]},
+        "list": snap(json!([{"what": "flag", "to": "crane"}]))});
+    let cup = json!({"output": "c", "nodes": {"c": art()}, "points": {"lip": [9, -20]}});
+    let flat = laid(&film(nodes, json!({"cup": cup, "rope": rope, "tackle": tackle})));
+    for t in [0.0, 1.3, 3.0, 5.9] {
+        let points = |id: &str| flat.doc.nodes[id].params["points"].eval(t).unwrap();
+        let lip = lands(&flat, "cup/c", [9.0, -20.0], t);
+        for id in ["crane/long/line", "crane/next/line"] {
+            let v = points(id);
+            let end = if id.contains("long") {
+                [v[2], v[3]]
+            } else {
+                [v[0], v[1]]
+            };
+            assert!(far(lands(&flat, id, end, t), lip) < 1e-6, "{id} at {t}");
+        }
+        let (v, next) = (points("crane/long/line"), points("crane/next/line"));
+        assert_eq!([v[0], v[1]], [10.0, -400.0]);
+        assert!(far([next[2], next[3]], [next[0] + 40.0, next[1]]) < 1e-9);
+        let bow = flat.doc.nodes["crane/long/bow"].params["position"].eval(t).unwrap();
+        assert!(far([bow[0], bow[1]], [0.5 * (v[0] + v[2]), 0.5 * (v[1] + v[3]) + 60.0]) < 1e-9);
+        let own = flat.doc.nodes["crane/hook"].params["position"].eval(t).unwrap();
+        let read = points("crane/self");
+        assert!(far([own[0], own[1]], [read[0], read[1]]) < 1e-9, "{own:?} {read:?}");
+    }
+    // One that is nowhere is said.
+    let nodes = json!({"r": {"op": "rope", "params": {"to": "cup.lip"}}, "out": {"op": "over", "inputs": ["r"]}});
+    let rope = json!({"output": "line", "params": {"to": [300, 0]}, "nodes": {
+        "line": {"op": "path", "params": {"kind": "polyline", "points": {"expr": ["0", "0", "$to.x", "$to.y"]}}}}});
+    let bad = lay(&film(nodes, json!({"rope": rope}))).1;
+    assert!(bad.len() == 1 && bad[0].contains("there is no `cup`"), "{bad:?}");
+}
+
 /// What is asked for while the film is laid out (an effect counts its numbers
 /// at 0 s) is not taken for what it is then.
 #[test]

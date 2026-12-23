@@ -142,10 +142,28 @@ impl Copied<'_> {
         // document is flattened.)
         copy.rest = None;
         empty_slots(&mut copy, &node.inputs);
+        // (A place its own settings name is one of its own: formulas read
+        // names that say whose they are.)
+        let mut places = values.clone();
+        places.retain(|k, _| !params.contains_key(k));
+        self.given.scope(name, &mut places, &format!("{path}/"));
+        let places: BTreeMap<_, _> = values.clone().into_iter().chain(places).collect();
+        let given = |of: &BTreeMap<String, Param>| {
+            let values = |p: &Param| {
+                if matches!(p, Param::Expr { .. }) {
+                    &places
+                } else {
+                    &values
+                }
+            };
+            (of.iter())
+                .map(|(k, v)| (k.clone(), v.with_settings(values(v)).unwrap_or_else(|_| v.clone())))
+                .collect::<BTreeMap<_, _>>()
+        };
         for (id, n) in copy.nodes.iter_mut() {
-            n.params = substitute(&n.params, &values);
+            n.params = given(&n.params);
             for i in &mut n.items {
-                i.params = substitute(&i.params, &values);
+                i.params = given(&i.params);
             }
             if self.holds.contains(&n.op) {
                 let op = n.op.clone();
@@ -175,15 +193,6 @@ fn empty_slots(c: &mut Component, inputs: &BTreeMap<String, NodeId>) {
         }
     }
     c.optional = optional;
-}
-
-/// Params with their settings' values in (as flattening gives them; what
-/// has none, and `$$` escapes, stay for flattening to see).
-fn substitute(params: &BTreeMap<String, Param>, values: &BTreeMap<String, Param>) -> BTreeMap<String, Param> {
-    params
-        .iter()
-        .map(|(k, v)| (k.clone(), v.with_settings(values).unwrap_or_else(|_| v.clone())))
-        .collect()
 }
 
 #[cfg(test)]
