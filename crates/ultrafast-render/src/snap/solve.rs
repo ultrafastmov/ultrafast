@@ -69,6 +69,8 @@ pub(crate) struct Held {
     pub to: Point,
     /// The point that is stuck, from what is moved.
     pub by: Point,
+    /// The figure it is stuck to has a place for it among its own drawings.
+    pub slot: bool,
     /// Where it has what it moves when it lets go.
     left: OnceLock<Affine>,
     /// How much (0..1) a body leans for its hand there then.
@@ -85,6 +87,7 @@ impl Held {
             beside,
             to,
             by,
+            slot: false,
             left: OnceLock::new(),
             leans: OnceLock::new(),
             size: OnceLock::new(),
@@ -100,6 +103,13 @@ impl Held {
     /// What can't be followed on the way between its ends.
     pub fn lost(&self) -> Option<(&ultrafast_graph::NodeId, &str)> {
         self.steps().find_map(|s| places::lost(s))
+    }
+
+    /// How large what is stuck is made for what it is stuck to, when both say
+    /// how large they are there.
+    fn fit(&self) -> Option<f64> {
+        let (to, by) = (self.to.size?, self.by.size?);
+        (by > 0.0).then(|| to / by)
     }
 
     /// Whether anything about where it puts things changes with time.
@@ -291,8 +301,9 @@ impl Solved {
     /// nearer layer under a closing camera, a figure walking away.
     fn size(&self, i: usize, when: When) -> f64 {
         let there = |when| self.across(i, when).det().abs().sqrt();
-        if self.holds[i].hold.size {
-            return self.onto(i, when).det().abs().sqrt();
+        let fit = self.holds[i].fit();
+        if self.holds[i].hold.size || fit.is_some() {
+            return self.onto(i, when).det().abs().sqrt() * fit.unwrap_or(1.0);
         }
         let base = kept(&self.holds[i].size, || {
             let from = self.spans[i].from;
@@ -365,8 +376,9 @@ impl Solved {
                     Some((to, by)) => (to.to_radians(), way(own, by)),
                     None => (0.0, 0.0),
                 };
+                let fit = h.fit().unwrap_or(1.0);
                 let on_it = turns(onto).mul(Affine::rotate(to + extra - from));
-                return self.at_spot(i, when, own, on_it);
+                return self.at_spot(i, when, own, on_it.mul(Affine::scale(fit, fit)));
             }
             let flip = if onto.det() < 0.0 { -1.0 } else { 1.0 };
             let (to, from) = match h.to.angle.zip(h.by.angle) {
@@ -611,6 +623,93 @@ impl Solved {
     pub fn holding(&self, when: When) -> Stand {
         self.now(when).to
     }
+
+    /// The hold that has a thing in a slot of a figure at a moment: there,
+    /// not on its way.
+    fn in_slot(&self, when: When) -> Option<usize> {
+        let now = self.now(when);
+        match now.to {
+            Stand::On(i) if self.holds[i].slot && (now.from == now.to || now.u >= 1.0) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Where a thing is in the figure that has it by hold `i`: the transform
+    /// over it, in the px that figure is drawn in.
+    fn within(&self, i: usize, when: When) -> Affine {
+        let Some((Step::Bone { rig, chain, .. }, over)) = self.holds[i].to.steps.split_last() else {
+            return Affine::scale(0.0, 0.0);
+        };
+        let root = Affine(rig.root_at(local(chain, when.t)));
+        let figure = self.across(i, when).mul(product(over, &self.fmt, when)).mul(root);
+        match figure.inverse() {
+            Some(back) => back.mul(self.moved(self.now(when), when)),
+            None => Affine::scale(0.0, 0.0),
+        }
+    }
+}
+
+/// Where a thing that slots of figures show is drawn: in the one hold `slot`
+/// is stuck to, or (none) in its own place, at no size while it is not there.
+struct Shown {
+    cell: Arc<Cell>,
+    slot: Option<usize>,
+}
+
+impl Motion for Shown {
+    fn at(&self, t: f64) -> Vec<f64> {
+        let Some(s) = self.cell.solved.get() else {
+            guessed();
+            return self.cell.rest.clone();
+        };
+        let when = s.when(t);
+        match (self.slot, s.in_slot(when)) {
+            (None, None) => s.at(t),
+            (Some(i), Some(k)) if i == k => numbers(s.within(i, when)),
+            _ => numbers(Affine::scale(0.0, 0.0)),
+        }
+    }
+
+    fn rest(&self, _: f64) -> Vec<f64> {
+        self.cell.rest.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.cell.name
+    }
+}
+
+/// The params of a transform over a thing that slots show: in slot `slot`, or
+/// in its own place.
+pub(crate) fn shown(cell: &Arc<Cell>, slot: Option<usize>) -> Vec<(String, Param)> {
+    let motion = Shown {
+        cell: cell.clone(),
+        slot,
+    };
+    let still = cell.solved.get().is_some_and(|s| !s.changes());
+    let of = |from: usize, len: usize, numbers: &Numbered| match numbers {
+        Numbered::Still(v) if len == 1 => Param::Number(v[from]),
+        Numbered::Still(v) => Param::Vector(v[from..from + len].to_vec()),
+        Numbered::Moving(of) => Param::Computed(Computed {
+            of: of.clone(),
+            from,
+            len,
+        }),
+    };
+    let numbers = match still {
+        true => Numbered::Still(motion.at(0.0)),
+        false => Numbered::Moving(Shared::new(motion)),
+    };
+    let all = [("position", 0, 2), ("rotation", 2, 1), ("skew", 3, 1), ("scale", 4, 2)];
+    let params = all.map(|(name, from, len)| (name.to_string(), of(from, len, &numbers)));
+    let anchor = ("anchor".to_string(), Param::Vector(vec![0.0, 0.0]));
+    params.into_iter().chain([anchor]).collect()
+}
+
+/// Numbers that are what they are, or worked out.
+enum Numbered {
+    Still(Vec<f64>),
+    Moving(Arc<Shared>),
 }
 
 /// From one turn (and stretch) to another.
@@ -715,6 +814,7 @@ pub(crate) fn place(p: &Param, clock: &[Timing]) -> Point {
         angle: None,
         line: None,
         bone: None,
+        size: None,
     }
 }
 

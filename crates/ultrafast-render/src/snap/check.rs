@@ -561,7 +561,8 @@ fn in_front(laid: &Laid, pair: &Pair, l: &Line, held: &[When]) -> Option<Problem
     };
     let scene = laid.scene;
     let rig = scene.rig(bone.graph, &bone.rig_id)?;
-    if !rig.behind_body(bone.bone) {
+    // (In a place of its own among what the figure draws it is behind too.)
+    if l.slot.is_some() || !rig.behind_body(bone.bone) {
         return None;
     }
     let over = |w: &Way| laid.drawn_over(&pair.me, w.mine, other, w.beside.way);

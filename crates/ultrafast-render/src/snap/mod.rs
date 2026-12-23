@@ -21,19 +21,20 @@
 mod acts;
 mod check;
 mod hands;
+pub(crate) mod held;
 mod places;
 mod solve;
 #[cfg(test)]
 mod tests;
 
-use crate::looks::node;
+use crate::looks::{clear, node};
 use crate::schema::{self, may_name};
 use places::{Beside, Laid, P, Point, Scene, Spot, When};
 use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use ultrafast_graph::rig::Rig;
+use ultrafast_graph::rig::{Rig, is_slot, slot_names};
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To, unscoped};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
@@ -284,6 +285,61 @@ struct Line {
     /// A hand's line that brings a thing it holds by one point where it is
     /// left by another.
     brings: Option<hands::Brings>,
+    /// Where the figure it is stuck to draws what it has there.
+    slot: Option<Slot>,
+}
+
+/// A place a figure has among its own drawings for what is stuck to it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Slot {
+    graph: usize,
+    rig: NodeId,
+    /// The item of the rig.
+    item: usize,
+}
+
+impl Slot {
+    /// The id, in its graph, of the node that stands for what is stuck there
+    /// until that is laid out.
+    fn holds(&self) -> NodeId {
+        format!("{}/__slot{}", self.rig, self.item)
+    }
+
+    /// The slot of what is stuck to `part` of node `id` in graph `g`, however
+    /// that is wrapped: one that names the point it is stuck to, or the bone.
+    fn of(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option<Slot> {
+        let n = scene.node(g, id).filter(|_| depth <= 16)?;
+        let (Part::Item(name) | Part::Point(name)) = part else {
+            return None;
+        };
+        if n.op == "rig" {
+            return Slot::named(n, g, id, name);
+        }
+        if let Some(k) = scene.inside(g, id) {
+            let component = scene.graphs[k].component.as_deref()?;
+            let Some(p) = scene.doc.components[component].points.get(name) else {
+                return Slot::of(scene, k, scene.output(k), part, depth + 1);
+            };
+            let (kk, on) = scene.find(k, p.on.as_deref()?).ok()?;
+            let inner = scene.node(kk, &on.node)?;
+            // (By the point's own name first, then by what it is on.)
+            let own = (inner.op == "rig")
+                .then(|| Slot::named(inner, kk, &on.node, name))
+                .flatten();
+            return own.or_else(|| Slot::of(scene, kk, &on.node, &on.part, depth + 1));
+        }
+        Slot::of(scene, g, n.inputs.get("source")?, part, depth + 1)
+    }
+
+    fn named(rig: &Node, graph: usize, id: &str, name: &str) -> Option<Slot> {
+        let mut slots = rig.items.iter().enumerate().filter(|(_, i)| is_slot(i));
+        let (item, _) = slots.find(|(_, i)| slot_names(i).any(|n| n == name))?;
+        Some(Slot {
+            graph,
+            rig: id.to_string(),
+            item,
+        })
+    }
 }
 
 /// What a name moves.
@@ -303,6 +359,8 @@ pub(crate) struct Holds {
     touches: Vec<Line>,
     /// What is wrong if a figure is in the picture: its graph and node.
     figures: Vec<(usize, NodeId, Problem)>,
+    /// They are only looked at, not drawn: things stay in the film's layers.
+    inspect: bool,
     pub problems: Vec<Problem>,
 }
 
@@ -433,12 +491,22 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                 continue;
             }
         };
+        // (What a figure is given is in its slot already.)
+        let given = hold.id.rsplit_once('#').is_some_and(|(list, _)| held::is_given(list));
+        let slot = match &hold.to {
+            To::Named(s) if !touch && !given => scene
+                .find(graph, s)
+                .ok()
+                .and_then(|(g, n)| Slot::of(&scene, g, &n.node, &n.part, 0)),
+            _ => None,
+        };
         let line = Line {
             hold: hold.clone(),
             key: key.cloned(),
             graph,
             part: name.part.clone(),
             brings,
+            slot,
         };
         if touch {
             touches.push(line);
@@ -472,6 +540,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
     for m in &movers {
         edit(&mut d, &scene, m);
     }
+    open_slots(&mut d, &scene, &mut movers);
     let of = |g: usize| scene.graphs[g].component.clone();
     let components: HashSet<Option<String>> = (0..scene.graphs.len()).map(of).collect();
     for c in components {
@@ -497,9 +566,40 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         scene: Scene::of(d.clone()),
         movers,
         touches,
+        inspect,
         problems,
     };
     Some((d, holds))
+}
+
+/// Puts a node that stands for what will be there in each slot that something
+/// is stuck in, over what its figure is given there.
+fn open_slots(d: &mut Document, scene: &Scene, movers: &mut [Mover]) {
+    let mut open: BTreeSet<Slot> = BTreeSet::new();
+    for m in movers.iter_mut() {
+        for l in &mut m.lines {
+            // (Only drawings are shown there.)
+            l.slot = l.slot.take().filter(|_| m.kind == Kind::Drawing);
+            open.extend(l.slot.clone());
+        }
+    }
+    for s in open {
+        let nodes = nodes_mut(d, scene.graphs[s.graph].component.as_deref());
+        let id = s.holds();
+        let Some(item) = nodes.get_mut(&s.rig).and_then(|n| n.items.get_mut(s.item)) else {
+            continue;
+        };
+        let given = item.source.replace(id.clone());
+        nodes.insert(id.clone(), clear());
+        if let Some(given) = given {
+            let both = format!("{id}/__and");
+            let over = node("over", [], [("in0", given), ("in1", id)]);
+            nodes.insert(both.clone(), over);
+            if let Some(i) = nodes.get_mut(&s.rig).and_then(|n| n.items.get_mut(s.item)) {
+                i.source = Some(both);
+            }
+        }
+    }
 }
 
 fn nodes_mut<'a>(d: &'a mut Document, component: Option<&str>) -> &'a mut BTreeMap<NodeId, Node> {
@@ -787,6 +887,9 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     for id in films {
         flat.chains.remove(&id);
     }
+    if !holds.inspect {
+        in_slots(flat, holds);
+    }
     for (id, v) in still {
         if let Some(n) = flat.doc.nodes.get_mut(&id) {
             let pair = |k: usize| Param::Vector(vec![v[k], v[k + 1]]);
@@ -797,6 +900,68 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
         }
     }
     holds.problems = problems;
+}
+
+/// Shows things in the slots of the figures they are stuck to, and not in
+/// their own places meanwhile. (What is worked out from them goes on as if
+/// they were in those: they are seen in the same place.)
+fn in_slots(flat: &mut Flat, holds: &Holds) {
+    let mut there: BTreeMap<NodeId, Vec<(NodeId, Vec<(String, Param)>)>> = BTreeMap::new();
+    for m in holds.movers.iter().filter(|m| m.kind == Kind::Drawing) {
+        let Some(solved) = m.numbers.cell.solved.get() else {
+            continue;
+        };
+        if !solved.holds.iter().any(|h| h.slot) {
+            continue;
+        }
+        let own = held_id(&holds.scene.graphs[m.graph].prefix, &m.id);
+        let Some(source) = flat.doc.nodes.get(&own).and_then(|n| n.inputs.get("source")).cloned() else {
+            continue;
+        };
+        for (i, h) in solved.holds.iter().enumerate().filter(|(_, h)| h.slot) {
+            let slot = m
+                .lines
+                .iter()
+                .find(|l| l.hold.id == h.hold.id)
+                .and_then(|l| l.slot.as_ref());
+            let Some(slot) = slot else { continue };
+            let id = format!("{}{}", holds.scene.graphs[slot.graph].prefix, slot.holds());
+            there
+                .entry(id)
+                .or_default()
+                .push((source.clone(), solve::shown(&m.numbers.cell, Some(i))));
+        }
+        if let Some(n) = flat.doc.nodes.get_mut(&own) {
+            n.params.extend(solve::shown(&m.numbers.cell, None));
+        }
+    }
+    for (id, things) in there {
+        // (Nothing shows the figure.)
+        if !flat.doc.nodes.contains_key(&id) {
+            continue;
+        }
+        let last = things.len() - 1;
+        let mut under: Option<NodeId> = None;
+        for (k, (source, params)) in things.into_iter().enumerate() {
+            let mut n = node("transform", [], [("source", source)]);
+            n.params.extend(params);
+            let alone = last == 0;
+            let own = if alone { id.clone() } else { format!("{id}/{k}") };
+            flat.doc.nodes.insert(own.clone(), n);
+            // (It is worked out on the film's clock.)
+            flat.chains.remove(&own);
+            let Some(bg) = under.replace(own.clone()) else { continue };
+            let link = if k == last {
+                id.clone()
+            } else {
+                format!("{id}/{k}/__over")
+            };
+            let over = node("over", [], [("fg", own), ("bg", bg)]);
+            flat.doc.nodes.insert(link.clone(), over);
+            flat.chains.remove(&link);
+            under = Some(link);
+        }
+    }
 }
 
 /// Things with a transform of their own over them.
@@ -893,7 +1058,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     }
     // (What a line sticks, what it is stuck to, the node that shows that, and
     // for a camera how it sees it.)
-    type Read = (Hold, Point, Point, Option<NodeId>, Option<(Beside, Spot)>);
+    type Read = (Hold, Point, Point, Option<NodeId>, Option<(Beside, Spot)>, bool);
     let mut read: Vec<Read> = Vec::new();
     let list = m.lines.first().map_or(0, |l| l.graph);
     let mut spared = false;
@@ -969,7 +1134,7 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                         }
                     }
                 }
-                read.push((hold, by, to, top, look))
+                read.push((hold, by, to, top, look, l.slot.is_some()))
             }
             Err(_) if l.key.is_none() && left_out(&l.hold.to) => {}
             Err(why) => match acts::missing(laid, m, l, me, why) {
@@ -983,13 +1148,14 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     let (ways, by_way) = ways(laid, me, &ends, &scene.graphs[list].chain);
     let mut holds: Vec<Held> = Vec::new();
     let mut depths: Vec<Option<Spot>> = Vec::new();
-    for (k, (hold, by, to, _, look)) in read.into_iter().enumerate() {
+    for (k, (hold, by, to, _, look, slot)) in read.into_iter().enumerate() {
         let (beside, depth) = match look {
             // (A camera's own layer is the same by any way it is seen.)
             Some((b, d)) => (vec![b; by_way.len()], Some(d)),
             None => (by_way.iter().map(|b| b[k].clone()).collect(), None),
         };
-        let held = Held::new(hold, beside, to, by);
+        let mut held = Held::new(hold, beside, to, by);
+        held.slot = slot;
         if let Some((id, op)) = held.lost() {
             problems.push(Problem {
                 node: held.hold.id.clone(),

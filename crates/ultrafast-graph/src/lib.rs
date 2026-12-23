@@ -24,6 +24,7 @@ pub mod settings;
 pub mod snap;
 mod stop;
 mod timing;
+pub mod used;
 mod vals;
 
 pub use canonical::canonical_json;

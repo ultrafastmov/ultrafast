@@ -20,17 +20,17 @@ const JUST: f64 = 1e-3;
 /// A point of a figure's arm: the graph and node of the figure, the top of
 /// the arm, and the bone and point (px as drawn at rest) it is.
 #[derive(Debug, Clone, PartialEq)]
-struct Arm {
-    graph: usize,
-    rig: NodeId,
-    top: usize,
+pub(super) struct Arm {
+    pub graph: usize,
+    pub rig: NodeId,
+    pub top: usize,
     bone: usize,
     at: [f64; 2],
 }
 
 /// The point of a figure's arm that `part` of node `id` in graph `g` is,
 /// however it is wrapped.
-fn arm(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option<Arm> {
+pub(super) fn arm(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option<Arm> {
     let n = scene.node(g, id).filter(|_| depth <= 16)?;
     let (Part::Item(name) | Part::Point(name)) = part else {
         return None;

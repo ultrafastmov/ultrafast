@@ -636,6 +636,8 @@ pub(crate) struct Point {
     /// The line it is.
     pub line: Option<Arc<Vec<P>>>,
     pub bone: Option<OfBone>,
+    /// How large its thing is there, px across.
+    pub size: Option<f64>,
 }
 
 /// Ops that show their source where it is: what it has, they have.
@@ -1125,6 +1127,7 @@ impl<'a> Laid<'a> {
             angle: None,
             line: None,
             bone: None,
+            size: None,
         };
         if let Some(k) = scene.inside(g, id) {
             return self.point_inside(g, id, k, part, at, depth);
@@ -1143,15 +1146,19 @@ impl<'a> Laid<'a> {
                 if let (true, Some(value)) = (schema::is_point("rig", name), n.params.get(name.as_str())) {
                     return Ok(plain(Vec::new(), Some(Spot::new(value, &chain))));
                 }
-                let have: Vec<&str> = rig.bones().map(|b| b.0).collect();
+                let have: Vec<&str> = rig
+                    .bones()
+                    .map(|b| b.0)
+                    .enumerate()
+                    .filter(|(b, _)| !rig.is_slot(*b))
+                    .map(|(_, n)| n)
+                    .collect();
                 let near = closest(name, have.iter().copied());
                 return Err(format!("`{id}` has no bone `{name}`{near}; it has {}", have.join(", ")));
             };
-            let (from, end) = (rig.pivot(bone), rig.end(bone));
-            let long = (end[0] - from[0]).hypot(end[1] - from[1]) > 1e-9;
             return Ok(Point {
-                at: at.unwrap_or_else(|| Spot::fixed(end)),
-                angle: long.then(|| (end[1] - from[1]).atan2(end[0] - from[0]).to_degrees()),
+                at: at.unwrap_or_else(|| Spot::fixed(rig.end(bone))),
+                angle: rig.faces(bone),
                 bone: Some(OfBone {
                     graph: g,
                     rig_id: id.to_string(),
@@ -1279,6 +1286,7 @@ impl<'a> Laid<'a> {
         };
         // (What a bone faces is not what a point on it does.)
         p.angle = point.angle;
+        p.size = scene.doc.components[component].sizes.get(name).copied();
         if let Some(d) = &point.along {
             let lines = crate::geom::outline(d).map_err(|e| format!("`along` of `{name}`: {e}"))?;
             p.line = lines.into_iter().next().map(Arc::new);
