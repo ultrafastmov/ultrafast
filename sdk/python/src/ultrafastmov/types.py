@@ -160,7 +160,7 @@ class Node(TypedDict, total=False):
 
 
 class PointAlong(TypedDict, total=False):
-    along: str  # SVG path data, for a point that is a line
+    along: str  # SVG path data, for a point that is a line: what is stuck to it is at the nearest place on it, and a `position` that names it at `at`
     angle: float  # the way it faces, degrees
     at: Vec2  # px of what that moves
     on: str  # an inner node, `node#bone`, or an inner component's `node.point`
@@ -346,7 +346,7 @@ class PathParams(TypedDict, total=False):
     texture_angle: Union[float, Animated, ComponentParam]  # degrees: which way strokes, threads and hairs run. Default: 0.
     texture_color: Union[Color, Animated, ComponentParam]  # color of the marks (else darker and lighter paint)
     texture_scale: Union[float, Animated, ComponentParam]  # size of the marks. Default: 1.
-    to: Union[str, Animated, ComponentParam]  # SVG path data to morph toward; several separated by | to morph through each in turn
+    to: Union[str, Animated, ComponentParam]  # SVG path data to morph toward; several separated by | to morph through each in turn. Written with the same commands as `d`, each piece becomes the one at its place in there; else pieces are paired so that they move least, or by size
     tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
     tones_in: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
     toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.

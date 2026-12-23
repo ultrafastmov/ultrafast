@@ -224,7 +224,7 @@ export interface Mix {
 }
 
 export type Point = [number, number] | {
-  /** SVG path data, for a point that is a line */
+  /** SVG path data, for a point that is a line: what is stuck to it is at the nearest place on it, and a `position` that names it at `at` */
   along?: string;
   /** the way it faces, degrees */
   angle?: number;
@@ -736,7 +736,7 @@ export interface PathParams {
   texture_color?: Param<Color>;
   /** size of the marks. Default: 1. */
   texture_scale?: Param<number>;
-  /** SVG path data to morph toward; several separated by | to morph through each in turn */
+  /** SVG path data to morph toward; several separated by | to morph through each in turn. Written with the same commands as `d`, each piece becomes the one at its place in there; else pieces are paired so that they move least, or by size */
   to?: Param<string>;
   /** under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e" */
   tones?: Param<string>;

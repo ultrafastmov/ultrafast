@@ -2330,7 +2330,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "SVG path data to morph toward; several separated by | to morph through each in turn"
+                    "description": "SVG path data to morph toward; several separated by | to morph through each in turn. Written with the same commands as `d`, each piece becomes the one at its place in there; else pieces are paired so that they move least, or by size"
                   },
                   "tones": {
                     "anyOf": [
@@ -20006,7 +20006,7 @@
           "additionalProperties": false,
           "properties": {
             "along": {
-              "description": "SVG path data, for a point that is a line",
+              "description": "SVG path data, for a point that is a line: what is stuck to it is at the nearest place on it, and a `position` that names it at `at`",
               "type": "string"
             },
             "angle": {
