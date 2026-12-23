@@ -465,19 +465,31 @@ impl Rig {
                 down: down * (1.0 - upright) + squat * much * upright,
             }
         };
+        // (A shoulder that goes along is there with the rest of it.)
+        let from = |lean: f64, by: P| {
+            let d = sub(to, self.joint(a, body, lean, by).0);
+            sub(d, self.supple.along(d, long))
+        };
         let off = |u: f64| {
             let (lean, by) = self.bent(of(u), body);
-            length(sub(to, self.joint(a, body, lean, by).0)) / long.max(1e-9)
+            length(from(lean, by)) / long.max(1e-9)
         };
         // As far as is easy for an arm at first, then only as far as it must:
         // the more it leans, the more of its length its arm gives, all it may
         // by a small lean already. One lean that is enough for both, so a place
         // that comes nearer never needs more of it; and it starts and ends
         // without a jolt.
+        // (One that gets longer does so first, and bends its body little by
+        // little.)
         const EASY: f64 = 0.88;
+        let first = !does && self.supple.first();
+        let (easy, most, all) = match first {
+            true => (1.0, 0.97 + self.supple.longer, 0.3),
+            false => (EASY.min(most), most, 0.1),
+        };
         let gives = |x: f64| {
-            let u = (x / 0.1).clamp(0.0, 1.0);
-            EASY.min(most) + (most - EASY).max(0.0) * u * (2.0 - u)
+            let u = (x / all).clamp(0.0, 1.0);
+            easy + (most - easy).max(0.0) * u * (2.0 - u)
         };
         let forth = |dir: f64| {
             let x = enough(|x| off(dir * x) - gives(x));
@@ -486,7 +498,18 @@ impl Rig {
         // Toward it: ahead or below, unless it is well behind.
         let beyond = |x: f64, band: f64| smooth(x / (band * long.max(1e-9)) + 0.5);
         let back = beyond(-0.35 * long - d[0], 0.2) * beyond(0.5 * long - d[1], 0.8);
-        let ahead = if back < 1.0 { of(forth(1.0)) } else { none };
+        // (Up to what is high it doesn't lean: that takes it no nearer.)
+        let high = from(0.0, [0.0; 2]);
+        let high = if first {
+            smooth((-high[1] / length(high).max(1e-9) - 0.5) / 0.4)
+        } else {
+            0.0
+        };
+        let ahead = if back < 1.0 {
+            of(forth(1.0) * (1.0 - high))
+        } else {
+            none
+        };
         let behind = if back > 0.0 { forth(-1.0) } else { 0.0 };
         Bend {
             lean: ahead.lean * (1.0 - back) - behind * back,

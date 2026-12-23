@@ -83,6 +83,10 @@ pub(crate) struct Held {
     pub slides: Option<Point>,
     /// Where it has what it moves when it lets go.
     left: OnceLock<Affine>,
+    /// How much (0..1) a hand had it then.
+    had: OnceLock<f64>,
+    /// What [`Solved::slid`] says of the moment it takes it.
+    taken: OnceLock<(f64, f64)>,
     /// How much (0..1) a body leans for its hand there then.
     leans: OnceLock<f64>,
     /// What is drawn at the size it had when it was taken: that size, over
@@ -103,6 +107,8 @@ impl Held {
             upright: None,
             slides: None,
             left: OnceLock::new(),
+            had: OnceLock::new(),
+            taken: OnceLock::new(),
             leans: OnceLock::new(),
             size: OnceLock::new(),
         }
@@ -304,6 +310,26 @@ impl Solved {
     /// a thing it is nowhere near.
     pub fn taken(&self, i: usize, when: When) -> (P, f64) {
         let h = &self.holds[i];
+        let (mut q, mut much) = (self.own_place(i, when), 1.0);
+        if let Some(from) = self.others(i, when) {
+            // (On its way there it goes to where it will have it.)
+            let take = self.spans[i].from;
+            let (far, had) = match take.is_finite() && local(&self.list, when.t) < take {
+                true => kept(&h.taken, || self.slid(i, When::at(film_time(&self.list, take)))),
+                false => self.slid(i, when),
+            };
+            (q, much) = (mixed(from, q, far), had);
+        }
+        if let Some([x, y, ..]) = self.eval(&h.hold.offset, when).as_deref() {
+            let s = self.size(i, when);
+            q = [q[0] + x * s, q[1] + y * s];
+        }
+        (q, much)
+    }
+
+    /// The place hold `i` is told to put it, wherever a hand gets to.
+    fn own_place(&self, i: usize, when: When) -> P {
+        let h = &self.holds[i];
         let onto = self.onto(i, when);
         let at = match &h.to.line {
             None => h.to.at.at(when),
@@ -315,36 +341,41 @@ impl Solved {
                 }
             },
         };
-        let (q, much) = self.reached(i, when, apply(onto, at));
-        let q = match self.eval(&h.hold.offset, when).as_deref() {
-            Some([x, y, ..]) => {
-                let s = self.size(i, when);
-                [q[0] + x * s, q[1] + y * s]
-            }
-            _ => q,
-        };
-        (q, much)
+        apply(onto, at)
     }
 
-    /// The place a hand has a thing by, `q` or as near to it as it gets on the
-    /// way from where the other hand has it, and how much it has it: not when
-    /// it doesn't even get to where the other one is.
-    fn reached(&self, i: usize, when: When, q: P) -> (P, f64) {
-        let (Moves::Limb { rig, top, chain, .. }, Some(other)) = (&self.moves, &self.holds[i].slides) else {
-            return (q, 1.0);
-        };
+    /// Where the other hand has what this one has too.
+    fn others(&self, i: usize, when: When) -> Option<P> {
+        let other = self.holds[i].slides.as_ref()?;
         let onto = self.across(i, when).mul(product(&other.steps, &self.fmt, when));
-        let from = apply(onto, other.at.at(when));
-        let (at, long) = rig.shoulder(*top, local(chain, when.t));
-        let far = |f: f64| {
-            let p = mixed(from, q, f);
-            (p[0] - at[0]).hypot(p[1] - at[1]) - 1.1 * long
+        Some(apply(onto, other.at.at(when)))
+    }
+
+    /// How far (0..1) from where the other hand has it to its own place on it a
+    /// hand gets, and how much it has it: not when it doesn't even get to where
+    /// the other one is.
+    fn slid(&self, i: usize, when: When) -> (f64, f64) {
+        let (Moves::Limb { rig, top, chain, .. }, Some(from)) = (&self.moves, self.others(i, when)) else {
+            return (1.0, 1.0);
         };
+        let q = self.own_place(i, when);
+        let (at, [long, most]) = rig.shoulder(*top, local(chain, when.t));
+        let long = long.max(1e-9);
+        let off = |p: P| (p[0] - at[0]).hypot(p[1] - at[1]);
+        let ease = |x: f64| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        // (It stretches out after what is ahead of it, not across its body to
+        // what the other hand has down by its side.)
+        let has = off(from);
+        let ahead = ease((0.94 - (from[1] - at[1]) / has.max(1e-9)) / 0.2);
+        let other = ease(((1.1 + 0.6 * ahead) * long - has) / ((0.12 + 0.23 * ahead) * long));
+        let much = other.max(ease((1.22 * long - off(q)) / (0.12 * long)));
+        let far = |f: f64| off(mixed(from, q, f)) - 1.1 * most;
         if far(1.0) <= 0.0 {
-            return (q, 1.0);
+            return (1.0, much);
         }
-        let near = (-far(0.0) / (0.12 * long.max(1e-9))).clamp(0.0, 1.0);
-        let much = near * near * (3.0 - 2.0 * near);
         // (Out of reach where it ends, leaning a little, and in reach somewhere
         // before, or nowhere.)
         let (mut a, mut b) = (0.0, 1.0);
@@ -352,7 +383,7 @@ impl Solved {
             let f = 0.5 * (a + b);
             if far(f) <= 0.0 { a = f } else { b = f }
         }
-        (mixed(from, q, a), much)
+        (a, much)
     }
 
     /// How large hold `i` has what it moves. It has the size it was taken
@@ -525,8 +556,9 @@ impl Solved {
             Stand::On(i) => Some(self.taken(i, when)),
             Stand::Left(i) => {
                 let left = kept(&self.holds[i].left, || self.let_go(i));
+                let had = kept(&self.holds[i].had, || self.taken(i, self.end(i)).1);
                 let moved = self.since(i, self.end(i), when);
-                Some((apply(moved.mul(left), [0.0; 2]), 1.0))
+                Some((apply(moved.mul(left), [0.0; 2]), had))
             }
         }
     }

@@ -93,6 +93,31 @@ pub(super) const OPS: &[OpSchema] = &[
                 "0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm",
             ),
             (
+                "stretch",
+                "number",
+                "1",
+                "how much longer than drawn an arm may get for what is a little out of reach, before the body leans; people: 1.15",
+            ),
+            (
+                "rise",
+                "number",
+                "0",
+                "0..1, how much a shoulder goes up with an arm that is up, and out after a hand; people: 1",
+            ),
+            (
+                "elbows",
+                "enum(back|free)",
+                "back",
+                "back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other",
+            ),
+            (
+                "elbow_near",
+                "number",
+                "by `elbows`",
+                "the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it",
+            ),
+            ("elbow_far", "number", "by `elbows`", "the same of the far arm"),
+            (
                 "grip_*",
                 "number",
                 "by itself",
@@ -204,6 +229,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a bone: 0..1, how much it hangs straight down however what holds it leans (a cape, a braid, a sword); a long skirt that hangs from the hips (under 1), past the knees and over the front of the legs as drawn, lies over the thighs as the figure sits or crouches; a coat's skirts (to the knees, or open in front) hang as drawn",
             ),
             ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
+            (
+                "yields",
+                "bool",
+                "false",
+                "a pose: an arm keeps it only as far as no other pose has that arm (how it holds a cup while it does nothing else)",
+            ),
             (
                 "do",
                 "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
