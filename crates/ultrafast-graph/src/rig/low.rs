@@ -420,15 +420,22 @@ impl Rig {
     }
 
     /// Where a hand with nothing to do is as it lies (own px), and how much:
-    /// on its belly, beside it, or, on its front, before its shoulders.
-    pub(super) fn lies_with(&self, side: usize, arm: usize, body: &Body, low: &Low) -> Option<End> {
+    /// flat on its belly, beside it, or, on its front, before its shoulders.
+    pub(super) fn lies_with(&self, side: usize, arm: usize, body: &Body, low: &Low, t: f64) -> Option<End> {
         let much = (low.lies.abs() / FRAC_PI_2).min(1.0);
         let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
         let hips = add(self.parts.hip, low.by);
         let long = self.parts.arm;
         let to = match (low.lies > 0.0, side) {
             (true, 0) => [hips[0] + 0.85 * self.depth(), hips[1] - 0.24 * self.parts.leg],
-            (true, _) => [shoulder[0], shoulder[1] + 0.98 * long],
+            // (All but straight: an elbow that bends goes into the ground.)
+            (true, _) => {
+                let hand = self.grasps(arm, &body.turn, t).map_or(0.0, |(fore, palm)| {
+                    let elbow = self.bones[fore].pivot;
+                    length(sub(elbow, self.bones[arm].pivot)) + length(sub(palm, elbow))
+                });
+                [shoulder[0], shoulder[1] + 0.995 * hand.max(long)]
+            }
             // Its elbow and forearm on the ground before it.
             (false, _) => {
                 let up = add(hips, turned(sub(shoulder, hips), -low.lies));
@@ -441,7 +448,18 @@ impl Rig {
                 add(hips, turned(sub([up[0] + ahead, on], hips), low.lies))
             }
         };
-        (much > 0.0).then_some(End { to, much, pitch: None })
+        let pitch = (low.lies > 0.0 && side == 0).then_some(0.0);
+        (much > 0.0).then_some(End { to, much, pitch })
+    }
+
+    /// How the hand of an arm that rests on the belly of what lies is turned
+    /// there, as `level` says it.
+    pub(super) fn laid(&self, arm: usize, body: &Body, t: f64) -> Option<(usize, f64, f64)> {
+        let on = body.rests[arm]?;
+        let turn = on.pitch?;
+        let hand = self.child[self.child[arm]?]?;
+        let (lies, _) = self.lying(t)?;
+        Some((hand, turn, on.much * smooth(lies.abs() / FRAC_PI_2)))
     }
 
     /// Where a hand rests that would on its leg (at `on`): where what it sits
@@ -875,6 +893,32 @@ mod tests {
         close(head, [115.0, -20.0], 0.5);
         assert!(knee(&r, 1.0)[0].abs() < 5.0 && knee(&r, 1.0)[1] < -5.0);
         assert!(feet(&r, 1.0).iter().all(|f| (-56.0..-48.0).contains(&f[0])));
+    }
+
+    /// On its back the far arm lies along it, all but straight however long
+    /// its hand is, and the near hand turns to be flat on the belly.
+    #[test]
+    fn on_its_back_no_elbow_is_in_the_ground_and_a_hand_is_flat_on_the_belly() {
+        for long in [6.0, 18.0] {
+            let tip = -90.0 + long;
+            let hand = |id: &str, on: &str| {
+                format!(r#"{{"id":"{id}","parent":"{on}","pivot":[0,-90],"tip":[0,{tip}],"source":"a"}}"#)
+            };
+            let hands = [hand("hand_n", "fore"), hand("hand_f", "fore_f")].join(",");
+            let r = does("", &format!(r#"{hands},{{"do":"lie"}}"#));
+            let shoulder = spot(&r, "arm_f", [0.0, -150.0], 1.0);
+            let elbow = spot(&r, "fore_f", [0.0, -120.0], 1.0);
+            let palm = spot(&r, "hand_f", [0.0, tip], 1.0);
+            let level = (shoulder[1] + palm[1]) / 2.0;
+            assert!((elbow[1] - level).abs() < 4.5, "{shoulder:?} {elbow:?} {palm:?}");
+            assert!(palm[0] - shoulder[0] > 0.98 * (60.0 + long), "{palm:?}");
+            // (As flat as a wrist lets it: along the body, toward its feet.)
+            let way = sub(
+                spot(&r, "hand_n", [0.0, -80.0], 1.0),
+                spot(&r, "hand_n", [0.0, -90.0], 1.0),
+            );
+            assert!(way[0] > 6.0, "{way:?}");
+        }
     }
 
     /// One low thing after another, it doesn't get up in between: the last

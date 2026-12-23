@@ -724,8 +724,9 @@ impl Rig {
                 mid(on, hangs, folded.max(takes(side)))
             });
             let sat = on.map(|to| (self.armrest(side, arm, to, body, t), sits));
-            let lies = self.lies_with(side, arm, body, &low).map(|e| (e.to, e.much));
-            let on = match (sat, lies) {
+            let lies = self.lies_with(side, arm, body, &low, t);
+            let pitch = lies.as_ref().and_then(|e| e.pitch);
+            let on = match (sat, lies.map(|e| (e.to, e.much))) {
                 (Some((a, x)), Some((b, y))) => Some((mid(a, b, y / (x + y)), (x + y).min(1.0))),
                 (one, other) => one.or(other),
             };
@@ -734,7 +735,7 @@ impl Rig {
             };
             let much = much * free;
             if much > 0.0 {
-                body.rests[arm] = Some(End { to, much, pitch: None });
+                body.rests[arm] = Some(End { to, much, pitch });
             }
         }
     }

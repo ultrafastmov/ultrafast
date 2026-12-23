@@ -2189,7 +2189,10 @@ impl Rig {
         let much = self.num("look_amount", t, 1.0);
         let blink = self.num("blink", t, 0.0) * self.lids(t);
         let mouth = self.open(t);
-        let levels = self.parts.arms.map(|a| self.level(a.filter(|_| how.ends)?, t));
+        let levels = self.parts.arms.map(|a| {
+            let a = a.filter(|_| how.ends)?;
+            self.level(a, t).or_else(|| self.laid(a, body, t))
+        });
         for &b in &self.order {
             if how.only.is_some_and(|o| !o[b]) {
                 continue;
