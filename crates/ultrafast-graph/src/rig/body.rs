@@ -550,12 +550,9 @@ impl Rig {
         }
         ASKED.with_borrow_mut(|all| all.push((k, t, false)));
         let along = by.beside(t, || {
-            // (What is known asks for nothing: whether it would is found out
-            // afresh.)
-            let (_, round) = match by.knows(t) {
-                true => computed::probe(|| computed::afresh(told)),
-                false => computed::probe(told),
-            };
+            // (What is known asks for nothing, and another thread may find it
+            // out meanwhile: whether it would ask is found out afresh.)
+            let (_, round) = computed::probe(|| computed::afresh(told));
             let own = ASKED.with_borrow(|all| all.last().is_some_and(|x| x.2));
             match (round, own) {
                 (true, _) => None,

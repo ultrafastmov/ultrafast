@@ -218,12 +218,6 @@ impl Shared {
         })
     }
 
-    /// Whether what it is at `t` was worked out before: then asking for it
-    /// asks for nothing else.
-    pub fn knows(&self, t: f64) -> bool {
-        self.known(t.to_bits()).is_some()
-    }
-
     /// A number that goes with what it is at `t`, worked out once (none: it
     /// depends on who asks).
     pub fn beside(&self, t: f64, work: impl FnOnce() -> Option<f64>) -> Option<f64> {

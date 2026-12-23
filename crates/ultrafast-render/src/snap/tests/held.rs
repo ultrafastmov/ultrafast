@@ -323,3 +323,42 @@ fn a_thing_for_two_hands_is_in_both() {
     // Put down on a spot, it stands on it.
     assert!(far(lands_by(&flat, "sack/c", "bag/__held", [0.0, 0.0], 3.5), [800.0, 800.0]) < 1e-6);
 }
+
+/// A hand on what the other one holds goes along with the body, which leans
+/// for neither: whoever asks for what first, and whatever other threads find
+/// out meanwhile.
+#[test]
+fn hands_are_where_they_are_whoever_asks_first() {
+    let mut parts = parts();
+    parts["sack"]["points"]["grip_far"] = json!([75, -60]);
+    let nodes = json!({
+        "sack": {"op": "sack"},
+        "man": {"op": "person", "params": {"position": [700, 900], "breathe": 1}, "items": [{"do": "hold", "what": "sack"}]},
+        "out": {"op": "over", "inputs": {"in0": "man", "in1": "sack"}},
+    });
+    let doc = film(nodes, parts);
+    let at = |flat: &Flat, what: usize, t: f64| match what {
+        0 => lands(flat, "man/hand", [40.0, -190.0], t),
+        1 => lands_by(flat, "man/far", "hand_far", [20.0, -190.0], t),
+        2 => lands_by(flat, "sack/c", "man/figure/__slot", [-20.0, -10.0], t),
+        _ => lands(flat, "man/skull", [0.0, -280.0], t),
+    };
+    let times: Vec<f64> = (0..240).map(|k| k as f64 / 60.0).collect();
+    let flat = laid(&doc);
+    let alone: Vec<[P; 4]> = times.iter().map(|t| [0, 1, 2, 3].map(|k| at(&flat, k, *t))).collect();
+    let flat = laid(&doc);
+    std::thread::scope(|s| {
+        for first in 0..4 {
+            let (flat, times, alone, at) = (&flat, &times, &alone, &at);
+            s.spawn(move || {
+                for (t, want) in times.iter().zip(alone) {
+                    for k in 0..4 {
+                        let k = (first + k) % 4;
+                        let d = far(at(flat, k, *t), want[k]);
+                        assert!(d < 1e-6, "{k} is {d} px off at {t}");
+                    }
+                }
+            });
+        }
+    });
+}
