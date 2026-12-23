@@ -1,15 +1,19 @@
 //! What figures have: what one is given on an input that a slot of its rig
 //! shows is stuck to the slot's point ([`given`]), who has a thing in a hand
 //! has the setting for how that is held (`cup_near`) at 1 for as long, and who
-//! wears one has the setting for where (`wears_head`) ([`styles`]).
+//! wears one has the setting for where (`wears_head`) ([`styles`]). What is
+//! held has the setting for how far that turns it (`turned_by`) ([`turned`]).
 
 use super::hands;
 use super::places::{Scene, film_time, local};
+use super::solve::Turned;
+use super::{Kind, Mover, nodes_mut};
 use std::collections::{BTreeMap, BTreeSet};
+use ultrafast_graph::computed::{Computed, Shared};
 use ultrafast_graph::rig::{is_slot, slot_names};
 use ultrafast_graph::snap::{Hold, Name, Part, To};
 use ultrafast_graph::used::{GRIP, part_of, sided};
-use ultrafast_graph::{Component, Document, Ease, Item, Key, Node, NodeId, Param};
+use ultrafast_graph::{Component, Document, Ease, Item, Key, Node, NodeId, Param, Timing};
 
 /// Ends the id of a list that sticks what an instance is given to it.
 const GIVEN: &str = "/__given";
@@ -20,12 +24,28 @@ const DONE: f64 = 0.35;
 /// Begins the setting of a figure that is 1 while a thing sits on a point of
 /// it: `wears_head` while a hat does.
 const WEARS: &str = "wears_";
+/// The setting of a part that is how far what has it turns it: degrees
+/// clockwise in the picture, as it is drawn before it is mirrored. A jug's
+/// stream still falls straight down.
+const TURNED: &str = "turned_by";
 
 /// Whether any part of `doc` says how it is used, or any figure has a place
 /// for it.
 pub(crate) fn used_by(doc: &Document) -> bool {
     let slots = |nodes: &BTreeMap<NodeId, Node>| nodes.values().any(|n| n.op == "rig" && n.items.iter().any(is_slot));
-    slots(&doc.nodes) || doc.components.values().any(|c| c.tells() || slots(&c.nodes)) || wearing(doc).next().is_some()
+    slots(&doc.nodes)
+        || doc
+            .components
+            .values()
+            .any(|c| c.tells() || c.params.contains_key(TURNED) || slots(&c.nodes))
+        || wearing(doc).next().is_some()
+}
+
+/// Whether a node reads how far what has it turns it: each instance of a part
+/// is turned on its own.
+pub(crate) fn reads_turn(n: &Node) -> bool {
+    let mut all = n.params.values().chain(n.items.iter().flat_map(|i| i.params.values()));
+    all.any(|p| p.settings().contains(&TURNED))
 }
 
 /// The settings figures have for things on them.
@@ -41,7 +61,9 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     let all = words
         .into_iter()
         .flat_map(|w| ["near", "far"].map(|side| format!("{w}_{side}")));
-    all.filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
+    let turned = std::iter::once(TURNED.to_string());
+    all.chain(turned)
+        .filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
         .chain(wearing(doc).cloned())
         .collect()
 }
@@ -69,6 +91,13 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
         return scene.doc;
     }
     let held = styles(&scene, later);
+    // (How far what lines move is turned isn't known yet: see [`turned`].)
+    let moved: BTreeSet<String> = scene
+        .graphs
+        .iter()
+        .filter(|g| g.of.as_ref().is_some_and(|(up, at)| is_moved(&scene, *up, at)))
+        .filter_map(|g| g.component.clone())
+        .collect();
     let mut d = scene.doc;
     for (component, name, value) in held {
         if let Some(c) = d.components.get_mut(&component) {
@@ -76,8 +105,11 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
         }
     }
     // Now they are known.
-    for c in d.components.values_mut() {
-        let values = c.params.clone();
+    for (name, c) in &mut d.components {
+        let mut values = c.params.clone();
+        if moved.contains(name) {
+            values.remove(TURNED);
+        }
         if !later.iter().any(|k| values.contains_key(k)) {
             continue;
         }
@@ -94,6 +126,49 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
         }
     }
     d
+}
+
+/// Tells the parts lines move how far those turn them.
+pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
+    for m in movers.iter().filter(|m| m.kind == Kind::Drawing) {
+        let Some(k) = scene.inside(m.graph, &m.id) else {
+            continue;
+        };
+        let graph = &scene.graphs[k];
+        let Some(c) = graph.component.as_ref().and_then(|c| d.components.get_mut(c)) else {
+            continue;
+        };
+        // (Its own copy, when anything in it reads that.)
+        if !c.params.contains_key(TURNED) || !c.nodes.values().any(reads_turn) {
+            continue;
+        }
+        let by = |chain: Vec<Timing>| {
+            let of = Shared::new(Turned {
+                numbers: m.numbers.shared.clone(),
+                chain,
+            });
+            Param::Computed(Computed { of, from: 0, len: 1 })
+        };
+        let mut values = c.params.clone();
+        for (id, n) in &mut c.nodes {
+            if !reads_turn(n) {
+                continue;
+            }
+            values.insert(TURNED.into(), by(scene.clock(k, id)));
+            let params = n.params.values_mut();
+            for v in params.chain(n.items.iter_mut().flat_map(|i| i.params.values_mut())) {
+                if v.settings().contains(&TURNED)
+                    && let Ok(with) = v.with_settings(&values)
+                {
+                    *v = with;
+                }
+            }
+        }
+        let chain = graph.chain.clone();
+        if let Some(n) = nodes_mut(d, scene.graphs[m.graph].component.as_deref()).get_mut(&m.id) {
+            n.params.entry(TURNED.into()).or_insert_with(|| by(chain));
+        }
+    }
 }
 
 /// Lists that stick what instances are given to the points of the slots that

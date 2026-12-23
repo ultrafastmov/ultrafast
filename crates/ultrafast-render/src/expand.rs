@@ -381,7 +381,10 @@ impl Expander<'_> {
         // wherever they are.
         let later = snap::held::settings(doc);
         let mut own = specialize::per_instance(doc, &snap::Given::of(doc), &later, |n| {
-            PER_INSTANCE.contains(&n.op.as_str()) || effects::is(&n.op) || snap::used_by_node(n)
+            PER_INSTANCE.contains(&n.op.as_str())
+                || effects::is(&n.op)
+                || snap::used_by_node(n)
+                || snap::held::reads_turn(n)
         });
         // Cues are read before nodes that expand from their times.
         if doc.uses_cues() {

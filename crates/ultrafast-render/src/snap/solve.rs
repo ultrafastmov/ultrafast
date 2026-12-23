@@ -869,6 +869,38 @@ impl Motion for Shown {
     }
 }
 
+/// How far what has a thing turns it: degrees clockwise in the picture, as it
+/// is drawn before it is mirrored.
+pub(crate) struct Turned {
+    /// The numbers of the transform over it, on the film's clock.
+    pub numbers: Arc<Shared>,
+    /// The clock of who asks.
+    pub chain: Vec<Timing>,
+}
+
+impl Turned {
+    fn of(v: &[f64]) -> f64 {
+        let &[_, _, turn, skew, sx, sy] = v else { return 0.0 };
+        let m = Affine::rotate(turn.to_radians())
+            .mul(Affine::skew_x(skew.to_radians()))
+            .mul(Affine::scale(sx, sy));
+        // (Where the picture's down is in what it draws.)
+        let Some(back) = m.inverse() else { return 0.0 };
+        let (x, y) = back.apply(0.0, 1.0);
+        x.atan2(y).to_degrees()
+    }
+}
+
+impl Motion for Turned {
+    fn at(&self, t: f64) -> Vec<f64> {
+        vec![Turned::of(&self.numbers.at(film_time(&self.chain, t)))]
+    }
+
+    fn rest(&self, _: f64) -> Vec<f64> {
+        vec![0.0]
+    }
+}
+
 /// The params of a transform over a thing that slots show: in slot `slot`, or
 /// in its own place.
 pub(crate) fn shown(cell: &Arc<Cell>, slot: Option<usize>) -> Vec<(String, Param)> {

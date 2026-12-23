@@ -399,3 +399,70 @@ fn a_figure_knows_what_it_wears() {
     let lies = json!([{"what": "stone1.grip", "to": "man.head"}]);
     assert_eq!(hair("", lies, &[0.0, 2.0]), [1.0, 1.0]);
 }
+
+/// What has a thing turns it, and it is told how far: what falls out of a jug
+/// still falls straight down.
+#[test]
+fn a_thing_knows_how_far_it_is_turned() {
+    let mut parts = parts();
+    // (Its stream goes back the way it was turned, in the jug's own graph or
+    // in a part of its own.)
+    let back = |source: &str| {
+        json!({"op": "transform", "inputs": {"source": source}, "params": {
+            "anchor": [0, -20], "position": [0, -20], "rotation": {"expr": "0 - $turned_by"}}})
+    };
+    let jug = |stream: Json| {
+        json!({
+            "output": "both", "held": "tool", "params": {"turned_by": 0},
+            "points": {"grip": {"at": [0, -8], "angle": -90}, "foot": [0, 0]},
+            "nodes": {"c": art(), "drops": art(), "stream": stream,
+                "both": {"op": "over", "inputs": {"bg": "c", "fg": "stream"}}},
+        })
+    };
+    parts["jug"] = jug(back("drops"));
+    parts["falls"] = json!({"output": "s", "params": {"turned_by": 0}, "nodes": {"d": art(), "s": back("d")}});
+    parts["can"] = jug(json!({"op": "falls", "params": {"turned_by": "$turned_by"}}));
+    let doc = film(
+        json!({
+            "jug1": {"op": "jug", "timing": {"offset": 0.5}}, "can1": {"op": "can"},
+            "jug2": {"op": "jug", "params": {"turned_by": 30}}, "jug3": {"op": "jug"}, "jug4": {"op": "jug"},
+            "man": {"op": "person", "inputs": {"holds": "jug1", "holds_far": "can1"},
+                "params": {"position": [700, 900], "scale": 1.5, "flip": true,
+                    "turn_arm_near": {"keys": [[0, 0], [4, -100]]}, "turn_arm_far": {"keys": [[0, -50], [4, 40]]}}},
+            "other": {"op": "person", "params": {"position": [1200, 900], "turn_arm_near": {"keys": [[0, 0], [4, -100]]}}},
+            "on": {"op": "snap", "items": [
+                {"what": "jug3.grip", "to": "other.grip_near", "turn": true, "from": 1, "until": 3}]},
+            "far": {"op": "over", "inputs": {"bg": "man", "fg": "other"}},
+            "own": {"op": "over", "inputs": {"in0": "far", "in1": "jug2", "in2": "jug3", "in3": "jug4"}},
+            "out": {"op": "opacity", "inputs": {"source": "own"}},
+        }),
+        parts,
+    );
+    let flat = laid(&doc);
+    let down = |id: &str, t: f64| {
+        let at = |p: P| lands(&flat, id, p, t);
+        let (a, b) = (at([0.0, 0.0]), at([0.0, 10.0]));
+        (b[0] - a[0]).atan2(b[1] - a[1]).to_degrees()
+    };
+    let mut most: f64 = 0.0;
+    for k in 0..240 {
+        let t = k as f64 / 60.0;
+        for (jug, stream) in [
+            ("jug1/c", "jug1/drops"),
+            ("can1/c", "can1/stream/d"),
+            ("jug3/c", "jug3/drops"),
+        ] {
+            most = most.max(down(jug, t).abs());
+            assert!(
+                down(stream, t).abs() < 1e-6,
+                "{stream} falls {} degrees off at {t}",
+                down(stream, t)
+            );
+        }
+        // (One that says so itself is turned as it says; one that nothing has
+        // isn't.)
+        assert!((down("jug2/drops", t) - 30.0).abs() < 1e-6, "at {t}");
+        assert!(down("jug4/drops", t).abs() < 1e-6, "at {t}");
+    }
+    assert!(most > 80.0, "they turn: {most}");
+}
