@@ -85,7 +85,10 @@ bones, back to front, then its poses, then what it does.
   `raised` (`{ "id": "arm_over", "parent": "arm_near", "pivot": [0, -252],
   "source": "arm", "raised": "arm_near" }`); it shows only while the arm is up.
 - `drape: 1` on skirts, robes, cloaks; `hang` on swords and braids; `lag` on
-  tails and hair.
+  tails and hair. Give what hangs its `tip` (its end): sitting, crouching or
+  bowing, long cloth then lies on the ground and a sword (`hang: 1`) turns up.
+- A stick or staff in a hand: its own bone, its `tip` its foot, `stands: true`.
+  When its owner sits down it slides up through the hand, not into the ground.
 - Walk with `gait: "walk"` and `travel` in px, and leave `stride` out: it steps
   as fast as it goes, as people do (about two steps a second at a usual pace,
   slower and shorter steps slowly), its arms swing against its legs, its body

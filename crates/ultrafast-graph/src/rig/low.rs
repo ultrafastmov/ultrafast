@@ -198,12 +198,25 @@ impl Rig {
         self.lows().any(|(_, way)| way.lies())
     }
 
+    /// Whether it ever gets lower than it stands.
+    pub(super) fn gets_down(&self) -> bool {
+        self.lows().next().is_some()
+    }
+
     /// Whether bone `b` is cloth that hangs, but over no leg (a coat's tails,
-    /// a cape), on a figure that gets so low that it lies on the ground.
+    /// a cape), on a figure that gets so low that it lies on the ground: on a
+    /// seat, or as it crouches, only what goes far down as it stands; as it
+    /// bows, what all but gets there from its shoulders.
     pub(super) fn tail(&self, b: usize) -> bool {
         let bone = &self.bones[b];
-        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0 && bone.tip.is_some();
-        cloth && self.lows().any(|(_, way)| way != Way::Seat) && !self.skirt(b)
+        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0;
+        let Some(tip) = bone.tip.filter(|_| cloth) else {
+            return false;
+        };
+        let ends = |high: f64| tip[1] > -high * self.parts.leg;
+        let low = self.lows().any(|(_, way)| way != Way::Seat);
+        let shoulders = bone.pivot[1] < self.parts.hip[1] - 0.2 * self.parts.leg;
+        (low || ends(0.4) && self.ever_sits() || ends(0.12) && shoulders) && !self.skirt(b)
     }
 
     /// How low it is at `t`.
@@ -973,6 +986,47 @@ mod tests {
         close(near(&busy, 3.0), near(&plain, 3.0), 1.0);
     }
 
+    #[test]
+    fn a_stick_slides_up_through_the_hand_of_who_sits_down() {
+        let stick = |more: &str| {
+            format!(r#"{{"id":"stick","parent":"fore","pivot":[0,-90],"tip":[0,0],"source":"a","stands":true{more}}}"#)
+        };
+        for (more, chair) in [("", true), (r#","hang":1"#, true), ("", false), (r#","hang":1"#, false)] {
+            let act = if chair { r#""to":[-48,-50]"# } else { r#""how":"floor""# };
+            let r = does("", &format!(r#"{},{{"do":"sit",{act},"at":3}}"#, stick(more)));
+            let foot = |t: f64| spot(&r, "stick", [0.0; 2], t);
+            // As drawn while it stands.
+            close(foot(0.5), [0.0; 2], 0.5);
+            for t in (0..60).map(|k| 0.1 * k as f64) {
+                assert!(foot(t)[1] < 0.6, "{more} at {t}: {:?}", foot(t));
+            }
+            // With its hand that low one that hangs stands on the ground, and
+            // is still in the hand.
+            let (f, held) = (foot(5.0), near(&r, 5.0));
+            if !more.is_empty() && !chair {
+                assert!(f[1] > -0.6 && (f[0] - held[0]).abs() < 0.5, "{f:?} {held:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sword_turns_up_behind_who_sits_on_the_ground() {
+        let sword = r#"{"id":"sword","parent":"torso","pivot":[5,-110],"tip":[-30,-40],"hang":1,"source":"a"}"#;
+        let r = does("", &format!(r#"{sword},{{"do":"sit","how":"floor","at":3}}"#));
+        let end = |t: f64| spot(&r, "sword", [-30.0, -40.0], t);
+        close(end(0.5), [-30.0, -40.0], 0.5);
+        for t in (0..60).map(|k| 0.1 * k as f64) {
+            assert!(end(t)[1] < 0.6, "at {t}: {:?}", end(t));
+        }
+        // Its end on the ground, further behind than it hung.
+        let hilt = spot(&r, "sword", [5.0, -110.0], 5.0);
+        assert!(
+            end(5.0)[1] > -0.6 && end(5.0)[0] < hilt[0] - 60.0,
+            "{hilt:?} {:?}",
+            end(5.0)
+        );
+    }
+
     /// The hips' `tip` says how far under them it sits, all of it on the
     /// ground; a seat gives a little.
     #[test]
@@ -1008,12 +1062,18 @@ mod tests {
         let act = r#"{"do":"sit","how":"floor","at":3}"#;
         // Standing it is as drawn; on the ground it goes down that far, and
         // then along it, behind.
-        assert_eq!(drape(act, 0.5)[13], 0.0);
+        assert_eq!(drape(act, 0.5)[7], 0.0);
         let d = drape(act, 4.0);
         assert!((d[13], d[7]) == (1.0, 1.0) && (40.0..80.0).contains(&d[2]), "{d:?}");
         assert!((d[4] + FRAC_PI_2).abs() < 0.2, "{d:?}");
-        // On a chair it hangs as it is drawn.
-        let r = does("", &format!(r#"{cape},{{"do":"sit","to":[-48,-50]}}"#));
+        // On a chair too.
+        let chair = r#"{"do":"sit","to":[-48,-50],"at":3}"#;
+        assert_eq!(drape(chair, 0.5)[7], 0.0);
+        let d = drape(chair, 5.0);
+        assert!((d[13], d[7]) == (1.0, 1.0) && (90.0..120.0).contains(&d[2]), "{d:?}");
+        // There a short one hangs as it is drawn.
+        let short = cape.replace("-5]", "-50]");
+        let r = does("", &format!("{short},{chair}"));
         assert_eq!(r.draped().count(), 0);
     }
 }

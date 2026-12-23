@@ -279,6 +279,8 @@ struct Bone {
     breath: f64,
     /// The upper bone of an arm: this shows only while that is up.
     raised: Option<usize>,
+    /// A stick, its tip its foot: that goes in no ground.
+    stands: bool,
     turn: Option<Param>,
     shift: Option<Param>,
     reach: Option<(Param, Option<Param>)>,
@@ -314,6 +316,7 @@ impl Bone {
             mouth: false,
             breath: 0.0,
             raised: None,
+            stands: false,
             turn: None,
             shift: None,
             reach: None,
@@ -443,7 +446,7 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
     "parent", "pivot", "tip", "angle", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink",
-    "mouth", "breath", "raised",
+    "mouth", "breath", "raised", "stands",
 ];
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
@@ -640,6 +643,7 @@ impl Rig {
                 mouth: on(p, "mouth").unwrap_or(false),
                 breath,
                 raised,
+                stands: on(p, "stands").unwrap_or(false),
                 turn: of("turn_"),
                 shift: of("move_"),
                 reach: of("reach_").map(|r| (r, of("reach_mix_"))),
@@ -2282,6 +2286,11 @@ impl Rig {
                 turn: facing,
                 scale,
             };
+            match bone.tip.map(|tip| sub(tip, bone.pivot)) {
+                Some(foot) if bone.stands => out[b].at = self.on_its_foot(&out[b], foot, t),
+                Some(end) if bone.hang >= 1.0 && self.gets_down() => out[b].turn = self.turned_up(&out[b], end, t),
+                _ => {}
+            }
             // An arm that reaches, or a leg with a place for its foot.
             let reach = bone.reach.as_ref().filter(|_| how.reach).and_then(|(p, mix)| {
                 let w = mix.as_ref().and_then(|m| m.eval(t)).map_or(1.0, |v| v[0]);
@@ -2667,6 +2676,40 @@ impl Rig {
         }
     }
 
+    /// Where a stick has its pivot, its foot `foot` from there: through the
+    /// hand and up along itself, as far as that would be in the ground.
+    fn on_its_foot(&self, is: &Placed, foot: P, t: f64) -> P {
+        let (down, on) = self.ground(&self.low(t), t);
+        let dot = |a: P, b: P| a[0] * b[0] + a[1] * b[1];
+        let foot = turned([foot[0] * is.scale[0], foot[1] * is.scale[1]], is.turn);
+        let deep = dot(sub(add(is.at, foot), on), down);
+        let long = length(foot);
+        if deep <= 0.0 || long < 1e-9 {
+            return is.at;
+        }
+        let way = [foot[0] / long, foot[1] / long];
+        let falls = dot(way, down);
+        // (One that all but lies goes straight up, not off along itself.)
+        let w = smooth(falls / 0.5);
+        let (by, up) = (w * deep / falls.max(1e-6), (1.0 - w) * deep);
+        sub(is.at, [by * way[0] + up * down[0], by * way[1] + up * down[1]])
+    }
+
+    /// The turn of what hangs from it (a sword), its end `end` from its pivot:
+    /// up to the side it hangs to, once that would be in the ground.
+    fn turned_up(&self, is: &Placed, end: P, t: f64) -> f64 {
+        let (down, on) = self.ground(&self.low(t), t);
+        let dot = |a: P, b: P| a[0] * b[0] + a[1] * b[1];
+        let end = turned([end[0] * is.scale[0], end[1] * is.scale[1]], is.turn);
+        let (high, long) = (dot(sub(on, is.at), down), length(end));
+        if dot(end, down) <= high || long < 1e-9 {
+            return is.turn;
+        }
+        let off = toward(angle(down), angle(end));
+        let to = (high / long).clamp(-1.0, 1.0).acos();
+        is.turn + if off < 0.0 { -to } else { to } - off
+    }
+
     /// How cloth hangs that goes with no leg (a coat's tails, a cape), on a
     /// figure so low that it gets to the ground: there it lies behind.
     fn trails(&self, b: usize, t: f64, at: &Placed) -> [f64; PER_DRAPE] {
@@ -2688,9 +2731,10 @@ impl Rig {
             let o = add(bone.pivot, [d[0] / at.scale[0].max(1e-6), d[1] / at.scale[1].max(1e-6)]);
             n[0] * o[0] + n[1] * o[1]
         };
-        let [x, y] = bone.pivot;
+        // (It bends about its middle, down there.)
+        let (x, y) = (bone.tip.map_or(bone.pivot[0], |tip| tip[0]), bone.pivot[1]);
         let to = (high - 0.6 * thick).clamp(0.1 * long, long);
-        let much = if low.laps > 0.0 { 1.0 } else { 0.0 };
+        let much = if high < long || low.laps > 0.0 { 1.0 } else { 0.0 };
         [
             x,
             y,
@@ -2707,7 +2751,8 @@ impl Rig {
             c,
             much,
             0.0,
-            thick,
+            // (Thinner and thinner to its end.)
+            -0.2 * thick,
         ]
     }
 

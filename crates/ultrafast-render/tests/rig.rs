@@ -286,8 +286,9 @@ fn a_long_skirt_sits() {
 #[test]
 fn a_coat_sat_in_hangs_as_drawn() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
-    // Coat tails behind the legs, to the shins, that hang as a skirt does.
-    let rig = |acts: Value, tip: bool| {
+    // Coat tails behind the legs that hang as a skirt does, `long` from the
+    // waist.
+    let rig = |acts: Value, tip: bool, long: i32| {
         let mut items = person(0.0, acts);
         let coat = items
             .as_array_mut()
@@ -300,25 +301,42 @@ fn a_coat_sat_in_hangs_as_drawn() {
         coat.remove("drape");
         coat.insert("hang".into(), json!(0.85));
         if tip {
-            coat.insert("tip".into(), json!([-14, -20]));
+            coat.insert("tip".into(), json!([-14, long - 110]));
         }
         let mut nodes = dressed();
-        nodes["skirt"]["params"]["d"] = json!("M-14 -110h10l-4 90h-16Z");
+        nodes["skirt"]["params"]["d"] = json!(format!("M-14 -110h10l-4 {long}h-16Z"));
         with(
             nodes,
             json!({"o": {"op": "rig", "params": {"position": [160, 190]}, "items": items}}),
         )
     };
-    // Sat, it hangs as drawn, as cloth that isn't a skirt does: not over the
-    // thighs.
+    // Sat, one to the knees hangs as drawn, as cloth that isn't a skirt does:
+    // not over the thighs.
     let sits = json!([{"do": "sit", "at": 0, "until": 3, "to": [130, 140]}]);
     for t in [0.5, 1.5, 2.5] {
         let (coat, not) = (
-            draw(&mut r, rig(sits.clone(), true), t),
-            draw(&mut r, rig(sits.clone(), false), t),
+            draw(&mut r, rig(sits.clone(), true, 55), t),
+            draw(&mut r, rig(sits.clone(), false, 55), t),
         );
         assert!(coat == not, "at {t}");
     }
+    // One to the shins ends on the ground, not under it.
+    let under = |px: &[u8]| {
+        (192..H)
+            .flat_map(|y| (0..W).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(px, x, y)[3] > 40)
+            .count()
+    };
+    let (coat, not) = (
+        draw(&mut r, rig(sits.clone(), true, 90), 1.5),
+        draw(&mut r, rig(sits, false, 90), 1.5),
+    );
+    assert!(
+        under(&not) > 100 && under(&coat) == 0,
+        "{} {}",
+        under(&not),
+        under(&coat)
+    );
 }
 
 #[test]

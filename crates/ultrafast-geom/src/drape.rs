@@ -26,6 +26,9 @@ pub struct Drape {
     /// How far under the hips' joint the seat of what is sat in reaches: its
     /// back goes round that.
     under: f64,
+    /// Of `thick`, what is left of it at the end of the cloth: what lies on
+    /// the ground gets thinner.
+    thins: f64,
     /// It stays on this side of the ground: x `n.x` + y `n.y` is at most `c`.
     ground: (Vec2, f64),
     /// 0..1, how much it follows at all.
@@ -78,6 +81,11 @@ impl Curve {
         Curve { from, step, at, on }
     }
 
+    /// How far down it goes.
+    fn long(&self) -> f64 {
+        self.from + self.step * (self.at.len() - 1) as f64
+    }
+
     fn at(&self, s: f64) -> (Point, f64) {
         let x = ((s - self.from) / self.step).max(0.0);
         let i = (x as usize).min(self.at.len() - 1);
@@ -121,6 +129,12 @@ impl Drape {
             half,
             thick,
             under: under.max(thick),
+            // (Cloth that lies says how thick it ends, below 0.)
+            thins: if under < 0.0 {
+                (-under / thick.max(1e-9)).min(1.0)
+            } else {
+                1.0
+            },
             ground: (Vec2::new(nx, ny), c),
             much: much.min(1.0),
             falls: falls.clamp(0.0, 1.0),
@@ -150,6 +164,8 @@ impl Drape {
         let t = self.thigh;
         let around = |curve: &Curve, sat: f64| {
             let (c, a) = curve.at(down);
+            let past = (down - t) / (curve.long() - t).max(0.2 * t);
+            let thin = 1.0 - (1.0 - self.thins) * smooth(past);
             // (Its seat keeps its width; past a knee it falls.)
             let (most, lies) = match x > 0.0 {
                 true => (
@@ -161,12 +177,17 @@ impl Drape {
                     smooth(down / (0.6 * t)),
                 ),
             };
+            // (What lies on the ground is as wide as it is drawn above it.)
+            let lies = match self.thins < 1.0 {
+                true => smooth((down / t - 0.7) / 0.3),
+                false => lies,
+            };
             // (Hanging free below the knees, as much as it does: its back from
             // where it leaves the seat.)
             let early = if x > 0.0 { 0.0 } else { self.early() };
             let free = self.falls * smooth((down - 0.95 * t + early) / (0.4 * t)) * if x > 0.0 { 0.4 } else { 0.85 };
             let lies = lies * (1.0 - free);
-            let e = x + (close(x, most) - x) * lies * curve.on.max(sat);
+            let e = x + (close(x, most * thin) - x) * lies * curve.on.max(sat);
             c + e * Vec2::new(a.cos(), -a.sin())
         };
         let a = around(front, 0.0);

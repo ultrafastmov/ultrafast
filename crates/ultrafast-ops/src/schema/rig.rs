@@ -223,6 +223,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`)",
             ),
             (
+                "stands",
+                "bool",
+                "false",
+                "a bone: a stick or a staff in a hand, its `tip` its foot: where that would go into the ground (its owner sits down), it slides up through the hand and stands there",
+            ),
+            (
                 "pose",
                 "text",
                 "",

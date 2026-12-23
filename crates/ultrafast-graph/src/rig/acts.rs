@@ -571,7 +571,7 @@ impl Rig {
     }
 
     /// Whether it sits or crouches at all.
-    fn ever_sits(&self) -> bool {
+    pub(super) fn ever_sits(&self) -> bool {
         self.acts.iter().any(|a| a.way.is_some() || a.does == Does::Crouch)
     }
 
@@ -1891,7 +1891,7 @@ pub(super) mod tests {
         // a skirt.
         let not = [
             r#"{"id":"sword","parent":"hips","pivot":[0,-105],"tip":[-10,-20],"hang":1,"source":"a"}"#,
-            r#"{"id":"cape","parent":"torso","pivot":[0,-155],"tip":[0,0],"hang":0.7,"source":"a"}"#,
+            r#"{"id":"cape","parent":"torso","pivot":[0,-155],"tip":[0,-45],"hang":0.7,"source":"a"}"#,
         ];
         for item in not {
             let r = does("", &format!(r#"{item},{{"do":"sit","to":[-48,-50]}}"#));
@@ -1904,7 +1904,7 @@ pub(super) mod tests {
         assert_eq!(r.draped().count(), 0);
         let mut r = does("", &format!(r#"{skirt},{{"do":"sit","to":[-48,-50]}}"#));
         r.open_in_front(k);
-        assert_eq!(r.draped().count(), 0);
+        assert!(!r.skirt(k) && r.tail(k));
         // In front of the legs is a tenth of a leg forward of them, from
         // halfway down the thighs to near the knees.
         let front = r.front_of_legs();
