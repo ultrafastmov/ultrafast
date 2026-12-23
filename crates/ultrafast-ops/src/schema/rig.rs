@@ -12,6 +12,12 @@ pub(super) const OPS: &[OpSchema] = &[
             ("scale", "number", "1", "size"),
             ("flip", "bool", "false", "it faces left"),
             (
+                "rotation",
+                "number",
+                "0",
+                "degrees all of it is turned about where it stands, clockwise",
+            ),
+            (
                 "gait",
                 "enum(none|idle|walk|run|trot|gallop)",
                 "none",
@@ -189,15 +195,15 @@ pub(super) const OPS: &[OpSchema] = &[
             ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
             (
                 "do",
-                "enum(sit|crouch|pick_up|put_down|throw|startle|climb)",
+                "enum(sit|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
                 "",
-                "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps",
+                "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)",
             ),
             (
                 "at",
                 "number",
-                "sit, crouch: from the start",
-                "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, lets go of it, leaves the ground",
+                "sit, crouch, hold: from the start",
+                "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)",
             ),
             (
                 "until",
@@ -210,14 +216,32 @@ pub(super) const OPS: &[OpSchema] = &[
             (
                 "what",
                 "text",
-                "put_down, throw: what that hand picked up",
-                "a `do`: the thing, or a point of it (`log.grip`): it is stuck to the hand until that lets go",
+                "put_down, throw, bring: what that hand has",
+                "a `do`: the thing, or a point of it (`log.grip`): it is stuck to the hand until that lets go. A thing whose component says how it is `held` is named alone: the hand has it by its `grip` (both do, when it has a `grip_far`) and it is put down by the point that goes there (a hat's `head` on a head), else by its `foot`",
             ),
             (
                 "to",
                 "text|number[]",
                 "pick_up: where `what` is; sit: a seat right behind it",
-                "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there)",
+                "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)",
+            ),
+            (
+                "along",
+                "number",
+                "as near as is easy",
+                "put_down, bring: how far along the line `to` is (the top of a table), 0..1",
+            ),
+            (
+                "by",
+                "text",
+                "the point that goes there",
+                "bring: the point of what it holds that gets there (`lip`, `tip`)",
+            ),
+            (
+                "turn",
+                "number",
+                "as such a thing is used",
+                "bring: degrees what it holds is turned there, from upright: a cup tips to a mouth, a jug over what it fills",
             ),
             ("lands", "number", "0.6 s later", "throw: s, when it lands"),
             ("arc", "number", "as it would fall", "throw: px it rises on its way"),

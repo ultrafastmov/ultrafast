@@ -34,8 +34,10 @@ use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use ultrafast_graph::rig::{Rig, is_slot, slot_names};
+use ultrafast_graph::computed::{Computed, Shared};
+use ultrafast_graph::rig::{GOES, HELD_BY, LEFT_BY, Rig, done_at, is_slot, slot_names};
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To, unscoped};
+use ultrafast_graph::used::{self, GRIP, GRIP_FAR, part_of, sided};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
 /// What is wrong with a line.
@@ -361,6 +363,8 @@ pub(crate) struct Holds {
     figures: Vec<(usize, NodeId, Problem)>,
     /// They are only looked at, not drawn: things stay in the film's layers.
     inspect: bool,
+    /// How hands turn what they keep upright.
+    tips: Vec<hands::Tips>,
     pub problems: Vec<Problem>,
 }
 
@@ -423,7 +427,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
     let hands = {
         let first = Scene::of(doc.clone());
         let hands = hands::Hands::of(&first, written);
-        (hands.told(doc, &first), hands.lines)
+        (hands.told(doc, &first), hands.lines, hands.tips)
     };
     let doc = hands.0.as_ref().unwrap_or(doc);
     let scene = Scene::of(doc.clone());
@@ -470,7 +474,30 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                     node: id.clone(),
                     part: Part::Point(k.clone()),
                 };
-                lines.push((false, Some(k), graph, hold, Ok((g, what)), None));
+                let (along, brings) = leaves(&scene, g, id, k);
+                let hold = Hold { along, ..hold };
+                lines.push((false, Some(k), graph, hold, Ok((g, what)), brings));
+            }
+            // (A place it says itself needs the same when what it leaves
+            // there is left by another point than it is held by.)
+            for (k, p) in n
+                .params
+                .iter()
+                .filter(|(k, p)| k.starts_with(GOES) && !matches!(p, Param::Text(_)))
+            {
+                let (_, Some(brings)) = leaves(&scene, g, id, k) else {
+                    continue;
+                };
+                let of = acts::called(format!("{prefix}{id}"), n, k);
+                let hold = Hold {
+                    to: To::Place(p.clone()),
+                    ..Hold::always(&of, &format!("{id}.{k}"), "")
+                };
+                let what = Name {
+                    node: id.clone(),
+                    part: Part::Point(k.clone()),
+                };
+                lines.push((false, Some(k), g, hold, Ok((g, what)), Some(brings)));
             }
         }
     }
@@ -567,9 +594,33 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         movers,
         touches,
         inspect,
+        tips: hands.2,
         problems,
     };
     Some((d, holds))
+}
+
+/// How far along a line what a figure does goes to, as it says, and by which
+/// points of what it leaves there it holds that and leaves it: for the param
+/// `key` of the rig `id`.
+fn leaves(scene: &Scene, g: usize, id: &str, key: &str) -> (Option<Param>, Option<hands::Brings>) {
+    let Some((n, name)) = scene.node(g, id).zip(key.strip_prefix(GOES)) else {
+        return (None, None);
+    };
+    let Some((at, along)) = done_at(n, key) else {
+        return (None, None);
+    };
+    let by = |k: &str| match n.params.get(&format!("{k}{name}")) {
+        Some(Param::Text(s)) => Some((s.clone(), None)),
+        _ => None,
+    };
+    let brings = by(HELD_BY).zip(by(LEFT_BY)).map(|(held, left)| hands::Brings {
+        held,
+        left,
+        at: Some(places::film_time(&scene.clock(g, id), at)),
+        inside: None,
+    });
+    (along, brings)
 }
 
 /// Puts a node that stands for what will be there in each slot that something
@@ -864,12 +915,13 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     {
         let held = held_things(holds);
         let laid = Laid::of(&holds.scene, flat, held);
+        let handy: BTreeMap<&str, Arc<Shared>> = holds.movers.iter().flat_map(|m| handy(&holds.scene, m)).collect();
         for m in &holds.movers {
             let me = reader(&laid, m);
             if m.kind == Kind::Drawing {
                 films.push(me.clone());
             }
-            let Some(solved) = solve(&laid, m, &me, &mut problems) else {
+            let Some(solved) = solve(&laid, m, &me, (&handy, &holds.tips), &mut problems) else {
                 continue;
             };
             if m.kind == Kind::Drawing && !solved.changes() {
@@ -1035,7 +1087,7 @@ fn apart(mut ways: Vec<Windows>) -> Vec<Windows> {
 fn between(laid: &Laid, g: usize, b: &hands::Brings, at: f64) -> Result<P, String> {
     let scene = laid.scene;
     let clock = &scene.graphs[g].chain;
-    let when = When::at(places::film_time(clock, at));
+    let when = When::at(b.at.unwrap_or_else(|| places::film_time(clock, at)));
     let at = |(what, at): &(String, Option<Param>)| -> Result<P, String> {
         let (g, name) = scene.moved(g, what)?;
         let spot = at.as_ref().map(|p| Spot::new(p, clock));
@@ -1049,17 +1101,50 @@ fn between(laid: &Laid, g: usize, b: &hands::Brings, at: f64) -> Result<P, Strin
     Ok([held[0] - left[0], held[1] - left[1]])
 }
 
+/// How far along a line (when it leads to one) what a figure does goes, by what
+/// messages call that.
+fn handy<'a>(scene: &Scene, m: &'a Mover) -> Vec<(&'a str, Arc<Shared>)> {
+    let goes = matches!(&m.kind, Kind::Param(k) if k.starts_with(GOES));
+    let Some(rig) = scene.rig(m.graph, &m.id).filter(|_| goes) else {
+        return Vec::new();
+    };
+    let of = |l: &'a Line| {
+        let (at, _) = done_at(scene.node(m.graph, &m.id)?, l.key.as_deref()?)?;
+        let chain = scene.clock(m.graph, &m.id);
+        let film = places::film_time(&chain, if at.is_finite() { at } else { 0.0 });
+        let near = solve::Handy {
+            cell: m.numbers.cell.clone(),
+            rig: rig.clone(),
+            chain,
+            film,
+            kept: Default::default(),
+        };
+        Some((l.hold.id.as_str(), Shared::new(near)))
+    };
+    m.lines.iter().filter_map(of).collect()
+}
+
 /// What a mover needs to know. None when it is not in the picture, or no line
 /// of it can be read.
-fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Option<Solved> {
+fn solve(
+    laid: &Laid,
+    m: &Mover,
+    me: &str,
+    (handy, tips): (&BTreeMap<&str, Arc<Shared>>, &[hands::Tips]),
+    problems: &mut Vec<Problem>,
+) -> Option<Solved> {
     let scene = laid.scene;
     if laid.seen(me) == 0 {
         return None;
     }
     // (What a line sticks, what it is stuck to, the node that shows that, and
     // for a camera how it sees it.)
-    type Read = (Hold, Point, Point, Option<NodeId>, Option<(Beside, Spot)>, bool);
+    type Read<'a> = (Hold, Point, Point, Option<NodeId>, Option<(Beside, Spot)>, &'a Line);
     let mut read: Vec<Read> = Vec::new();
+    // (How a hand has it, when it says.)
+    let nodes = scene.nodes(m.graph);
+    let part = part_of(&scene.doc, nodes, &m.id).filter(|_| m.kind == Kind::Drawing);
+    let word = part.and_then(|c| c.held.as_deref());
     let list = m.lines.first().map_or(0, |l| l.graph);
     let mut spared = false;
     for l in &m.lines {
@@ -1123,6 +1208,9 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                 let mut hold = l.hold.clone();
                 if let Some(b) = &l.brings {
                     match between(laid, l.graph, b, hold.when.from) {
+                        Ok(v) if b.inside.is_some() => {
+                            hold.offset = b.inside.as_ref().map(|i| i.offset(scene, v));
+                        }
                         Ok(v) => {
                             let d = hold.offset.as_ref().and_then(|p| p.eval(0.0)).unwrap_or_default();
                             let d = [d.first().copied().unwrap_or(0.0), d.get(1).copied().unwrap_or(0.0)];
@@ -1134,7 +1222,17 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
                         }
                     }
                 }
-                read.push((hold, by, to, top, look, l.slot.is_some()))
+                if to.line.is_some()
+                    && hold.along.is_none()
+                    && let Some(near) = handy.get(hold.id.as_str())
+                {
+                    hold.along = Some(Param::Computed(Computed {
+                        of: near.clone(),
+                        from: 0,
+                        len: 1,
+                    }));
+                }
+                read.push((hold, by, to, top, look, l))
             }
             Err(_) if l.key.is_none() && left_out(&l.hold.to) => {}
             Err(why) => match acts::missing(laid, m, l, me, why) {
@@ -1148,14 +1246,35 @@ fn solve(laid: &Laid, m: &Mover, me: &str, problems: &mut Vec<Problem>) -> Optio
     let (ways, by_way) = ways(laid, me, &ends, &scene.graphs[list].chain);
     let mut holds: Vec<Held> = Vec::new();
     let mut depths: Vec<Option<Spot>> = Vec::new();
-    for (k, (hold, by, to, _, look, slot)) in read.into_iter().enumerate() {
+    for (k, (hold, by, to, _, look, line)) in read.into_iter().enumerate() {
         let (beside, depth) = match look {
             // (A camera's own layer is the same by any way it is seen.)
             Some((b, d)) => (vec![b; by_way.len()], Some(d)),
             None => (by_way.iter().map(|b| b[k].clone()).collect(), None),
         };
         let mut held = Held::new(hold, beside, to, by);
-        held.slot = slot;
+        held.slot = line.slot.is_some();
+        let grip = matches!(&line.part, Part::Point(p) if sided(p).0 == GRIP);
+        let on = match &line.hold.to {
+            To::Named(s) => scene.find(line.graph, s).ok(),
+            To::Place(_) => None,
+        };
+        if let (Some(word), Some((g, on))) = (word.filter(|_| grip), &on)
+            && let Some(arm) = hands::arm(scene, *g, &on.node, &on.part, 0)
+        {
+            held.aside = used::aside(word);
+            held.eases = true;
+            let kept = used::upright(word) && held.hold.turn.is_none();
+            held.upright = kept.then(|| hands::Tips::of(tips, scene, &arm));
+        }
+        // (A second hand has it where it gets to, as near to its own place as
+        // it can.)
+        if let (Kind::Limb(_), Some((g, on))) = (&m.kind, &on)
+            && matches!(&on.part, Part::Point(p) if p == GRIP_FAR)
+        {
+            let grip = Part::Point(GRIP.into());
+            held.slides = laid.point(*g, &on.node, &grip, None).ok();
+        }
         if let Some((id, op)) = held.lost() {
             problems.push(Problem {
                 node: held.hold.id.clone(),

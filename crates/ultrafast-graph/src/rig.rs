@@ -16,15 +16,15 @@ mod body;
 mod gait;
 mod things;
 
-pub use things::{GOES, THINGS, goes_by, handled, with_holds};
+pub use things::{Bringing, GOES, HELD_BY, LEFT_BY, THINGS, bringings, done_at, goes_by, handled, with_holds};
 
 use acts::{Act, Stand};
 use body::{Bend, Body, End, Parts};
 
 /// Numbers [`Rig::at`] gives the whole figure, then each bone: the figure's
-/// position and scale; a bone's position (where its pivot is), rotation
-/// (degrees) and scale.
-pub const ROOT: usize = 4;
+/// position, scale and rotation (degrees); a bone's position (where its pivot
+/// is), rotation and scale.
+pub const ROOT: usize = 5;
 pub const PER_BONE: usize = 5;
 /// After all bones: how each that is cloth hangs over the legs (as
 /// `ultrafast-geom`'s `drape` reads it).
@@ -36,6 +36,12 @@ pub const PER_GRIP: usize = 4;
 /// Begins a param the engine gives a figure while a thing is stuck to one of
 /// its hands (`holds_arm_near`): 0..1, and that arm doesn't swing as it walks.
 pub const HOLDS: &str = "holds_";
+/// Begins a param the engine gives a figure whose hand keeps what it holds as
+/// that is to be (`level_arm_near`): the hand's turn (degrees, however its arm
+/// is turned), and how much it keeps to it, 0..1.
+pub const LEVEL: &str = "level_";
+/// How far a wrist bends easily, and how much further at most (radians).
+const WRIST: (f64, f64) = (1.05, 0.45);
 
 /// How tall a figure is taken to be (metres) unless it says (`tall`): a
 /// grown person, or an animal at the shoulder; and how much of that is leg
@@ -86,6 +92,16 @@ fn smooth(x: f64) -> f64 {
 /// that, it neither swings as it walks nor rests as it sits.
 fn posed_arm(upper: f64, fore: f64) -> f64 {
     smooth((fore.abs() - 35.0) / 20.0).max(smooth((upper.abs() - 30.0) / 20.0))
+}
+
+/// How far a wrist bends to have a hand turned so far from its forearm: as
+/// far, until that is more than it can.
+fn wrist(off: f64) -> f64 {
+    let (easy, more) = WRIST;
+    match off.abs() > easy {
+        true => off.signum() * (easy + more * ((off.abs() - easy) / more).tanh()),
+        false => off,
+    }
 }
 
 /// The turn from `a` to `b`, the short way.
@@ -316,6 +332,8 @@ pub struct Rig {
     /// For each arm (near, far), how much something stuck to its hand keeps
     /// it from swinging.
     held: [Option<Param>; 2],
+    /// And how that hand is kept turned ([`LEVEL`]).
+    level: [Option<Param>; 2],
     /// Every step it takes as it travels, once it is asked.
     steps: Arc<RwLock<Option<Arc<gait::Plan>>>>,
 }
@@ -667,12 +685,14 @@ impl Rig {
             legs,
             seed: number(&n.params, "seed").unwrap_or(1.0),
             held: [None, None],
+            level: [None, None],
             steps: Default::default(),
         };
         rig.parts = Parts::of(&rig.bones, &rig.child, |b| rig.lower(b));
         for side in 0..2 {
             let arm = rig.parts.arms[side].map(|b| rig.bones[b].id.clone());
-            rig.held[side] = arm.and_then(|a| n.params.get(&format!("{HOLDS}{a}")).cloned());
+            let told = |k: &str| n.params.get(&format!("{k}{}", arm.as_ref()?)).cloned();
+            (rig.held[side], rig.level[side]) = (told(HOLDS), told(LEVEL));
         }
         for a in &rig.acts {
             if let Some(why) = rig.lacks(a) {
@@ -815,28 +835,38 @@ impl Rig {
         };
         let p = self.solve(t, true, how)[b];
         let pivot = self.bones[b].pivot;
-        let (at, s) = self.root(t);
+        let m = self.root_at(t);
         let x = turned([p.scale[0], 0.0], p.turn);
         let y = turned([0.0, p.scale[1]], p.turn);
         let o = sub(
             p.at,
             [x[0] * pivot[0] + y[0] * pivot[1], x[1] * pivot[0] + y[1] * pivot[1]],
         );
-        [
-            s[0] * x[0],
-            s[1] * x[1],
-            s[0] * y[0],
-            s[1] * y[1],
-            at[0] + s[0] * o[0] + self.aside(t),
-            at[1] + s[1] * o[1],
-        ]
+        let way = |v: P| [m[0] * v[0] + m[2] * v[1], m[1] * v[0] + m[3] * v[1]];
+        let (x, y, o) = (way(x), way(y), way(o));
+        [x[0], x[1], y[0], y[1], m[4] + o[0], m[5] + o[1]]
     }
 
     /// Where the figure itself (rest px, no bone's turn) is at `t`, as
     /// [`Rig::bone_at`] says it.
     pub fn root_at(&self, t: f64) -> [f64; 6] {
         let (at, s) = self.root(t);
-        [s[0], 0.0, 0.0, s[1], at[0] + self.aside(t), at[1]]
+        let (x, y) = match self.leant(t) {
+            0.0 => ([s[0], 0.0], [0.0, s[1]]),
+            turn => (turned([s[0], 0.0], turn), turned([0.0, s[1]], turn)),
+        };
+        [x[0], x[1], y[0], y[1], at[0] + self.aside(t), at[1]]
+    }
+
+    /// How far all of it is turned about where it stands, radians.
+    fn leant(&self, t: f64) -> f64 {
+        self.num("rotation", t, 0.0).to_radians()
+    }
+
+    /// A point of the figure in what that stands in.
+    fn outward(&self, p: P, t: f64) -> P {
+        let m = self.root_at(t);
+        [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]
     }
 
     /// The arms and legs that reach for something at `t`.
@@ -846,7 +876,6 @@ impl Rig {
             ..Default::default()
         };
         let (mut placed, turn) = (None, self.told(t, true).turn);
-        let (at, s) = self.root(t);
         let mut out = Vec::new();
         for (b, bone) in self.bones.iter().enumerate() {
             let Some((to, mix)) = &bone.reach else { continue };
@@ -855,14 +884,17 @@ impl Rig {
             let (Some([x, y, ..]), true) = (to.as_deref(), much > 0.0) else {
                 continue;
             };
-            let Some((low, end)) = self.brings(b, &turn, t) else {
-                continue;
+            // (A hand kept turned turns on its wrist: it is where it is.)
+            let on = match self.level(b, t) {
+                Some(_) => self.brought_on(b, t, false),
+                None => self.brings(b, &turn, t),
             };
-            let p = placed.get_or_insert_with(|| self.solve(t, true, how))[low];
-            let end = add(p.at, turned(sub(end, self.bones[low].pivot), p.turn));
+            let Some((on, end)) = on else { continue };
+            let p = placed.get_or_insert_with(|| self.solve(t, true, how))[on];
+            let end = add(p.at, turned(sub(end, self.bones[on].pivot), p.turn));
             out.push(Reaching {
                 limb: b,
-                is: [at[0] + s[0] * end[0], at[1] + s[1] * end[1]],
+                is: self.outward(end, t),
                 to: [*x, *y],
                 much: much.min(1.0),
             });
@@ -919,7 +951,10 @@ impl Rig {
     /// A point of the scene in the figure's own space.
     fn inward(&self, p: P, t: f64) -> P {
         let (at, s) = self.root(t);
-        let d = sub(p, at);
+        let d = match self.leant(t) {
+            0.0 => sub(p, at),
+            turn => turned(sub(p, at), -turn),
+        };
         [
             d[0] / if s[0] == 0.0 { 1.0 } else { s[0] },
             d[1] / if s[1] == 0.0 { 1.0 } else { s[1] },
@@ -930,6 +965,28 @@ impl Rig {
     pub fn hand(&self, side: usize) -> Option<&str> {
         let arm = *self.parts.arms.get(side)?;
         Some(self.name(self.last(arm?)?))
+    }
+
+    /// Where its hands get to most easily, before it: in what it stands in.
+    pub fn handy(&self, t: f64) -> P {
+        let long = self.parts.arm;
+        let top = self.parts.arms.iter().flatten().next();
+        let top = top.map_or([0.0, -1.5 * long], |a| self.bones[*a].pivot);
+        self.outward(add(top, [0.6 * long, 0.5 * long]), t)
+    }
+
+    /// Where the shoulder of an arm is as it is posed, and how long the arm is,
+    /// in what the figure stands in.
+    pub fn shoulder(&self, arm: usize, t: f64) -> (P, f64) {
+        let p = self.bones[arm].pivot;
+        let at = self.joint(arm, &self.trunk(t, false).0, 0.0, [0.0; 2]).0;
+        // (To the palm.)
+        let long = self.lower(arm).map_or(0.0, |(low, end)| {
+            let elbow = self.bones[low].pivot;
+            let palm = self.child[low].and_then(|h| self.bones[h].tip);
+            length(sub(elbow, p)) + length(sub(end, elbow)) + palm.map_or(0.0, |p| length(sub(p, end)))
+        });
+        (self.outward(at, t), long * self.root(t).1[1].abs())
     }
 
     /// Whether `b` is the top of its far arm.
@@ -969,6 +1026,19 @@ impl Rig {
     }
 
     fn brought(&self, b: usize, turn: &[f64], t: f64, palm: bool) -> Option<(usize, P)> {
+        let (low, _) = self.lower(b)?;
+        let (mut on, mut at) = self.brought_on(b, t, palm)?;
+        // (A hand turns on the wrist, whatever the arm does.)
+        while on != low {
+            let pivot = self.bones[on].pivot;
+            at = add(pivot, turned(sub(at, pivot), turn[on]));
+            on = self.bones[on].parent?;
+        }
+        Some((low, at))
+    }
+
+    /// The same as a point of the bone that has it, at rest.
+    fn brought_on(&self, b: usize, t: f64, palm: bool) -> Option<(usize, P)> {
         let (low, end) = self.lower(b)?;
         // (No number: it doesn't count now.)
         let of = |b: usize| match self.bones[b].reach_at.as_ref()?.eval(t)?.as_slice() {
@@ -994,16 +1064,33 @@ impl Rig {
             let hand = self.child[low].filter(|_| palm && self.bones[b].leg.is_none())?;
             Some((hand, self.bones[hand].tip?))
         };
-        let Some((mut on, mut at)) = told.or_else(palm) else {
-            return Some((low, end));
-        };
-        // (A hand turns on the wrist, whatever the arm does.)
-        while on != low {
-            let pivot = self.bones[on].pivot;
-            at = add(pivot, turned(sub(at, pivot), turn[on]));
-            on = self.bones[on].parent?;
+        told.or_else(palm).or(Some((low, end)))
+    }
+
+    /// How the hand of an arm whose top is `arm` is kept turned at `t`: the
+    /// hand, its turn (as drawn, however the arm is) and how much.
+    fn level(&self, arm: usize, t: f64) -> Option<(usize, f64, f64)> {
+        let side = self.parts.arms.iter().position(|a| *a == Some(arm))?;
+        let v = self.level[side].as_ref()?.eval(t)?;
+        let hand = self.child[self.child[arm]?]?;
+        let own = self.bones[hand].turn.as_ref().and_then(|p| p.eval(t));
+        let own = own.and_then(|v| v.first().copied()).unwrap_or(0.0);
+        let much = v.get(1)?.clamp(0.0, 1.0);
+        (much > 0.0).then_some((hand, (v[0] + own).to_radians(), much))
+    }
+
+    /// Where the wrist goes for a hand kept turned so to have its point `q`
+    /// (from the wrist, at rest) at `to`: `at` is the shoulder, `upper` and
+    /// `lower` the arm's bones, `bend` the way its elbow goes.
+    fn wrist_to(at: P, to: P, (upper, lower): (P, P), bend: f64, q: P, turn: f64) -> P {
+        let mut there = sub(to, turned(q, turn));
+        // (A wrist bends only so far: how far depends on where it is.)
+        for _ in 0..4 {
+            let (_, _, way) = two_bones(at, there, length(upper), length(lower), bend);
+            let fore = way - angle(lower);
+            there = sub(to, turned(q, fore + wrist(toward(fore, turn))));
         }
-        Some((low, at))
+        there
     }
 
     /// The length of a leg.
@@ -1758,7 +1845,7 @@ impl Rig {
         let now = self.solve(t, false, how);
         let root = |t: f64| {
             let (at, s) = self.root(t);
-            (at, s[0])
+            (turned(at, -self.leant(t)), s[0])
         };
         let mut before: HashMap<u64, Vec<Placed>> = HashMap::new();
         for &b in &self.order {
@@ -1813,6 +1900,7 @@ impl Rig {
         let much = self.num("look_amount", t, 1.0);
         let blink = self.num("blink", t, 0.0) * self.lids(t);
         let mouth = self.open(t);
+        let levels = self.parts.arms.map(|a| self.level(a.filter(|_| how.ends)?, t));
         for &b in &self.order {
             if how.only.is_some_and(|o| !o[b]) {
                 continue;
@@ -1837,6 +1925,10 @@ impl Rig {
             for (a, w) in folds[b].into_iter().flatten() {
                 let own = toward(base, facing);
                 facing = base + own + (a - own) * w;
+            }
+            // (A hand kept level is, whatever its arm does.)
+            if let Some((_, to, w)) = levels.iter().flatten().find(|l| l.0 == b) {
+                facing = mixed(facing, base + wrist(toward(base, *to)), *w);
             }
             // (What it does looks elsewhere for a moment.)
             let all: f64 = body.looks.iter().map(|l| l.1).sum();
@@ -1983,6 +2075,20 @@ impl Rig {
                 };
                 of.map_or(own, |x| x.1)
             };
+            // What an arm brings, and where: kept level, a hand takes its wrist
+            // to where that has the point there.
+            let level = levels.iter().flatten().find(|l| Some(l.0) == self.child[low]);
+            let hand = |does: bool, to: P| {
+                let point = brought(does);
+                let kept = level.and_then(|(hand, turn, w)| {
+                    let (_, q) = self.brought_on(b, t, does).filter(|on| on.0 == *hand)?;
+                    let joint = self.bones[*hand].pivot;
+                    let long = (sub(knee, bone.pivot), sub(joint, knee));
+                    let there = Rig::wrist_to(at, to, long, bend, sub(q, joint), *turn);
+                    Some((body::mid(point, joint, *w), body::mid(to, there, *w)))
+                });
+                kept.unwrap_or((point, to))
+            };
             let mut pitch = end.and_then(|e| Some((e.pitch?, e.much)));
             match (end, reach) {
                 // A leg: from where it steps to what it reaches.
@@ -1995,15 +2101,21 @@ impl Rig {
                 // An arm: from what it does to what it reaches.
                 (end, reach) => {
                     if let Some(e) = rests {
-                        bring(0, brought(true), e.to, e.much);
+                        let (point, to) = hand(true, e.to);
+                        bring(0, point, to, e.much);
                     }
                     if let Some(e) = end {
                         // (A hand brings its palm, a foot its ankle.)
-                        let point = if bone.leg.is_some() { own } else { brought(true) };
-                        bring(1, point, e.to, e.much);
+                        let (point, to) = if bone.leg.is_some() {
+                            (own, e.to)
+                        } else {
+                            hand(true, e.to)
+                        };
+                        bring(1, point, to, e.much);
                     }
                     if let Some((to, w)) = reach {
-                        bring(2, brought(false), to, w);
+                        let (point, to) = hand(false, to);
+                        bring(2, point, to, w);
                     }
                 }
             }
@@ -2132,7 +2244,7 @@ struct Placed {
 impl Rig {
     fn numbers(&self, t: f64, how: How) -> Vec<f64> {
         let (at, s) = self.root(t);
-        let mut out = vec![at[0], at[1], s[0], s[1]];
+        let mut out = vec![at[0], at[1], s[0], s[1], self.leant(t).to_degrees()];
         let placed = self.solve(t, true, how);
         for p in &placed {
             out.extend([p.at[0], p.at[1], p.turn.to_degrees(), p.scale[0], p.scale[1]]);
@@ -2363,6 +2475,27 @@ mod tests {
         close(spot(&r, "fore", [0.0, -90.0], 0.0), [60.0, -150.0], 0.1);
         let half = rig(r#""reach_arm":[1000,-150],"reach_mix_arm":0"#);
         close(spot(&half, "fore", [0.0, -90.0], 0.0), [0.0, -90.0], 1e-6);
+    }
+
+    #[test]
+    fn a_figure_turned_about_its_foot_reaches_and_faces_as_it_stands() {
+        for (flip, y) in [(false, 355.0), (true, 445.0)] {
+            let r = rig(&format!(
+                r#""position":[300,400],"scale":1.5,"flip":{flip},"rotation":-90,"lean":0,"reach_arm":[135,{y}]"#
+            ));
+            assert_eq!(r.at(0.0)[4], -90.0);
+            // Its head is to the left, whichever way it faces.
+            let m = r.bone_at(r.bone("head").unwrap(), 0.0);
+            close(
+                [m[2] * -160.0 + m[4], m[3] * -160.0 + m[5]],
+                [300.0 - 240.0, 400.0],
+                1e-6,
+            );
+            // Its hand gets where that is in what it stands in.
+            close(r.reaching(0.0)[0].is, [135.0, y], 1e-3);
+            close(r.inward([135.0, y], 0.0), [30.0, -110.0], 1e-9);
+            close(r.outward([30.0, -110.0], 0.0), [135.0, y], 1e-9);
+        }
     }
 
     #[test]

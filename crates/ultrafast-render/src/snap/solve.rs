@@ -1,6 +1,7 @@
 //! What holds work out at a moment. Everything here is plain numbers: which
 //! hold counts, then transforms multiplied in a known order.
 
+use super::hands::Tips;
 use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
 use crate::ops::Affine;
 use std::sync::{Arc, OnceLock};
@@ -60,6 +61,9 @@ impl Moves {
     }
 }
 
+/// Seconds in which a thing turns to how a hand has it, and from that.
+const TURNS: f64 = 0.28;
+
 /// A hold, with where its two ends are.
 pub(crate) struct Held {
     pub hold: Hold,
@@ -71,6 +75,17 @@ pub(crate) struct Held {
     pub by: Point,
     /// The figure it is stuck to has a place for it among its own drawings.
     pub slot: bool,
+    /// Degrees what is stuck is turned there besides (a pen, along the
+    /// fingers).
+    pub aside: f64,
+    /// A hand has it by its grip: what it doesn't take or leave as it is to be
+    /// held turns as it does.
+    pub eases: bool,
+    /// It is kept upright there, whatever the hand does, but for these.
+    pub upright: Option<Tips>,
+    /// Where the other hand has it: this one's place is on the way there when
+    /// its own is out of reach.
+    pub slides: Option<Point>,
     /// Where it has what it moves when it lets go.
     left: OnceLock<Affine>,
     /// How much (0..1) a body leans for its hand there then.
@@ -88,6 +103,10 @@ impl Held {
             to,
             by,
             slot: false,
+            aside: 0.0,
+            eases: false,
+            upright: None,
+            slides: None,
             left: OnceLock::new(),
             leans: OnceLock::new(),
             size: OnceLock::new(),
@@ -121,6 +140,7 @@ impl Held {
             || self.by.at.moves()
             || moves(&h.offset)
             || moves(&h.along)
+            || self.upright.as_ref().is_some_and(Tips::moves)
             || matches!(&h.turn, Some(Turn::With(d)) if d.is_animated())
     }
 }
@@ -286,7 +306,7 @@ impl Solved {
                 }
             },
         };
-        let q = apply(onto, at);
+        let q = self.reached(i, when, apply(onto, at));
         match self.eval(&h.hold.offset, when).as_deref() {
             Some([x, y, ..]) => {
                 let s = self.size(i, when);
@@ -294,6 +314,32 @@ impl Solved {
             }
             _ => q,
         }
+    }
+
+    /// The place a hand has a thing by, `q` or as near to it as it gets on the
+    /// way from where the other hand has it.
+    fn reached(&self, i: usize, when: When, q: P) -> P {
+        let (Moves::Limb { rig, top, chain, .. }, Some(other)) = (&self.moves, &self.holds[i].slides) else {
+            return q;
+        };
+        let onto = self.across(i, when).mul(product(&other.steps, &self.fmt, when));
+        let from = apply(onto, other.at.at(when));
+        let (at, long) = rig.shoulder(*top, local(chain, when.t));
+        let far = |f: f64| {
+            let p = mixed(from, q, f);
+            (p[0] - at[0]).hypot(p[1] - at[1]) - 1.1 * long
+        };
+        if far(1.0) <= 0.0 {
+            return q;
+        }
+        // (Out of reach where it ends, leaning a little, and in reach somewhere
+        // before, or nowhere.)
+        let (mut a, mut b) = (0.0, 1.0);
+        for _ in 0..24 {
+            let f = 0.5 * (a + b);
+            if far(f) <= 0.0 { a = f } else { b = f }
+        }
+        mixed(from, q, a)
     }
 
     /// How large hold `i` has what it moves. It has the size it was taken
@@ -369,7 +415,19 @@ impl Solved {
             };
             // As if it were drawn on it: turned, and mirrored, with it.
             let onto = self.onto(i, when);
-            let extra = extra.unwrap_or(0.0).to_radians();
+            // (Kept upright: as the figure is, not as its hand is.)
+            if let (Some(tips), Some(by)) = (&h.upright, h.by.angle)
+                && let Some(figure) = self.figure(i, when)
+            {
+                let (to, from) = ((by + tips.at(when.t)).to_radians(), way(own, by));
+                let s = match h.hold.size {
+                    true => h.fit().unwrap_or(1.0),
+                    false => self.size(i, when) / figure.det().abs().sqrt().max(1e-9),
+                };
+                let on_it = turns(figure).mul(Affine::rotate(to - from));
+                return self.at_spot(i, when, own, on_it.mul(Affine::scale(s, s)));
+            }
+            let extra = (extra.unwrap_or(0.0) + h.aside).to_radians();
             if h.hold.size {
                 // And stretched as that is.
                 let (to, from) = match h.to.angle.zip(h.by.angle) {
@@ -587,7 +645,7 @@ impl Solved {
     fn moved(&self, now: Now, when: When) -> Affine {
         let b = self.drawn(now.to, when);
         if now.from == now.to || now.u >= 1.0 {
-            return b;
+            return self.eased(now.to, when, b);
         }
         let a = self.drawn(now.from, when);
         let i = match (now.to, now.from) {
@@ -602,6 +660,45 @@ impl Solved {
         Affine::translate(p[0], p[1])
             .mul(turn)
             .mul(Affine::translate(-q[0], -q[1]))
+    }
+
+    /// A thing a hand takes or leaves at once, turned some of the way from how
+    /// it was, or to how it will be: `m` is how the hand has it.
+    fn eased(&self, s: Stand, when: When, m: Affine) -> Affine {
+        let Stand::On(i) = s else { return m };
+        if !self.holds[i].eases {
+            return m;
+        }
+        let (t, span) = (local(&self.list, when.t), self.spans[i]);
+        let film = |t: f64| film_time(&self.list, t);
+        let mix = |other: Stand, u: f64| {
+            if other == s || u >= 1.0 {
+                return None;
+            }
+            let q = self.free(i, when);
+            let p = apply(m, q);
+            let u = u.max(0.0);
+            let turn = turned_between(turns(self.drawn(other, when)), turns(m), u * u * (3.0 - 2.0 * u));
+            let back = Affine::translate(-q[0], -q[1]);
+            Some(Affine::translate(p[0], p[1]).mul(turn).mul(back))
+        };
+        let since = (t - span.from) / TURNS;
+        let left = (span.until - t) / TURNS;
+        let taken = || mix(self.now(When::just_before(film(span.from))).to, since);
+        let let_go = || mix(self.now(When::at(film(span.until))).to, left);
+        let some = match since < left {
+            true => (since < 1.0).then(taken),
+            false => (left < 1.0).then(let_go),
+        };
+        some.flatten().unwrap_or(m)
+    }
+
+    /// How far along the line that hold `i` leads to the place nearest to `p`
+    /// is, `p` in what is moved is in.
+    fn nearest_along(&self, i: usize, when: When, p: P) -> f64 {
+        let line = self.holds.get(i).and_then(|h| h.to.line.as_ref());
+        let back = line.and_then(|line| Some((line, self.onto(i, when).inverse()?)));
+        back.map_or(0.0, |(line, back)| places::nearest_along(line, apply(back, p)))
     }
 
     /// Whether its numbers ever change.
@@ -634,18 +731,50 @@ impl Solved {
         }
     }
 
+    /// The px the figure that hold `i` sticks something to is drawn in, in
+    /// what is moved is in.
+    fn figure(&self, i: usize, when: When) -> Option<Affine> {
+        let (Step::Bone { rig, chain, .. }, over) = self.holds[i].to.steps.split_last()? else {
+            return None;
+        };
+        let root = Affine(rig.root_at(local(chain, when.t)));
+        Some(self.across(i, when).mul(product(over, &self.fmt, when)).mul(root))
+    }
+
     /// Where a thing is in the figure that has it by hold `i`: the transform
     /// over it, in the px that figure is drawn in.
     fn within(&self, i: usize, when: When) -> Affine {
-        let Some((Step::Bone { rig, chain, .. }, over)) = self.holds[i].to.steps.split_last() else {
-            return Affine::scale(0.0, 0.0);
-        };
-        let root = Affine(rig.root_at(local(chain, when.t)));
-        let figure = self.across(i, when).mul(product(over, &self.fmt, when)).mul(root);
-        match figure.inverse() {
+        match self.figure(i, when).and_then(|f| f.inverse()) {
             Some(back) => back.mul(self.moved(self.now(when), when)),
             None => Affine::scale(0.0, 0.0),
         }
+    }
+}
+
+/// How far along a line (a table's top) the place a figure's hand gets to
+/// most easily is, as it goes there: there it puts things down, and there they
+/// stay.
+pub(crate) struct Handy {
+    /// The figure's param for where that is.
+    pub cell: Arc<Cell>,
+    pub rig: Arc<Rig>,
+    /// The figure's clock, and the moment of the film.
+    pub chain: Vec<Timing>,
+    pub film: f64,
+    pub kept: OnceLock<f64>,
+}
+
+impl Motion for Handy {
+    fn at(&self, _: f64) -> Vec<f64> {
+        let Some(s) = self.cell.solved.get() else {
+            guessed();
+            return vec![0.5];
+        };
+        let near = || {
+            let p = self.rig.handy(local(&self.chain, self.film));
+            s.nearest_along(0, When::at(self.film), p)
+        };
+        vec![kept(&self.kept, near)]
     }
 }
 

@@ -2974,6 +2974,8 @@ export interface RigParams {
   planted?: Param<number>;
   /** where it stands px. Default: [0,0]. */
   position?: Param<number | [number, number] | PointName>;
+  /** degrees all of it is turned about where it stands, clockwise. Default: 0. */
+  rotation?: Param<number>;
   /** size. Default: 1. */
   scale?: Param<number>;
   /** other blinks and chatter. Default: 1. */

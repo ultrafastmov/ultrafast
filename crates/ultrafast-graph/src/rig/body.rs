@@ -415,6 +415,14 @@ impl Rig {
         let Some((low, end)) = of else {
             return none;
         };
+        // (A hand kept level brings its wrist beside it.)
+        let level = self.level(a, t).and_then(|(hand, turn, w)| {
+            let (_, q) = self.brought_on(a, t, does).filter(|on| on.0 == hand)?;
+            let joint = self.bones[hand].pivot;
+            let there = sub(to, turned(sub(q, joint), turn));
+            Some((mid(end, joint, w), mid(to, there, w)))
+        });
+        let (end, to) = level.unwrap_or((end, to));
         let Some(&(torso, _)) = self.parts.spine.first() else {
             return none;
         };

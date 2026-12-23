@@ -1314,6 +1314,22 @@ pub(crate) fn nearest(line: &[P], p: P) -> P {
     best.1
 }
 
+/// How far (0..1) along a line the place of it nearest to `p` is.
+pub(crate) fn nearest_along(line: &[P], p: P) -> f64 {
+    let q = nearest(line, p);
+    let far = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let (mut best, mut before) = ((f64::INFINITY, 0.0), 0.0);
+    for w in line.windows(2) {
+        // (On the piece it is on, the ways to its ends make up all of it.)
+        let off = far(w[0], q) + far(q, w[1]) - far(w[0], w[1]);
+        if off < best.0 - 1e-9 {
+            best = (off, before + far(w[0], q));
+        }
+        before += far(w[0], w[1]);
+    }
+    if before > 0.0 { best.1 / before } else { 0.0 }
+}
+
 /// The place `f` (0..1) along a line.
 pub(crate) fn along(line: &[P], f: f64) -> P {
     let lengths: Vec<f64> = line

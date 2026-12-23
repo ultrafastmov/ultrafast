@@ -1316,6 +1316,7 @@ class RigParams(TypedDict, total=False):
     mouth: Union[float, Animated, ComponentParam]  # 0..1, how open its mouth is; drive it with {"audio": ...} to follow a voice. Default: 0.
     planted: Union[float, Animated, ComponentParam]  # 0..1, how much feet keep to the ground (0: legs as posed). Default: 1.
     position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where it stands px. Default: [0,0].
+    rotation: Union[float, Animated, ComponentParam]  # degrees all of it is turned about where it stands, clockwise. Default: 0.
     scale: Union[float, Animated, ComponentParam]  # size. Default: 1.
     seed: Union[float, Animated, ComponentParam]  # other blinks and chatter. Default: 1.
     stride: Union[float, Animated, ComponentParam]  # px a stride (two steps) takes it, before `scale`; leave it out: it steps as people do at that speed. Default: as fast as it goes.

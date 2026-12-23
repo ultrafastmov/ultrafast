@@ -15756,6 +15756,17 @@
                       ],
                       "description": "a `do`: s it takes to be back"
                     },
+                    "along": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "put_down, bring: how far along the line `to` is (the top of a table), 0..1"
+                    },
                     "angle": {
                       "anyOf": [
                         {
@@ -15819,7 +15830,7 @@
                           "$ref": "#/$defs/cue"
                         }
                       ],
-                      "description": "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, lets go of it, leaves the ground"
+                      "description": "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)"
                     },
                     "before": {
                       "anyOf": [
@@ -15874,6 +15885,20 @@
                       ],
                       "description": "a bone: how much it moves with breath"
                     },
+                    "by": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "bring: the point of what it holds that gets there (`lip`, `tip`)"
+                    },
                     "carry": {
                       "anyOf": [
                         {
@@ -15907,6 +15932,8 @@
                             "sit",
                             "crouch",
                             "pick_up",
+                            "hold",
+                            "bring",
                             "put_down",
                             "throw",
                             "startle",
@@ -15920,7 +15947,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps"
+                      "description": "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)"
                     },
                     "drape": {
                       "anyOf": [
@@ -16211,7 +16238,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there)"
+                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)"
                     },
                     "toe": {
                       "anyOf": [
@@ -16223,6 +16250,17 @@
                         }
                       ],
                       "description": "a foot: px from where it turns to the front of its sole"
+                    },
+                    "turn": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "bring: degrees what it holds is turned there, from upright: a cup tips to a mouth, a jug over what it fills"
                     },
                     "until": {
                       "anyOf": [
@@ -16250,7 +16288,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a `do`: the thing, or a point of it (`log.grip`): it is stuck to the hand until that lets go"
+                      "description": "a `do`: the thing, or a point of it (`log.grip`): it is stuck to the hand until that lets go. A thing whose component says how it is `held` is named alone: the hand has it by its `grip` (both do, when it has a `grip_far`) and it is put down by the point that goes there (a hat's `head` on a head), else by its `foot`"
                     }
                   }
                 },
@@ -16601,6 +16639,20 @@
                       }
                     ],
                     "description": "where it stands px. Default: [0,0]."
+                  },
+                  "rotation": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees all of it is turned about where it stands, clockwise. Default: 0."
                   },
                   "scale": {
                     "anyOf": [

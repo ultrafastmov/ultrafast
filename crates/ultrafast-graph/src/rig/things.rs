@@ -1,17 +1,26 @@
 //! What figures do with things: the holds that follow from it. A thing that
 //! is picked up is stuck to the hand, until that puts it down or throws it, or
-//! another hand takes it.
+//! another hand takes it. One that says how it is used is left by the point it
+//! stands on, not by the one it was held by.
 
 use super::acts::{Does, JUST};
 use super::*;
-use crate::snap::Name;
-use crate::{Document, NodeId, Timing};
+use crate::snap::{Name, scoped, unscoped};
+use crate::used::{self, FOOT, GRIP_FAR};
+use crate::{Component, Document, NodeId, Timing};
 
 /// Ends the name of a list of holds that a rig's doings ask for: its lines go
 /// by the rig's name.
 pub const THINGS: &str = "/things";
 /// Where what an item does goes, when that is named: a param of the rig.
 pub const GOES: &str = "do_to_";
+/// By which point a hand has a thing it puts down there, and by which that is
+/// left: params of the rig, when they are not the same.
+pub const HELD_BY: &str = "do_held_";
+pub const LEFT_BY: &str = "do_left_";
+/// The figure has a setting of its own for how it holds what it takes.
+pub(super) const POSED: &str = "do_posed_";
+
 /// What such a param of a figure is for: what messages call what it does, and
 /// which of that's keys names the place.
 pub fn goes_by(n: &Node, param: &str) -> Option<(String, &'static str)> {
@@ -21,13 +30,65 @@ pub fn goes_by(n: &Node, param: &str) -> Option<(String, &'static str)> {
     Some((act.label(), if act.named.is_some() { "to" } else { "what" }))
 }
 
-/// The things a figure takes, puts down and throws, as they are named: each
-/// with what messages call what it does.
+/// When what such a param is for happens, on the clock of the figure, and how
+/// far along the line it leads to (when it says).
+pub fn done_at(n: &Node, param: &str) -> Option<(f64, Option<Param>)> {
+    let name = param.strip_prefix(GOES).filter(|_| n.op == "rig")?;
+    let (_, item) = (n.items.iter().enumerate()).find(|(k, i)| is_act(i) && i.name(*k) == name)?;
+    let act = Act::of(name, &item.params, &n.params).ok()?;
+    Some((act.at, act.along))
+}
+
+/// A hand on its way to a place with what it holds, or with nothing.
+#[derive(Debug, Clone)]
+pub struct Bringing {
+    /// What messages call it.
+    pub label: String,
+    /// The near hand (0) or the far one.
+    pub side: usize,
+    pub at: f64,
+    pub until: f64,
+    pub before: f64,
+    pub after: f64,
+    /// Where: a point's name, or a place.
+    pub to: Param,
+    pub along: Option<Param>,
+    /// What it brings (else what it has in its hand), and by which point.
+    pub what: Option<String>,
+    pub by: Option<String>,
+    /// How far that is turned from upright, degrees.
+    pub turn: Option<Param>,
+}
+
+/// The places a figure's hands bring things to.
+pub fn bringings(n: &Node) -> Vec<Bringing> {
+    let acts = n.items.iter().enumerate().filter(|(_, i)| n.op == "rig" && is_act(i));
+    acts.filter_map(|(k, i)| {
+        let a = Act::of(&i.name(k), &i.params, &n.params).ok()?;
+        Some(Bringing {
+            label: a.label(),
+            side: if a.arms[0] { 0 } else { 1 },
+            at: a.at,
+            until: a.until,
+            before: a.before,
+            after: a.after,
+            to: i.params.get("to").filter(|_| a.does == Does::Bring)?.clone(),
+            along: a.along,
+            what: a.what,
+            by: a.by,
+            turn: a.turn,
+        })
+    })
+    .collect()
+}
+
+/// The things a figure takes, brings, puts down and throws, as they are named:
+/// each with what messages call what it does.
 pub fn handled(n: &Node) -> Vec<(String, &str)> {
     let acts = n.items.iter().enumerate().filter(|(_, i)| n.op == "rig" && is_act(i));
     acts.filter_map(|(k, i)| {
         let act = Act::of(&i.name(k), &i.params, &n.params).ok()?;
-        let handles = matches!(act.does, Does::PickUp | Does::PutDown | Does::Throw);
+        let handles = act.does.takes_hold() || matches!(act.does, Does::Bring | Does::PutDown | Does::Throw);
         match i.params.get("what").filter(|_| handles) {
             Some(Param::Text(s)) if !s.is_empty() => Some((act.label(), s.as_str())),
             _ => None,
@@ -50,7 +111,13 @@ struct Event<'a> {
     what: String,
     /// The same, whoever names it: its graph and its node.
     thing: (String, NodeId),
+    /// The part it is, when that says how it is used.
+    part: Option<&'a Component>,
+    /// The name of the point it is left by, put down or thrown.
+    left: Option<String>,
+    /// The hand that has it, and the other one when it takes both.
     hand: Option<String>,
+    other: Option<String>,
     /// Seconds on the clock of the graph it is in, and of the film.
     at: f64,
     film: f64,
@@ -188,6 +255,20 @@ fn thing(graph: &Graph, all: &[Graph], what: &str) -> Option<(String, (String, N
     }
 }
 
+/// The part a thing is, when that says how it is used.
+fn part<'a>(doc: &'a Document, all: &[Graph<'a>], (prefix, node): &(String, NodeId)) -> Option<&'a Component> {
+    let g = all.iter().find(|g| g.prefix == *prefix)?;
+    used::part_of(doc, g.nodes, node).filter(|c| c.tells())
+}
+
+/// A name of `graph` that means the same wherever it is read.
+fn full(graph: &Graph, name: &str) -> String {
+    match unscoped(name) {
+        Some(_) => name.to_string(),
+        None => scoped(&graph.prefix, name),
+    }
+}
+
 /// `doc` with the holds that its figures' doings ask for. None when there are
 /// none.
 pub fn with_holds(doc: &Document) -> Option<Document> {
@@ -201,10 +282,13 @@ pub fn with_holds(doc: &Document) -> Option<Document> {
     let fps = doc.format.fps.max(1e-6);
     let graphs = graphs(doc);
     let rigs: Vec<Rigs> = graphs.iter().map(|g| Rigs::of(g, fps)).collect();
-    let events: Vec<Event> = (0..graphs.len()).flat_map(|k| rigs[k].events(k, &graphs)).collect();
+    let events: Vec<Event> = (0..graphs.len())
+        .flat_map(|k| rigs[k].events(doc, k, &graphs))
+        .collect();
     let mut out = doc.clone();
     for (k, g) in graphs.iter().enumerate() {
-        let more = rigs[k].changed(g, k, &events);
+        let settings = g.component.and_then(|c| doc.components.get(c)).map(|c| &c.params);
+        let more = rigs[k].changed(g, k, &events, settings);
         let nodes = match g.component {
             None => &mut out.nodes,
             Some(name) => match out.components.get_mut(name) {
@@ -252,7 +336,7 @@ impl<'a> Rigs<'a> {
     }
 
     /// What its figures do with things.
-    fn events(&'a self, k: usize, graphs: &[Graph]) -> Vec<Event<'a>> {
+    fn events(&'a self, doc: &'a Document, k: usize, graphs: &[Graph<'a>]) -> Vec<Event<'a>> {
         let graph = &graphs[k];
         let mut events = Vec::new();
         for (id, n, rig) in &self.of {
@@ -260,7 +344,7 @@ impl<'a> Rigs<'a> {
             let mut has: [Option<String>; 2] = [None, None];
             for a in &rig.acts {
                 let takes = match a.does {
-                    Does::PickUp => a.what.clone(),
+                    Does::PickUp | Does::Hold => a.what.clone(),
                     Does::PutDown | Does::Throw => {
                         let had = (0..2).filter(|s| a.arms[*s]).find_map(|s| has[s].clone());
                         a.what.clone().or(had)
@@ -271,12 +355,25 @@ impl<'a> Rigs<'a> {
                 let Some((what, thing)) = thing(graph, graphs, &what) else {
                     continue;
                 };
-                if a.does == Does::PickUp {
+                if a.does.takes_hold() {
                     for s in (0..2).filter(|s| a.arms[*s]) {
                         has[s] = Some(what.clone());
                     }
                 }
                 let side = if a.arms[0] { 0 } else { 1 };
+                let part = part(doc, graphs, &thing);
+                // (It lands on the point of it that goes there, or stands.)
+                let left = part.filter(|_| !a.does.takes_hold()).map(|c| {
+                    let on = a.named.as_deref().and_then(|s| s.rsplit(['.', '#']).next());
+                    let stands = || c.points.contains_key(FOOT).then_some(FOOT);
+                    let by = on.and_then(|p| c.goes_to(p)).or_else(stands);
+                    let name = by.map_or(thing.1.clone(), |by| format!("{}.{by}", thing.1));
+                    match unscoped(&what) {
+                        Some((prefix, _)) => scoped(prefix, &name),
+                        None => name,
+                    }
+                });
+                let hand = |side: usize| rig.hand(side).map(|b| format!("{id}#{b}"));
                 let long = (a.lands.unwrap_or(a.at + 0.6) - a.at).max(0.05);
                 let at = outside(&n.timing, a.at);
                 events.push(Event {
@@ -285,7 +382,10 @@ impl<'a> Rigs<'a> {
                     act: a,
                     what,
                     thing,
-                    hand: rig.hand(side).map(|b| format!("{id}#{b}")),
+                    part,
+                    left,
+                    hand: hand(side),
+                    other: hand(1).filter(|_| a.arms == [true, true]),
                     at,
                     film: graph.film(at),
                     until: outside(&n.timing, a.until),
@@ -298,31 +398,40 @@ impl<'a> Rigs<'a> {
     }
 
     /// The nodes of its graph that change, and lists of holds. `all`: what
-    /// every figure of the film does.
-    fn changed(&self, graph: &Graph, k: usize, all: &[Event]) -> Vec<(NodeId, Node)> {
+    /// every figure of the film does. `settings`: those of the graph's
+    /// component.
+    fn changed(
+        &self,
+        graph: &Graph,
+        k: usize,
+        all: &[Event],
+        settings: Option<&BTreeMap<String, Param>>,
+    ) -> Vec<(NodeId, Node)> {
         let mut lists: BTreeMap<String, Vec<Item>> = BTreeMap::new();
         for e in all.iter().filter(|e| e.graph == k) {
             // The next thing that happens to it.
             let after = |o: &&Event| {
                 o.thing == e.thing
-                    && (o.film > e.film || o.film == e.film && !std::ptr::eq(*o, e) && o.act.does != Does::PickUp)
+                    && (o.film > e.film || o.film == e.film && !std::ptr::eq(*o, e) && !o.act.does.takes_hold())
             };
             let next = all
                 .iter()
                 .filter(after)
-                .filter(|o| o.act.does == Does::PickUp || (o.graph, o.rig) == (e.graph, e.rig))
+                .filter(|o| o.act.does.takes_hold() || (o.graph, o.rig) == (e.graph, e.rig))
                 .map(|o| match o.graph == k {
                     true => o.at,
                     false => graph.own(o.film),
                 })
                 .fold(f64::INFINITY, f64::min);
-            let mut line = |id: String, to: Param, from: f64, until: f64, more: &[(&str, Param)]| {
+            let mut line = |id: String, what: &str, to: Param, (from, until): (f64, f64), more: &[(&str, Param)]| {
                 let mut params: BTreeMap<String, Param> = [
-                    ("what".to_string(), Param::Text(e.what.clone())),
+                    ("what".to_string(), Param::Text(what.to_string())),
                     ("to".to_string(), to),
-                    ("from".to_string(), Param::Number(from)),
                 ]
                 .into();
+                if from.is_finite() {
+                    params.insert("from".into(), Param::Number(from));
+                }
                 if until.is_finite() {
                     params.insert("until".into(), Param::Number(until));
                 }
@@ -334,14 +443,17 @@ impl<'a> Rigs<'a> {
                 });
             };
             let id = e.act.label();
+            // (Left by another point than it is held by.)
+            let what = e.left.as_ref().unwrap_or(&e.what);
             match e.act.does {
-                Does::PickUp => {
+                Does::PickUp | Does::Hold => {
                     if let Some(hand) = &e.hand {
                         // (Put down on a spot, it stays where the hand left it.)
                         let left = |o: &&Event| {
                             after(o)
                                 && o.act.does == Does::PutDown
                                 && o.act.named.is_none()
+                                && o.left.is_none()
                                 && (o.graph, o.rig) == (e.graph, e.rig)
                                 && (o.at - next).abs() < 1e-9
                         };
@@ -350,13 +462,31 @@ impl<'a> Rigs<'a> {
                             true => &[("then", stay)],
                             false => &[],
                         };
-                        line(id, Param::Text(hand.clone()), e.at, next.min(e.until), more);
+                        let span = (e.at, next.min(e.until));
+                        line(id.clone(), what, Param::Text(hand.clone()), span, more);
+                        // The other hand has it by a point of its own.
+                        let has = e.part.is_some_and(|c| c.points.contains_key(GRIP_FAR));
+                        if let Some(other) = e.other.as_ref().filter(|_| has) {
+                            let node = &e.thing.1;
+                            let by = match unscoped(&e.what) {
+                                Some((prefix, _)) => scoped(prefix, &format!("{node}.{GRIP_FAR}")),
+                                None => format!("{node}.{GRIP_FAR}"),
+                            };
+                            let seconds = |s: f64| Param::Number(s);
+                            let more = [("before", seconds(0.6)), ("after", seconds(0.4))];
+                            line(format!("{id}, far"), other, Param::Text(by), span, &more);
+                        }
                     }
                 }
                 Does::PutDown => {
                     // (Put down on a place, it stays where the hand left it.)
+                    let place = e.act.to.as_ref().filter(|_| e.left.is_some());
+                    let along = e.act.along.iter().map(|p| ("along", p.clone()));
+                    let more: Vec<(&str, Param)> = along.collect();
                     if let Some(on) = &e.act.named {
-                        line(id, Param::Text(on.clone()), e.at, next, &[]);
+                        line(id, what, Param::Text(on.clone()), (e.at, next), &more);
+                    } else if let Some(on) = place {
+                        line(id, what, on.clone(), (e.at, next), &more);
                     }
                 }
                 Does::Throw => {
@@ -378,7 +508,8 @@ impl<'a> Rigs<'a> {
                         true => lands + JUST,
                         false => next,
                     };
-                    line(id, to, lands, until, &[("before", Param::Number(long)), ("arc", arc)]);
+                    let more = [("before", Param::Number(long)), ("arc", arc)];
+                    line(id, what, to, (lands, until), &more);
                 }
                 _ => {}
             }
@@ -390,6 +521,32 @@ impl<'a> Rigs<'a> {
         };
         let lists: Vec<(NodeId, Node)> = lists.into_iter().map(|(id, items)| (id, list(items))).collect();
         let mut out = self.told.clone();
+        for e in all.iter().filter(|e| e.graph == k) {
+            let mut tell = |k: &str, v: Param| {
+                let n = match out.iter_mut().find(|(id, _)| id == e.rig) {
+                    Some((_, n)) => n,
+                    None => {
+                        out.push((e.rig.to_string(), graph.nodes[e.rig].clone()));
+                        &mut out.last_mut().expect("just put there").1
+                    }
+                };
+                n.params.insert(format!("{k}{}", e.act.name), v);
+            };
+            if let (Does::PutDown, Some(left)) = (e.act.does, &e.left) {
+                tell(HELD_BY, Param::Text(full(graph, &e.what)));
+                tell(LEFT_BY, Param::Text(full(graph, left)));
+                if let (None, Some(to)) = (&e.act.named, &e.act.to) {
+                    tell(GOES, to.clone());
+                }
+            }
+            // (How it holds that is a setting it has.)
+            let word = e.part.and_then(|c| c.held.as_ref()).filter(|_| e.act.does.takes_hold());
+            let side = if e.act.arms[0] { "near" } else { "far" };
+            let has = |w: &String| settings.is_some_and(|s| s.contains_key(&format!("{w}_{side}")));
+            if word.is_some_and(has) {
+                tell(POSED, Param::Bool(true));
+            }
+        }
         grip(graph.nodes, &lists, &mut out);
         out.extend(lists);
         out
@@ -546,6 +703,57 @@ mod tests {
         let d = doc(&[("man", r#"[{"do":"pick_up","at":2,"to":[40,-80]},{"do":"sit","at":5}]"#)]);
         assert_eq!(with_holds(&d).unwrap().nodes.len(), d.nodes.len());
         assert!(with_holds(&doc(&[("man", "[]")])).is_none());
+    }
+
+    #[test]
+    fn a_thing_that_says_how_it_is_held_is_left_standing_and_both_hands_have_it() {
+        let mut d = doc(&[(
+            "man",
+            r#"[{"id":"arm_far","parent":"torso","pivot":[0,-150]},
+                {"id":"fore_far","parent":"arm_far","pivot":[0,-120],"tip":[0,-90]},
+                {"do":"hold","what":"sack.grip","arm":"both"},{"do":"put_down","at":1,"to":"table.top","along":0.2},
+                {"id":"take","do":"pick_up","what":"hat.grip","at":2},{"id":"on","do":"put_down","at":3,"to":"man.head"},
+                {"do":"pick_up","what":"hat.grip","at":4},{"id":"by","do":"put_down","at":5,"to":[90,0]}]"#,
+        )]);
+        let part = |text: &str| -> Component { serde_json::from_str(text).unwrap() };
+        let sack = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"held":"load",
+            "points":{"grip":[0,-8],"grip_far":[9,-8],"foot":[0,0]}}"#;
+        let hat = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"held":"tool","points":{"grip":[4,-1],"head":[0,3]}}"#;
+        d.components = [("sack".to_string(), part(sack)), ("hat".to_string(), part(hat))].into();
+        for id in ["sack", "hat"] {
+            let node = Node {
+                op: id.into(),
+                ..Default::default()
+            };
+            d.nodes.insert(id.into(), node);
+        }
+        let x = with_holds(&d).unwrap();
+        assert_eq!(
+            lines(&x, "man/things"),
+            [
+                "sack.grip man#fore - [1.0] - -",
+                "man#fore_far sack.grip_far - [1.0] [0.6] -",
+                "sack.foot table.top [1.0] - - -",
+                "hat.grip man#fore [2.0] [3.0] - -",
+                // (Where a point of its own goes, it is left by that.)
+                "hat.head man.head [3.0] [4.0] - -",
+                "hat.grip man#fore [4.0] [5.0] - -",
+                // (Else by where it stands.)
+                "hat [90.0, 0.0] [5.0] - - -",
+            ]
+        );
+        assert_eq!(x.nodes["man/things"].items[2].params["along"], Param::Number(0.2));
+        let said = |k: &str| match &x.nodes["man"].params[k] {
+            Param::Text(s) => s.replace('\u{2}', "|"),
+            p => format!("{:?}", p.eval(0.0).unwrap()),
+        };
+        assert_eq!(said("do_held_on"), "||hat.grip");
+        assert_eq!(said("do_left_on"), "||hat.head");
+        assert_eq!(
+            (said("do_left_by"), said("do_to_by")),
+            ("||hat".into(), "[90.0, 0.0]".into())
+        );
+        assert!(!x.nodes["man"].params.contains_key("do_held_take"));
     }
 
     #[test]

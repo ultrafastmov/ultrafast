@@ -275,6 +275,9 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
         ],
         [("source", all)],
     );
+    if n.params.contains_key("rotation") {
+        whole.params.insert("rotation".into(), of(4, 1));
+    }
     whole.timing = clock;
     let Some(window) = n.timing.filter(Timing::has_window) else {
         out.insert(id.to_string(), whole);

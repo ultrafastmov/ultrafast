@@ -13,6 +13,35 @@ pub const GRIP_FAR: &str = "grip_far";
 /// The point of a thing that stands on what it is put on.
 pub const FOOT: &str = "foot";
 
+/// Words for things a hand keeps upright as it has them, whatever its arm does:
+/// the wrist turns for it. (Others are upright as they are taken and left, and
+/// in between turn with the hand.)
+const UPRIGHT: &[&str] = &["cup", "bag", "staff", "page", "tray", "load", "head", "shoulder"];
+/// One that goes along the fingers, not where the thumb points.
+const PEN: &str = "pen";
+
+/// Whether a hand keeps a thing held so upright all the time.
+pub fn upright(held: &str) -> bool {
+    UPRIGHT.contains(&held)
+}
+
+/// How far from where the thumb points a hand has a thing held so, degrees.
+pub fn aside(held: &str) -> f64 {
+    if held == PEN { 90.0 } else { 0.0 }
+}
+
+/// How far a thing held so is turned from upright, when a hand brings its
+/// point `by` somewhere: a cup tips to a mouth, a jug over what it fills, a
+/// pen leans.
+pub fn tips(held: &str, by: &str) -> f64 {
+    match (held, by) {
+        ("cup", "mouth") => -40.0,
+        (_, "lip") => 65.0,
+        (PEN, "tip") => -35.0,
+        _ => 0.0,
+    }
+}
+
 /// The name of a place without its side (`hand_near`: `hand`), and the side.
 pub fn sided(name: &str) -> (&str, Option<&'static str>) {
     for side in ["near", "far"] {
@@ -94,7 +123,7 @@ pub fn named(doc: &Document) -> Option<Document> {
     let mut look = |nodes: &BTreeMap<NodeId, Node>, into: &mut BTreeMap<NodeId, Node>| {
         for (id, n) in nodes.iter().filter(|(_, n)| !n.items.is_empty()) {
             for (k, i) in n.items.iter().enumerate() {
-                for (key, v) in meant(doc, nodes, n, i) {
+                for (key, v) in meant(doc, nodes, id, n, i) {
                     any = true;
                     if let Some(i) = into.get_mut(id).and_then(|n| n.items.get_mut(k)) {
                         i.params.insert(key.to_string(), Param::Text(v));
@@ -112,9 +141,30 @@ pub fn named(doc: &Document) -> Option<Document> {
     any.then_some(out)
 }
 
+/// A point of the figure `id` itself that what it does goes to: `mouth`, when
+/// nothing around it is called so; of two, that of the arm that does it.
+fn own(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: &Item, to: &str) -> Option<String> {
+    if Name::of(to, nodes).is_some() || !snap::may_name(to) {
+        return None;
+    }
+    let side = match i.params.get("arm") {
+        Some(Param::Text(s)) if s == "far" => "far",
+        _ => "near",
+    };
+    let names = [to.to_string(), format!("{to}_{side}")];
+    match doc.components.get(&n.op) {
+        Some(c) => (names.iter().find(|p| c.points.contains_key(*p))).map(|p| format!("{id}.{p}")),
+        None => {
+            let bone =
+                |b: &&String| (n.items.iter()).any(|i| i.id.as_ref() == Some(*b) && i.params.contains_key("pivot"));
+            (names.iter().find(bone)).map(|b| format!("{id}#{b}"))
+        }
+    }
+}
+
 /// What a line of `n` means by the names in it that say too little: its keys,
 /// and what they are then.
-fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, n: &Node, i: &Item) -> Vec<(&'static str, String)> {
+fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: &Item) -> Vec<(&'static str, String)> {
     let text = |k: &str| match i.params.get(k) {
         Some(Param::Text(s)) => Some(s.as_str()),
         _ => None,
@@ -126,6 +176,12 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, n: &Node, i: &Item) -> 
     };
     let (what, to) = (text("what"), text("to"));
     let mut out = Vec::new();
+    if let Some(own) = to
+        .filter(|_| i.params.contains_key("do"))
+        .and_then(|to| own(doc, nodes, id, n, i, to))
+    {
+        out.push(("to", own));
+    }
     let mut say = |k: &'static str, s: Option<&str>, point: &str| {
         out.extend(s.map(|s| (k, format!("{s}.{point}"))));
     };
@@ -216,7 +272,9 @@ mod tests {
                {"what": "old1", "to": "man.grip_near"}, {"what": "old1", "to": "man"}, {"what": "hat1", "to": [4, 4]}"#,
             r#"{"do": "pick_up", "what": "cup1", "at": 1}, {"do": "pick_up", "what": "sack", "at": 2},
                {"do": "pick_up", "what": "sack", "arm": "far", "at": 3}, {"do": "sit", "to": "chair", "at": 4},
-               {"do": "put_down", "to": "chair", "at": 5}, {"do": "pick_up", "what": "old1", "at": 6}"#,
+               {"do": "put_down", "to": "chair", "at": 5}, {"do": "pick_up", "what": "old1", "at": 6},
+               {"do": "hold", "what": "sack"}, {"do": "bring", "to": "head", "at": 7}, {"do": "bring", "to": "grip", "at": 8},
+               {"do": "put_down", "to": "nowhere", "at": 9}"#,
         );
         assert_eq!(
             said,
@@ -237,6 +295,11 @@ mod tests {
                 "- chair.seat -",
                 "- chair.top -",
                 "old1 - -",
+                "sack.grip - both",
+                // (A place on itself, when nothing else is called so.)
+                "- man.head -",
+                "- man.grip_near -",
+                "- nowhere -",
             ]
         );
     }

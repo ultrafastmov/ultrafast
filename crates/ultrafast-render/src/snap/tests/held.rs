@@ -7,8 +7,9 @@ use super::*;
 fn person() -> Json {
     let points = json!({
         "grip_near": {"on": "figure#hand_near", "at": [40, -190], "angle": 0},
-        "grip_far": {"on": "figure#hand_far", "at": [-20, -190], "angle": 0},
+        "grip_far": {"on": "figure#hand_far", "at": [20, -190], "angle": 0},
         "head": {"on": "figure#head", "at": [0, -280], "angle": 0},
+        "mouth": {"on": "figure#head", "at": [18, -270], "angle": 0},
     });
     json!({
         "output": "figure", "rest": "figure", "inputs": ["holds", "holds_far", "on_head"],
@@ -17,9 +18,9 @@ fn person() -> Json {
         "nodes": {
             "body": art(), "arm": art(), "skull": art(), "hand": art(), "fingers": art(), "far": art(),
             "figure": {"op": "rig", "params": {"pose_cup": "$cup_near", "pose_cup_far": "$cup_far"}, "items": [
-                {"id": "arm_far", "parent": "torso", "source": "far", "pivot": [-20, -320]},
-                {"id": "fore_far", "parent": "arm_far", "source": "far", "pivot": [-20, -260]},
-                {"id": "hand_far", "parent": "fore_far", "source": "far", "pivot": [-20, -200], "tip": [-20, -190], "angle": 0},
+                {"id": "arm_far", "parent": "torso", "source": "far", "pivot": [20, -320]},
+                {"id": "fore_far", "parent": "arm_far", "source": "far", "pivot": [20, -260]},
+                {"id": "hand_far", "parent": "fore_far", "source": "far", "pivot": [20, -200], "tip": [20, -190], "angle": 0},
                 {"id": "in_far", "slot": "grip_far hand_far", "source": "$holds_far"},
                 {"id": "torso", "source": "body", "pivot": [0, -120]},
                 {"id": "head", "parent": "torso", "source": "skull", "pivot": [0, -260]},
@@ -43,8 +44,10 @@ fn parts() -> Json {
             "points": {"grip": {"at": [0, -8], "angle": -90}, "foot": [0, 0], "mouth": [-5, -16]}},
         "hat": {"output": "c", "nodes": {"c": art()}, "sizes": {"head": 30},
             "points": {"head": {"at": [0, 12], "angle": 0}}},
+        "sack": {"output": "c", "nodes": {"c": art()}, "held": "load",
+            "points": {"grip": {"at": [-20, -10], "angle": -90}, "grip_far": [20, -10], "foot": [0, 0]}},
         "stone": {"output": "c", "nodes": {"c": art()}, "points": {"grip": [0, -8]}},
-        "table": {"output": "c", "nodes": {"c": art()}, "points": {"top": [0, -150]}},
+        "table": {"output": "c", "nodes": {"c": art()}, "points": {"top": {"at": [0, -150], "along": "M-300 -150H300"}}},
         "chair": {"output": "c", "nodes": {"c": art()}, "points": {"seat": [0, -90]}},
     })
 }
@@ -94,7 +97,7 @@ fn what_a_figure_is_given_is_in_its_hand_and_on_its_head() {
         let t = k as f64 / 60.0;
         let palm = lands(&flat, "man/hand", [40.0, -190.0], t);
         assert!(far(lands(&flat, "cup1/c", [0.0, -8.0], t), palm) < 1e-6, "at {t}");
-        let palm = lands_by(&flat, "man/far", "hand_far", [-20.0, -190.0], t);
+        let palm = lands_by(&flat, "man/far", "hand_far", [20.0, -190.0], t);
         assert!(far(lands(&flat, "cup2/c", [0.0, -8.0], t), palm) < 1e-6, "at {t}");
         // The hat sits on the skull, made for one half as large.
         for (hat, head) in [([0.0, 12.0], [0.0, -280.0]), ([10.0, 12.0], [20.0, -280.0])] {
@@ -184,7 +187,7 @@ fn what_a_figure_takes_is_drawn_in_its_hand_for_as_long() {
         let grip = lands_by(&flat, "mug/c", is, [0.0, -8.0], t);
         let palm = match is {
             w if w == ann => lands(&flat, "ann/hand", [40.0, -190.0], t),
-            w if w == bob => lands_by(&flat, "bob/far", "hand_far", [-20.0, -190.0], t),
+            w if w == bob => lands_by(&flat, "bob/far", "hand_far", [20.0, -190.0], t),
             _ => continue,
         };
         assert!(far(grip, palm) < 1e-6, "{} at {t}", far(grip, palm));
@@ -192,4 +195,131 @@ fn what_a_figure_takes_is_drawn_in_its_hand_for_as_long() {
     assert!(order(&flat, "ann/figure/__figure", "mug/c", "ann/hand").is_lt());
     assert!(order(&flat, "ann/figure/__figure", "ann/body", "mug/c").is_lt());
     assert!(order(&flat, "bob/figure/__figure", "mug/c", "bob/body").is_lt());
+}
+
+/// Degrees what is drawn at (0, 0) to (10, 0) of a picture is turned, and
+/// whether it is mirrored.
+fn turn(flat: &Flat, id: &str, through: &str, t: f64) -> f64 {
+    let at = |p: P| lands_by(flat, id, through, p, t);
+    let (a, b) = (at([0.0, 0.0]), at([10.0, 0.0]));
+    (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+}
+
+#[test]
+fn what_is_put_down_stands_where_the_hand_gets_to_and_stays_there() {
+    let doc = stage(json!({
+        "cup": {"op": "transform", "inputs": {"source": "mug"}, "params": {"anchor": [0, 0], "position": [790, 700]}},
+        "mug": {"op": "cup"}, "desk": {"op": "transform", "inputs": {"source": "t"}, "params": {
+            "anchor": [0, 0], "position": [1010, 920], "scale": 1.2}},
+        "t": {"op": "table"},
+        "man": {"op": "person", "params": {"position": {"keys": [[5, [700, 900]], [7, [400, 900]]]}},
+            "items": [{"do": "pick_up", "what": "cup", "at": 1}, {"do": "put_down", "to": "desk", "at": 4}]},
+        "out": {"op": "over", "inputs": {"in0": "man", "in1": "desk", "in2": "cup"}},
+    }));
+    let flat = laid(&doc);
+    let (own, hand) = ("cup/__held", "man/figure/__slot");
+    let foot = |t: f64| {
+        lands_by(
+            &flat,
+            "mug/c",
+            if t < 1.0 || t >= 4.0 { own } else { hand },
+            [0.0, 0.0],
+            t,
+        )
+    };
+    let grip = |t: f64| lands_by(&flat, "mug/c", hand, [0.0, -8.0], t);
+    // It stands on the table's top, in front of who put it there, for good.
+    let stands = foot(4.0);
+    assert!(
+        (stands[1] - 740.0).abs() < 1e-6 && (760.0..880.0).contains(&stands[0]),
+        "{stands:?}"
+    );
+    for k in 240..360 {
+        assert!(far(foot(k as f64 / 60.0), stands) < 1e-6, "at frame {k}");
+    }
+    // It doesn't jump as it is taken and left, and is upright then and in
+    // between.
+    for t in [1.0, 4.0] {
+        let d = far(foot(t - 1.0 / 60.0), foot(t));
+        assert!(d < 4.0, "{d} px at {t}");
+    }
+    for k in 60..240 {
+        let t = k as f64 / 60.0;
+        let palm = lands(&flat, "man/hand", [40.0, -190.0], t);
+        assert!(far(grip(t), palm) < 1e-6, "at {t}");
+        assert!(
+            turn(&flat, "mug/c", hand, t).abs() < 3.0,
+            "{} at {t}",
+            turn(&flat, "mug/c", hand, t)
+        );
+    }
+}
+
+#[test]
+fn a_hand_brings_what_it_holds_by_the_point_that_goes_there() {
+    for side in [1.0, -1.0] {
+        let doc = stage(json!({
+            "mug": {"op": "cup"},
+            "man": {"op": "person", "params": {"position": [900, 900], "flip": side < 0.0, "scale": 1.5}, "items": [
+                {"do": "hold", "what": "mug"}, {"do": "bring", "to": "mouth", "at": 2, "until": 4}]},
+            "out": {"op": "over", "inputs": {"in0": "man", "in1": "mug"}},
+        }));
+        let flat = laid(&doc);
+        let hand = "man/figure/__slot";
+        for k in 0..360 {
+            let t = k as f64 / 60.0;
+            let palm = lands(&flat, "man/hand", [40.0, -190.0], t);
+            let grip = lands_by(&flat, "mug/c", hand, [0.0, -8.0], t);
+            assert!(far(grip, palm) < 1e-6, "at {t}");
+            let tilt = side * turn(&flat, "mug/c", hand, t);
+            let tilt = if side < 0.0 {
+                (tilt + 360.0).rem_euclid(360.0) - 180.0
+            } else {
+                tilt
+            };
+            match t {
+                t if t < 1.0 || t > 4.8 => assert!(tilt.abs() < 3.0, "{tilt} at {t}"),
+                t if (2.4..3.6).contains(&t) => assert!((tilt + 40.0).abs() < 3.0, "{tilt} at {t}"),
+                _ => {}
+            }
+            if (2.0..4.0).contains(&t) {
+                let (rim, lips) = (
+                    lands_by(&flat, "mug/c", hand, [-5.0, -16.0], t),
+                    lands(&flat, "man/skull", [18.0, -270.0], t),
+                );
+                assert!(far(rim, lips) < 1.5, "{} at {t}", far(rim, lips));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_thing_for_two_hands_is_in_both() {
+    let doc = stage(json!({
+        "bag": {"op": "transform", "inputs": {"source": "sack"}, "params": {"anchor": [0, 0], "position": [790, 760]}},
+        "sack": {"op": "sack"},
+        "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
+            {"do": "pick_up", "what": "bag", "at": 1}, {"do": "put_down", "to": [800, 800], "at": 3}]},
+        "out": {"op": "over", "inputs": {"in0": "man", "in1": "bag"}},
+    }));
+    let flat = laid(&doc);
+    let hand = "man/figure/__slot";
+    for k in 63..177 {
+        let t = k as f64 / 60.0;
+        let near = lands(&flat, "man/hand", [40.0, -190.0], t);
+        let grip = lands_by(&flat, "sack/c", hand, [-20.0, -10.0], t);
+        assert!(far(grip, near) < 1e-6, "{} at {t}", far(grip, near));
+        // The other hand has it by its own place, or as near to that as it
+        // gets.
+        let palm = lands_by(&flat, "man/far", "hand_far", [20.0, -190.0], t);
+        let (a, b) = (grip, lands_by(&flat, "sack/c", hand, [20.0, -10.0], t));
+        let off = |f: f64| far(palm, [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
+        let (f, d) = (0..=100)
+            .map(|k| (k as f64 / 100.0, off(k as f64 / 100.0)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(f > 0.6 && d < 2.0, "{d} px, {f} along at {t}");
+    }
+    // Put down on a spot, it stands on it.
+    assert!(far(lands_by(&flat, "sack/c", "bag/__held", [0.0, 0.0], 3.5), [800.0, 800.0]) < 1e-6);
 }

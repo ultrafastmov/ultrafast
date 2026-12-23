@@ -1,5 +1,5 @@
-//! What a figure does: it sits down, picks things up and puts them down,
-//! throws, starts back, climbs. A line says which, and the moment that counts
+//! What a figure does: it sits down, picks things up, holds them, brings them
+//! somewhere and puts them down, throws, starts back, climbs. A line says which, and the moment that counts
 //! (it touches the seat, has the thing, lets go of it, leaves the ground); the
 //! body gets there by then, and back.
 
@@ -17,6 +17,8 @@ pub(super) enum Does {
     Sit,
     Crouch,
     PickUp,
+    Hold,
+    Bring,
     PutDown,
     Throw,
     Startle,
@@ -28,6 +30,8 @@ impl Does {
         ("sit", Does::Sit),
         ("crouch", Does::Crouch),
         ("pick_up", Does::PickUp),
+        ("hold", Does::Hold),
+        ("bring", Does::Bring),
         ("put_down", Does::PutDown),
         ("throw", Does::Throw),
         ("startle", Does::Startle),
@@ -40,10 +44,17 @@ impl Does {
             Does::Sit => (0.9, 0.9),
             Does::Crouch => (0.5, 0.6),
             Does::PickUp | Does::PutDown => (0.8, 0.9),
+            Does::Hold => (0.0, 0.0),
+            Does::Bring => (0.7, 0.6),
             Does::Throw => (0.8, 1.0),
             Does::Startle => (0.35, 2.4),
             Does::Climb => (0.4, 0.5),
         }
+    }
+
+    /// Whether a hand has a thing by it: from its moment on.
+    pub fn takes_hold(self) -> bool {
+        matches!(self, Does::PickUp | Does::Hold)
     }
 }
 
@@ -75,6 +86,15 @@ pub(super) struct Act {
     pub size: f64,
     pub rungs: f64,
     pub under: bool,
+    /// The figure has a way of its own to hold what it takes, for its arms to
+    /// go to.
+    pub posed: bool,
+    /// The point of what it holds that it brings there, and how far that is
+    /// turned then (degrees from upright).
+    pub by: Option<String>,
+    pub turn: Option<Param>,
+    /// How far along the line it goes to that is.
+    pub along: Option<Param>,
     /// How far it must bend for it, and where what holds its arms is then
     /// (and its turn), once known.
     pub need: OnceLock<Bend>,
@@ -85,8 +105,8 @@ pub(super) struct Act {
 
 /// What a line may say.
 pub(super) const KEYS: &[&str] = &[
-    "do", "at", "until", "before", "after", "to", "what", "lands", "arc", "arm", "carry", "apart", "size", "rungs",
-    "how",
+    "do", "at", "until", "before", "after", "to", "what", "by", "turn", "along", "lands", "arc", "arm", "carry",
+    "apart", "size", "rungs", "how",
 ];
 
 /// Seconds a hand stays with what it takes or leaves.
@@ -103,9 +123,9 @@ impl Act {
         let does = named(Does::NAMES, "`do`", text(p, "do").unwrap_or_default())?;
         let (before, after) = does.takes();
         let at = match (number(p, "at"), does) {
+            // It does so from the start: it doesn't settle into it.
+            (at, Does::Sit | Does::Crouch | Does::Hold) if at.is_none_or(|at| at <= 0.0) => f64::NEG_INFINITY,
             (Some(at), _) => at,
-            // It does so from the start.
-            (None, Does::Sit | Does::Crouch) => f64::NEG_INFINITY,
             (None, _) => return Err("`at`: say when, in seconds".into()),
         };
         let until = number(p, "until").unwrap_or(f64::INFINITY);
@@ -117,10 +137,16 @@ impl Act {
         // (Where a name leads is a param, once that is known.)
         let given = params.get(&format!("{}{name}", super::things::GOES));
         let to = given.or(p.get("to")).filter(|p| !matches!(p, Param::Text(_))).cloned();
-        let taken = does == Does::PickUp && what.is_some();
-        if to.is_none() && written.is_none() && !taken && matches!(does, Does::PickUp | Does::PutDown | Does::Climb) {
+        let taken = does.takes_hold() && what.is_some();
+        let goes = matches!(
+            does,
+            Does::PickUp | Does::Hold | Does::Bring | Does::PutDown | Does::Climb
+        );
+        if to.is_none() && written.is_none() && !taken && goes {
             return Err(match does {
                 Does::PickUp => "`what` it picks up (a thing, or a point of it), or `to`: where, [x, y]".into(),
+                Does::Hold => "`what` it holds: a thing, or a point of it".into(),
+                Does::Bring => "`to`: say where, a point of its own (`mouth`), another's (`pot.rim`) or [x, y]".into(),
                 _ => "`to`: say where, [x, y] or the name of a point".into(),
             });
         }
@@ -149,6 +175,10 @@ impl Act {
             size: number(p, "size").unwrap_or(1.0).clamp(0.0, 2.0),
             rungs: number(p, "rungs").unwrap_or(0.0).max(0.0),
             under: text(p, "how") == Some("under"),
+            posed: on(params, &format!("{}{name}", super::things::POSED)).unwrap_or(false),
+            by: text(p, "by").map(str::to_string),
+            turn: p.get("turn").cloned(),
+            along: p.get("along").cloned(),
             need: OnceLock::new(),
             there: OnceLock::new(),
             left: OnceLock::new(),
@@ -361,7 +391,9 @@ impl Rig {
             _ => true,
         };
         let arms = match a.does {
-            Does::PickUp | Does::PutDown | Does::Throw => (0..2).all(|s| !a.arms[s] || p.arms[s].is_some()),
+            Does::PickUp | Does::Hold | Does::Bring | Does::PutDown | Does::Throw => {
+                (0..2).all(|s| !a.arms[s] || p.arms[s].is_some())
+            }
             Does::Climb => p.arms.iter().all(Option::is_some),
             _ => true,
         };
@@ -414,6 +446,8 @@ impl Rig {
         for a in &self.acts {
             let (there, back) = a.on_its_way(t);
             match a.does {
+                // (Nothing but its hand goes there.)
+                Does::Hold | Does::Bring => {}
                 // (It has jumped back for good.)
                 Does::Startle => self.startles(a, t, body, stands),
                 Does::Throw if t > a.throwing().0 && t < a.throwing().1 => self.throws(a, t, body, stands),
@@ -869,8 +903,14 @@ impl Rig {
             let next = mine.get(k + 1).map_or(f64::INFINITY, |b| b.at - lead(b) * part);
             match a.does {
                 Does::PickUp if comes => {
-                    go(&mut keys, a.at + GRAB + back, Spot::Carry(a));
-                    if a.until < next {
+                    // (Its own way to hold it is where its arms go by
+                    // themselves.)
+                    go(
+                        &mut keys,
+                        a.at + GRAB + back,
+                        if a.posed { Spot::Free } else { Spot::Carry(a) },
+                    );
+                    if a.until < next && !a.posed {
                         go(&mut keys, a.until, Spot::Carry(a));
                         go(&mut keys, (a.until + 0.5).min(next), Spot::Free);
                     }
@@ -903,7 +943,15 @@ impl Rig {
                 false => (&act.there, act.at),
                 true => (&act.left, act.at + GRAB - 1e-6),
             };
-            let there = known.get_or_init(|| self.holder(arm, &self.trunk(t, true).0));
+            // (Asked for as it is worked out, by a hand on what this one has:
+            // that goes round once, and stops elsewhere.)
+            let there = match known.get() {
+                Some(there) => there,
+                None => {
+                    let there = self.holder(arm, &self.trunk(t, true).0);
+                    known.get_or_init(|| there)
+                }
+            };
             let of = |p: P, (at, turn): (P, f64)| turned(sub(p, at), -turn);
             on(mid(of(place, *there), of(q, now), u))
         };
@@ -1192,7 +1240,7 @@ impl Rig {
         let mut goes = |to: f64, from: f64| on += (to - on) * smooth((t - from) / 0.25);
         for a in self.acts.iter().filter(|a| a.arms[side]) {
             match a.does {
-                Does::PickUp => {
+                Does::PickUp | Does::Hold => {
                     goes(1.0, a.at - a.before);
                     goes(0.0, a.until);
                 }
@@ -1211,7 +1259,7 @@ impl Rig {
             match a.does {
                 Does::Climb if t >= a.at - 0.1 => return true,
                 _ if !a.arms[side] || t < a.at => {}
-                Does::PickUp => has = t < a.until,
+                Does::PickUp | Does::Hold => has = t < a.until,
                 Does::PutDown | Does::Throw => has = false,
                 _ => {}
             }
