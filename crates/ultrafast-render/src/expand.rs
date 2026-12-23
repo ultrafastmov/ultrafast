@@ -352,6 +352,9 @@ impl Expander<'_> {
         // What the film names itself: nothing a pack says has a font file
         // opened, or a font fetched.
         self.fonts.set_own(doc.own_words().map(Arc::new));
+        // Things that say how they are used may be named alone.
+        let full = ultrafast_graph::used::named(doc);
+        doc = full.as_ref().unwrap_or(doc);
         // Shots come first: everything after works inside them.
         let written = doc;
         let shots;
@@ -376,7 +379,8 @@ impl Expander<'_> {
         // Components whose nodes expand from their params get a copy per
         // instance with the instance's values in, so those nodes expand
         // wherever they are.
-        let mut own = specialize::per_instance(doc, &snap::Given::of(doc), |n| {
+        let later = snap::held::settings(doc);
+        let mut own = specialize::per_instance(doc, &snap::Given::of(doc), &later, |n| {
             PER_INSTANCE.contains(&n.op.as_str()) || effects::is(&n.op) || snap::used_by_node(n)
         });
         // Cues are read before nodes that expand from their times.
@@ -396,6 +400,10 @@ impl Expander<'_> {
         // What figures do with things asks for holds.
         if let Some(next) = ultrafast_graph::rig::with_holds(own.as_ref().unwrap_or(doc)) {
             own = Some(next);
+        }
+        // So does what they are given, and how it is held says how they hold.
+        if snap::held::used_by(own.as_ref().unwrap_or(doc)) {
+            own = Some(snap::held::told(own.unwrap_or_else(|| doc.clone()), &later));
         }
         // What is stuck to other things gets numbers to be.
         let mut holds = None;

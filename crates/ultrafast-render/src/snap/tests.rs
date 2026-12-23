@@ -1,6 +1,8 @@
 //! Scenes with things stuck in them, laid out without a GPU. Where a point
 //! lands is worked out here from the transforms that are drawn, on their own.
 
+mod held;
+
 use super::*;
 use crate::ops::Affine;
 use serde_json::{Value as Json, json};

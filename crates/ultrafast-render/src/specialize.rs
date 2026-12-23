@@ -6,8 +6,8 @@
 
 use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
-use ultrafast_graph::rig::{mark_things, names_things};
-use ultrafast_graph::{Component, Document, Item, Node, Param};
+use ultrafast_graph::rig::{is_slot, mark_things, names_things};
+use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
@@ -15,8 +15,15 @@ const DEPTH: usize = 32;
 /// The document with every instance of a component that holds a node `takes`
 /// says (itself, or through the components it instances) given a copy of its
 /// own, named `component@instance/path`; None when there is none. Names of
-/// points an instance gives are noted as its graph's.
-pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool) -> Option<Document> {
+/// points an instance gives are noted as its graph's. Settings named in
+/// `later` that an instance doesn't give are left as they are written: what
+/// they are is known later.
+pub fn per_instance(
+    doc: &Document,
+    given: &Given,
+    later: &BTreeSet<String>,
+    takes: impl Fn(&Node) -> bool,
+) -> Option<Document> {
     // (What an instance has a figure do names what is around it: its copy
     // says where that is.)
     let nodes = doc
@@ -50,11 +57,12 @@ pub fn per_instance(doc: &Document, given: &Given, takes: impl Fn(&Node) -> bool
             let from = Copied {
                 doc,
                 given,
+                later,
                 holds: &holds,
             };
             let mut items = given_items(doc, node);
             mark_things(&mut items, "");
-            node.op = from.copy_for(&node.op, &node.params, &items, id, 0, &mut made);
+            node.op = from.copy_for(node, &items, id, 0, &mut made);
         }
     }
     // Every use now has its own copy; the originals' nodes could not expand.
@@ -97,19 +105,21 @@ fn given_items(doc: &Document, node: &mut Node) -> Vec<Item> {
 struct Copied<'a> {
     doc: &'a Document,
     given: &'a Given,
+    later: &'a BTreeSet<String>,
     holds: &'a BTreeSet<String>,
 }
 
 impl Copied<'_> {
+    /// A copy of what `node` is an instance of, with what it gives: its name.
     fn copy_for(
         &self,
-        name: &str,
-        params: &BTreeMap<String, Param>,
+        node: &Node,
         items: &[Item],
         path: &str,
         depth: usize,
         made: &mut BTreeMap<String, Component>,
     ) -> String {
+        let (name, params) = (node.op.as_str(), &node.params);
         let Some(c) = self.doc.components.get(name) else {
             return name.to_string();
         };
@@ -121,12 +131,17 @@ impl Copied<'_> {
             values: c.params.clone().into_iter().chain(params.clone()).collect(),
             ..Default::default()
         });
-        let values = given.values;
+        let mut values = given.values;
         let mut copy = c.clone();
+        if self.later.iter().any(|k| values.contains_key(k)) {
+            copy.params = values.clone();
+            values.retain(|k, _| !self.later.contains(k) || params.contains_key(k));
+        }
         copy.give_rest(&given.rest, items);
         // (Given once: the node may have become something else by the time the
         // document is flattened.)
         copy.rest = None;
+        empty_slots(&mut copy, &node.inputs);
         for (id, n) in copy.nodes.iter_mut() {
             n.params = substitute(&n.params, &values);
             for i in &mut n.items {
@@ -137,13 +152,29 @@ impl Copied<'_> {
                 self.given.scope(&op, &mut n.params, &format!("{path}/"));
                 let mut items = given_items(self.doc, n);
                 mark_things(&mut items, &format!("{path}/"));
-                n.op = self.copy_for(&op, &n.params, &items, &format!("{path}/{id}"), depth + 1, made);
+                n.op = self.copy_for(n, &items, &format!("{path}/{id}"), depth + 1, made);
             }
         }
         let named = format!("{name}@{path}");
         made.insert(named.clone(), copy);
         named
     }
+}
+
+/// Takes out what figures' slots would show of inputs that nothing is
+/// connected to: an empty layer costs as much as a full one.
+fn empty_slots(c: &mut Component, inputs: &BTreeMap<String, NodeId>) {
+    let optional = std::mem::take(&mut c.optional);
+    let none = |s: &String| {
+        let port = s.strip_prefix('$');
+        port.is_some_and(|p| optional.iter().any(|o| o == p) && !inputs.contains_key(p))
+    };
+    for n in c.nodes.values_mut().filter(|n| n.op == "rig") {
+        for i in n.items.iter_mut().filter(|i| is_slot(i)) {
+            i.source.take_if(|s| none(s));
+        }
+    }
+    c.optional = optional;
 }
 
 /// Params with their settings' values in (as flattening gives them; what
@@ -175,8 +206,8 @@ mod tests {
               "p":{"op":"plain"}}}"##,
         )
         .unwrap();
-        let given = Given::of(&doc);
-        let d = per_instance(&doc, &given, |n| n.op == "captions").unwrap();
+        let (given, none) = (Given::of(&doc), BTreeSet::new());
+        let d = per_instance(&doc, &given, &none, |n| n.op == "captions").unwrap();
         assert_eq!(d.nodes["a"].op, "subs@a");
         assert_eq!(d.nodes["b"].op, "card@b");
         assert_eq!(d.nodes["p"].op, "plain");
@@ -191,7 +222,7 @@ mod tests {
         );
         assert!(!d.components.contains_key("subs") && !d.components.contains_key("card"));
         assert!(d.components.contains_key("plain"));
-        assert!(per_instance(&doc, &given, |n| n.op == "block").is_none());
+        assert!(per_instance(&doc, &given, &none, |n| n.op == "block").is_none());
     }
 
     #[test]
@@ -204,12 +235,12 @@ mod tests {
             "nodes":{"a":{"op":"subs","params":{"preset":"red","words":"0 1 hi"}}}}"##,
         )
         .unwrap();
-        let given = Given::of(&doc);
-        let d = per_instance(&doc, &given, |n| n.op == "captions").unwrap();
+        let (given, none) = (Given::of(&doc), BTreeSet::new());
+        let d = per_instance(&doc, &given, &none, |n| n.op == "captions").unwrap();
         // (Its items are in the copy, once.)
         let mut with = doc.clone();
         with.nodes.get_mut("a").unwrap().items = serde_json::from_str(r#"[{"do": "wave", "at": 1}]"#).unwrap();
-        let mut w = per_instance(&with, &Given::of(&with), |n| n.op == "captions").unwrap();
+        let mut w = per_instance(&with, &Given::of(&with), &none, |n| n.op == "captions").unwrap();
         assert!(w.nodes["a"].items.is_empty());
         assert_eq!(w.components["subs@a"].nodes["c"].items.len(), 1);
         w.output = "a".into();
