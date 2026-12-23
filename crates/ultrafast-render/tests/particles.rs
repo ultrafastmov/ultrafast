@@ -119,3 +119,85 @@ fn a_moving_camera_blurs_still_particles() {
     let (most, big) = far(&blurred, &sampled);
     assert!(big < 0.02, "{most} {big}");
 }
+
+/// Drawn at `k` times the film's size: how much of it (0..1) is lit, and the
+/// box (film px) all that is lit is in.
+fn lit(r: &mut Renderer, nodes: &Value, k: f64) -> (f64, [f64; 4]) {
+    let (w, h) = ((W as f64 * k) as usize, (H as f64 * k) as usize);
+    r.set_output_size(Some((w as u32, h as u32)));
+    let px = draw(r, nodes.clone(), false, 1.0);
+    r.set_output_size(None);
+    let (mut sum, mut b) = (0.0, [f64::MAX, f64::MAX, f64::MIN, f64::MIN]);
+    for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+        let a = p[3] as f64 / 255.0;
+        sum += a;
+        if a > 0.5 {
+            let (x, y) = ((i % w) as f64 / k, (i / w) as f64 / k);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x + 1.0 / k), b[3].max(y + 1.0 / k)];
+        }
+    }
+    (sum / (w * h) as f64, b)
+}
+
+/// One still particle in the middle that shows a leaf 30 x 12 px big.
+fn leaf(more: Value) -> Value {
+    let mut params = json!({"seed": 2, "rate": 1, "life": [9, 9], "position": [120, 80], "speed": [0, 0], "gravity": [0, 0], "size": [60, 60],
+        "size_jitter": 0, "fade_in": 0, "fade_out": 0, "shape": "sprite", "rotation": 0});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    json!({"leaf": {"op": "path", "params": {"d": "M100 40h30v12h-30Z", "color": "#40a040"}},
+        "o": {"op": "particles", "inputs": {"sprite": "leaf"}, "params": params}})
+}
+
+#[test]
+fn a_sprite_is_as_large_whatever_size_the_film_is_drawn_at() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    // As it always was at the film's own size: a square of its layer, 64 px
+    // of it here, shown 60 px large.
+    let old = leaf(json!({}));
+    let (whole, b) = lit(&mut r, &old, 1.0);
+    assert!(
+        (b[2] - b[0] - 30.0 * 60.0 / 64.0).abs() < 1.5 && (b[3] - b[1] - 12.0 * 60.0 / 64.0).abs() < 1.5,
+        "{b:?}"
+    );
+    // With a box, that part of it, in its shape.
+    let all = leaf(json!({"box": "picture"}));
+    let (filled, b) = lit(&mut r, &all, 1.0);
+    assert!(
+        (b[2] - b[0] - 60.0).abs() < 1.5 && (b[3] - b[1] - 24.0).abs() < 1.5,
+        "{b:?}"
+    );
+    assert!(
+        (b[0] + b[2] - 240.0).abs() < 2.0 && (b[1] + b[3] - 160.0).abs() < 2.0,
+        "{b:?}"
+    );
+    let part = leaf(json!({"box": [100, 40, 10, 20]}));
+    let (some, b) = lit(&mut r, &part, 1.0);
+    assert!(
+        (b[2] - b[0] - 30.0).abs() < 1.5 && (b[3] - b[1] - 36.0).abs() < 1.5,
+        "{b:?}"
+    );
+    for (film, was) in [(&old, whole), (&all, filled), (&part, some)] {
+        for k in [0.5, 2.0, 4.0] {
+            let now = lit(&mut r, film, k).0;
+            assert!((now / was - 1.0).abs() < 0.06, "{k} times: {now} was {was}");
+        }
+    }
+}
+
+#[test]
+fn a_sprite_that_is_not_shown_is_said() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    for (more, said) in [
+        (json!({"shape": "circle"}), "`shape`"),
+        (json!({"box": "all"}), "`box`"),
+    ] {
+        let doc = json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 4}, "output": "o", "nodes": leaf(more)});
+        r.render_rgba8(&Document::from_json(&doc.to_string()).unwrap(), 1.0)
+            .unwrap();
+        let d = r.diagnostics();
+        assert!(d.iter().any(|d| d.node == "o" && d.message.contains(said)), "{d:?}");
+    }
+}

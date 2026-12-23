@@ -7,6 +7,8 @@
 //!   facing the other way), drawn at the size copies appear, stamped from
 //!   there by the particle pass. A camera that closes in has the sheet drawn
 //!   larger.
+//!
+//! Particles that carry a picture are told the part of it that each shows.
 
 use crate::particles::{Emitter, Particles, hash};
 use crate::{RenderError, geom, ops};
@@ -23,6 +25,9 @@ const BOX: &str = "_box";
 const MOMENTS: &str = "_moments";
 const BOTH_WAYS: &str = "_both";
 const SHEET: &str = "_sheet";
+/// And one of particles that carry a picture ([`BOX`] is the part of it each
+/// shows): whether they keep that part's shape, or are square whatever it is.
+const KEEPS: &str = "_keeps";
 
 /// The most copies of one node.
 const MOST: usize = 20_000;
@@ -39,8 +44,16 @@ const DEFAULT_MOMENTS: f64 = 8.0;
 /// How many times a layer is measured to find the part it fills.
 const MEASURED: usize = 16;
 
+/// The blocks textures come in, px.
+const BLOCK: f64 = 64.0;
+
 pub fn used_by(doc: &Document) -> bool {
-    doc.nodes.values().any(|n| n.op == "instances")
+    doc.nodes.values().any(|n| n.op == "instances" || carries(n))
+}
+
+/// Whether it is particles with a picture to carry.
+fn carries(n: &Node) -> bool {
+    n.op == "particles" && n.inputs.contains_key("sprite")
 }
 
 /// Pictures in rows, all one size, in a frame.
@@ -243,11 +256,35 @@ fn colors(node: &Node) -> Vec<[f64; 3]> {
 }
 
 /// What the particle pass is told of the sheet copies are stamped from:
-/// columns, a cell's size, half a picture's (frame px).
+/// columns, a cell's size, half a picture's, and where the first cell begins
+/// (frame px). Pictures without room around them in their cells are cut out.
 pub(crate) struct Stamp {
     pub columns: f64,
     pub cell: [f64; 2],
     pub half: [f64; 2],
+    pub from: [f64; 2],
+}
+
+/// The picture particles carry, as a sheet of one, and how wide and high one
+/// of them is for its size. (None: all of the texture it is drawn into.)
+pub(crate) fn carried(node: &Node) -> Option<(Stamp, [f64; 2])> {
+    let held = |name: &str| node.params.get(name)?.eval(0.0);
+    let (b, keeps) = (held(BOX)?, held(KEEPS)?[0] > 0.5);
+    let &[x, y, w, h] = b.as_slice() else { return None };
+    // (Cut from a picture, what is beside it doesn't show.)
+    let room = if node.params.contains_key("box") && ops::text(node, "box").is_none() {
+        0.0
+    } else {
+        PAD
+    };
+    let stamp = Stamp {
+        columns: 1.0,
+        cell: [w + 2.0 * room, h + 2.0 * room],
+        half: [w / 2.0, h / 2.0],
+        from: [x - room, y - room],
+    };
+    let long = w.max(h);
+    Some((stamp, if keeps { [w / long, h / long] } else { [1.0; 2] }))
 }
 
 /// Every copy as a sprite, at local time `lt` (`t` in the composition).
@@ -331,12 +368,13 @@ pub(crate) fn evaluate(
         columns: sheet.columns(scale) as f64,
         cell: [sheet.size[0] * scale + 2.0 * PAD, sheet.size[1] * scale + 2.0 * PAD],
         half: [sheet.size[0] * scale / 2.0, sheet.size[1] * scale / 2.0],
+        from: [0.0; 2],
     };
     Ok((out, stamp))
 }
 
-/// Prepares every `instances` node of a flattened document. Returns what is
-/// wrong, by node.
+/// Prepares every `instances` node of a flattened document, and all particles
+/// that carry a picture. Returns what is wrong, by node.
 pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec<(String, String)> {
     let mut problems = Vec::new();
     let Ok(order) = flat.doc.reachable_topo_order() else {
@@ -344,6 +382,10 @@ pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> V
     };
     // (Sources first: a crowd may be made of crowds.)
     for id in order {
+        if flat.doc.nodes.get(&id).is_some_and(carries) {
+            problems.extend(shown(flat, &id, fonts, base).map(|why| (id, why)));
+            continue;
+        }
         let Some(n) = flat.doc.nodes.get(&id).filter(|n| n.op == "instances").cloned() else {
             continue;
         };
@@ -383,6 +425,60 @@ pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> V
         }
     }
     problems
+}
+
+/// Tells particles which part of the picture they carry each shows, the same
+/// whatever size the film is drawn at. Returns what is wrong with them.
+fn shown(flat: &mut Flat, id: &str, fonts: &mut geom::Fonts, base: &Path) -> Option<String> {
+    let n = &flat.doc.nodes[id];
+    if ops::text(n, "shape") != Some("sprite") {
+        return Some("it doesn't show its `sprite`: `shape` has to be `sprite` for that".into());
+    }
+    let source = n.inputs["sprite"].clone();
+    let mine = flat.chains.get(id).cloned().unwrap_or_default();
+    let r = R { node: n, t: 0.0 };
+    let (part, text, given) = (r.v("box"), r.text("box"), n.params.contains_key("box"));
+    let (area, keeps) = match (part.as_deref(), text) {
+        (Some(&[x, y, w, h]), _) if w > 0.0 && h > 0.0 => ([x, y, w, h], true),
+        (_, Some("picture")) => {
+            let b = drawn(flat, &source, &mine, fonts, base);
+            ([b[0], b[1], (b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0)], true)
+        }
+        _ if given => return Some("param `box`: expected `picture` or [x, y, w, h]".into()),
+        // A picture that is one path or text has always been shown with the
+        // texture it is drawn into, which comes in blocks: as it is at the
+        // film's own size. (Any other fills one as large as the frame.)
+        _ if alone(flat, &source) => {
+            let b = drawn(flat, &source, &mine, fonts, base);
+            let from = [b[0].floor() - 1.0, b[1].floor() - 1.0];
+            let long = |k: usize| ((b[k + 2].ceil() + 2.0 - from[k]) / BLOCK).ceil() * BLOCK;
+            ([from[0], from[1], long(0), long(1)], false)
+        }
+        _ => return None,
+    };
+    let n = flat.doc.nodes.get_mut(id)?;
+    n.params.insert(BOX.into(), Param::Vector(area.to_vec()));
+    n.params.insert(KEEPS.into(), Param::Number(keeps as u8 as f64));
+    None
+}
+
+/// Whether a layer is one path or text, however it is moved: drawn into a
+/// texture its own size.
+fn alone<'a>(flat: &'a Flat, mut id: &'a str) -> bool {
+    let read_once = |id: &str| {
+        let all = flat.doc.nodes.values().flat_map(|n| n.inputs.values());
+        all.filter(|s| *s == id).count() == 1
+    };
+    loop {
+        match flat.doc.nodes.get(id) {
+            Some(n) if n.op == "path" || n.op == "text" => return true,
+            Some(n) if n.op == "transform" && !ops::undoes(n) => match n.inputs.get("source") {
+                Some(s) if read_once(s) => id = s,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
 }
 
 /// One path for all copies of a still path, when that is what they are of.
@@ -726,8 +822,15 @@ fn later(flat: &mut Flat, source: &str, mine: &[Timing], ahead: f64, name: &str)
     named(source)
 }
 
-/// The part of the plane `source` fills, over its first while.
+/// The part of the plane `source` fills, over its first while, and a little
+/// room around it.
 pub(crate) fn fills(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
+    let all = drawn(flat, source, mine, fonts, base);
+    [all[0] - 1.0, all[1] - 1.0, all[2] + 1.0, all[3] + 1.0]
+}
+
+/// The same without the room.
+fn drawn(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
     let doc = &flat.doc;
     let frame = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
     // From when it is on screen.
@@ -754,13 +857,12 @@ pub(crate) fn fills(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom
     }
     // What has no end is cut to the frame.
     let cut = |v: f64, f: f64| if v.abs() >= 1e8 { f } else { v };
-    let all = [
+    [
         cut(all[0], frame[0]),
         cut(all[1], frame[1]),
         cut(all[2], frame[2]),
         cut(all[3], frame[3]),
-    ];
-    [all[0] - 1.0, all[1] - 1.0, all[2] + 1.0, all[3] + 1.0]
+    ]
 }
 
 fn filled(

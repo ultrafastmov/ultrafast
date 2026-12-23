@@ -327,6 +327,7 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
     let size = r.v("size", &[8.0, 2.0]);
     let jitter = r.n("size_jitter", 0.3).clamp(0.0, 1.0);
     let spin = r.v("spin", &[0.0, 0.0]);
+    let turned = r.v("rotation", &[0.0, 360.0]);
     let c0 = r.color("color_start", [1.0, 1.0, 1.0, 1.0]);
     let c1 = r.color("color_end", c0);
     let fade_in = r.n("fade_in", 0.1).max(1e-6);
@@ -334,10 +335,14 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
     let emit_start = r.n("emit_start", 0.0);
     let emit_end = r.n("emit_end", f64::INFINITY);
     let stretch = r.n("stretch", 0.0).max(0.0);
+    // How wide and high one is for its size.
+    let carried = crate::instances::carried(node).map(|c| c.1);
+    let [wide, high] = carried.unwrap_or([1.0; 2]);
     let shape = match text(node, "shape").unwrap_or("circle") {
         "circle" => 0.0,
         "square" => 1.0,
         "spark" => 2.0,
+        "sprite" if carried.is_some() => 4.0,
         "sprite" => 3.0,
         o => {
             return Err(bad(
@@ -421,10 +426,10 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
         })),
     };
     let mut add = |p: [f64; 2], v: [f64; 2], s: f64, rot: f64, col: [f64; 4]| {
-        let half = (s / 2.0).max(0.05);
+        let half = (s / 2.0 * high).max(0.05);
         let alpha = col[3].clamp(0.0, 1.0);
         let lin = |x: f64| srgb_to_linear(x.clamp(0.0, 1.0)) * alpha;
-        let st = stretch * v[0].hypot(v[1]) / 400.0;
+        let st = (1.0 + stretch * v[0].hypot(v[1]) / 400.0) * wide / high - 1.0;
         out.data.extend([
             p[0] as f32,
             p[1] as f32,
@@ -439,7 +444,9 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
             st as f32,
             shape,
         ]);
-        let reach = half * (1.0 + st) + 2.0;
+        // (One with corners reaches farther as it turns.)
+        let corners = if shape == 1.0 || shape > 2.5 { half } else { 0.0 };
+        let reach = (half * (1.0 + st).max(1.0)).hypot(corners) + 2.0;
         let b = &mut out.bounds;
         *b = [
             b[0].min(p[0] - reach),
@@ -519,7 +526,8 @@ pub fn evaluate(id: &str, node: &Node, t: f64) -> Result<Particles, RenderError>
             continue;
         }
         let u = age / lifetime;
-        let rot = (h(7) * 360.0 + (spin[0] + (spin[1] - spin[0]) * h(8)) * age).to_radians();
+        let rot =
+            (turned[0] + (turned[1] - turned[0]) * h(7) + (spin[0] + (spin[1] - spin[0]) * h(8)) * age).to_radians();
         let fade = (u / fade_in).min(1.0) * ((1.0 - u) / fade_out).min(1.0);
         count = add(p, v, full(u), rot, color(u, fade));
     }

@@ -27,6 +27,7 @@ impl Renderer {
         } else if on && node.op == "swarm" {
             swarm::evaluate(&pn.id, node, lt, &mut self.fonts, &self.base_dir, &mut self.swarm_homes)?
         } else if on {
+            stamp = instances::carried(node).map(|c| c.0);
             particles::evaluate(&pn.id, node, lt)?
         } else {
             particles::Particles {
@@ -177,7 +178,8 @@ impl Renderer {
         if let (Some(s), Some(at)) = (&stamp, &sprite) {
             p.extend([s.columns, s.cell[0], s.cell[1], s.half[0], s.half[1]].map(|v| v as f32));
             let d = at.tex.desc();
-            p.extend([at.origin[0], at.origin[1], at.scale, d.width as f32, d.height as f32]);
+            let [x, y] = [0, 1].map(|k| (at.origin[k] as f64 - s.from[k]) as f32);
+            p.extend([x, y, at.scale, d.width as f32, d.height as f32]);
         }
         let sprite_tex = sprite.as_ref().map(|s| &s.tex).unwrap_or(&white);
         let draws = if sys.count > 0 {

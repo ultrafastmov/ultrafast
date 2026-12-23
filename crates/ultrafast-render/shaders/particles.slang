@@ -9,8 +9,9 @@
 // b x + d y + f) as a b c d e f: [9] at the frame's time, [15] as the shutter
 // opens, [21] as it closes.
 // For copies (shape 4 and up), the sheet they are stamped from: [27] columns,
-// [28] a cell's size, [30] half a picture's, [32] its origin, all frame px,
-// [34] frame px per texel, [35] its size in texels.
+// [28] a cell's size, [30] half a picture's, [32] where the texture begins
+// from its first cell, all frame px, [34] frame px per texel, [35] its size in
+// texels.
 // Particle: center (2), half size (1), rotation (1), color premultiplied
 // linear (4), velocity in px/s (2), stretch (1), shape (1: 0 circle,
 // 1 square, 2 spark, 3 sprite, 4 + picture of the sheet).
@@ -105,6 +106,12 @@ float4 picture_at(float2 t, float2 ext, float shape, float aa) {
     float2 mid = (float2(k % cols, k / cols) + 0.5) * cell;
     float2 half_px = float2(P[30], P[31]);
     float2 most = cell * 0.5 - 0.5 * P[34];
+    // (Without room around it in its cell it is cut out, softly.)
+    float cut = 1.0;
+    if (all(cell < 2.0 * half_px + 1e-3)) {
+        float2 inside = saturate(0.5 + (1.0 - abs(t)) * ext / aa);
+        cut = inside.x * inside.y;
+    }
     // Smaller than it was drawn: the average of what a texel covers.
     float2 step_t = aa / ext;
     float2 ratio = step_t * half_px / P[34];
@@ -114,10 +121,11 @@ float4 picture_at(float2 t, float2 ext, float shape, float aa) {
         for (int i = 0; i < n; i++) {
             float2 o = (float2(i, j) + 0.5) / float(n) - 0.5;
             float2 at = mid + clamp((t + o * step_t) * half_px, -most, most) - float2(P[32], P[33]);
-            sum += T0.SampleLevel(S, at / P[34] / float2(P[35], P[36]), 0);
+            float2 uv = at / P[34] / float2(P[35], P[36]);
+            if (all(uv >= 0.0) && all(uv <= 1.0)) sum += T0.SampleLevel(S, uv, 0);
         }
     }
-    return sum / float(n * n);
+    return sum / float(n * n) * cut;
 }
 
 // The shape at `q` (px from its center, its own space): coverage with one

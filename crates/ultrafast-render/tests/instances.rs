@@ -97,7 +97,10 @@ fn copies_drawn_sharper_from_a_frame_on_show_no_ghost_in_it() {
     // (At 1.3333 times it steps: at 2.6667 s, frame 80.)
     for frame in [79, 80, 81] {
         let t = frame as f64 / 30.0;
-        let (a, b) = (r.render_rgba8(&film(true), t).unwrap().0, r.render_rgba8(&film(false), t).unwrap().0);
+        let (a, b) = (
+            r.render_rgba8(&film(true), t).unwrap().0,
+            r.render_rgba8(&film(false), t).unwrap().0,
+        );
         assert!(off(&a, &b) < 0.004, "frame {frame}: {}", off(&a, &b));
     }
 }
