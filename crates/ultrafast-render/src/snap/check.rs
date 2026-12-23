@@ -6,6 +6,7 @@ use super::solve::{self, Solved};
 use super::{Holds, Kind, Line, Mover, Problem};
 use crate::ops::Affine;
 use std::collections::BTreeSet;
+use ultrafast_graph::rig::GOES;
 use ultrafast_graph::snap::{Hold, Name, Stand, To};
 use ultrafast_graph::{Flat, Format, Param, Timing};
 
@@ -25,6 +26,9 @@ struct Pair<'a> {
     others: Vec<(usize, Way)>,
     by: Point,
     to: Point,
+    /// Where the other hand has what a second one takes: it may have it
+    /// anywhere between that and its own place.
+    slides: Option<&'a Point>,
     /// The nodes that show the thing and what it is stuck to.
     me: String,
     other: Option<String>,
@@ -102,6 +106,7 @@ impl<'a> Pair<'a> {
             others,
             by,
             to,
+            slides: None,
             me,
             other,
         })
@@ -148,6 +153,10 @@ impl<'a> Pair<'a> {
             },
         };
         let mut b = apply(theirs, at);
+        if let Some(other) = self.slides {
+            let theirs = shared.mul(of(&w.beside.theirs)).mul(of(&other.steps));
+            b = places::nearest(&[apply(theirs, other.at.at(when)), b], a);
+        }
         if let Some([x, y, ..]) = eval(&self.hold.offset).as_deref() {
             let m = places::turns(shared.mul(of(&w.beside.mine)));
             let d = apply(m, [*x, *y]);
@@ -470,13 +479,22 @@ fn touch(laid: &Laid, l: &Line) -> Vec<Problem> {
     out
 }
 
+/// Whether a line tells a figure where to go, by a name of the engine's: its
+/// hand goes to where it has a thing as that stands there, not to the place.
+fn told(what: &str) -> bool {
+    what.rsplit_once('.').is_some_and(|(_, p)| p.starts_with(GOES))
+}
+
 /// That what a line goes to is in more than one place.
 fn twice(pair: &Pair) -> Option<Problem> {
     let said = || {
+        let what = match told(&pair.hold.what) {
+            true => "it".to_string(),
+            false => format!("`{}`", pair.hold.what),
+        };
         format!(
-            "{} is shown in more than one place: `{}` goes by the one on top. To choose, give each time a line (`from`, `until`), or make it a part, use it twice and name one",
+            "{} is shown in more than one place: {what} goes by the one on top. To choose, give each time a line (`from`, `until`), or make it a part, use it twice and name one",
             pair.to_name(),
-            pair.hold.what
         )
     };
     pair.also_elsewhere().then(|| warning(&pair.hold.id, said()))
@@ -497,19 +515,21 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     if matches!(m.kind, Kind::Look | Kind::Gaze) {
         return Vec::new();
     }
-    let Ok(pair) = Pair::of(laid, l) else {
+    let Ok(mut pair) = Pair::of(laid, l) else {
         return Vec::new();
     };
     let Some(i) = solved.holds.iter().position(|h| h.hold.id == l.hold.id) else {
         return Vec::new();
     };
+    pair.slides = solved.holds[i].slides.as_ref();
     let mut out: Vec<Problem> = twice(&pair).into_iter().collect();
     let (fmt, fps) = (pair.fmt, pair.fmt.fps);
     let frames = pair.frames();
     let counts = |f: &u64| solved.holding(When::at(fmt.time_of(*f))) == Stand::On(i);
+    let told = told(&l.hold.what);
     let apart: Vec<(u64, f64)> = frames
         .iter()
-        .filter(|f| counts(f))
+        .filter(|f| !told && counts(f))
         .filter_map(|f| Some((*f, pair.apart(When::at(fmt.time_of(*f)))?)))
         .collect();
     let off = stretches(&apart, near(&fmt), gap(&frames, fps));

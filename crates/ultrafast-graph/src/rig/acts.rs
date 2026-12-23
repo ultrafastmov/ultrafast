@@ -690,15 +690,18 @@ impl Rig {
 
     /// How far it must bend for its hands to get there.
     fn need(&self, a: &Act) -> Bend {
-        *a.need.get_or_init(|| {
-            let mut body = self.posed(a.at);
-            let stands = self.stands(a.at, &body);
-            self.all_low(a.at, &mut body, &stands);
-            let to = |side| self.grip(a, side, a.at);
-            let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91, true));
-            let arms = (0..2).filter(|s| a.arms[*s]).filter_map(of);
-            arms.fold(Bend::default(), Bend::or)
-        })
+        if let Some(need) = a.need.get() {
+            return *need;
+        }
+        let mut body = self.posed(a.at);
+        let stands = self.stands(a.at, &body);
+        self.all_low(a.at, &mut body, &stands);
+        let to = |side| self.grip(a, side, a.at);
+        let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91, true));
+        let arms = (0..2).filter(|s| a.arms[*s]).filter_map(of);
+        let need = arms.fold(Bend::default(), Bend::or);
+        // (Not held while it is worked out: what that asks for may ask for it.)
+        *a.need.get_or_init(|| need)
     }
 
     /// Where a thing is taken or left, own px.

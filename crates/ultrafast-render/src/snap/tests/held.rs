@@ -296,10 +296,10 @@ fn a_hand_brings_what_it_holds_by_the_point_that_goes_there() {
 #[test]
 fn a_thing_for_two_hands_is_in_both() {
     let doc = stage(json!({
-        "bag": {"op": "transform", "inputs": {"source": "sack"}, "params": {"anchor": [0, 0], "position": [790, 760]}},
+        "bag": {"op": "transform", "inputs": {"source": "sack"}, "params": {"anchor": [0, 0], "position": [790, 740]}},
         "sack": {"op": "sack"},
         "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
-            {"do": "pick_up", "what": "bag", "at": 1}, {"do": "put_down", "to": [800, 800], "at": 3}]},
+            {"do": "pick_up", "what": "bag", "at": 1}, {"do": "put_down", "to": [800, 750], "at": 3}]},
         "out": {"op": "over", "inputs": {"in0": "man", "in1": "bag"}},
     }));
     let flat = laid(&doc);
@@ -321,7 +321,14 @@ fn a_thing_for_two_hands_is_in_both() {
         assert!(f > 0.6 && d < 2.0, "{d} px, {f} along at {t}");
     }
     // Put down on a spot, it stands on it.
-    assert!(far(lands_by(&flat, "sack/c", "bag/__held", [0.0, 0.0], 3.5), [800.0, 800.0]) < 1e-6);
+    assert!(far(lands_by(&flat, "sack/c", "bag/__held", [0.0, 0.0], 3.5), [800.0, 750.0]) < 1e-6);
+    // Where its far hand gets to depends on how far it bends down for it.
+    let found = misses(&doc, Path::new("."));
+    assert!(
+        found.is_empty(),
+        "{:?}",
+        found.iter().map(|p| &p.message).collect::<Vec<_>>()
+    );
 }
 
 /// A hand on what the other one holds goes along with the body, which leans

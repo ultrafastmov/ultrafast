@@ -18,9 +18,8 @@ const LIMB: f64 = 0.3;
 pub(crate) enum Moves {
     /// A drawing: a transform over it. Numbers: x, y, rotation, skew, scale.
     Drawing,
-    /// An arm or leg. Numbers: where it reaches, how much, how much of that
-    /// its body leans for it, and on each bone a line names the point that
-    /// gets there (no number: that bone doesn't count now).
+    /// An arm or leg. Numbers: where it reaches, how much, and how much of
+    /// that its body leans for it. (What gets there: [`Solved::brings`].)
     Limb {
         rig: Arc<Rig>,
         top: usize,
@@ -49,11 +48,7 @@ impl Moves {
     fn rest(&self) -> Vec<f64> {
         match self {
             Moves::Drawing => numbers(Affine::IDENTITY),
-            Moves::Limb { bones, .. } => {
-                let mut v = vec![0.0; 4];
-                v.extend(bones.iter().flat_map(|_| [f64::NAN; 2]));
-                v
-            }
+            Moves::Limb { .. } => vec![0.0; 4],
             Moves::Param => vec![0.0; 2],
             Moves::Look { home, .. } => home.to_vec(),
             Moves::Gaze { .. } => vec![0.0; 3],
@@ -196,6 +191,12 @@ fn kept<T: Copy>(cell: &OnceLock<T>, work: impl FnOnce() -> T) -> T {
     let v = work();
     let _ = cell.set(v);
     v
+}
+
+/// How much a point without a hold counts.
+fn much((_, mix): &(Param, Option<Param>), t: f64) -> f64 {
+    let v = mix.as_ref().and_then(|w| w.eval(t));
+    v.and_then(|v| v.first().copied()).unwrap_or(1.0).clamp(0.0, 1.0)
 }
 
 /// Clocks whose windows must all be open, for any of a few.
@@ -505,10 +506,9 @@ impl Solved {
     fn point(&self, s: Stand, when: When, at: f64) -> Option<(P, f64)> {
         match s {
             Stand::Free => {
-                let (p, w) = self.own.as_ref()?;
-                let v = p.eval(at)?;
-                let w = w.as_ref().and_then(|w| w.eval(at)).map_or(1.0, |v| v[0]);
-                Some(([*v.first()?, *v.get(1)?], w.clamp(0.0, 1.0)))
+                let own = self.own.as_ref()?;
+                let v = own.0.eval(at)?;
+                Some(([*v.first()?, *v.get(1)?], much(own, at)))
             }
             Stand::On(i) => Some((self.spot(i, when), 1.0)),
             Stand::Left(i) => {
@@ -525,14 +525,10 @@ impl Solved {
         let now = self.now(when);
         match &self.moves {
             Moves::Drawing => numbers(self.moved(now, when)),
-            Moves::Limb { rig, bones, .. } => {
+            Moves::Limb { .. } => {
                 let (p, much, s) = self.reach(&now, when, t);
                 let (from, to) = (self.leans(now.from), self.leans(now.to));
-                let mut v = vec![p[0], p[1], much, from + (to - from) * s];
-                for at in self.brought(rig, bones, &now, s, when, t) {
-                    v.extend(at.unwrap_or([f64::NAN; 2]));
-                }
-                v
+                vec![p[0], p[1], much, from + (to - from) * s]
             }
             Moves::Param => self.value(now, when, t).to_vec(),
             Moves::Gaze { amount } => {
@@ -553,6 +549,25 @@ impl Solved {
                 vec![of(0), of(1)]
             }
         }
+    }
+
+    /// On each bone of a limb that a line names, the point that gets to where
+    /// it reaches (no number: that bone doesn't count now). Apart from where
+    /// that is: how far a figure bends for a hand depends on what it brings,
+    /// and where a hand gets to on a long thing on how far the figure bends.
+    fn brings(&self, t: f64) -> Vec<f64> {
+        let Moves::Limb { rig, bones, .. } = &self.moves else {
+            return Vec::new();
+        };
+        let when = self.when(t);
+        let now = self.now(when);
+        let of = |s: Stand| match s {
+            Stand::Free => self.own.as_ref().map_or(0.0, |own| much(own, t)),
+            Stand::On(_) | Stand::Left(_) => 1.0,
+        };
+        let s = share(of(now.from), of(now.to), now.u);
+        let at = self.brought(rig, bones, &now, s, when, t);
+        at.into_iter().flat_map(|p| p.unwrap_or([f64::NAN; 2])).collect()
     }
 
     /// How much (0..1) its body leans for a hand that is there: for one that
@@ -906,10 +921,26 @@ impl Motion for Late {
     }
 }
 
+/// [`Solved::brings`] of what holds move.
+struct Brought(Arc<Cell>);
+
+impl Motion for Brought {
+    fn at(&self, t: f64) -> Vec<f64> {
+        match self.0.solved.get() {
+            Some(s) => s.brings(t),
+            None => {
+                guessed();
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// Numbers to be, and the params that are them.
 pub(crate) struct Numbers {
     pub cell: Arc<Cell>,
     pub shared: Arc<Shared>,
+    brought: Arc<Shared>,
 }
 
 impl Numbers {
@@ -922,6 +953,7 @@ impl Numbers {
         });
         Numbers {
             shared: Shared::new(Late(cell.clone())),
+            brought: Shared::new(Brought(cell.clone())),
             cell,
         }
     }
@@ -931,6 +963,15 @@ impl Numbers {
             of: self.shared.clone(),
             from,
             len,
+        })
+    }
+
+    /// The point on the `k`th bone of a limb that gets to where it reaches.
+    pub fn brought(&self, k: usize) -> Param {
+        Param::Computed(Computed {
+            of: self.brought.clone(),
+            from: 2 * k,
+            len: 2,
         })
     }
 }
