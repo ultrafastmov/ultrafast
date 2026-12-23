@@ -296,6 +296,57 @@ fn a_fade_starting_inside_the_shutter_is_not_skipped() {
     assert_eq!(lit, [false, true, true]);
 }
 
+/// A layer that moves too little to blur is drawn once, and what shows it as
+/// it is may be read only after the layers that do blur are drawn: its texture
+/// is not given to them. (It was, in every other frame: the frames that drew
+/// it again gave its texture back too early, and those between kept it.)
+#[test]
+fn a_layer_shown_as_it_is_outlasts_the_blurred_ones() {
+    let circle = |x: f64, y: f64, color: &str| json!({"op": "path", "params": {"kind": "circle", "radius": 60, "center": [x, y], "color": color}});
+    // Textured shapes are drawn on their own; all of a size, so that each
+    // could be drawn in another's texture.
+    let grained = |x: f64, y: f64, color: &str| {
+        let mut c = circle(x, y, color);
+        c["params"]["texture"] = json!("grain");
+        c["params"]["opacity"] = json!(0.6);
+        c
+    };
+    // `marked` shows `spot` as it is until `mark` comes in.
+    let mut n = json!({
+        "paper": {"op": "solid", "params": {"color": "#f0e8d8"}},
+        "spot": grained(110.0, 90.0, "#c04030"),
+        "mark": grained(120.0, 100.0, "#3060c0"),
+        "marked": {"op": "over", "inputs": {"fg": "mark", "bg": "spot"}, "timing": {"in": 3}},
+        "ball": grained(90.0, 140.0, "#20a060")
+    });
+    let mut pile = vec!["marked".to_string()];
+    for k in 0..10 {
+        let (at, color) = (k as f64, format!("#{:02x}80a0", 20 * k));
+        n[format!("disc_{k}")] = circle(200.0 + 6.0 * at, 150.0 + 4.0 * at, &color);
+        pile.push(format!("disc_{k}"));
+    }
+    let moved = |of: &str, to: f64| {
+        let slide = json!({"keys": [{"t": 0, "v": [0, 0]}, {"t": 4, "v": [to, 0.6 * to]}]});
+        json!({"op": "transform", "inputs": {"source": of}, "params": {"anchor": [0, 0], "position": slide}})
+    };
+    n["fly"] = moved("ball", 1500.0);
+    pile.push("fly".into());
+    n["pile"] = json!({"op": "over", "inputs": pile});
+    n["cam"] = moved("pile", 30.0);
+    n["film"] = json!({"op": "over", "inputs": ["paper", "cam"]});
+    let d = doc(n, "film", true);
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut reference = Renderer::new(Device::new().unwrap()).unwrap();
+    reference.set_skip_redundant(false);
+    for f in 10..18u64 {
+        let t = f as f64 / 30.0;
+        let a = r.render_rgba8(&d, t).unwrap().0;
+        let b = reference.render_rgba8(&d, t).unwrap().0;
+        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert!(worst <= 1, "frame {f}: off by {worst}");
+    }
+}
+
 /// A frame that other programs left no room for waits for them, as long as
 /// it is told to.
 #[test]

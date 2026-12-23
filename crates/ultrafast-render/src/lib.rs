@@ -707,11 +707,17 @@ impl Early {
 
     /// Group `gi` shows `src` as it is (`borrows`: by holding its texture):
     /// what reads `gi` reads the texture `src`, or what `src` shows, holds.
-    fn reads_through(&mut self, src: usize, gi: usize, borrows: bool, alias: &[Option<usize>]) {
+    /// `later`: a later phase of a motion-blurred frame reads `gi`, so that
+    /// texture lasts until the frame is done (that phase asks for `gi`: that
+    /// it is `src`'s texture shows nowhere else).
+    fn reads_through(&mut self, src: usize, gi: usize, borrows: bool, later: bool, alias: &[Option<usize>]) {
         if borrows {
             self.shows[gi] = Some(src);
         }
-        let u = self.until[gi];
+        let u = match later {
+            true => usize::MAX,
+            false => self.until[gi],
+        };
         let mut f = Some(src);
         while let Some(g) = f {
             if self.until[g] != usize::MAX && (u == usize::MAX || u > self.until[g]) {
@@ -4199,9 +4205,11 @@ impl Renderer {
                             .unwrap_or(gi);
                         !(gi + 1..=last_use).any(|k| plan.groups[k].output == slot)
                     });
-                // What reads this one reads the source's texture.
+                // What reads this one reads the source's texture. (A later
+                // phase reads the average of one that is sampled.)
                 if let Some(src) = alias[gi] {
-                    early.reads_through(src, gi, false, alias);
+                    let later = crossing && self.mb_sample.is_none();
+                    early.reads_through(src, gi, false, later, alias);
                 }
                 if let Some(src) = alias[gi] {
                     if std::env::var_os("ULTRAFAST_DEBUG_ALIAS").is_some() {
@@ -4544,7 +4552,8 @@ impl Renderer {
                             raster[gi] = Some(src);
                             borrowed[gi] = true;
                             if let Some(TexSource::Group(from)) = g.textures.first() {
-                                early.reads_through(*from, gi, true, alias);
+                                let later = crossing && self.mb_sample.is_none();
+                                early.reads_through(*from, gi, true, later, alias);
                             }
                         }
                         content[gi] = src_bounds;
