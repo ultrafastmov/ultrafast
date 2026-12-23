@@ -376,6 +376,9 @@ pub struct Rig {
     ways: Option<Arc<crate::computed::Shared>>,
     guess: Arc<RwLock<Option<Arc<trip::Trip>>>>,
     trip: std::sync::OnceLock<Arc<trip::Trip>>,
+    /// The node it is, when an instance gave that what changes with time and
+    /// copies may read it ahead ([`crate::outside`]).
+    given: Option<Arc<Node>>,
 }
 
 /// An arm or leg that reaches for something.
@@ -747,6 +750,7 @@ impl Rig {
             ways: None,
             guess: Default::default(),
             trip: Default::default(),
+            given: crate::outside::any(n).then(|| Arc::new(n.clone())),
         };
         rig.parts = Parts::of(&rig.bones, &rig.child, |b| rig.lower(b));
         for side in 0..2 {
@@ -2774,6 +2778,16 @@ impl Motion for Rig {
 
     fn rig(&self) -> Option<&Rig> {
         Some(self)
+    }
+
+    fn ahead(&self, of: &str, by: f64) -> Option<Arc<crate::computed::Shared>> {
+        let mut n = Node::clone(self.given.as_deref()?);
+        crate::outside::Ahead::new(of).read(&mut n, by);
+        let mut rig = Rig::of(&n).0?;
+        for (b, was) in rig.bones.iter_mut().zip(&self.bones) {
+            b.open = was.open;
+        }
+        Some(crate::computed::Shared::new(rig))
     }
 }
 

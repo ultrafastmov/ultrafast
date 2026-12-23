@@ -177,7 +177,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "clock",
                 "vec2|number",
                 "0",
-                "[least, most] s each copy is ahead, so they don't move as one",
+                "[least, most] s each copy is ahead, so they don't move as one (inside a component, what it is given is read on the component's clock)",
             ),
             (
                 "moments",

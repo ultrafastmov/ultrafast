@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::{Computed, Document, Flat, Format, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Computed, Document, Flat, Format, Node, NodeId, Param, Timing, outside};
 
 /// The hidden params [`attach`] gives a stamped node: the part of its layer
 /// that is stamped (x, y, w, h), how many moments the sheet holds, whether
@@ -798,6 +798,7 @@ fn later(flat: &mut Flat, source: &str, mine: &[Timing], ahead: f64, name: &str)
         k += 1;
     }
     let named = |id: &str| format!("{name}/{id}");
+    let mut read = outside::Ahead::new(name);
     for id in &under {
         let Some(mut n) = flat.doc.nodes.get(id).cloned() else {
             continue;
@@ -811,6 +812,9 @@ fn later(flat: &mut Flat, source: &str, mine: &[Timing], ahead: f64, name: &str)
         // copies, which stay.
         let mut chain = flat.chains.get(id).cloned().unwrap_or_default();
         let shared = chain.iter().zip(mine).take_while(|(a, b)| a == b).count();
+        // (What the instance it is in was given stays on that one's clock.)
+        let speed: f64 = chain[shared..].iter().map(|c| c.speed).product();
+        read.read(&mut n, ahead * speed);
         chain.insert(
             shared,
             Timing {
@@ -1064,6 +1068,33 @@ mod tests {
         assert!(s >= FINER);
         assert_eq!(scale("o/p4"), [-s, s]);
         f.doc.reachable_topo_order().unwrap();
+    }
+
+    #[test]
+    fn copies_ahead_read_what_a_film_keys_on_its_clock() {
+        let mut f = flat(
+            r##"{"version":1,"format":{"width":1920,"height":1080,"fps":30,"duration":9},"output":"o",
+            "components":{"lamps":{"output":"row","params":{"lit":0},"nodes":{
+              "wick":{"op":"path","params":{"kind":"circle","radius":2,"opacity":"$lit","rotation":{"expr":"t"}},"timing":{"offset":-1,"speed":2}},
+              "flame":{"op":"path","params":{"kind":"circle","radius":9,"opacity":"$lit","rotation":{"expr":"t"}}},
+              "lamp":{"op":"over","inputs":["wick","flame"]},
+              "row":{"op":"instances","inputs":{"source":"lamp"},"params":{"points":[0,9,30,9,60,9],"clock":[0,3],"moments":3}}}}},
+            "nodes":{"o":{"op":"lamps","params":{"lit":{"keys":[[6,0],[7,1]]}},"timing":{"offset":0.25}}}}"##,
+        );
+        attach(&mut f, &mut geom::Fonts::new(), Path::new("."));
+        let read = |id: &str, k: &str, t: f64| {
+            let t = ultrafast_graph::resolve_chain(&f.chains[id], t).unwrap();
+            f.doc.nodes[id].params[k].eval(t).unwrap()[0]
+        };
+        // Each is in its own moment, and all are lit as the film says.
+        assert_eq!(read("o/flame", "rotation", 6.75), 6.5);
+        assert_eq!(read("o/row/m2/o/flame", "rotation", 6.75), 8.5);
+        assert_eq!(read("o/flame", "opacity", 6.75), 0.5);
+        assert_eq!(read("o/row/m2/o/flame", "opacity", 6.75), 0.5);
+        // (One whose own clock runs at another speed reads it on that one.)
+        assert_eq!(read("o/row/m2/o/wick", "rotation", 2.5), 10.5);
+        assert_eq!(read("o/wick", "opacity", 2.5), 0.5);
+        assert_eq!(read("o/row/m2/o/wick", "opacity", 2.5), 0.5);
     }
 
     #[test]

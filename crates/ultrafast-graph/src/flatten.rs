@@ -14,9 +14,9 @@
 
 use crate::cues::{CueProblem, Cues, on_clock};
 use crate::timing::Timing;
-use crate::{Document, DocumentError, Node, NodeId, Param, Point};
+use crate::{Document, DocumentError, Node, NodeId, Param, Point, outside};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Component {
@@ -267,7 +267,18 @@ impl Document {
                 })
             }
         };
+        // What copies with clocks of their own are made of reads what the
+        // instance was given on the instance's clock, not on theirs.
+        let ahead = match params.values().any(Param::is_animated) {
+            true => outside::run_ahead(graph),
+            false => BTreeSet::new(),
+        };
+        let from_outside = match ahead.is_empty() {
+            true => BTreeMap::new(),
+            false => outside::given(params, prefix),
+        };
         for (id, node) in graph {
+            let params = if ahead.contains(id) { &from_outside } else { params };
             let timing = cues.timing(node, &format!("{prefix}{id}"), chain);
             let mut node_chain = chain.to_vec();
             if let Some(t) = timing {

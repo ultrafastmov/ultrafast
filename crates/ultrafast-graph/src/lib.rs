@@ -15,6 +15,7 @@ pub mod expr;
 mod flatten;
 mod items;
 pub mod mix;
+pub mod outside;
 pub mod pack;
 pub mod path_text;
 pub mod points;
@@ -154,6 +155,10 @@ pub enum Param {
     /// Worked out by the engine (see [`computed`]); never read from JSON.
     #[serde(skip_deserializing, serialize_with = "write_computed")]
     Computed(Computed),
+    /// What an instance gave, read on its clock (see [`outside`]); never read
+    /// from JSON.
+    #[serde(skip_deserializing)]
+    Outside(Box<outside::Outside>),
 }
 
 /// The time on the keys at `t`.
@@ -184,7 +189,7 @@ impl Param {
         match self {
             Param::Animated { keys, .. } => keys.len() > 1,
             Param::Wiggle { .. } | Param::Oscillate { .. } | Param::Audio { .. } | Param::Expr { .. } => true,
-            Param::Computed(_) => true,
+            Param::Computed(_) | Param::Outside(_) => true,
             _ => false,
         }
     }
@@ -197,6 +202,7 @@ impl Param {
             Param::Expr { expr } => expr.uses_cues(),
             Param::Wiggle { wiggle } => wiggle.base.as_ref().is_some_and(|b| b.uses_cues("")),
             Param::Oscillate { oscillate } => oscillate.base.as_ref().is_some_and(|b| b.uses_cues("")),
+            Param::Outside(o) => o.param.uses_cues(name),
             _ => false,
         }
     }
@@ -209,16 +215,23 @@ impl Param {
             Param::Expr { expr } => expr.held(&mut |p| p.each(f)),
             Param::Wiggle { wiggle } => wiggle.base.iter().for_each(|b| b.each(f)),
             Param::Oscillate { oscillate } => oscillate.base.iter().for_each(|b| b.each(f)),
+            Param::Outside(o) => o.param.each(f),
             _ => {}
         }
     }
 
     pub fn each_mut(&mut self, f: &mut dyn FnMut(&mut Param)) {
         f(self);
+        self.within_mut(&mut |p| p.each_mut(f));
+    }
+
+    /// Calls `f` on the values right in it.
+    pub(crate) fn within_mut(&mut self, f: &mut dyn FnMut(&mut Param)) {
         match self {
-            Param::Expr { expr } => expr.held_mut(&mut |p| p.each_mut(f)),
-            Param::Wiggle { wiggle } => wiggle.base.iter_mut().for_each(|b| b.each_mut(f)),
-            Param::Oscillate { oscillate } => oscillate.base.iter_mut().for_each(|b| b.each_mut(f)),
+            Param::Expr { expr } => expr.held_mut(f),
+            Param::Wiggle { wiggle } => wiggle.base.iter_mut().for_each(|b| f(b)),
+            Param::Oscillate { oscillate } => oscillate.base.iter_mut().for_each(|b| f(b)),
+            Param::Outside(o) => f(&mut o.param),
             _ => {}
         }
     }
@@ -238,10 +251,12 @@ impl Param {
     /// are written in is not the order they play in: a list built out of
     /// order played back and forth between them).
     pub fn keys_in_time_order(&mut self) {
-        if let Param::Animated { keys, .. } = self
-            && keys.windows(2).any(|w| w[1].t < w[0].t)
-        {
-            keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+        match self {
+            Param::Animated { keys, .. } if keys.windows(2).any(|w| w[1].t < w[0].t) => {
+                keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+            }
+            Param::Outside(o) => o.param.keys_in_time_order(),
+            _ => {}
         }
     }
 
@@ -296,6 +311,13 @@ impl Param {
                 o.base = o.base.map(|b| Box::new(b.with_cues("", time).unwrap_or(*b)));
                 Param::Oscillate { oscillate: o }
             }
+            Param::Outside(o) => {
+                let mut o = o.clone();
+                if let Some(read) = o.param.with_cues(name, time) {
+                    o.param = read;
+                }
+                Param::Outside(o)
+            }
             p => p.clone(),
         })
     }
@@ -316,6 +338,7 @@ impl Param {
             Param::Text(_) | Param::Bool(_) => None,
             Param::Computed(c) => Some(c.eval(t)),
             Param::Expr { expr } => Some(expr.eval_vals(t)),
+            Param::Outside(o) => o.param.eval_vals(o.time(t)),
             other => other.eval(t).map(Vals::Heap),
         }
     }
@@ -334,6 +357,7 @@ impl Param {
             } => curve::sample_to(keys, repeated(keys, *repeat, t), *interp, *space, out),
             Param::Expr { expr } => Some(expr.eval_to(t, out)),
             Param::Computed(c) => Some(c.eval_to(t, out)),
+            Param::Outside(o) => o.param.eval_to(o.time(t), out),
             Param::Text(_) | Param::Bool(_) => None,
             other => other.eval(t).map(|v| vals::put(&v, out)),
         }
@@ -350,6 +374,7 @@ impl Param {
                 interp: None,
                 space: None,
             } => curve::between(keys, repeated(keys, *repeat, t)),
+            Param::Outside(o) => o.param.between(o.time(t)),
             _ => None,
         }
     }
@@ -369,6 +394,7 @@ impl Param {
             Param::Audio { audio } => Some(vec![audio.range.first().copied().unwrap_or(0.0)]),
             Param::Expr { expr } => Some(expr.eval(t)),
             Param::Computed(c) => Some(c.eval(t).to_vec()),
+            Param::Outside(o) => o.param.eval(o.time(t)),
             Param::Text(_) | Param::Bool(_) => None,
         }
     }

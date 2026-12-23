@@ -269,14 +269,18 @@ impl Expr {
                 _ => Param::Vector(v),
             });
         }
-        // (The text tells expressions apart: it says the values too.)
         if !given.is_empty() {
             let given = serde_json::to_string(&given).unwrap_or_default();
-            for s in &mut e.src {
-                *s = format!("{s} with {given}");
-            }
+            e.told(&format!("with {given}"));
         }
         Ok(Param::Expr { expr: e })
+    }
+
+    /// Says in its text what it holds now: the text tells expressions apart.
+    pub(crate) fn told(&mut self, what: &str) {
+        for s in &mut self.src {
+            *s = format!("{s} {what}");
+        }
     }
 
     /// Calls `f` on the settings' values it holds that change with time.
@@ -338,12 +342,9 @@ impl Expr {
             }
             _ => {}
         });
-        // (The text tells expressions apart.)
         if any {
             let at = serde_json::to_string(at).unwrap_or_default();
-            for s in &mut self.src {
-                *s = format!("{s} at {at}");
-            }
+            self.told(&format!("at {at}"));
         }
     }
 

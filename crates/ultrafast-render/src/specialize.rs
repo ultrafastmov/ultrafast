@@ -7,7 +7,7 @@
 use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
 use ultrafast_graph::rig::{is_slot, mark_things, names_things};
-use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param};
+use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param, outside};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
@@ -148,12 +148,25 @@ impl Copied<'_> {
         places.retain(|k, _| !params.contains_key(k));
         self.given.scope(name, &mut places, &format!("{path}/"));
         let places: BTreeMap<_, _> = values.clone().into_iter().chain(places).collect();
-        let given = |of: &BTreeMap<String, Param>| {
+        // (What copies with clocks of their own are made of reads them on this
+        // instance's clock.)
+        let ahead = outside::run_ahead(&copy.nodes);
+        let here = format!("{path}/");
+        let outside = match ahead.is_empty() {
+            true => Default::default(),
+            false => (outside::given(&values, &here), outside::given(&places, &here)),
+        };
+        let given = |of: &BTreeMap<String, Param>, ahead: bool| {
+            let (values, places) = if ahead {
+                (&outside.0, &outside.1)
+            } else {
+                (&values, &places)
+            };
             let values = |p: &Param| {
                 if matches!(p, Param::Expr { .. }) {
-                    &places
+                    places
                 } else {
-                    &values
+                    values
                 }
             };
             (of.iter())
@@ -161,9 +174,10 @@ impl Copied<'_> {
                 .collect::<BTreeMap<_, _>>()
         };
         for (id, n) in copy.nodes.iter_mut() {
-            n.params = given(&n.params);
+            let ahead = ahead.contains(id);
+            n.params = given(&n.params, ahead);
             for i in &mut n.items {
-                i.params = given(&i.params);
+                i.params = given(&i.params, ahead);
             }
             if self.holds.contains(&n.op) {
                 let op = n.op.clone();

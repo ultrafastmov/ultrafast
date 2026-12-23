@@ -185,6 +185,38 @@ fn crowds_work_inside_shots_and_components() {
     assert_eq!(shown(&r.render_rgba8(&doc, 0.9).unwrap().0), 0);
 }
 
+/// A crowd whose people sway each in their own time puts its hands up when the
+/// film says so.
+#[test]
+fn a_crowd_does_together_what_the_film_keys_on_it() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut crowd = |up: Value, t: f64| {
+        let path = |d: &str, c: &str| json!({"op": "path", "params": {"d": d, "color": c, "toon": false}});
+        let doc = json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 8}, "output": "o",
+            "components": {"crowd": {"output": "row", "params": {"up": 0}, "nodes": {
+                "body": path("M-10 -60h20v60h-20Z", "#d02020"),
+                "arm": path("M-4 -58h8v34h-8Z", "#2030d0"),
+                "man": {"op": "rig", "params": {"pose_up": "$up"}, "items": [
+                    {"id": "torso", "source": "body", "pivot": [0, 0], "turn": {"expr": "12 * sin(t * 3)"}},
+                    {"id": "arm_near", "source": "arm", "parent": "torso", "pivot": [0, -56], "tip": [0, -24], "arm": "near"},
+                    {"pose": "up", "arm_near": -170}]},
+                "row": {"op": "instances", "inputs": {"source": "man"},
+                    "params": {"points": [60, 120, 160, 150, 250, 120], "clock": [0, 1.5], "moments": 3}}}}},
+            "nodes": {"o": {"op": "crowd", "params": {"up": up}}}});
+        let px = r
+            .render_rgba8(&Document::from_json(&doc.to_string()).unwrap(), t)
+            .unwrap()
+            .0;
+        assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
+        px
+    };
+    let keys = json!({"keys": [[5, 0], [6, 1]]});
+    let (down, up) = (crowd(json!(0), 4.6), crowd(json!(1), 6.1));
+    assert!(off(&down, &up) > 0.02);
+    assert_eq!(off(&crowd(keys.clone(), 4.6), &down), 0.0);
+    assert_eq!(off(&crowd(keys, 6.1), &up), 0.0);
+}
+
 #[test]
 fn what_is_missing_is_said() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();

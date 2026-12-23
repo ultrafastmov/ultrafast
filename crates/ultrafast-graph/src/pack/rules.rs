@@ -260,7 +260,9 @@ fn strange(v: &Param) -> Option<&'static str> {
             Param::Text(s) if named(s).is_some() => {}
             Param::Text(_) => why = Some("words inside a formula: packs have none"),
             Param::Audio { .. } => why = Some("follows a sound file: packs name no files"),
-            Param::Computed(_) => why = Some("is worked out by the engine: packs hold what is written"),
+            Param::Computed(_) | Param::Outside(_) => {
+                why = Some("is worked out by the engine: packs hold what is written")
+            }
         }
     });
     why

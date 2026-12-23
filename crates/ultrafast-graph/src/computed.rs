@@ -35,6 +35,13 @@ pub trait Motion: Send + Sync {
     fn rig(&self) -> Option<&Rig> {
         None
     }
+
+    /// The same on a clock `by` seconds ahead, that of copies the `instances`
+    /// node `of` shows: what an instance they are in gave is read on that
+    /// instance's. None when it was given nothing that changes.
+    fn ahead(&self, _of: &str, _by: f64) -> Option<Arc<Shared>> {
+        None
+    }
 }
 
 /// A motion being worked out, at a moment.
@@ -272,6 +279,11 @@ impl Shared {
     /// The figure it moves, when it is one.
     pub fn rig(&self) -> Option<&Rig> {
         self.motion.rig()
+    }
+
+    /// See [`Motion::ahead`].
+    pub(crate) fn ahead(&self, of: &str, by: f64) -> Option<Arc<Shared>> {
+        self.motion.ahead(of, by)
     }
 }
 
