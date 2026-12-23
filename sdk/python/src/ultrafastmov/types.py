@@ -705,6 +705,7 @@ class ParticlesParams(TypedDict, total=False):
     """Params of a `particles` node."""
     blend: Union[Literal['over', 'add'], Animated, ComponentParam]  # how particles combine. Default: over.
     bounce: Union[float, Animated, ComponentParam]  # 0..1, speed kept by a bounce. Default: 0.45.
+    box: Union[str, float, Vec4, Animated, ComponentParam]  # the part of the sprite's layer a particle shows, in its shape: "picture" (all that is drawn) or [x,y,w,h] px. Without it a particle is a square of the layer with room around it, so smaller than its `size`
     color_end: Union[Color, Animated, ComponentParam]  # color at death. Default: color_start.
     color_start: Union[Color, Animated, ComponentParam]  # color at birth. Default: #ffffff.
     direction: Union[float, Animated, ComponentParam]  # degrees (-90 = up). Default: -90.
@@ -723,9 +724,10 @@ class ParticlesParams(TypedDict, total=False):
     max: Union[float, Animated, ComponentParam]  # cap on particles alive. Default: 5000.
     position: Union[float, Vec2, Animated, ComponentParam, PointName]  # emitter center px; as it moves, what it threw stays behind. Default: [960,540].
     rate: Union[float, Animated, ComponentParam]  # particles emitted per second; key it for bursts. Default: 60.
+    rotation: Union[float, Vec2, Animated, ComponentParam]  # how one is turned at birth, degrees: [least, most], or one for all. Default: [0,360].
     seed: Union[float, Animated, ComponentParam]  # random seed. Default: 1.
     shape: Union[Literal['circle', 'square', 'spark', 'sprite'], Animated, ComponentParam]  # sprite uses the `sprite` input. Default: circle.
-    size: Union[float, Vec2, Animated, ComponentParam]  # size at birth and death, px. Default: [8,2].
+    size: Union[float, Vec2, Animated, ComponentParam]  # size at birth and death, px (of a sprite with a `box`: its longer side). Default: [8,2].
     size_jitter: Union[float, Animated, ComponentParam]  # 0..1 random size reduction. Default: 0.3.
     speed: Union[float, Vec2, Animated, ComponentParam]  # initial speed range, px/s. Default: [200,400].
     spin: Union[float, Vec2, Animated, ComponentParam]  # rotation speed range, deg/s. Default: [0,0].
@@ -1309,6 +1311,9 @@ class RigParams(TypedDict, total=False):
     """Params of a `rig` node."""
     blink: Union[float, Animated, ComponentParam]  # 1: it blinks now and then. Default: 0.
     breathe: Union[float, Animated, ComponentParam]  # how much it breathes; 1 is calm. Default: 0.
+    elbow_far: Union[float, Animated, ComponentParam]  # the same of the far arm. Default: by `elbows`.
+    elbow_near: Union[float, Animated, ComponentParam]  # the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it. Default: by `elbows`.
+    elbows: Union[Literal['back', 'free'], Animated, ComponentParam]  # back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other. Default: back.
     flip: Union[bool, Animated, ComponentParam]  # it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false.
     gait: Union[Literal['none', 'idle', 'walk', 'run', 'trot', 'gallop'], Animated, ComponentParam]  # how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none.
     in_place: Union[bool, Animated, ComponentParam]  # it steps, and `travel` does not move it. Default: false.
@@ -1319,9 +1324,11 @@ class RigParams(TypedDict, total=False):
     mouth: Union[float, Animated, ComponentParam]  # 0..1, how open its mouth is; drive it with {"audio": ...} to follow a voice. Default: 0.
     planted: Union[float, Animated, ComponentParam]  # 0..1, how much feet keep to the ground (0: legs as posed). Default: 1.
     position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where it stands px, or a point's name (`yard.gate`); before it walks anywhere. Default: [0,0].
+    rise: Union[float, Animated, ComponentParam]  # 0..1, how much a shoulder goes up with an arm that is up, and out after a hand; people: 1. Default: 0.
     rotation: Union[float, Animated, ComponentParam]  # degrees all of it is turned about where it stands, clockwise. Default: 0.
     scale: Union[float, Animated, ComponentParam]  # size. Default: 1.
     seed: Union[float, Animated, ComponentParam]  # other blinks and chatter. Default: 1.
+    stretch: Union[float, Animated, ComponentParam]  # how much longer than drawn an arm may get for what is a little out of reach, before the body leans; people: 1.15. Default: 1.
     stride: Union[float, Animated, ComponentParam]  # px a stride (two steps) takes it, before `scale`; leave it out: it steps as people do at that speed. Default: as fast as it goes.
     talk: Union[float, Animated, ComponentParam]  # 0..1, how much its mouth chatters. Default: 0.
     tall: Union[float, Animated, ComponentParam]  # metres it stands (four legs: at the shoulder), for how quickly it steps: a child about 1.2. Default: 1.7 (four legs: 1.2).

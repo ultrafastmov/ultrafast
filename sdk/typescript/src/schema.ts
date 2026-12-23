@@ -1622,6 +1622,8 @@ export interface ParticlesParams {
   blend?: Param<"over" | "add">;
   /** 0..1, speed kept by a bounce. Default: 0.45. */
   bounce?: Param<number>;
+  /** the part of the sprite's layer a particle shows, in its shape: "picture" (all that is drawn) or [x,y,w,h] px. Without it a particle is a square of the layer with room around it, so smaller than its `size` */
+  box?: Param<string | number | [number, number, number, number]>;
   /** color at death. Default: color_start. */
   color_end?: Param<Color>;
   /** color at birth. Default: #ffffff. */
@@ -1658,11 +1660,13 @@ export interface ParticlesParams {
   position?: Param<number | [number, number] | PointName>;
   /** particles emitted per second; key it for bursts. Default: 60. */
   rate?: Param<number>;
+  /** how one is turned at birth, degrees: [least, most], or one for all. Default: [0,360]. */
+  rotation?: Param<number | [number, number]>;
   /** random seed. Default: 1. */
   seed?: Param<number>;
   /** sprite uses the `sprite` input. Default: circle. */
   shape?: Param<"circle" | "square" | "spark" | "sprite">;
-  /** size at birth and death, px. Default: [8,2]. */
+  /** size at birth and death, px (of a sprite with a `box`: its longer side). Default: [8,2]. */
   size?: Param<number | [number, number]>;
   /** 0..1 random size reduction. Default: 0.3. */
   size_jitter?: Param<number>;
@@ -2960,6 +2964,12 @@ export interface RigParams {
   blink?: Param<number>;
   /** how much it breathes; 1 is calm. Default: 0. */
   breathe?: Param<number>;
+  /** the same of the far arm. Default: by `elbows`. */
+  elbow_far?: Param<number>;
+  /** the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it. Default: by `elbows`. */
+  elbow_near?: Param<number>;
+  /** back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other. Default: back. */
+  elbows?: Param<"back" | "free">;
   /** it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false. */
   flip?: Param<boolean>;
   /** how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
@@ -2980,12 +2990,16 @@ export interface RigParams {
   planted?: Param<number>;
   /** where it stands px, or a point's name (`yard.gate`); before it walks anywhere. Default: [0,0]. */
   position?: Param<number | [number, number] | PointName>;
+  /** 0..1, how much a shoulder goes up with an arm that is up, and out after a hand; people: 1. Default: 0. */
+  rise?: Param<number>;
   /** degrees all of it is turned about where it stands, clockwise. Default: 0. */
   rotation?: Param<number>;
   /** size. Default: 1. */
   scale?: Param<number>;
   /** other blinks and chatter. Default: 1. */
   seed?: Param<number>;
+  /** how much longer than drawn an arm may get for what is a little out of reach, before the body leans; people: 1.15. Default: 1. */
+  stretch?: Param<number>;
   /** px a stride (two steps) takes it, before `scale`; leave it out: it steps as people do at that speed. Default: as fast as it goes. */
   stride?: Param<number>;
   /** 0..1, how much its mouth chatters. Default: 0. */
@@ -3073,6 +3087,8 @@ export interface HandParams {
   wrist?: Param<number | [number, number]>;
   /** degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0. */
   yaw?: Param<number>;
+  /** Keys matching `^pose_.+$`: pose_<name>: 0..1, how much of another pose it has over that (`pose_fist`); several share the hand. Default: 0. */
+  [key: `pose_${string}`]: Param<number>;
 }
 
 /** A `hand` node. */
