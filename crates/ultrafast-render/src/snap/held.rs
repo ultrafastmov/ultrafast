@@ -92,12 +92,7 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
     }
     let held = styles(&scene, later);
     // (How far what lines move is turned isn't known yet: see [`turned`].)
-    let moved: BTreeSet<String> = scene
-        .graphs
-        .iter()
-        .filter(|g| g.of.as_ref().is_some_and(|(up, at)| is_moved(&scene, *up, at)))
-        .filter_map(|g| g.component.clone())
-        .collect();
+    let moved = moved(&scene);
     let mut d = scene.doc;
     for (component, name, value) in held {
         if let Some(c) = d.components.get_mut(&component) {
@@ -234,6 +229,23 @@ fn is_moved(scene: &Scene, g: usize, thing: &str) -> bool {
             _ => false,
         })
     })
+}
+
+/// The components of the parts that lines move, whoever's lines they are: the
+/// film's, or a figure's that holds one.
+fn moved(scene: &Scene) -> BTreeSet<String> {
+    let lines = (0..scene.graphs.len()).flat_map(|g| {
+        let lists = scene.nodes(g).values().filter(|n| n.op == "snap");
+        lists.flat_map(move |n| n.items.iter().map(move |i| (g, i)))
+    });
+    let of = |(g, i): (usize, &Item)| {
+        let Some(Param::Text(what)) = i.params.get("what") else {
+            return None;
+        };
+        let (at, thing) = scene.moved(g, what).ok()?;
+        scene.graphs[scene.inside(at, &thing.node)?].component.clone()
+    };
+    lines.filter_map(of).collect()
 }
 
 /// The part that `thing` of graph `g` is: what `g`'s own instance is given,

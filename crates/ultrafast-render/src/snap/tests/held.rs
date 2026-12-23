@@ -432,27 +432,46 @@ fn a_thing_knows_how_far_it_is_turned() {
             "other": {"op": "person", "params": {"position": [1200, 900], "turn_arm_near": {"keys": [[0, 0], [4, -100]]}}},
             "on": {"op": "snap", "items": [
                 {"what": "jug3.grip", "to": "other.grip_near", "turn": true, "from": 1, "until": 3}]},
-            "far": {"op": "over", "inputs": {"bg": "man", "fg": "other"}},
-            "own": {"op": "over", "inputs": {"in0": "far", "in1": "jug2", "in2": "jug3", "in3": "jug4"}},
+            // (What figures do themselves turns things too.)
+            "third": {"op": "person", "params": {"position": [300, 900], "turn_arm_near": {"keys": [[0, 0], [4, -100]]}},
+                "items": [{"do": "hold", "what": "jug5"}]},
+            "fourth": {"op": "person", "params": {"position": [1600, 900]}, "items": [
+                {"do": "pick_up", "what": "can2", "at": 0.8},
+                {"do": "bring", "to": [1750, 650], "at": 2, "until": 3, "turn": 70}]},
+            "jug5": {"op": "jug"}, "can2": {"op": "can", "params": {"position": [1660, 880]}},
+            "far": {"op": "over", "inputs": {"in0": "man", "in1": "other", "in2": "third", "in3": "fourth"}},
+            "own": {"op": "over", "inputs": {"in0": "far", "in1": "jug2", "in2": "jug3", "in3": "jug4", "in4": "jug5",
+                "in5": "can2"}},
             "out": {"op": "opacity", "inputs": {"source": "own"}},
         }),
         parts,
     );
     let flat = laid(&doc);
     let down = |id: &str, t: f64| {
-        let at = |p: P| lands(&flat, id, p, t);
+        // (What a figure takes is drawn in its hand.)
+        let by = match &id[..4] {
+            "jug3" if (1.0..3.0).contains(&t) => "other/",
+            "jug5" => "third/",
+            "can2" if t >= 0.8 => "fourth/",
+            _ => "",
+        };
+        let at = |p: P| lands_by(&flat, id, by, p, t);
         let (a, b) = (at([0.0, 0.0]), at([0.0, 10.0]));
         (b[0] - a[0]).atan2(b[1] - a[1]).to_degrees()
     };
-    let mut most: f64 = 0.0;
+    let mut most: BTreeMap<&str, f64> = BTreeMap::new();
     for k in 0..240 {
         let t = k as f64 / 60.0;
         for (jug, stream) in [
             ("jug1/c", "jug1/drops"),
             ("can1/c", "can1/stream/d"),
             ("jug3/c", "jug3/drops"),
+            ("jug5/c", "jug5/drops"),
+            ("can2/c", "can2/stream/d"),
         ] {
-            most = most.max(down(jug, t).abs());
+            most.entry(jug)
+                .and_modify(|m| *m = down(jug, t).abs().max(*m))
+                .or_insert(0.0);
             assert!(
                 down(stream, t).abs() < 1e-6,
                 "{stream} falls {} degrees off at {t}",
@@ -464,5 +483,5 @@ fn a_thing_knows_how_far_it_is_turned() {
         assert!((down("jug2/drops", t) - 30.0).abs() < 1e-6, "at {t}");
         assert!(down("jug4/drops", t).abs() < 1e-6, "at {t}");
     }
-    assert!(most > 80.0, "they turn: {most}");
+    assert!(most.values().all(|m| *m > 60.0), "they turn: {most:?}");
 }
