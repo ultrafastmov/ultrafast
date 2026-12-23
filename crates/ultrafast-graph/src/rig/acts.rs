@@ -698,11 +698,29 @@ impl Rig {
         if sits <= 0.0 && low.held <= 0.0 {
             return;
         }
+        // (Bent down so far that its legs are at its chest, they hang.)
+        let folded = smooth((body.tipped.to_degrees() - 48.0) / 24.0);
+        // (So does one it stoops to take or leave something with.)
+        let takes = |side: usize| {
+            let does = |a: &&Act| a.arms[side] && matches!(a.does, Does::PickUp | Does::PutDown);
+            let much = |a: &Act| {
+                let (from, to) = (a.at - a.before - 0.25, a.at + GRAB + a.after);
+                smooth((t - from) / 0.25) * (1.0 - smooth((t - to) / 0.25))
+            };
+            let most = self.acts.iter().filter(does).map(much).fold(0.0, f64::max);
+            most * (1.0 - low.rests)
+        };
         for (side, arm) in self.parts.arms.iter().enumerate() {
             let Some(arm) = *arm else { continue };
             // (One it is posed to do something with keeps doing that.)
             let free = (1.0 - body.aims[arm].map_or(0.0, |a| a.much)) * (1.0 - self.arm_posed(arm, t));
             let on = (sits > 0.0).then(|| self.rest(side, arm, body, stands)).flatten();
+            let on = on.map(|on| {
+                let [x, y] = self.joint(arm, body, 0.0, [0.0; 2]).0;
+                let (long, ground) = (self.parts.arm, if low.down > 0.0 { low.ground } else { 0.0 });
+                let hangs = [x + 0.12 * long, (y + 0.94 * long).min(ground - 0.1 * long).max(y)];
+                mid(on, hangs, folded.max(takes(side)))
+            });
             let sat = on.map(|to| (self.armrest(side, arm, to, body, t), sits));
             let lies = self.lies_with(side, arm, body, &low).map(|e| (e.to, e.much));
             let on = match (sat, lies) {
@@ -1662,9 +1680,12 @@ pub(super) mod tests {
         let mut bad = Vec::new();
         for (k, acts) in all.iter().enumerate() {
             let gait = ["none", "idle"][k % 2];
-            let j = jumps(&does(&format!(r#""gait":"{gait}""#), acts), 0.8, 4.2);
-            if let Some(worst) = j.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
-                bad.push(format!("{gait} {acts}: {worst:?}"));
+            // (With arms that give, and without.)
+            for arms in ["", r#","stretch":1.15,"rise":1,"elbows":"free""#] {
+                let j = jumps(&does(&format!(r#""gait":"{gait}"{arms}"#), acts), 0.8, 4.2);
+                if let Some(worst) = j.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                    bad.push(format!("{gait}{arms} {acts}: {worst:?}"));
+                }
             }
         }
         assert!(bad.is_empty(), "{} of {}: {bad:#?}", bad.len(), all.len());
