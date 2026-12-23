@@ -1063,3 +1063,35 @@ fn a_corner_pin_nearly_edge_on_draws_no_ghost() {
         );
     }
 }
+
+/// A glow around (0, 0) that is moved to the middle: drawn op by op it would
+/// be cut off left of and above its middle, so that is no way to draw it.
+#[test]
+fn a_fill_that_is_moved_is_whole_op_by_op() {
+    let d = Document::from_json(
+        r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":1},"output":"all","nodes":{
+          "bg":{"op":"solid","params":{"color":"#000000"}},
+          "glow":{"op":"gradient","params":{"kind":"radial","center":[0,0],"radius":40,"stops":"0:#ffffffff, 1:#ffffff00"}},
+          "moved":{"op":"transform","inputs":{"source":"glow"},"params":{"anchor":[0,0],"position":[32,32]}},
+          "all":{"op":"over","inputs":["bg","moved"]}}}"##,
+    )
+    .unwrap();
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.set_mode(ultrafast_render::Mode::Live);
+    r.set_op_by_op(true);
+    let (mut px, mut report) = r.render_rgba8(&d, 0.0).unwrap();
+    for _ in 0..500 {
+        if report.ops_left_out == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        (px, report) = r.render_rgba8(&d, 0.0).unwrap();
+    }
+    assert_eq!(report.ops_left_out, 0, "its kernel never came");
+    let at = |x: usize, y: usize| px[(y * 64 + x) * 4] as i32;
+    let around = [at(20, 20), at(43, 20), at(20, 43), at(43, 43)];
+    assert!(
+        around.iter().all(|v| *v > 100 && (v - around[0]).abs() <= 2),
+        "{around:?}"
+    );
+}

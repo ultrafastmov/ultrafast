@@ -1128,7 +1128,11 @@ impl Renderer {
     /// Like [`Renderer::beside`], with a queue of its own: for another
     /// thread. `small`: it draws small pictures.
     pub fn apart(&self, small: bool) -> Result<Self, RenderError> {
-        let device = if small { self.device.fork_small()? } else { self.device.fork()? };
+        let device = if small {
+            self.device.fork_small()?
+        } else {
+            self.device.fork()?
+        };
         Self::with_kernels(device, self.kernels.clone())
     }
 
@@ -1538,11 +1542,13 @@ impl Renderer {
         }
     }
 
-    /// Whether every op of a fused group has a tier-0 kernel.
+    /// Whether a fused group is the same op by op: every op has a tier-0
+    /// kernel, and none moves another of the group (see [`moves_its_own`]).
     fn runs_op_by_op(&self, plan: &Plan, g: &plan::Group) -> bool {
-        g.nodes
-            .iter()
-            .all(|&n| self.kernels.tier0(plan.nodes[n].def.func).is_some())
+        !moves_its_own(plan, g)
+            && g.nodes
+                .iter()
+                .all(|&n| self.kernels.tier0(plan.nodes[n].def.func).is_some())
     }
 
     /// Runs groups op by op with the tier-0 kernels wherever that can be, and
@@ -4947,7 +4953,8 @@ impl Renderer {
 
     /// Runs a fused group as a chain of tier-0 kernels (one per node, through
     /// pooled temporaries) while its fused kernel compiles. Returns how many
-    /// of its ops have none, and were left out.
+    /// of its ops have none, and were left out (or are cut off, see
+    /// [`moves_its_own`]).
     #[allow(clippy::too_many_arguments)]
     fn encode_fallback(
         &mut self,
@@ -4962,7 +4969,7 @@ impl Renderer {
         res_info: &HashMap<&str, ResourceInfo>,
     ) -> Result<usize, RenderError> {
         let g = &plan.groups[gi];
-        let mut left_out = 0;
+        let mut left_out = moves_its_own(plan, g) as usize;
         let desc = out.desc();
         // Temporaries sit where the output does.
         let origin = region.map_or([0.0, 0.0], |r| r.origin(self.view.px));
@@ -5246,6 +5253,17 @@ fn clear_transparent(px: &mut [u8]) {
 fn whole(out: &Texture, t: f64) -> [f32; 4] {
     let d = out.desc();
     [t as f32, 1.0, d.width as f32, d.height as f32]
+}
+
+/// Whether a group has a warp over another of its ops. Op by op, that one is
+/// drawn into a picture of the size and place the output has, in its own
+/// coordinates: what the warp would bring in from beside it (a glow around
+/// (0, 0) that is moved to the middle) is not there.
+fn moves_its_own(plan: &Plan, g: &plan::Group) -> bool {
+    g.nodes.iter().any(|&n| {
+        let pn = &plan.nodes[n];
+        pn.def.form == ops::Form::Warp && pn.inputs.iter().any(|i| g.nodes.contains(i))
+    })
 }
 
 /// A part of the frame's plane, on the grid of device texels.
