@@ -390,8 +390,9 @@ pub(super) fn step(x: f64) -> (f64, f64) {
 
 /// Where a leg stands by itself: its end, and the turn of its foot; whether
 /// that is on the ground (not a step in the air), how much it is about to
-/// lift (its heel comes up), and how much it holds the body down to where it
-/// reaches (a foot that has just lifted still does, a little).
+/// lift (its heel comes up), how much it holds the body down to where it
+/// reaches (a foot that has just lifted still does, a little), and how much its
+/// knee gives for it to lift.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stand {
     pub to: P,
@@ -399,6 +400,7 @@ pub(super) struct Stand {
     pub down: bool,
     pub lifts: f64,
     pub holds: f64,
+    pub gives: f64,
 }
 
 /// Where a hand is, by what it does.

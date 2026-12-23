@@ -54,6 +54,14 @@ const LEGGY: (f64, f64) = (0.47, 0.62);
 /// How far through its swing a foot begins to take the body down to where it
 /// lands.
 const LANDS: f64 = 0.5;
+/// How much shorter than straight a leg is, its knee bent, as its foot lifts.
+const KNEES: f64 = 0.05;
+/// How much shorter one is that a runner lands on.
+const SOFT: f64 = 0.012;
+/// How far (radians) a foot comes up on its toes for that, and how much less
+/// than its shin one in the air is turned.
+const TOES: f64 = 1.15;
+const ANKLE: f64 = 0.15;
 /// How much higher than something thrown up goes a figure leaps as it runs.
 const LOFT: f64 = 2.0;
 /// How near its neck (of its leg's length) a point it looks at turns its head
@@ -1457,29 +1465,56 @@ impl Rig {
         sub(turned(from, a), from)
     }
 
+    /// Has a foot that is further than `long` from its hip come up on its toes
+    /// for that, as far as it can.
+    fn on_toes(&self, b: usize, foot: &mut End, hip: P, long: f64) {
+        let pitch = foot.pitch.unwrap_or(0.0).max(0.0);
+        if self.sole(b).is_none() || length(sub(foot.to, hip)) <= long || pitch >= TOES {
+            return;
+        }
+        let flat = sub(foot.to, self.rolled(b, foot.pitch.unwrap_or(0.0)));
+        let at = |a: f64| add(flat, self.rolled(b, a));
+        let near = |a: f64| length(sub(at(a), hip)) <= long;
+        let (mut from, mut to) = (pitch, TOES);
+        if near(to) {
+            for _ in 0..20 {
+                let a = 0.5 * (from + to);
+                if near(a) { to = a } else { from = a }
+            }
+        }
+        (foot.to, foot.pitch) = (at(to), Some(to));
+    }
+
     /// Where a leg's foot is, from where it stands at rest (in its own
     /// space), whether it is on the ground, and the foot's pitch.
     #[cfg(test)]
     fn foot(&self, b: usize, t: f64) -> (P, bool, f64) {
-        let (at, down, pitch, ..) = self.stepping(b, t);
-        (at, down, pitch)
+        let s = self.stepping(b, t);
+        (s.to, s.down, s.pitch)
     }
 
-    /// The same, how much (0..1) a foot on the ground is about to lift, and
-    /// how much it holds the body down.
-    fn stepping(&self, b: usize, t: f64) -> (P, bool, f64, f64, f64) {
+    /// The same as a [`Stand`], from where it stands at rest.
+    fn stepping(&self, b: usize, t: f64) -> Stand {
+        let still = Stand {
+            to: [0.0; 2],
+            pitch: 0.0,
+            down: true,
+            lifts: 0.0,
+            holds: 1.0,
+            gives: 0.0,
+        };
         let (Some(_), Some(plan)) = (self.bones[b].leg, self.plan(t)) else {
-            return ([0.0; 2], true, 0.0, 0.0, 1.0);
+            return still;
         };
         let Some(j) = self.parts.legs.iter().position(|l| *l == b) else {
-            return ([0.0; 2], true, 0.0, 0.0, 1.0);
+            return still;
         };
         let f = plan.foot(j, t, self.went(t, &plan));
         // It comes down on its heel, rolls, and goes up on its toes: less so
         // as it goes slowly.
         let rolls = |gait: Gait| match (gait, self.legs) {
             (Gait::Walk, 0..=2) => (-0.26, 0.6),
-            (Gait::Run, 0..=2) => (-0.1, 0.8),
+            (Gait::Run, 0..=2) => (-0.1, 0.25),
             (Gait::Walk, _) => (-0.1, 0.4),
             _ => (-0.1, 0.5),
         };
@@ -1507,7 +1542,22 @@ impl Rig {
         } else {
             pitch
         };
-        (add([x, y - up], self.rolled(b, pitch)), f.down, pitch, lifts, holds)
+        // (Its knee gives as its heel comes up, one that pushes off to run
+        // hardly before it has, and is straight again as it comes down.)
+        let pushes = plan.by(t, |g| if g == Gait::Walk { 1.0 } else { 0.2 });
+        let gives = match (f.down, footed) {
+            (true, _) => pushes * lifts,
+            (false, true) => (pushes + (1.0 - pushes) * smooth(f.swing / 0.3)) * (1.0 - smooth((f.swing - 0.35) / 0.5)),
+            (false, false) => 0.0,
+        };
+        Stand {
+            to: add([x, y - up], self.rolled(b, pitch)),
+            pitch,
+            down: f.down,
+            lifts,
+            holds,
+            gives,
+        }
     }
 
     /// Of a leg whose foot is coming down: where it lands (as `stepping`
@@ -1521,7 +1571,7 @@ impl Rig {
             return None;
         }
         let much = smooth((f.swing - LANDS) / (1.0 - LANDS));
-        (much > 0.0).then(|| (self.stepping(b, f.lands).0, much))
+        (much > 0.0).then(|| (self.stepping(b, f.lands).to, much))
     }
 
     /// How far off the ground the whole figure is: only while no foot is on
@@ -1530,24 +1580,32 @@ impl Rig {
         let Some(plan) = self.plan(t) else {
             return 0.0;
         };
+        let Some((since, until)) = plan.flight(t) else {
+            return 0.0;
+        };
+        let u = (t - since) / (until - since).max(1e-9);
+        // (Up and down again like something thrown; four legs, which don't
+        // bounce on the ground, ease into it.)
+        let up = match self.legs {
+            0..=2 => 4.0 * u * (1.0 - u),
+            _ => (std::f64::consts::PI * u).sin().powi(2),
+        };
+        self.leaps(t, &plan, until - since) * up
+    }
+
+    /// How high (own px) it goes as it is off the ground for `long` seconds.
+    fn leaps(&self, t: f64, plan: &gait::Plan, long: f64) -> f64 {
         let high = plan.by(t, |g| match g {
             Gait::Run => 0.09,
             Gait::Gallop => 0.12,
             Gait::Trot => 0.03,
             _ => 0.0,
         });
-        if high <= 0.0 {
-            return 0.0;
-        }
-        let Some((since, until)) = plan.flight(t) else {
-            return 0.0;
-        };
-        let up = (std::f64::consts::PI * (t - since) / (until - since).max(1e-9)).sin();
         // (No higher than something thrown up for that long goes, a little
         // more: a short time in the air is a small hop, not a jolt.)
-        let thrown = gait::G * (until - since).powi(2) / 8.0 * LOFT;
+        let thrown = gait::G * long.powi(2) / 8.0 * LOFT;
         let high = (high * plan.leg_metres()).min(thrown);
-        high / plan.leg_metres() * self.leg_length() * up * up * plan.vigor(t).min(1.0)
+        high / plan.leg_metres() * self.leg_length() * plan.vigor(t).min(1.0)
     }
 
     /// A body by its poses and its joints' own params, at `t`.
@@ -1683,8 +1741,6 @@ impl Rig {
         Some(((x(near) - x(far)) / step).clamp(-1.15, 1.15))
     }
 
-    /// How much an arm is kept from swinging, 0..1: it holds something or is
-    /// on its way to, or it reaches for something.
     /// A bone's own turn at `t` (degrees), as its settings and poses have it.
     fn own_turn(&self, b: usize, t: f64) -> f64 {
         let num = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
@@ -1710,6 +1766,8 @@ impl Rig {
         posed_arm(self.own_turn(arm, t), fore)
     }
 
+    /// How much an arm is kept from swinging, 0..1: it holds something or is
+    /// on its way to, or it reaches for something.
     fn arm_busy(&self, side: usize, arm: usize, t: f64) -> f64 {
         let of = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
         let held = self.held[side].as_ref().map_or(0.0, of);
@@ -1741,14 +1799,15 @@ impl Rig {
 
     /// How low its body goes as it steps (own px): as a foot comes down, as
     /// low as its legs need it, and as high as soft knees let it between; as
-    /// much as it goes fast. A run comes down onto a bent leg.
+    /// much as it goes fast. A run comes down onto a leg that bends under it,
+    /// and pushes off from there: as fast as it came down and goes up.
     fn bob(&self, t: f64, plan: &gait::Plan) -> f64 {
         use std::f64::consts::{PI, TAU};
         if self.legs > 2 {
             return 0.0;
         }
         let (tall, vigor) = (self.tall(), plan.vigor(t));
-        let (before, after) = plan.landings(t);
+        let (before, up, after) = plan.landings(t);
         if !(before.is_finite() && after.is_finite()) || after - before > 1.5 {
             return 0.0;
         }
@@ -1762,7 +1821,16 @@ impl Rig {
                 let knees = soft(before) + (soft(after) - soft(before)) * u;
                 knees + much * (0.5 + 0.5 * (TAU * u).cos())
             }
-            Gait::Run => 0.05 * tall * smooth(vigor / 0.3) * (PI * (u / 0.75).min(1.0)).sin(),
+            Gait::Run => {
+                let much = 0.025 * tall * smooth(vigor / 0.3);
+                let up = up.min(after);
+                let (stood, flies) = ((up - before).max(1e-9), (after - up).max(1e-3));
+                let fast = 4.0 * self.leaps(t, plan, flies) / flies;
+                let sharp = (0.5 * fast * stood / much.max(1e-9)).clamp(2.0, 4.0);
+                let s = ((t - before) / stood).clamp(0.0, 1.0);
+                let lands = self.needs(before) + (self.needs(after) - self.needs(before)) * u;
+                lands + much * (1.0 - (1.0 - 2.0 * s).abs().powf(sharp))
+            }
             _ => 0.0,
         })
     }
@@ -1803,6 +1871,13 @@ impl Rig {
         at
     }
 
+    /// How long a leg it stands on is, of its bones' lengths: as good as
+    /// straight; a runner lands on one that gives a little.
+    fn straight(&self, t: f64) -> f64 {
+        let runs = |p: Arc<gait::Plan>| p.by(t, |g| if g == Gait::Run { SOFT } else { 0.0 }) * smooth(p.vigor(t) / 0.3);
+        0.999 - self.plan(t).filter(|_| self.legs <= 2).map_or(0.0, runs)
+    }
+
     /// How far its hips must come down at `t` for its feet to stay where they
     /// step, standing as drawn.
     fn needs(&self, t: f64) -> f64 {
@@ -1811,10 +1886,10 @@ impl Rig {
         for (j, &b) in self.parts.legs.iter().enumerate() {
             let Some((low, end)) = self.lower(b) else { continue };
             let knee = self.bones[low].pivot;
-            let long = (length(sub(knee, self.bones[b].pivot)) + length(sub(end, knee))) * 0.999;
-            let (off, _, _, _, holds) = self.stepping(b, t);
-            let d = sub(add(end, off), self.hip(j, b, t, plan.as_deref()));
-            sink = sink.max((d[1] - (long * long - d[0] * d[0]).max(0.0).sqrt()) * holds);
+            let long = (length(sub(knee, self.bones[b].pivot)) + length(sub(end, knee))) * self.straight(t);
+            let step = self.stepping(b, t);
+            let d = sub(add(end, step.to), self.hip(j, b, t, plan.as_deref()));
+            sink = sink.max((d[1] - (long * long - d[0] * d[0]).max(0.0).sqrt()) * step.holds);
         }
         sink
     }
@@ -1855,15 +1930,9 @@ impl Rig {
         let of = |(b, bone): (usize, &Bone)| {
             bone.leg?;
             let (low, end) = self.lower(b)?;
-            let (off, stands, pitch, lifts, holds) = self.stepping(b, t);
-            let air = if stands { 0.0 } else { self.air(t) };
-            let step = Stand {
-                to: add(end, sub(off, [0.0, air])),
-                pitch,
-                down: stands,
-                lifts,
-                holds,
-            };
+            let mut step = self.stepping(b, t);
+            let air = if step.down { 0.0 } else { self.air(t) };
+            step.to = add(end, sub(step.to, [0.0, air]));
             let Some(posed) = &posed else { return Some(step) };
             let at = &posed[low];
             let as_posed = add(at.at, turned(sub(end, self.bones[low].pivot), at.turn));
@@ -1874,6 +1943,7 @@ impl Rig {
                 down: step.down,
                 lifts: step.lifts * planted,
                 holds: 1.0 - (1.0 - step.holds) * planted,
+                gives: step.gives * planted,
             })
         };
         self.bones.iter().enumerate().map(of).collect()
@@ -1940,7 +2010,7 @@ impl Rig {
                 };
 
                 let knee = self.bones[low].pivot;
-                let long = (length(sub(knee, bone.pivot)) + length(sub(end, knee))) * 0.999;
+                let long = (length(sub(knee, bone.pivot)) + length(sub(end, knee))) * self.straight(t);
                 let to = match self.air(t) {
                     0.0 => foot.to,
                     air => add(foot.to, [0.0, air]),
@@ -1970,24 +2040,34 @@ impl Rig {
             sink -= self.air(t);
             let down = sink * planted * (1.0 - body.held_up);
             body.whole[1] += down;
-            // A foot about to lift that its leg no longer reaches comes up on
-            // its toes where it is: it doesn't slide. Once it has lifted, it
-            // goes on from there the same way: it doesn't snap to where the
-            // leg would reach toward its step.
+            // A foot about to lift that its leg no longer reaches with its
+            // knee a little bent comes up on its toes where it is: it doesn't
+            // slide. Once it has lifted, it goes on from there the same way:
+            // it doesn't snap to where the leg would reach toward its step.
             for (b, bone) in self.bones.iter().enumerate() {
                 let (Some(_), Some((low, end)), Some(foot)) = (bone.leg, self.lower(b), body.ends[b].as_mut()) else {
                     continue;
                 };
                 let footed = self.sole(b).is_some();
-                if told[b] || stands[b].is_none_or(|s| if s.down { s.lifts <= 0.0 } else { !footed }) {
+                let steps = |s: &Stand| if s.down { s.lifts > 0.0 } else { footed };
+                let Some(stand) = stands[b].filter(|s| !told[b] && steps(s)) else {
                     continue;
-                }
-                let knee = self.bones[low].pivot;
-                let long = (length(sub(knee, bone.pivot)) + length(sub(end, knee))) * 0.999;
+                };
+                let (thigh, shin) = (sub(self.bones[low].pivot, bone.pivot), sub(end, self.bones[low].pivot));
+                let long = (length(thigh) + length(shin)) * (0.999 - KNEES * stand.gives);
                 let hip = add(up[b].at, [0.0, down]);
+                self.on_toes(b, foot, hip, long);
                 let d = sub(foot.to, hip);
                 if length(d) > long && d[0].abs() < long {
                     foot.to[1] = hip[1] + (long * long - d[0] * d[0]).sqrt();
+                }
+                // (In the air it follows its shin, as far as it has room.)
+                if let (false, 0..=2, Some((toe, _)), Some(pitch)) = (stand.down, self.legs, self.sole(b), foot.pitch) {
+                    let bend = bone.bend.unwrap_or(1.0);
+                    let (_, _, lower) = two_bones(hip, foot.to, length(thigh), length(shin), bend);
+                    let room = ((end[1] - foot.to[1]) / toe.max(1e-9)).clamp(0.0, 1.0).asin();
+                    let follows = (toward(angle(shin), lower) - ANKLE).min(room);
+                    foot.pitch = Some(0.5 * (pitch + follows + ((pitch - follows).powi(2) + 0.01).sqrt()));
                 }
             }
         }

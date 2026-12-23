@@ -602,8 +602,10 @@ impl Plan {
                 true => 1.0 - smooth((t - s.down) / (0.16 * long)),
                 false => 0.0,
             };
+            // (A runner is on its toes for longer.)
+            let part = if self.gait(t) == Gait::Run { 0.6 } else { 0.34 };
             let toes = match s.up.is_finite() {
-                true => smooth(1.0 - (s.up - t) / (0.34 * long)).powf(1.2),
+                true => smooth(1.0 - (s.up - t) / (part * long)).powf(1.2),
                 false => 0.0,
             };
             return Foot {
@@ -669,19 +671,20 @@ impl Plan {
         (since.is_finite() && until.is_finite()).then_some((since, until))
     }
 
-    /// When a foot last came down at or before `t`, and when one next does.
-    pub fn landings(&self, t: f64) -> (f64, f64) {
-        let (mut before, mut after) = (f64::NEG_INFINITY, f64::INFINITY);
+    /// When a foot last came down at or before `t`, when that one lifts, and
+    /// when one next comes down.
+    pub fn landings(&self, t: f64) -> (f64, f64, f64) {
+        let (mut before, mut up, mut after) = (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
         for steps in &self.legs {
             let i = steps.partition_point(|s| s.down <= t);
-            if i > 0 {
-                before = before.max(steps[i - 1].down);
+            if let Some(s) = steps[..i].last().filter(|s| s.down > before) {
+                (before, up) = (s.down, s.up);
             }
             if let Some(n) = steps.get(i) {
                 after = after.min(n.down);
             }
         }
-        (before, after)
+        (before, up, after)
     }
 
     /// Metres a second, of a speed in its own px a second.
@@ -726,7 +729,7 @@ fn smoothed(went: &[f64]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{close, person, spot};
-    use super::super::{PER_BONE, ROOT, Rig, sub};
+    use super::super::{P, PER_BONE, ROOT, Rig, sub};
     use crate::computed::Motion;
 
     /// Own px a second of a figure 100 px of leg that goes `v` m/s (taken as
@@ -747,6 +750,17 @@ mod tests {
             r#""gait":"{gait}","travel":{{"keys":[[0,0,"linear"],[20,{}]]}}{more}"#,
             px(v) * 20.0
         ))
+    }
+
+    /// The same, one with a foot on either leg.
+    fn footed(gait: &str, v: f64) -> Rig {
+        let mut n = person(&format!(
+            r#""gait":"{gait}","travel":{{"keys":[[0,0,"linear"],[20,{}]]}}"#,
+            px(v) * 20.0
+        ));
+        let foot = r#"{"id":"foot_f","parent":"shin_f","pivot":[0,0],"source":"a"}"#;
+        n.items.push(serde_json::from_str(foot).unwrap());
+        Rig::of(&n).0.unwrap()
     }
 
     /// When each leg (near 0, far 1) comes down, from `from` to `to`.
@@ -869,6 +883,66 @@ mod tests {
         let sets_off = walker(r#""gait":"walk","travel":{"keys":[[1,0,"linear"],[5,640]]}"#);
         assert!(feet(&sets_off, 1.0) < 1.0);
         assert!(feet(&sets_off, 2.0) > 10.0);
+    }
+
+    #[test]
+    fn a_leg_that_pushes_off_swings_on_without_a_jolt() {
+        for (gait, v, most) in [("walk", 1.3, 5.0), ("run", 3.1, 8.0)] {
+            let r = footed(gait, v);
+            let thigh = |k: i32| turn(&r, "thigh_n", 4.0 + k as f64 / 60.0);
+            let jolt = |k: i32| (thigh(k + 1) - 2.0 * thigh(k) + thigh(k - 1)).abs();
+            let worst = (0..150).map(jolt).fold(0.0, f64::max);
+            assert!(worst < most, "{gait}: {worst} degrees");
+        }
+    }
+
+    #[test]
+    fn a_runner_s_foot_goes_along_with_its_shin() {
+        let r = footed("run", 3.1);
+        let way = |bone: &str, a: P, b: P, t: f64| {
+            let d = sub(spot(&r, bone, b, t), spot(&r, bone, a, t));
+            d[1].atan2(d[0]).to_degrees()
+        };
+        // The more its shin is back as it swings, the more its toes point
+        // down; and it comes to that, and level again, over some frames.
+        let (mut back, mut was) = (0.0f64, None);
+        for k in 0..150 {
+            let t = 4.0 + k as f64 / 60.0;
+            let shin = way("shin_n", [0.0, -50.0], [0.0, 0.0], t) - 90.0;
+            let foot = way("foot_n", [0.0, 0.0], [10.0, 0.0], t);
+            back = back.max(shin);
+            assert!(shin < 60.0 || foot > shin - 20.0, "{foot} {shin} at {t}");
+            assert!(
+                was.is_none_or(|w: f64| (foot - w).abs() < 15.0),
+                "{was:?} {foot} at {t}"
+            );
+            was = Some(foot);
+        }
+        assert!(back > 70.0, "{back}");
+    }
+
+    #[test]
+    fn a_runner_bounces_as_it_steps() {
+        let r = footed("run", 3.1);
+        let hips = |t: f64| spot(&r, "hips", [0.0, -100.0], t)[1];
+        // It is lowest over its foot, highest off the ground, once a step,
+        // and never turns from down to up at once.
+        let steps = landings(&r, 4.0, 6.0);
+        for (a, b) in steps.iter().zip(&steps[1..]) {
+            let at = |u: f64| hips(a.0 + (b.0 - a.0) * u);
+            assert!(
+                at(0.35) > at(0.0) + 1.5 && at(0.35) > at(0.86) + 3.0,
+                "{} {} {}",
+                at(0.0),
+                at(0.35),
+                at(0.86)
+            );
+        }
+        for k in 0..120 {
+            let t = 4.0 + k as f64 / 60.0;
+            let turns = hips(t + 1.0 / 60.0) - 2.0 * hips(t) + hips(t - 1.0 / 60.0);
+            assert!(turns.abs() < 0.8, "{turns} at {t}");
+        }
     }
 
     /// The near arm's turn (degrees, + is back) and the bones' places.
