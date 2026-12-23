@@ -1721,6 +1721,8 @@ export interface InstancesParams {
   jitter?: Param<number | [number, number]>;
   /** how many different starts there are (fewer when they don't fit). Default: 8. */
   moments?: Param<number>;
+  /** no more copies than this, where a formula or a setting says how many (a part of a pack is counted by it). Default: 20000. */
+  most?: Param<number>;
   /** 0..1. Default: 1. */
   opacity?: Param<number>;
   /** [x0,y0,x1,y1,...] places of your own */

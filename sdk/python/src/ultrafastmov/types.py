@@ -752,6 +752,7 @@ class InstancesParams(TypedDict, total=False):
     inside: Union[str, Animated, ComponentParam]  # SVG path data: `count` copies inside it
     jitter: Union[float, Vec2, Animated, ComponentParam]  # px each is moved at random. Default: 0.
     moments: Union[float, Animated, ComponentParam]  # how many different starts there are (fewer when they don't fit). Default: 8.
+    most: Union[float, Animated, ComponentParam]  # no more copies than this, where a formula or a setting says how many (a part of a pack is counted by it). Default: 20000.
     opacity: Union[float, Animated, ComponentParam]  # 0..1. Default: 1.
     points: Union[Numbers, Animated, ComponentParam]  # [x0,y0,x1,y1,...] places of your own
     position: Union[float, Vec2, Animated, ComponentParam, PointName]  # grid: the first copy px. Default: [0,0].
