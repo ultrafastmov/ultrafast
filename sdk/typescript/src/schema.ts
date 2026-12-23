@@ -1701,7 +1701,7 @@ export interface InstancesParams {
   anchor?: Param<number | [number, number]>;
   /** [x,y,w,h] px: the part of the source to copy. Default: all of it. */
   box?: Param<number | [number, number, number, number]>;
-  /** [least, most] s each copy is ahead, so they don't move as one. Default: 0. */
+  /** [least, most] s each copy is ahead, so they don't move as one (inside a component, what it is given is read on the component's clock). Default: 0. */
   clock?: Param<number | [number, number]>;
   /** "#eadcc0 #b44a3e": each copy is multiplied by one of them */
   colors?: Param<string>;

@@ -8397,7 +8397,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "[least, most] s each copy is ahead, so they don't move as one. Default: 0."
+                    "description": "[least, most] s each copy is ahead, so they don't move as one (inside a component, what it is given is read on the component's clock). Default: 0."
                   },
                   "colors": {
                     "anyOf": [

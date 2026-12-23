@@ -742,7 +742,7 @@ class InstancesParams(TypedDict, total=False):
     along: Union[str, Animated, ComponentParam]  # SVG path data: copies `spacing` apart along it, moving at `speed`
     anchor: Union[float, Vec2, Animated, ComponentParam]  # the source's point that lands on each place (its feet) px. Default: [0,0].
     box: Union[float, Vec4, Animated, ComponentParam]  # [x,y,w,h] px: the part of the source to copy. Default: all of it.
-    clock: Union[float, Vec2, Animated, ComponentParam]  # [least, most] s each copy is ahead, so they don't move as one. Default: 0.
+    clock: Union[float, Vec2, Animated, ComponentParam]  # [least, most] s each copy is ahead, so they don't move as one (inside a component, what it is given is read on the component's clock). Default: 0.
     colors: Union[str, Animated, ComponentParam]  # "#eadcc0 #b44a3e": each copy is multiplied by one of them
     count: Union[float, Animated, ComponentParam]  # copies. Default: 40 (along: as many as fit).
     depth: Union[Numbers, Animated, ComponentParam]  # [y far, scale there, y near, scale there]: copies farther up are smaller
