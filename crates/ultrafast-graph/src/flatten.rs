@@ -57,6 +57,10 @@ pub struct Component {
     /// as long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Where it draws, around its own (0, 0): left, top, right, bottom px. Who
+    /// goes to it stops beside that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f64; 4]>,
 }
 
 /// A document with every component instance expanded.

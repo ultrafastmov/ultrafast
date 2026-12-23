@@ -6,7 +6,7 @@ use super::solve::{self, Solved};
 use super::{Holds, Kind, Line, Mover, Problem};
 use crate::ops::Affine;
 use std::collections::BTreeSet;
-use ultrafast_graph::rig::GOES;
+use ultrafast_graph::rig::{GOES, goes};
 use ultrafast_graph::snap::{Hold, Name, Stand, To};
 use ultrafast_graph::{Flat, Format, Param, Timing};
 
@@ -284,7 +284,10 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
                 jobs.push(Job::Figure(g, id, lines));
             }
             if steps(n) {
-                jobs.push(Job::Walk(g, id));
+                // (The lines that move all of it.)
+                let whole = holds.movers.iter().filter(|m| m.kind == Kind::Drawing);
+                let mine = whole.filter(|m| super::figure_of(&holds.scene, m.graph, &m.id, 0) == Some((g, id.clone())));
+                jobs.push(Job::Walk(g, id, mine.flat_map(|m| &m.lines).collect()));
             }
         }
     }
@@ -351,8 +354,8 @@ enum Job<'a> {
     Line(&'a Mover, usize),
     /// A figure whose limbs were told where to reach, but for these.
     Figure(usize, &'a String, Vec<usize>),
-    /// A figure that steps as it travels.
-    Walk(usize, &'a String),
+    /// A figure that steps as it travels, and the lines that move all of it.
+    Walk(usize, &'a String, Vec<&'a Line>),
 }
 
 impl Job<'_> {
@@ -361,7 +364,7 @@ impl Job<'_> {
             Job::Touch(l) => touch(laid, l),
             Job::Line(m, k) => line(laid, m, *k),
             Job::Figure(g, id, lines) => figure(laid, *g, id, lines),
-            Job::Walk(g, id) => walks(laid, *g, id),
+            Job::Walk(g, id, lines) => walks(laid, *g, id, lines),
         }
     }
 }
@@ -371,15 +374,18 @@ impl Job<'_> {
 const ONCE: &str = "\u{3}";
 
 /// Whether a node is a figure, or a part that is one, that steps as it
-/// travels.
+/// travels or goes somewhere by itself.
 fn steps(n: &ultrafast_graph::Node) -> bool {
+    if goes(n) {
+        return true;
+    }
     let gait =
         matches!(n.params.get("gait"), Some(Param::Text(g)) if ["walk", "run", "trot", "gallop"].contains(&g.as_str()));
     gait && n.params.get("travel").is_some_and(Param::is_animated)
 }
 
 /// What looks wrong with how a figure walks, where it is seen.
-fn walks(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
+fn walks(laid: &Laid, g: usize, id: &str, held: &[&Line]) -> Vec<Problem> {
     let scene = laid.scene;
     let top = laid.top(g, id);
     let Some(rig) = scene.rig(g, id).filter(|_| laid.seen(&top) > 0) else {
@@ -394,9 +400,36 @@ fn walks(laid: &Laid, g: usize, id: &str) -> Vec<Problem> {
         .map(|when| local(&chain, when.t))
         .collect();
     let called = called(laid, g, id);
-    (rig.walk_notes(&seen).into_iter())
+    let mut out: Vec<Problem> = (rig.walk_notes(&seen).into_iter())
         .map(|m| warning(&called, format!("{ONCE}{m}")))
-        .collect()
+        .collect();
+    // (Stuck by a point of it, it goes nowhere.)
+    let ways = rig.under_way();
+    for l in held {
+        let list = &scene.graphs[l.graph].chain;
+        let stuck = |t: f64| {
+            let own = local(&chain, t);
+            ways.iter().any(|w| own > w.0 && own < w.1) && l.hold.when.holds(local(list, t))
+        };
+        let times: Vec<f64> = (0..fmt.frame_count())
+            .map(|f| fmt.time_of(f))
+            .filter(|t| stuck(*t))
+            .collect();
+        if let (Some(a), Some(b), true) = (times.first(), times.last(), times.len() > 3) {
+            let to = match &l.hold.to {
+                To::Named(s) => format!("`{s}`"),
+                To::Place(_) => "a place".into(),
+            };
+            out.push(warning(
+                &l.hold.id,
+                format!(
+                    "`{}` is stuck to {to} from {a:.1} to {b:.1} s while its figure walks somewhere, so it doesn't get there: end this line (`until`) before it sets off, or say where it starts by the figure's `position` instead",
+                    l.hold.what
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// A figure named as the film names it: a part that is a figure, by the part.

@@ -2,6 +2,7 @@
 //! lands is worked out here from the transforms that are drawn, on their own.
 
 mod held;
+mod trips;
 
 use super::*;
 use crate::ops::Affine;

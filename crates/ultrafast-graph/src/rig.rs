@@ -16,8 +16,9 @@ mod body;
 mod gait;
 mod low;
 mod things;
+mod trip;
 
-pub use things::{Bringing, GOES, HELD_BY, LEFT_BY, THINGS, bringings, done_at, goes_by, handled, with_holds};
+pub use things::{Bringing, GOES, HELD_BY, LEFT_BY, ON, THINGS, bringings, done_at, goes_by, handled, with_holds};
 
 use acts::{Act, Stand};
 use body::{Bend, Body, End, Parts};
@@ -114,6 +115,16 @@ fn mixed(a: f64, b: f64, u: f64) -> f64 {
     a + toward(a, b) * u
 }
 
+/// The way a figure faces by its `flip`: 1 as it is drawn, -1 the other.
+fn flipped(flip: Option<&Param>, t: f64) -> f64 {
+    let left = match flip {
+        Some(Param::Bool(b)) => *b,
+        Some(p) => p.eval(t).and_then(|v| v.first().map(|v| *v > 0.5)).unwrap_or(false),
+        None => false,
+    };
+    if left { -1.0 } else { 1.0 }
+}
+
 /// An arm's turn as a shoulder goes: from `behind`, the turn that has it up
 /// and back, all the way round to it again.
 fn shoulder(a: f64, behind: f64) -> f64 {
@@ -159,6 +170,16 @@ impl Gait {
         ("trot", Gait::Trot),
         ("gallop", Gait::Gallop),
     ];
+
+    /// What it does, in a word.
+    fn goes(self) -> &'static str {
+        match self {
+            Gait::Run => "runs",
+            Gait::Trot => "trots",
+            Gait::Gallop => "gallops",
+            _ => "walks",
+        }
+    }
 
     /// When in the stride a leg lands.
     fn lands(self, leg: Leg) -> f64 {
@@ -337,6 +358,11 @@ pub struct Rig {
     level: [Option<Param>; 2],
     /// Every step it takes as it travels, once it is asked.
     steps: Arc<RwLock<Option<Arc<gait::Plan>>>>,
+    /// Where it goes by itself, and which way it faces for that: worked out by
+    /// itself, what that said last, and that once all is known.
+    ways: Option<Arc<crate::computed::Shared>>,
+    guess: Arc<RwLock<Option<Arc<trip::Trip>>>>,
+    trip: std::sync::OnceLock<Arc<trip::Trip>>,
 }
 
 /// An arm or leg that reaches for something.
@@ -413,6 +439,12 @@ fn is_pose(i: &Item) -> bool {
 /// Whether an item is something it does.
 fn is_act(i: &Item) -> bool {
     i.params.contains_key("do")
+}
+
+/// Whether a node is a figure that goes somewhere by itself.
+pub fn goes(n: &Node) -> bool {
+    let does = |i: &Item| text(&i.params, "do").and_then(acts::Does::named);
+    n.items.iter().any(|i| matches!(does(i), Some(acts::Does::Go(_))))
 }
 
 /// Params of what a figure does that may name a thing.
@@ -669,6 +701,7 @@ impl Rig {
                 Err(why) => bad.push(wrong(name, why, true)),
             }
         }
+        acts::in_order(&mut acts);
         acts.sort_by(|a, b| a.at.total_cmp(&b.at));
         acts::in_turn(&mut acts);
         if bad.iter().any(|w| w.error) {
@@ -688,6 +721,9 @@ impl Rig {
             held: [None, None],
             level: [None, None],
             steps: Default::default(),
+            ways: None,
+            guess: Default::default(),
+            trip: Default::default(),
         };
         rig.parts = Parts::of(&rig.bones, &rig.child, |b| rig.lower(b));
         for side in 0..2 {
@@ -700,9 +736,22 @@ impl Rig {
                 bad.push(wrong(&a.name, why, true));
             }
         }
+        if rig.goes() {
+            // (Two things can't both say where it is.)
+            if rig.params.get("travel").is_some_and(Param::is_animated) {
+                let why = "it moves by its `travel` and walks to a place by what it does: leave one of them out";
+                bad.push(wrong("", why, true));
+            }
+            if on(&rig.params, "in_place").unwrap_or(false) {
+                let why =
+                    "`in_place` keeps it where it is, and it walks to a place by what it does: leave one of them out";
+                bad.push(wrong("", why, true));
+            }
+        }
         if bad.iter().any(|w| w.error) {
             return (None, bad);
         }
+        rig.ways = trip::Ways::of(&rig);
         (Some(rig), bad)
     }
 
@@ -942,22 +991,21 @@ impl Rig {
         }
     }
 
-    fn flipped(&self, t: f64) -> bool {
-        match self.params.get("flip") {
-            Some(Param::Bool(b)) => *b,
-            Some(p) => p.eval(t).and_then(|v| v.first().map(|v| *v > 0.5)).unwrap_or(false),
-            None => false,
-        }
-    }
-
     /// Where the figure stands and its scale, x turned when it faces left.
     fn root(&self, t: f64) -> (P, P) {
         let s = self.num("scale", t, 1.0);
-        let side = if self.flipped(t) { -1.0 } else { 1.0 };
-        let mut at = self.two("position", t).unwrap_or([0.0; 2]);
-        if !on(&self.params, "in_place").unwrap_or(false) {
-            at[0] += side * self.num("travel", t, 0.0);
-        }
+        let trip = self.trip();
+        // (What it does turns it: it faces the way it goes.)
+        let told = || flipped(self.params.get("flip"), t);
+        let side = trip.as_ref().and_then(|w| w.side(t)).unwrap_or_else(told);
+        let went = trip.and_then(|w| w.at(t).or_else(|| self.starts(&w, t)));
+        let at = went.unwrap_or_else(|| {
+            let mut at = self.two("position", t).unwrap_or([0.0; 2]);
+            if !on(&self.params, "in_place").unwrap_or(false) {
+                at[0] += told() * self.num("travel", t, 0.0);
+            }
+            at
+        });
         (at, [s * side, s])
     }
 
@@ -989,12 +1037,22 @@ impl Rig {
         Some(self.name(self.last(arm?)?))
     }
 
-    /// Where its hands get to most easily, before it: in what it stands in.
-    pub fn handy(&self, t: f64) -> P {
+    /// Where on a line (a table's top, a bench) it does by itself what `act` is
+    /// called, in what it stands in: where its hands get to most easily, before
+    /// it, or right behind it to sit down there. None: in the middle.
+    pub fn handy(&self, act: &str, t: f64) -> Option<P> {
+        let act = self.acts.iter().find(|a| a.name == act);
+        if let Some((a, way)) = act.and_then(|a| Some((a, a.way?))) {
+            // (Where it stands may follow from where that is.)
+            let known = a.at.is_finite() || self.params.contains_key(things::POSITION);
+            let hip = self.parts.hip;
+            let at = [hip[0] - 0.9 * self.thigh(), hip[1]];
+            return (known && !way.lies()).then(|| self.outward(at, t));
+        }
         let long = self.parts.arm;
         let top = self.parts.arms.iter().flatten().next();
         let top = top.map_or([0.0, -1.5 * long], |a| self.bones[*a].pivot);
-        self.outward(add(top, [0.6 * long, 0.5 * long]), t)
+        Some(self.outward(add(top, [0.6 * long, 0.5 * long]), t))
     }
 
     /// Where the shoulder of an arm is as it is posed, and how long the arm is,
@@ -1129,7 +1187,24 @@ impl Rig {
     /// Every step it takes as it travels, known at least until `t`; none
     /// while it doesn't step.
     fn plan(&self, t: f64) -> Option<Arc<gait::Plan>> {
-        if matches!(self.gait, Gait::None | Gait::Idle) || self.parts.legs.is_empty() {
+        if self.parts.legs.is_empty() {
+            return None;
+        }
+        if self.goes() {
+            let trip = self.trip()?;
+            if let Some(plan) = trip.steps.get() {
+                return Some(plan.clone());
+            }
+            let gone = gait::Gone {
+                at: &|t| trip.gone(t),
+                span: Some(trip.span()?),
+                walks_in: false,
+            };
+            let plan = gait::Plan::new(&self.stepped(trip.gaits(), gone), t);
+            // (Not held while it is worked out: what that asks for may ask.)
+            return Some(trip.steps.get_or_init(|| Arc::new(plan)).clone());
+        }
+        if matches!(self.gait, Gait::None | Gait::Idle) {
             return None;
         }
         let travel = self.params.get("travel").filter(|p| p.is_animated())?;
@@ -1143,11 +1218,47 @@ impl Rig {
         }
         // (A `travel` that never ends is worked out further each time.)
         let until = kept.as_ref().map_or(t, |p| 2.0 * p.until.max(t));
-        let two = self.legs <= 2;
-        let (tall, leggy) = match two {
+        let scale = self.params.get("scale");
+        let at = |t: f64| {
+            let s = gait::number(scale, t, 1.0).abs().max(1e-6);
+            gait::number(Some(travel), t, 0.0) / s
+        };
+        // Where it changes: its keys, and its scale's.
+        let spans = [Some(travel), scale].into_iter().flatten();
+        let spans: Vec<Option<(f64, f64)>> = spans.filter(|p| p.is_animated()).map(gait::keyed).collect();
+        let span = spans
+            .iter()
+            .try_fold(None, |all: Option<(f64, f64)>, s| {
+                let s = (*s)?;
+                Some(Some(all.map_or(s, |a| (a.0.min(s.0), a.1.max(s.1)))))
+            })
+            .flatten();
+        let gone = gait::Gone {
+            at: &at,
+            span,
+            walks_in: true,
+        };
+        let plan = Arc::new(gait::Plan::new(
+            &self.stepped(vec![(f64::NEG_INFINITY, self.gait)], gone),
+            until,
+        ));
+        *kept = Some(plan.clone());
+        Some(plan)
+    }
+
+    /// How tall it is taken to be, and how long its legs are then: metres.
+    fn metres(&self) -> (f64, f64) {
+        let (tall, leggy) = match self.legs <= 2 {
             true => (TALL.0, LEGGY.0),
             false => (TALL.1, LEGGY.1),
         };
+        let tall = number(&self.params, "tall").unwrap_or(tall);
+        (tall, tall.max(0.1) * leggy)
+    }
+
+    /// What its steps are worked out from, as it goes that far that way.
+    fn stepped<'a>(&'a self, gaits: Vec<(f64, Gait)>, gone: gait::Gone<'a>) -> gait::Told<'a> {
+        let two = self.legs <= 2;
         // (Two feet drawn apart step in one line, and their hips come
         // together: see `hips_in_line`. Four legs step each from its own
         // top, a pair alike, however far apart its feet are drawn.)
@@ -1168,24 +1279,18 @@ impl Rig {
             let pair: Vec<f64> = (0..reach.len()).filter(same).map(|k| reach[k]).collect();
             reach[j] - pair.iter().sum::<f64>() / pair.len().max(1) as f64
         };
-        let told = gait::Told {
-            gait: self.gait,
+        gait::Told {
+            gaits,
             two,
-            lands: (self.parts.legs.iter())
-                .map(|b| self.bones[*b].leg.map_or(0.0, |l| self.gait.lands(l)))
-                .collect(),
+            legs: self.parts.legs.iter().map(|b| self.bones[*b].leg).collect(),
             ahead: (drawn.iter().enumerate())
                 .map(|(j, x)| if two { x - middle } else { paired(j) })
                 .collect(),
             leg: self.tall(),
-            metres: number(&self.params, "tall").unwrap_or(tall).max(0.1) * leggy,
-            travel,
-            scale: self.params.get("scale"),
+            metres: self.metres().1,
+            gone,
             stride: self.params.get("stride"),
-        };
-        let plan = Arc::new(gait::Plan::new(&told, until));
-        *kept = Some(plan.clone());
-        Some(plan)
+        }
     }
 
     /// What looks wrong with how it walks or runs, at moments it is seen
@@ -1195,16 +1300,14 @@ impl Rig {
         let Some(&last) = seen.last() else {
             return out;
         };
+        if self.goes() {
+            return self.way_notes(seen);
+        }
         let Some(plan) = self.plan(last) else {
             return out;
         };
         let two = self.legs <= 2;
-        let what = match self.gait {
-            Gait::Run => "runs",
-            Gait::Trot => "trots",
-            Gait::Gallop => "gallops",
-            _ => "walks",
-        };
+        let what = self.gait.goes();
         // (Where it clearly goes.)
         let going: Vec<f64> = seen.iter().copied().filter(|t| plan.froude(*t) > 0.012).collect();
         if going.len() >= 3 {
@@ -1213,7 +1316,7 @@ impl Rig {
             let v = fast[fast.len() / 2];
             let at = going[going.len() / 2];
             let mps = v * (gait::G * plan.leg_metres()).sqrt();
-            let tall = number(&self.params, "tall").unwrap_or(if two { TALL.0 } else { TALL.1 });
+            let tall = self.metres().0;
             // Px of `travel` a second at a speed (over √(g × leg)).
             let px = |v: f64| v / (plan.leg_metres() / gait::G).sqrt() * self.tall() * self.num("scale", at, 1.0).abs();
             let (least, most) = self.gait.range(two);
@@ -1315,6 +1418,9 @@ impl Rig {
     /// Own px it has gone at `t` the way it faces, for its feet: what a
     /// `travel` that starts over jumped taken out.
     fn went(&self, t: f64, plan: &gait::Plan) -> f64 {
+        if self.goes() {
+            return self.trip().map_or(0.0, |trip| trip.gone(t));
+        }
         let scale = self.num("scale", t, 1.0).abs().max(1e-6);
         self.num("travel", t, 0.0) / scale - plan.jumped(t)
     }
@@ -1364,12 +1470,13 @@ impl Rig {
         let f = plan.foot(j, t, self.went(t, &plan));
         // It comes down on its heel, rolls, and goes up on its toes: less so
         // as it goes slowly.
-        let (heel, toes) = match (self.gait, self.legs) {
+        let rolls = |gait: Gait| match (gait, self.legs) {
             (Gait::Walk, 0..=2) => (-0.26, 0.6),
             (Gait::Run, 0..=2) => (-0.1, 0.8),
             (Gait::Walk, _) => (-0.1, 0.4),
             _ => (-0.1, 0.5),
         };
+        let (heel, toes) = (plan.by(t, |g| rolls(g).0), plan.by(t, |g| rolls(g).1));
         let much = 0.35 + 0.65 * plan.vigor(t).min(1.0);
         let pitch = (heel * f.heel + toes * f.toes) * much;
         let up = f.arc * self.num("lift", t, f.lift);
@@ -1382,7 +1489,18 @@ impl Rig {
             (false, true) => 0.0,
             (false, false) => 1.0 - smooth(f.swing / 0.3),
         };
-        (add([f.x, -up], self.rolled(b, pitch)), f.down, pitch, lifts, holds)
+        // (Where it goes by itself its feet stay where they come down in the
+        // scene.)
+        let trip = if self.goes() { self.trip() } else { None };
+        let [x, y] = trip.map_or([f.x, 0.0], |trip| self.treads(&trip, &f, t));
+        // (On a lower step than the rest of it a foot stands on its toes.)
+        let toe = self.sole(b).map_or(0.0, |s| s.0);
+        let pitch = if y > 0.0 && toe > 0.0 {
+            pitch.max((y / toe).min(0.8).asin())
+        } else {
+            pitch
+        };
+        (add([x, y - up], self.rolled(b, pitch)), f.down, pitch, lifts, holds)
     }
 
     /// Of a leg whose foot is coming down: where it lands (as `stepping`
@@ -1402,15 +1520,18 @@ impl Rig {
     /// How far off the ground the whole figure is: only while no foot is on
     /// it.
     fn air(&self, t: f64) -> f64 {
-        let high = match self.gait {
-            Gait::Run => 0.09,
-            Gait::Gallop => 0.12,
-            Gait::Trot => 0.03,
-            _ => return 0.0,
-        };
         let Some(plan) = self.plan(t) else {
             return 0.0;
         };
+        let high = plan.by(t, |g| match g {
+            Gait::Run => 0.09,
+            Gait::Gallop => 0.12,
+            Gait::Trot => 0.03,
+            _ => 0.0,
+        });
+        if high <= 0.0 {
+            return 0.0;
+        }
         let Some((since, until)) = plan.flight(t) else {
             return 0.0;
         };
@@ -1477,11 +1598,11 @@ impl Rig {
         let vigor = plan.vigor(t);
         let going = smooth(vigor / 0.3);
         let phase = plan.phase(t);
-        let run = self.gait == Gait::Run;
-        let much = match run {
-            true => (1.25 * vigor.powf(0.8)).min(1.6),
-            false => (0.75 * vigor.powf(1.3)).min(1.0),
-        };
+        let much = plan.by(t, |g| match g {
+            Gait::Run => (1.25 * vigor.powf(0.8)).min(1.6),
+            _ => (0.75 * vigor.powf(1.3)).min(1.0),
+        });
+        let bent = plan.by(t, |g| if g == Gait::Run { 75.0 } else { 6.0 }) * going;
         let apart = self.apart(t, plan);
         for (b, bone) in self.bones.iter().enumerate() {
             if bone.swing == 0.0 {
@@ -1509,7 +1630,6 @@ impl Rig {
                     turn[b] += a;
                     // Its elbow bends as it swings forward; running, always.
                     if let Some(low) = self.child[b] {
-                        let bent = if run { 75.0 } else { 6.0 } * going;
                         turn[low] -= (0.45 * (-a).max(0.0) + bent) * free;
                     }
                 }
@@ -1517,10 +1637,11 @@ impl Rig {
             }
         }
         // A gallop rocks the body.
-        if self.gait == Gait::Gallop {
+        let rocks = plan.by(t, |g| if g == Gait::Gallop { 4.0 } else { 0.0 });
+        if rocks > 0.0 {
             for (b, bone) in self.bones.iter().enumerate() {
                 if bone.parent.is_none() {
-                    turn[b] += 4.0 * going * ((phase - 0.1) * TAU).sin();
+                    turn[b] += rocks * going * ((phase - 0.1) * TAU).sin();
                 }
             }
         }
@@ -1579,14 +1700,18 @@ impl Rig {
     /// and as it speeds up (back as it slows down).
     fn leaning(&self, t: f64, plan: &gait::Plan) -> f64 {
         let vigor = plan.vigor(t);
-        let much = match (self.gait, self.legs) {
-            (Gait::Walk, 0..=2) => 2.5 * vigor.min(1.6),
-            (Gait::Run, 0..=2) => 5.0 + 3.0 * vigor.min(2.0),
-            _ => return 0.0,
-        };
+        // (On four legs it doesn't.)
+        if self.legs > 2 {
+            return 0.0;
+        }
+        let much = plan.by(t, |g| match g {
+            Gait::Run => 5.0 + 3.0 * vigor.min(2.0),
+            _ => 2.5 * vigor.min(1.6),
+        });
+        let leans = plan.by(t, |g| if matches!(g, Gait::Walk | Gait::Run) { 1.0 } else { 0.0 });
         let way = plan.speed(t).signum();
         let speeding = (1.2 * plan.metres(plan.speeding(t)) * way).clamp(-3.0, 3.5);
-        (much + speeding) * way * smooth(vigor / 0.3)
+        (much + speeding) * way * smooth(vigor / 0.3) * leans
     }
 
     /// How low its body goes as it steps (own px): as a foot comes down, as
@@ -1603,7 +1728,7 @@ impl Rig {
             return 0.0;
         }
         let u = ((t - before) / (after - before)).clamp(0.0, 1.0);
-        match self.gait {
+        plan.by(t, |g| match g {
             Gait::Walk => {
                 let much = 0.035 * tall * vigor.clamp(0.0, 1.15).powf(1.5);
                 // (Its knees give a little; its legs do the rest as a foot
@@ -1614,7 +1739,7 @@ impl Rig {
             }
             Gait::Run => 0.05 * tall * smooth(vigor / 0.3) * (PI * (u / 0.75).min(1.0)).sin(),
             _ => 0.0,
-        }
+        })
     }
 
     /// Own px the top of leg `j` goes along as it steps: two legs drawn apart
@@ -1693,7 +1818,7 @@ impl Rig {
     /// How much its feet keep to the ground.
     fn planted(&self, t: f64) -> f64 {
         match self.gait {
-            Gait::None => 0.0,
+            Gait::None if !self.goes() => 0.0,
             _ => self.num("planted", t, 1.0).clamp(0.0, 1.0),
         }
     }

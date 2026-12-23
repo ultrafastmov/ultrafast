@@ -1,5 +1,5 @@
-//! How a figure steps as it travels. It goes as fast as its `travel` says;
-//! how quickly it steps, how long its steps are, how long each foot stays
+//! How a figure steps as it travels. It goes as fast as its `travel` says, or
+//! as it needs to get where it goes by itself (see `trip`); how quickly it steps, how long its steps are, how long each foot stays
 //! down and how high it lifts follow from that speed and the length of its
 //! legs, as they do for people and animals. (Legs swing alike when speeds are
 //! taken over √(g × leg): a child's quicker steps and a horse's slower ones
@@ -8,18 +8,18 @@
 //! under it, and one that is under way before anything is shown is shown
 //! walking.
 //!
-//! All of that is worked out once, from `travel` read on a grid of moments,
-//! into when and where each foot comes down; any moment is read from that.
+//! All of that is worked out once, from how far it has gone at each moment of
+//! a grid, into when and where each foot comes down; any moment is read from that.
 //! Nothing is kept from one frame to the next, so frames can be drawn in any
 //! order.
 
-use super::{Gait, smooth};
+use super::{Gait, Leg, smooth};
 use crate::Param;
 
-/// Seconds between the moments `travel` is read at.
+/// Seconds between the moments how far it has gone is read at.
 const DT: f64 = 1.0 / 240.0;
 pub(super) const G: f64 = 9.81;
-/// Seconds before and after `travel` changes that are worked out too: to walk
+/// Seconds before and after it goes anywhere that are worked out too: to walk
 /// in from before, and to stop.
 const BEFORE: f64 = 3.0;
 const AFTER: f64 = 3.0;
@@ -42,22 +42,36 @@ const SETTLING: f64 = 3.0;
 /// How far into its time down a foot the body is over it: a little before
 /// the middle, so that the foot it comes down on isn't too far ahead.
 const OVER: f64 = 0.38;
+/// Seconds either side of where it goes from one gait to another as it goes on
+/// that it has some of both.
+const BETWEEN: f64 = 0.16;
+
+/// How far it has gone, by time.
+pub(super) struct Gone<'a> {
+    /// Own px the way it goes.
+    pub at: &'a dyn Fn(f64) -> f64,
+    /// When it first and last goes anywhere, when that is known.
+    pub span: Option<(f64, f64)>,
+    /// Whether it may be under way where that begins, before anything is
+    /// shown.
+    pub walks_in: bool,
+}
 
 /// What the plan is worked out from.
 pub(super) struct Told<'a> {
-    pub gait: Gait,
+    /// Its gait from each moment on; the first from the start.
+    pub gaits: Vec<(f64, Gait)>,
     /// Whether it has two legs, or four.
     pub two: bool,
-    /// When in a stride each leg comes down, in the order of the legs.
-    pub lands: Vec<f64>,
+    /// Its legs.
+    pub legs: Vec<Option<Leg>>,
     /// Own px each foot is drawn ahead of where it steps from as it walks:
     /// two feet drawn apart step in one line, and stand as drawn again.
     pub ahead: Vec<f64>,
     /// Its legs' length: own px, and metres.
     pub leg: f64,
     pub metres: f64,
-    pub travel: &'a Param,
-    pub scale: Option<&'a Param>,
+    pub gone: Gone<'a>,
     /// Own px a stride takes, when it is told.
     pub stride: Option<&'a Param>,
 }
@@ -95,6 +109,9 @@ pub(super) struct Foot {
     /// When it next comes down, while it is in the air (infinite when it
     /// doesn't).
     pub lands: f64,
+    /// The places it steps between, own px along the way it goes, and how far
+    /// it is from the one to the other (0..1).
+    pub steps: (f64, f64, f64),
 }
 
 /// A time a leg comes down, as the plan is worked out: when in its strides
@@ -131,10 +148,10 @@ pub(super) struct Plan {
     jumps: Vec<(f64, f64)>,
     /// Each leg's steps, in order.
     pub legs: Vec<Vec<Step>>,
-    /// Where it has to be worked out again: the end of what it knows, when
-    /// `travel` never ends.
+    /// Where it has to be worked out again: the end of what it knows, when it
+    /// never stops.
     pub until: f64,
-    gait: Gait,
+    gaits: Vec<(f64, Gait)>,
     two: bool,
     leg: f64,
     metres: f64,
@@ -151,14 +168,14 @@ fn first_landing(l: f64) -> f64 {
 }
 
 /// The first and last key of a param that changes and stops changing.
-fn keyed(p: &Param) -> Option<(f64, f64)> {
+pub(super) fn keyed(p: &Param) -> Option<(f64, f64)> {
     match p {
         Param::Animated { keys, repeat: None, .. } if keys.len() > 1 => Some((keys[0].t, keys[keys.len() - 1].t)),
         _ => None,
     }
 }
 
-fn number(p: Option<&Param>, t: f64, or: f64) -> f64 {
+pub(super) fn number(p: Option<&Param>, t: f64, or: f64) -> f64 {
     p.and_then(|p| p.eval(t)).and_then(|v| v.first().copied()).unwrap_or(or)
 }
 
@@ -242,26 +259,21 @@ impl Gait {
     }
 }
 
+/// The gait at `t`, of one from each moment on.
+fn gait_at(gaits: &[(f64, Gait)], t: f64) -> Gait {
+    let k = gaits.partition_point(|g| g.0 <= t).max(1) - 1;
+    gaits.get(k).map_or(Gait::Idle, |g| g.1)
+}
+
 impl Plan {
-    /// The steps `told` asks for, known at least until `until` when `travel`
-    /// never stops changing.
+    /// The steps `told` asks for, known at least until `until` when it never
+    /// stops going.
     pub fn new(told: &Told, until: f64) -> Plan {
         let leg = told.leg.max(1.0);
         let metres = told.metres.max(0.05);
-        let x = |t: f64| {
-            let s = number(told.scale, t, 1.0).abs().max(1e-6);
-            number(Some(told.travel), t, 0.0) / s
-        };
-        // Where it changes: its keys, and its scale's.
-        let spans = [Some(told.travel), told.scale].into_iter().flatten();
-        let spans: Vec<Option<(f64, f64)>> = spans.filter(|p| p.is_animated()).map(keyed).collect();
-        let keys = spans
-            .iter()
-            .try_fold(None, |all: Option<(f64, f64)>, s| {
-                let s = (*s)?;
-                Some(Some(all.map_or(s, |a| (a.0.min(s.0), a.1.max(s.1)))))
-            })
-            .flatten();
+        let x = told.gone.at;
+        let gait = |t: f64| gait_at(&told.gaits, t);
+        let keys = told.gone.span;
         let (lo, hi) = match keys {
             Some((a, b)) => (a - BEFORE, b + AFTER),
             None => (-BEFORE, until.max(FIRST) + AFTER),
@@ -269,7 +281,7 @@ impl Plan {
         let vhat = |v: f64| v.abs() / leg * (metres / G).sqrt();
         // Under way where its keys begin, before anything is shown (a shot
         // starts at 0): it walks in from before at that speed.
-        let walks_in = keys.filter(|k| k.0 <= 1e-9).and_then(|(a, _)| {
+        let walks_in = keys.filter(|k| told.gone.walks_in && k.0 <= 1e-9).and_then(|(a, _)| {
             let v = (x(a + 0.02) - x(a)) / 0.02;
             (vhat(v) > 0.05).then_some((a, v))
         });
@@ -281,7 +293,7 @@ impl Plan {
                 _ => x(at(k)),
             })
             .collect();
-        // Jumps taken out: a `travel` that starts over goes on stepping.
+        // Jumps taken out: one that starts over goes on stepping.
         let mut went = Vec::with_capacity(n);
         let mut jumps = Vec::new();
         let mut off = 0.0;
@@ -296,17 +308,21 @@ impl Plan {
             went.push(raw[k] - off);
         }
         let speed = smoothed(&went);
-        let longest = told.gait.longest(told.two) * leg;
         let rate = |v: f64, t: f64| match told.stride {
             Some(p) => v.abs() / number(Some(p), t, 1.0).max(1.0),
-            None => (told.gait.rate(told.two, vhat(v)) * (G / metres).sqrt()).max(v.abs() / longest),
+            None => {
+                let g = gait(t);
+                (g.rate(told.two, vhat(v)) * (G / metres).sqrt()).max(v.abs() / (g.longest(told.two) * leg))
+            }
         };
-        let slowest = told.gait.rate(told.two, 0.0) * (G / metres).sqrt();
-        let usual = told.gait.rate(told.two, told.gait.usual(told.two)) * (G / metres).sqrt();
-        let duty = |v: f64| match vhat(v) > STILL {
-            true => told.gait.duty(told.two, vhat(v)),
-            false => SETTLED.max(told.gait.duty(told.two, 0.0)),
+        let slowest = |t: f64| gait(t).rate(told.two, 0.0) * (G / metres).sqrt();
+        let usual = |t: f64| gait(t).rate(told.two, gait(t).usual(told.two)) * (G / metres).sqrt();
+        let duty = |v: f64, t: f64| match vhat(v) > STILL {
+            true => gait(t).duty(told.two, vhat(v)),
+            false => SETTLED.max(gait(t).duty(told.two, 0.0)),
         };
+        // When in a stride a leg comes down.
+        let lands = |leg: &Option<Leg>, t: f64| leg.map_or(0.0, |l| gait(t).lands(l));
         // How far through its strides it is. While it stands it doesn't
         // step, but once it stops it goes on until its feet are under it.
         let mut phase = Vec::with_capacity(n);
@@ -315,7 +331,7 @@ impl Plan {
         // Where in its strides it set off from standing.
         let mut off = None::<f64>;
         // Each leg's times down, from where it stands at first.
-        let mut downs: Vec<Vec<Down>> = vec![vec![Down::FIRST]; told.lands.len()];
+        let mut downs: Vec<Vec<Down>> = vec![vec![Down::FIRST]; told.legs.len()];
         for k in 0..n {
             if k > 0 {
                 let v = speed[k];
@@ -331,7 +347,7 @@ impl Plan {
                         None => {
                             let r = rate(v, at(k)).max(0.8 * lately);
                             match off.is_some_and(|o| p - o < 1.0) {
-                                true => r.max(1.4 * slowest),
+                                true => r.max(1.4 * slowest(at(k))),
                                 false => r,
                             }
                         }
@@ -350,19 +366,24 @@ impl Plan {
                     };
                     let done = downs.iter().all(under) || p - since > SETTLING;
                     // (The last steps are quick ones.)
-                    if done { 0.0 } else { (0.9 * lately).max(0.9 * usual) }
+                    if done {
+                        0.0
+                    } else {
+                        (0.9 * lately).max(0.9 * usual(at(k)))
+                    }
                 };
                 let was = p;
                 p += r * DT;
                 // A foot lifts once it has been down as long as it is at this
                 // speed, and comes down at its time in the stride.
-                for (j, l) in told.lands.iter().enumerate() {
+                for (j, leg) in told.legs.iter().enumerate() {
                     let Some(d) = downs[j].last_mut() else { continue };
+                    let l = lands(leg, at(k));
                     match d.up {
                         None => {
                             let over = |p: f64, v: f64| match d.at.is_finite() {
-                                true => p - d.at - duty(v),
-                                false => p - first_lift(*l),
+                                true => p - d.at - duty(v, at(k)),
+                                false => p - first_lift(l),
                             };
                             let (a, b) = (over(was, speed[k - 1]), over(p, v));
                             if b >= 0.0 {
@@ -372,11 +393,17 @@ impl Plan {
                         }
                         Some(_) => {
                             let next = match d.at.is_finite() {
+                                // (In another gait its legs follow one another
+                                // another way: this step is longer or shorter.)
+                                true if told.gaits.len() > 1 => {
+                                    let next = d.at + 0.5 + (l - d.at + 0.5).rem_euclid(1.0);
+                                    if next < d.at + d.duty + 0.2 { next + 1.0 } else { next }
+                                }
                                 true => d.at + 1.0,
-                                false => first_landing(*l),
+                                false => first_landing(l),
                             };
                             if p >= next {
-                                let duty = duty(v);
+                                let duty = duty(v, at(k));
                                 downs[j].push(Down {
                                     at: next,
                                     k,
@@ -401,7 +428,7 @@ impl Plan {
                 Some(_) => f64::INFINITY,
                 None => hi - AFTER,
             },
-            gait: told.gait,
+            gaits: told.gaits.clone(),
             two: told.two,
             leg,
             metres,
@@ -505,9 +532,26 @@ impl Plan {
         self.vhat(self.speed(t))
     }
 
+    /// How it goes at `t`.
+    pub fn gait(&self, t: f64) -> Gait {
+        gait_at(&self.gaits, t)
+    }
+
+    /// What `of` says of the gait it is in at `t`: about where it goes from
+    /// one to another, some of both.
+    pub fn by(&self, t: f64, of: impl Fn(Gait) -> f64) -> f64 {
+        let next = self.gaits.partition_point(|g| g.0 <= t - BETWEEN).max(1);
+        let was = self.gaits.get(next - 1).map_or(Gait::Idle, |g| g.1);
+        let Some(to) = self.gaits.get(next).filter(|g| g.0 < t + BETWEEN) else {
+            return of(was);
+        };
+        let (a, b) = (of(was), of(to.1));
+        a + (b - a) * smooth(0.5 + 0.5 * (t - to.0) / BETWEEN)
+    }
+
     /// How much it goes, 0..1: 1 at its usual speed and over.
     pub fn vigor(&self, t: f64) -> f64 {
-        self.froude(t) / self.gait.usual(self.two)
+        self.froude(t) / self.by(t, |g| g.usual(self.two))
     }
 
     /// Strides it has made by `t`.
@@ -543,6 +587,7 @@ impl Plan {
                 swing: 0.0,
                 lined: 0.0,
                 lands: f64::INFINITY,
+                steps: (went, went, 0.0),
             };
         };
         let i = steps.partition_point(|s| s.down <= t).saturating_sub(1);
@@ -571,6 +616,7 @@ impl Plan {
                 swing: 0.0,
                 lined: s.lined,
                 lands: f64::INFINITY,
+                steps: (s.at, s.at, 0.0),
             };
         }
         let Some(next) = steps.get(i + 1).filter(|n| n.down.is_finite()) else {
@@ -584,12 +630,13 @@ impl Plan {
                 swing: 0.0,
                 lined: s.lined,
                 lands: f64::INFINITY,
+                steps: (s.at, s.at, 0.0),
             };
         };
         let v = ((t - s.up) / (next.down - s.up).max(1e-9)).clamp(0.0, 1.0);
         let on = smooth(v.powf(1.1));
         let x = s.at + (next.at - s.at) * on;
-        let lift = self.gait.lift(self.two, (next.at - s.at).abs() / self.leg) * self.leg;
+        let lift = self.gait(s.up).lift(self.two, (next.at - s.at).abs() / self.leg) * self.leg;
         Foot {
             x: x - went,
             arc: (std::f64::consts::PI * v.powf(0.8)).sin().max(0.0).powf(1.2),
@@ -602,6 +649,7 @@ impl Plan {
             swing: v,
             lined: s.lined + (next.lined - s.lined) * on,
             lands: next.down,
+            steps: (s.at, next.at, on),
         }
     }
 

@@ -182,6 +182,7 @@ pub fn refused(part: &Part, inner: &mut dyn FnMut(&str) -> Slots) -> Vec<(String
         points: _,
         sizes: _,
         held: _,
+        bounds: _,
     } = &part.component;
     misnamed(part, &mut out);
     for (id, n) in nodes {

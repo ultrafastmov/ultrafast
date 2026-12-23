@@ -5,7 +5,7 @@ use super::hands::Tips;
 use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
 use crate::ops::Affine;
 use std::sync::{Arc, OnceLock};
-use ultrafast_graph::computed::{Motion, Shared, guessed};
+use ultrafast_graph::computed::{Motion, Shared, guessed, settled};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
 use ultrafast_graph::{Computed, Format, Param, Timing};
@@ -182,14 +182,16 @@ fn end_on(rig: &Rig, on: usize, t: f64) -> Option<P> {
     }
 }
 
-/// A value worked out once. (Working it out may ask for it: a thing that
-/// waits for itself goes round and stops elsewhere.)
+/// A value worked out once, from numbers that are known. (Working it out may
+/// ask for it: a thing that waits for itself goes round and stops elsewhere.)
 fn kept<T: Copy>(cell: &OnceLock<T>, work: impl FnOnce() -> T) -> T {
     if let Some(v) = cell.get() {
         return *v;
     }
-    let v = work();
-    let _ = cell.set(v);
+    let (v, known) = settled(work);
+    if known {
+        let _ = cell.set(v);
+    }
     v
 }
 
@@ -778,11 +780,13 @@ impl Solved {
 
 /// How far along a line (a table's top) the place a figure's hand gets to
 /// most easily is, as it goes there: there it puts things down, and there they
-/// stay.
+/// stay. (Or that of a bench right behind it, to sit down on.)
 pub(crate) struct Handy {
     /// The figure's param for where that is.
     pub cell: Arc<Cell>,
     pub rig: Arc<Rig>,
+    /// The name of what it does.
+    pub act: String,
     /// The figure's clock, and the moment of the film.
     pub chain: Vec<Timing>,
     pub film: f64,
@@ -796,8 +800,8 @@ impl Motion for Handy {
             return vec![0.5];
         };
         let near = || {
-            let p = self.rig.handy(local(&self.chain, self.film));
-            s.nearest_along(0, When::at(self.film), p)
+            let p = self.rig.handy(&self.act, local(&self.chain, self.film));
+            p.map_or(0.5, |p| s.nearest_along(0, When::at(self.film), p))
         };
         vec![kept(&self.kept, near)]
     }

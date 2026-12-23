@@ -278,6 +278,7 @@ pub fn json_schema() -> Value {
                         "additionalProperties": num,
                     },
                     "held": { "type": "string", "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long" },
+                    "bounds": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "where it draws, around its own (0, 0): left, top, right, bottom px; a figure that walks to it stops beside that" },
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "image input port names" },
                     "optional": { "type": "array", "items": { "type": "string" }, "description": "those of its inputs an instance can do without" },
                 },

@@ -272,6 +272,15 @@
     },
     "component": {
       "properties": {
+        "bounds": {
+          "description": "where it draws, around its own (0, 0): left, top, right, bottom px; a figure that walks to it stops beside that",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
         "held": {
           "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long",
           "type": "string"
@@ -15811,7 +15820,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "put_down, bring: how far along the line `to` is (the top of a table), 0..1"
+                      "description": "how far along the line `to` is (the top of a table, a bench), 0..1"
                     },
                     "angle": {
                       "anyOf": [
@@ -15833,7 +15842,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "pick_up, put_down with both arms: px between its hands"
+                      "description": "pick_up, put_down with both arms: px between its hands. walk: px it stops short of what it goes to"
                     },
                     "arc": {
                       "anyOf": [
@@ -15876,7 +15885,7 @@
                           "$ref": "#/$defs/cue"
                         }
                       ],
-                      "description": "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)"
+                      "description": "a `do`: s, the moment that counts: it is there (it sets off in time for that, as fast as it usually goes), touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)"
                     },
                     "before": {
                       "anyOf": [
@@ -15975,6 +15984,11 @@
                       "anyOf": [
                         {
                           "enum": [
+                            "walk",
+                            "run",
+                            "trot",
+                            "gallop",
+                            "turn",
                             "sit",
                             "kneel",
                             "squat",
@@ -15996,7 +16010,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)"
+                      "description": "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)"
                     },
                     "drape": {
                       "anyOf": [
@@ -16008,6 +16022,20 @@
                         }
                       ],
                       "description": "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips"
+                    },
+                    "from": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "$ref": "#/$defs/cue"
+                        }
+                      ],
+                      "description": "walk, run, trot, gallop: s, when it sets off"
                     },
                     "hang": {
                       "anyOf": [
@@ -16295,7 +16323,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)"
+                      "description": "walk: where it goes: a place [x, y] (or its x), a point people stand at (`house.door`, `yard.gate`: up a step when that is on one), or a thing by its name alone: its door, or beside it; before a seat it sits down on next; to somebody, as far as one stands to talk; to any other point (`shelf.top`) as near as a hand needs. turn: left, right, around, or what it turns to. Any other `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)"
                     },
                     "toe": {
                       "anyOf": [
@@ -16532,7 +16560,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "it faces left. Default: false."
+                    "description": "it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false."
                   },
                   "gait": {
                     "anyOf": [
@@ -16553,7 +16581,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none."
+                    "description": "how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none."
                   },
                   "in_place": {
                     "anyOf": [
@@ -16695,7 +16723,7 @@
                         "$ref": "#/$defs/point_name"
                       }
                     ],
-                    "description": "where it stands px. Default: [0,0]."
+                    "description": "where it stands px, or a point's name (`yard.gate`); before it walks anywhere. Default: [0,0]."
                   },
                   "rotation": {
                     "anyOf": [

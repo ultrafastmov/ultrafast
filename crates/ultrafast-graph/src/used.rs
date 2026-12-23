@@ -179,8 +179,10 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: 
     };
     let (what, to) = (text("what"), text("to"));
     let mut out = Vec::new();
+    // (Which way it turns is no place.)
+    let way = |to: &&str| text("do") == Some("turn") && matches!(*to, "left" | "right" | "around");
     if let Some(own) = to
-        .filter(|_| i.params.contains_key("do"))
+        .filter(|to| i.params.contains_key("do") && !way(to))
         .and_then(|to| own(doc, nodes, id, n, i, to))
     {
         out.push(("to", own));

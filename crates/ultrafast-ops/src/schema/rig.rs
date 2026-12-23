@@ -6,12 +6,22 @@ use super::light::TONES_IN;
 pub(super) const OPS: &[OpSchema] = &[
     OpSchema {
         name: "rig",
-        summary: "a person or animal with bones, drawn once at rest around its feet at (0, 0), facing right: poses, joints, steps that don't slide, hands that reach, things it does (sits, picks up, throws, climbs), cloth, breath, blinks, speech. Items are its bones, back to front, its poses, and what it does",
+        summary: "a person or animal with bones, drawn once at rest around its feet at (0, 0), facing right: poses, joints, steps that don't slide, hands that reach, things it does (walks to a place, sits, picks up, throws, climbs), cloth, breath, blinks, speech. Items are its bones, back to front, its poses, and what it does",
         ports: &[],
         params: &[
-            ("position", "vec2", "[0,0]", "where it stands px"),
+            (
+                "position",
+                "vec2",
+                "[0,0]",
+                "where it stands px, or a point's name (`yard.gate`); before it walks anywhere",
+            ),
             ("scale", "number", "1", "size"),
-            ("flip", "bool", "false", "it faces left"),
+            (
+                "flip",
+                "bool",
+                "false",
+                "it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that)",
+            ),
             (
                 "rotation",
                 "number",
@@ -22,7 +32,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "gait",
                 "enum(none|idle|walk|run|trot|gallop)",
                 "none",
-                "how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others",
+                "how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others",
             ),
             (
                 "travel",
@@ -196,15 +206,21 @@ pub(super) const OPS: &[OpSchema] = &[
             ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
             (
                 "do",
-                "enum(sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
+                "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
                 "",
-                "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)",
+                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)",
             ),
             (
                 "at",
                 "number",
-                "sit, kneel, squat, lie, crouch, hold: from the start",
-                "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)",
+                "sit, kneel, squat, lie, crouch, hold: from the start; walk: as soon as it gets there",
+                "a `do`: s, the moment that counts: it is there (it sets off in time for that, as fast as it usually goes), touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)",
+            ),
+            (
+                "from",
+                "number",
+                "in time to be there `at`, else once it is done with what it does before",
+                "walk, run, trot, gallop: s, when it sets off",
             ),
             (
                 "until",
@@ -224,13 +240,13 @@ pub(super) const OPS: &[OpSchema] = &[
                 "to",
                 "text|number[]",
                 "pick_up: where `what` is; sit: a seat right behind it; on the ground: where it stands",
-                "a `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)",
+                "walk: where it goes: a place [x, y] (or its x), a point people stand at (`house.door`, `yard.gate`: up a step when that is on one), or a thing by its name alone: its door, or beside it; before a seat it sits down on next; to somebody, as far as one stands to talk; to any other point (`shelf.top`) as near as a hand needs. turn: left, right, around, or what it turns to. Any other `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)",
             ),
             (
                 "along",
                 "number",
-                "as near as is easy",
-                "put_down, bring: how far along the line `to` is (the top of a table), 0..1",
+                "put_down, bring: as near as is easy; sit: right behind it; lie, walk: the middle",
+                "how far along the line `to` is (the top of a table, a bench), 0..1",
             ),
             (
                 "by",
@@ -256,7 +272,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "apart",
                 "number",
                 "a fifth of an arm",
-                "pick_up, put_down with both arms: px between its hands",
+                "pick_up, put_down with both arms: px between its hands. walk: px it stops short of what it goes to",
             ),
             (
                 "size",

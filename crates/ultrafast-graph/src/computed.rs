@@ -121,6 +121,13 @@ pub fn guessed() {
     GUESSES.set(GUESSES.get() + 1);
 }
 
+/// Works out `f`, and whether every number that asked for is known.
+pub fn settled<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = GUESSES.get();
+    let v = f();
+    (v, GUESSES.get() == before)
+}
+
 /// Takes the last one off again, however its work ends.
 struct Busy;
 

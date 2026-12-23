@@ -97,6 +97,8 @@ export interface Bus {
 export type Color = HexColor | [number, number, number] | [number, number, number, number];
 
 export interface Component {
+  /** where it draws, around its own (0, 0): left, top, right, bottom px; a figure that walks to it stops beside that */
+  bounds?: [number, number, number, number];
   /** how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long */
   held?: string;
   /** image input port names */
@@ -2958,9 +2960,9 @@ export interface RigParams {
   blink?: Param<number>;
   /** how much it breathes; 1 is calm. Default: 0. */
   breathe?: Param<number>;
-  /** it faces left. Default: false. */
+  /** it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false. */
   flip?: Param<boolean>;
-  /** how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
+  /** how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
   gait?: Param<"none" | "idle" | "walk" | "run" | "trot" | "gallop">;
   /** it steps, and `travel` does not move it. Default: false. */
   in_place?: Param<boolean>;
@@ -2976,7 +2978,7 @@ export interface RigParams {
   mouth?: Param<number>;
   /** 0..1, how much feet keep to the ground (0: legs as posed). Default: 1. */
   planted?: Param<number>;
-  /** where it stands px. Default: [0,0]. */
+  /** where it stands px, or a point's name (`yard.gate`); before it walks anywhere. Default: [0,0]. */
   position?: Param<number | [number, number] | PointName>;
   /** degrees all of it is turned about where it stands, clockwise. Default: 0. */
   rotation?: Param<number>;

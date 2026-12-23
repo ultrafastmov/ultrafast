@@ -1,17 +1,20 @@
-//! What a figure does: it sits down, kneels, lies (see `low`), picks things up,
-//! holds them, brings them somewhere and puts them down, throws, starts back,
-//! climbs. A line says which, and the moment that counts (it touches the seat,
+//! What a figure does: it goes somewhere (see `trip`), sits down, kneels, lies
+//! (see `low`), picks things up, holds them, brings them somewhere and puts them
+//! down, throws, starts back, climbs. A line says which, and the moment that counts (it touches the seat,
 //! has the thing, lets go of it, leaves the ground); the body gets there by
 //! then, and back.
 
 use super::body::{Aim, Bend, Body, End, mid};
 use super::low::{Low, Way};
+use super::trip::{Going, Stands, Turns};
 use super::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Does {
+    Go(Gait),
+    Turn,
     Sit,
     Kneel,
     Squat,
@@ -28,6 +31,11 @@ pub(super) enum Does {
 
 impl Does {
     pub const NAMES: &'static [(&'static str, Does)] = &[
+        ("walk", Does::Go(Gait::Walk)),
+        ("run", Does::Go(Gait::Run)),
+        ("trot", Does::Go(Gait::Trot)),
+        ("gallop", Does::Go(Gait::Gallop)),
+        ("turn", Does::Turn),
         ("sit", Does::Sit),
         ("kneel", Does::Kneel),
         ("squat", Does::Squat),
@@ -42,9 +50,15 @@ impl Does {
         ("climb", Does::Climb),
     ];
 
+    pub fn named(name: &str) -> Option<Does> {
+        Does::NAMES.iter().find(|n| n.0 == name).map(|n| n.1)
+    }
+
     /// Seconds it takes to get to its moment, and to be done after it.
     fn takes(self) -> (f64, f64) {
         match self {
+            // (As long as it needs.)
+            Does::Go(_) | Does::Turn => (0.0, 0.0),
             // (By how it does: see `Way`.)
             Does::Sit | Does::Kneel | Does::Squat | Does::Lie => (0.9, 0.9),
             Does::Crouch => (0.5, 0.6),
@@ -105,6 +119,8 @@ pub(super) struct Act {
     /// Where a seat has places for its hands and its feet (near, far).
     pub hands: [Option<Param>; 2],
     pub feet: [Option<Param>; 2],
+    /// How it goes there, or turns to it.
+    pub going: Going,
     /// How far it must bend for it, and where what holds its arms is then
     /// (and its turn), once known.
     pub need: OnceLock<Bend>,
@@ -115,8 +131,8 @@ pub(super) struct Act {
 
 /// What a line may say.
 pub(super) const KEYS: &[&str] = &[
-    "do", "at", "until", "before", "after", "to", "what", "by", "turn", "along", "lands", "arc", "arm", "carry",
-    "apart", "size", "rungs", "how",
+    "do", "from", "at", "until", "before", "after", "to", "what", "by", "turn", "along", "lands", "arc", "arm",
+    "carry", "apart", "size", "rungs", "how",
 ];
 
 /// Seconds a hand stays with what it takes or leaves.
@@ -133,7 +149,11 @@ impl Act {
         let does = named(Does::NAMES, "`do`", text(p, "do").unwrap_or_default())?;
         let way = Way::of(does, text(p, "how"))?;
         let (before, after) = way.map_or(does.takes(), Way::takes);
+        let goes = matches!(does, Does::Go(_) | Does::Turn);
+        let from = number(p, "from").filter(|_| goes);
         let at = match (number(p, "at"), does) {
+            // (Whenever it is done with what comes before: see `in_order`.)
+            (at, _) if goes => at.or(from).unwrap_or(f64::NAN),
             // It does so from the start: it doesn't settle into it.
             (at, _)
                 if (way.is_some() || matches!(does, Does::Crouch | Does::Hold)) && at.is_none_or(|at| at <= 0.0) =>
@@ -147,18 +167,24 @@ impl Act {
         if until < at {
             return Err(format!("it ends ({until} s) before it begins ({at} s)"));
         }
-        let written = text(p, "to").map(str::to_string);
+        // (Which way it turns is no place.)
+        let turns = text(p, "to").map(|s| crate::snap::unscoped(s).map_or(s, |s| s.1));
+        let turns = turns.filter(|_| does == Does::Turn);
+        let turns = turns.and_then(|s| Turns::NAMES.iter().find(|n| n.0 == s)).map(|n| n.1);
+        let written = text(p, "to").filter(|_| turns.is_none()).map(str::to_string);
         let what = text(p, "what").map(str::to_string);
         // (Where a name leads is a param, once that is known.)
         let given = params.get(&format!("{}{name}", super::things::GOES));
         let to = given.or(p.get("to")).filter(|p| !matches!(p, Param::Text(_))).cloned();
         let taken = does.takes_hold() && what.is_some();
-        let goes = matches!(
+        let needs = matches!(
             does,
             Does::PickUp | Does::Hold | Does::Bring | Does::PutDown | Does::Climb
         );
-        if to.is_none() && written.is_none() && !taken && goes {
+        if to.is_none() && written.is_none() && turns.is_none() && !taken && (needs || goes) {
             return Err(match does {
+                Does::Turn => "`to`: say which way: left, right or around, or what it turns to".into(),
+                Does::Go(_) => "`to`: say where: a thing, a point of one (`house.door`), [x, y] or x".into(),
                 Does::PickUp => "`what` it picks up (a thing, or a point of it), or `to`: where, [x, y]".into(),
                 Does::Hold => "`what` it holds: a thing, or a point of it".into(),
                 Does::Bring => "`to`: say where, a point of its own (`mouth`), another's (`pot.rim`) or [x, y]".into(),
@@ -201,6 +227,19 @@ impl Act {
             along: p.get("along").cloned(),
             hands: [place("hand_near"), place("hand_far")],
             feet: [place("foot_near"), place("foot_far")],
+            going: Going {
+                from,
+                at: number(p, "at"),
+                long: number(p, "before").map(|s| s.max(0.0)),
+                stands: text(params, &format!("{}{name}", super::things::STANDS))
+                    .and_then(|s| Stands::NAMES.iter().find(|n| n.0 == s))
+                    .map_or(Stands::default(), |n| n.1),
+                sides: [place("left"), place("right")],
+                ground: place("ground"),
+                back: place("back"),
+                front: place(super::things::FRONT),
+                turns,
+            },
             need: OnceLock::new(),
             there: OnceLock::new(),
             left: OnceLock::new(),
@@ -212,22 +251,20 @@ impl Act {
         let name = Does::NAMES.iter().find(|n| n.1 == self.does).map_or("", |n| n.0);
         match self.name.parse::<usize>() {
             // (Without a name of its own it goes by its place.)
-            Ok(_) => format!("{name}@{}", self.at),
+            Ok(_) if self.at.is_finite() => format!("{name}@{}", self.at),
+            Ok(_) => name.to_string(),
             Err(_) => self.name.clone(),
         }
     }
 
-    /// How far it got there, and back, at `t`: both 0..1.
-    pub fn on_its_way(&self, t: f64) -> (f64, f64) {
+    /// How far it got there, and back from when it ends, at `t`: both 0..1.
+    pub fn on_its_way(&self, t: f64, until: f64) -> (f64, f64) {
         let part = |t: f64, from: f64, long: f64| match t >= from + long {
             true => 1.0,
             false if t <= from => 0.0,
             false => (t - from) / long,
         };
-        (
-            part(t, self.at - self.before, self.before),
-            part(t, self.until, self.after),
-        )
+        (part(t, self.at - self.before, self.before), part(t, until, self.after))
     }
 
     /// From when to when a throw moves its body.
@@ -279,6 +316,18 @@ fn overhand(a: &Act, t: f64) -> (f64, f64) {
         ],
     );
     (torso, upper)
+}
+
+/// What goes somewhere, or turns, and doesn't say when does so once it is done
+/// with what is written before it.
+pub(super) fn in_order(acts: &mut [Act]) {
+    let mut at = 0.0;
+    for a in acts {
+        if a.at.is_nan() {
+            a.at = at;
+        }
+        at = a.at.max(0.0);
+    }
 }
 
 /// What is thrown is taken first: there is no winding up before.
@@ -409,7 +458,7 @@ impl Rig {
     pub(super) fn lacks(&self, a: &Act) -> Option<String> {
         let p = &self.parts;
         let legs = match a.does {
-            Does::Sit | Does::Crouch | Does::Startle | Does::Climb => !p.legs.is_empty(),
+            Does::Go(_) | Does::Sit | Does::Crouch | Does::Startle | Does::Climb => !p.legs.is_empty(),
             Does::Kneel | Does::Squat | Does::Lie => p.legs.len() == 2,
             _ => true,
         };
@@ -471,7 +520,7 @@ impl Rig {
     pub(super) fn act(&self, t: f64, body: &mut Body, stands: &[Option<Stand>]) {
         let mut low = Low::default();
         for a in &self.acts {
-            let (there, back) = a.on_its_way(t);
+            let (there, back) = a.on_its_way(t, self.ends(a));
             match a.does {
                 _ if a.way.is_some() => low = self.gets_low(a, t, low, body, stands),
                 // (Nothing but its hand goes there.)
@@ -509,7 +558,7 @@ impl Rig {
 
     /// How far down a crouch is, 0..1.
     fn crouching(a: &Act, t: f64) -> f64 {
-        let (there, back) = a.on_its_way(t);
+        let (there, back) = a.on_its_way(t, a.until);
         soft(there) * (1.0 - soft(back))
     }
 

@@ -170,6 +170,7 @@ Point = Union[Vec2, "PointAlong"]
 
 
 class Component(TypedDict, total=False):
+    bounds: Vec4  # where it draws, around its own (0, 0): left, top, right, bottom px; a figure that walks to it stops beside that
     held: str  # how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long
     inputs: List[str]  # image input port names
     nodes: Dict[str, Node]
@@ -1308,8 +1309,8 @@ class RigParams(TypedDict, total=False):
     """Params of a `rig` node."""
     blink: Union[float, Animated, ComponentParam]  # 1: it blinks now and then. Default: 0.
     breathe: Union[float, Animated, ComponentParam]  # how much it breathes; 1 is calm. Default: 0.
-    flip: Union[bool, Animated, ComponentParam]  # it faces left. Default: false.
-    gait: Union[Literal['none', 'idle', 'walk', 'run', 'trot', 'gallop'], Animated, ComponentParam]  # how its legs step as it travels: as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none.
+    flip: Union[bool, Animated, ComponentParam]  # it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false.
+    gait: Union[Literal['none', 'idle', 'walk', 'run', 'trot', 'gallop'], Animated, ComponentParam]  # how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none.
     in_place: Union[bool, Animated, ComponentParam]  # it steps, and `travel` does not move it. Default: false.
     lean: Union[float, Animated, ComponentParam]  # 0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm. Default: 1.
     lift: Union[float, Animated, ComponentParam]  # px feet lift. Default: by its steps.
@@ -1317,7 +1318,7 @@ class RigParams(TypedDict, total=False):
     look_amount: Union[float, Animated, ComponentParam]  # 0..1. Default: 1.
     mouth: Union[float, Animated, ComponentParam]  # 0..1, how open its mouth is; drive it with {"audio": ...} to follow a voice. Default: 0.
     planted: Union[float, Animated, ComponentParam]  # 0..1, how much feet keep to the ground (0: legs as posed). Default: 1.
-    position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where it stands px. Default: [0,0].
+    position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where it stands px, or a point's name (`yard.gate`); before it walks anywhere. Default: [0,0].
     rotation: Union[float, Animated, ComponentParam]  # degrees all of it is turned about where it stands, clockwise. Default: 0.
     scale: Union[float, Animated, ComponentParam]  # size. Default: 1.
     seed: Union[float, Animated, ComponentParam]  # other blinks and chatter. Default: 1.

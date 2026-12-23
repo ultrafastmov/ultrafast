@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
-use ultrafast_graph::rig::{GOES, HELD_BY, LEFT_BY, Rig, done_at, is_slot, slot_names};
+use ultrafast_graph::rig::{GOES, HELD_BY, LEFT_BY, ON, Rig, done_at, is_slot, slot_names};
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To, unscoped};
 use ultrafast_graph::used::{self, GRIP, GRIP_FAR, part_of, sided};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
@@ -529,7 +529,13 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
                     part: Part::Point(k.clone()),
                 };
                 let (along, brings) = leaves(&scene, g, id, k);
-                let hold = Hold { along, ..hold };
+                // (A place on it that has no name: its side.)
+                let on = k.strip_prefix(GOES).and_then(|k| n.params.get(&format!("{ON}{k}")));
+                let hold = Hold {
+                    along,
+                    to_at: on.cloned(),
+                    ..hold
+                };
                 lines.push((false, Some(k), graph, hold, Ok((g, what)), brings, None));
             }
             // (A place it says itself needs the same when what it leaves
@@ -1180,12 +1186,14 @@ fn handy<'a>(scene: &Scene, m: &'a Mover) -> Vec<(&'a str, Arc<Shared>)> {
         return Vec::new();
     };
     let of = |l: &'a Line| {
-        let (at, _) = done_at(scene.node(m.graph, &m.id)?, l.key.as_deref()?)?;
+        let key = l.key.as_deref()?;
+        let (at, _) = done_at(scene.node(m.graph, &m.id)?, key)?;
         let chain = scene.clock(m.graph, &m.id);
         let film = places::film_time(&chain, if at.is_finite() { at } else { 0.0 });
         let near = solve::Handy {
             cell: m.numbers.cell.clone(),
             rig: rig.clone(),
+            act: key.strip_prefix(GOES)?.to_string(),
             chain,
             film,
             kept: Default::default(),

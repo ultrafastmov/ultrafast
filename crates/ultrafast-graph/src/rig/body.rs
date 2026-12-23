@@ -163,6 +163,20 @@ impl Drop for Tried {
     }
 }
 
+/// Works out `f` by itself: as if nothing reached for anything yet, and nothing
+/// were tried.
+pub(super) fn alone<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Vec<(usize, f64, bool)>, Option<(usize, f64, f64)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ASKED.set(std::mem::take(&mut self.0));
+            ASIDE.set(self.1);
+        }
+    }
+    let _back = Back(ASKED.take(), ASIDE.take());
+    f()
+}
+
 /// What tells numbers that are worked out from others.
 fn key(of: &std::sync::Arc<computed::Shared>) -> usize {
     std::sync::Arc::as_ptr(of) as usize

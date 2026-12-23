@@ -229,7 +229,7 @@ impl Rig {
 
     /// How low `a` has it at `t`, from how it was without.
     fn lowers(&self, a: &Act, way: Way, t: f64, was: Low) -> Low {
-        let (there, back) = a.on_its_way(t);
+        let (there, back) = a.on_its_way(t, self.ends(a));
         if there <= 0.0 {
             return was;
         }
@@ -322,7 +322,7 @@ impl Rig {
     }
 
     /// How long its thighs are.
-    fn thigh(&self) -> f64 {
+    pub(super) fn thigh(&self) -> f64 {
         let leg = self.parts.legs.first();
         leg.and_then(|b| self.leg_bones(*b)).map_or(1.0, |l| l.0)
     }
@@ -444,7 +444,7 @@ impl Rig {
     pub(super) fn armrest(&self, side: usize, arm: usize, on: P, body: &Body, t: f64) -> P {
         let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
         self.lows().fold(on, |to, (a, _)| {
-            let (there, back) = a.on_its_way(t);
+            let (there, back) = a.on_its_way(t, self.ends(a));
             let place = a.hands[side].as_ref().and_then(|p| p.eval(t));
             let here = match place.as_deref() {
                 Some([x, y, ..]) => {
@@ -629,7 +629,7 @@ impl Rig {
     /// the next of that: `was` is how the last left it. Its legs too.
     pub(super) fn gets_low(&self, a: &Act, t: f64, was: Low, body: &mut Body, stands: &[Option<Stand>]) -> Low {
         let Some(way) = a.way else { return was };
-        let (there, back) = a.on_its_way(t);
+        let (there, back) = a.on_its_way(t, self.ends(a));
         if there <= 0.0 {
             return was;
         }
@@ -666,9 +666,10 @@ impl Rig {
             );
             lean += down * much * (1.0 - was.held);
         }
-        if a.until.is_finite() {
+        let until = self.ends(a);
+        if until.is_finite() {
             let late = if way.lies() { 0.4 * a.after } else { 0.0 };
-            let (s, b) = (a.until + late, a.after - late);
+            let (s, b) = (until + late, a.after - late);
             let up = keyed(
                 t,
                 &[
