@@ -402,11 +402,16 @@ const WHICH: &[&str] = &[
 /// higher than that it is a door for hands.
 const STEPS: f64 = 90.0;
 
-/// Whether people stand at a point called `p`.
-fn is_ground(p: &str) -> bool {
+/// Whether people stand at a point called `p`, `high` px above where its thing
+/// stands: `stand`, `door_left`, `stand_window`, `kitchen_floor`.
+fn is_ground(p: &str, high: f64) -> bool {
     let of = |base: &str| GROUND.contains(&base) && base != "|";
     let which = |s: &str| WHICH.contains(&s) || s.chars().all(|c| c.is_ascii_digit());
-    of(p) || p.rsplit_once('_').is_some_and(|(base, more)| of(base) && which(more))
+    // (The door of a cupboard, say, is for hands.)
+    let low = |last: &str| high <= STEPS || !["door", "gate", "step", "steps"].contains(&last);
+    let one =
+        |p: &str| of(p) || p.starts_with("stand_") || p.rsplit_once('_').is_some_and(|(_, last)| of(last) && low(last));
+    one(p) || p.rsplit_once('_').is_some_and(|(base, more)| which(more) && one(base))
 }
 
 /// What a figure goes to: the point's name, how it goes there, and what else it
@@ -445,6 +450,7 @@ impl Goal {
             let p = c.points.get(p).filter(|p| p.on.is_none() && p.along.is_none())?;
             Some(("ground", thing.to_string(), Some([p.at[0], foot?])))
         };
+        let high = |p: &str| foot.unwrap_or(0.0) - c.points.get(p).map_or(0.0, |p| p.at[1]);
         let seat = |name: &str| {
             let mut out = to(name.to_string(), "seat");
             if let Some(s) = Seat::of(doc, graph, all, name) {
@@ -457,7 +463,7 @@ impl Goal {
         };
         match n.part {
             crate::snap::Part::Point(p) if p.contains(SEAT) || p == "lie" => seat(name),
-            crate::snap::Part::Point(p) if is_ground(&p) => Goal {
+            crate::snap::Part::Point(p) if is_ground(&p, high(&p)) => Goal {
                 more: under(&p).into_iter().collect(),
                 ..to(name.to_string(), "there")
             },
@@ -895,6 +901,28 @@ fn grip(nodes: &BTreeMap<NodeId, Node>, lists: &[(NodeId, Node)], out: &mut Vec<
 mod tests {
     use super::super::tests::person;
     use super::*;
+
+    #[test]
+    fn places_to_stand_go_by_their_names() {
+        for p in [
+            "stand",
+            "door",
+            "door_left",
+            "gate_2",
+            "stand_window",
+            "stand_fire_left",
+            "far_bank",
+            "kitchen_floor",
+            "tower_door",
+        ] {
+            assert!(is_ground(p, 0.0), "{p}");
+        }
+        // What is at a door is for hands, and so is one high up.
+        for p in ["door_knob", "gate_handle", "seat", "understand", "door_stand_by"] {
+            assert!(!is_ground(p, 0.0), "{p}");
+        }
+        assert!(!is_ground("fridge_door", 150.0) && is_ground("river_bank", 150.0) && is_ground("door", 150.0));
+    }
 
     fn doc(acts: &[(&str, &str)]) -> Document {
         let mut d = Document::from_json(
