@@ -2563,10 +2563,20 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
                 let part = to.split('|').nth(i - 1).unwrap_or("");
                 r.drawn(r.svg("to", part.trim())?)
             };
+            let data = |i: usize| match i {
+                0 => r.text("d"),
+                i => to.split('|').nth(i - 1),
+            };
+            let same = |(a, b): (&str, &str)| same_commands(a, b);
             if f <= 0.0 {
                 shape(k)?
             } else {
-                morph(&shape(k)?, &shape(k + 1)?, f)
+                morph(
+                    &shape(k)?,
+                    &shape(k + 1)?,
+                    f,
+                    data(k).zip(data(k + 1)).is_some_and(same),
+                )
             }
         }
         None => local,
@@ -2576,18 +2586,23 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
         (Some(plain), Some(mix)) => {
             let by = r.vecn("mix_by", &vec![0.0; mix.matches('|').count() + 1]);
             let mut out = local;
-            for (k, (state, by)) in mix.split('|').zip(by.iter()).enumerate() {
+            for (k, (state_of, by)) in mix.split('|').zip(by.iter()).enumerate() {
                 if *by == 0.0 {
                     continue;
                 }
-                let state = r.svg(MIX, state.trim())?;
+                let state = r.svg(MIX, state_of.trim())?;
                 out = add_state(&out, &plain, &state, *by).ok_or_else(|| {
                     r.bad(
                         MIX,
                         format!(
                             "shape {} isn't built like `d`: write it with the same commands in the same order, only the points moved{}",
                             k + 1,
-                            if alike(&plain, &state) { " (`to` has to be, too)" } else { "" }
+                            match (alike(&plain, &state), r.text("d").is_some_and(|d| same_commands(d, state_of))) {
+                                (true, _) => " (`to` has to be, too)",
+                                // (Those have the same commands: it is the arcs that differ.)
+                                (_, true) => ", and its arcs as curves (an arc is as many as its size and sweep ask for)",
+                                _ => "",
+                            }
                         ),
                     )
                 })?;
@@ -2792,10 +2807,54 @@ fn add_state(path: &BezPath, plain: &BezPath, state: &BezPath, by: f64) -> Optio
     Some(out)
 }
 
-/// Morphs `a` into `b` at `m` (0..1): contours are paired largest to
-/// largest (missing partners grow from a point), resampled to matching
-/// point counts, wound the same way and rotated to line up, then blended.
-pub fn morph(a: &BezPath, b: &BezPath, m: f64) -> BezPath {
+/// Whether two paths' data have the same commands in the same order, whatever
+/// their numbers. (As paths they may still not be alike: an arc becomes as many
+/// curves as its size and its sweep ask for.)
+fn same_commands(a: &str, b: &str) -> bool {
+    fn of(d: &str) -> impl Iterator<Item = u8> + '_ {
+        let letters = d.bytes().map(|c| c.to_ascii_lowercase());
+        letters.filter(|c| c.is_ascii_lowercase() && *c != b'e')
+    }
+    of(a).eq(of(b))
+}
+
+/// How far a contour goes to become another: what the corners of its bounds
+/// move by, squared.
+fn moves(a: &[Point], b: &[Point]) -> f64 {
+    let bounds = |c: &[Point]| {
+        let first = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        c.iter().fold(first, |b, p| {
+            [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)]
+        })
+    };
+    bounds(a).iter().zip(bounds(b)).map(|(a, b)| (a - b) * (a - b)).sum()
+}
+
+/// The contours of two paths, paired: in the order they are written if that is
+/// the `same` in both, or if it moves them less than the largest to the largest.
+fn paired(a: &BezPath, b: &BezPath, same: bool) -> [Vec<Vec<Point>>; 2] {
+    let written = [polylines(a), polylines(b)];
+    let as_many = written[0].len() == written[1].len();
+    if as_many && (same || written[0].len() < 2) {
+        return written;
+    }
+    let by_size = written.clone().map(|mut v| {
+        v.sort_by(|x, y| signed_area(y).abs().total_cmp(&signed_area(x).abs()));
+        v
+    });
+    let far = |[a, b]: &[Vec<Vec<Point>>; 2]| a.iter().zip(b).map(|(a, b)| moves(a, b)).sum::<f64>();
+    if as_many && far(&written) <= far(&by_size) {
+        written
+    } else {
+        by_size
+    }
+}
+
+/// Morphs `a` into `b` at `m` (0..1): contours are paired (see [`paired`];
+/// missing partners grow from a point), resampled to matching point counts,
+/// wound the same way and rotated to line up, then blended. `same`: they are
+/// written with the same commands.
+pub fn morph(a: &BezPath, b: &BezPath, m: f64, same: bool) -> BezPath {
     if m <= 0.0 {
         return a.clone();
     }
@@ -2821,12 +2880,7 @@ pub fn morph(a: &BezPath, b: &BezPath, m: f64) -> BezPath {
         }
         return out;
     }
-    let by_size = |p: &BezPath| {
-        let mut v = polylines(p);
-        v.sort_by(|x, y| signed_area(y).abs().total_cmp(&signed_area(x).abs()));
-        v
-    };
-    let (ca, cb) = (by_size(a), by_size(b));
+    let [ca, cb] = paired(a, b, same);
     let centroid = |c: &[Point]| {
         let n = c.len().max(1) as f64;
         Point::new(
@@ -4098,6 +4152,66 @@ mod tests {
         assert!(e.contains("shape 2 isn't built like `d`"), "{e}");
         let e = wrong(r#""mix": "M0 0L4 4Z|M0 0L5 4Z", "to": "M0 0H4V9Z", "morph": 0.5"#);
         assert!(e.contains("`to` has to be, too"), "{e}");
+        let arcs = r#""mix": "M0 0A3 3 0 0 1 5.9 0Z|M0 0A3 3 0 1 1 5 0Z", "d": "M0 0A3 3 0 0 1 5.9 0Z""#;
+        let e = wrong(arcs);
+        assert!(e.contains("shape 2") && e.contains("its arcs as curves"), "{e}");
+    }
+
+    /// The pieces of an outline that morphs go where they are written to go,
+    /// not to one of like size far off.
+    #[test]
+    fn a_morph_keeps_its_pieces_apart() {
+        let fmt = picture();
+        // How far each piece is from left to right, halfway.
+        let halfway = |d: &str, to: &str| {
+            let dots = format!(r#"{{"op": "path", "params": {{"d": "{d}", "to": "{to}", "morph": 0.5}}}}"#);
+            let shape = local_path("dots", &node(&dots), &fmt, 0.0).unwrap();
+            let mut at: Vec<(f64, f64)> = polylines(&shape)
+                .iter()
+                .map(|c| {
+                    let x = c.iter().map(|p| p.x);
+                    (x.clone().fold(f64::MAX, f64::min), x.fold(f64::MIN, f64::max))
+                })
+                .collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            at
+        };
+        let near = |got: Vec<(f64, f64)>, wants: &[(f64, f64)]| {
+            assert_eq!(got.len(), wants.len());
+            for (g, w) in got.iter().zip(wants) {
+                assert!(
+                    (g.0 - w.0).abs() < 1.5 && (g.1 - w.1).abs() < 1.5,
+                    "{got:?} for {wants:?}"
+                );
+            }
+        };
+        // Two fists, the right one first, their ends rounded so that one arc is
+        // a little over half a turn: as many commands, not as many curves.
+        let dot = |x: f64, y: f64, w: f64, h: f64, r: f64| {
+            format!("M{x} {y}A{w} {h} 0 1 0 {} {y}A{w} {h} 0 1 0 {x} {y}Z", x + r)
+        };
+        let small = dot(1042.1, 1659.9, 2.0, 3.4, 4.0) + &dot(44.6, 1677.0, 2.0, 3.4, 4.1);
+        let large = dot(1025.1, 1447.9, 10.1, 16.8, 20.1) + &dot(43.7, 1465.2, 10.1, 16.8, 20.2);
+        let shape = |d: &str| read_path(d).unwrap();
+        assert!(!alike(&shape(&small), &shape(&large)));
+        near(halfway(&small, &large), &[(44.1, 56.3), (1033.6, 1045.6)]);
+        // Written to cross, they cross.
+        let crossed = dot(43.7, 1465.2, 10.1, 16.8, 20.2) + &dot(1025.1, 1447.9, 10.1, 16.8, 20.1);
+        near(halfway(&small, &crossed), &[(534.4, 546.6), (542.9, 555.0)]);
+        // Written with other commands, whichever moves them less: in the order
+        // they come in, though the other one is the larger there ...
+        let two = "M0 0H40V40H0ZM100 0H130V30H100Z";
+        near(
+            halfway(two, "M0 0H30V15V30H0ZM100 0H140V40H100Z"),
+            &[(0.0, 35.0), (100.0, 135.0)],
+        );
+        // ... or the largest to the largest.
+        near(
+            halfway(two, "M100 0H130V15V30H100ZM0 0H40V40H0Z"),
+            &[(0.0, 40.0), (100.0, 130.0)],
+        );
+        // One without a partner grows from a point.
+        near(halfway(two, "M0 0H40V40H0Z"), &[(0.0, 40.0), (107.5, 122.5)]);
     }
 
     /// Path data that was looked at once is answered for again from memory, and

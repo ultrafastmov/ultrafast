@@ -159,7 +159,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "to",
                 "text",
                 "",
-                "SVG path data to morph toward; several separated by | to morph through each in turn",
+                "SVG path data to morph toward; several separated by | to morph through each in turn. Written with the same commands as `d`, each piece becomes the one at its place in there; else pieces are paired so that they move least, or by size",
             ),
             (
                 "morph",
