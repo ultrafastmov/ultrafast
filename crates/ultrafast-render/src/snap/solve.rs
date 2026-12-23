@@ -295,6 +295,12 @@ impl Solved {
 
     /// The place hold `i` puts the point that is stuck.
     fn spot(&self, i: usize, when: When) -> P {
+        self.taken(i, when).0
+    }
+
+    /// The same, and how much (0..1) it is there: a second hand doesn't go to
+    /// a thing it is nowhere near.
+    pub fn taken(&self, i: usize, when: When) -> (P, f64) {
         let h = &self.holds[i];
         let onto = self.onto(i, when);
         let at = match &h.to.line {
@@ -307,21 +313,23 @@ impl Solved {
                 }
             },
         };
-        let q = self.reached(i, when, apply(onto, at));
-        match self.eval(&h.hold.offset, when).as_deref() {
+        let (q, much) = self.reached(i, when, apply(onto, at));
+        let q = match self.eval(&h.hold.offset, when).as_deref() {
             Some([x, y, ..]) => {
                 let s = self.size(i, when);
                 [q[0] + x * s, q[1] + y * s]
             }
             _ => q,
-        }
+        };
+        (q, much)
     }
 
     /// The place a hand has a thing by, `q` or as near to it as it gets on the
-    /// way from where the other hand has it.
-    fn reached(&self, i: usize, when: When, q: P) -> P {
+    /// way from where the other hand has it, and how much it has it: not when
+    /// it doesn't even get to where the other one is.
+    fn reached(&self, i: usize, when: When, q: P) -> (P, f64) {
         let (Moves::Limb { rig, top, chain, .. }, Some(other)) = (&self.moves, &self.holds[i].slides) else {
-            return q;
+            return (q, 1.0);
         };
         let onto = self.across(i, when).mul(product(&other.steps, &self.fmt, when));
         let from = apply(onto, other.at.at(when));
@@ -331,8 +339,10 @@ impl Solved {
             (p[0] - at[0]).hypot(p[1] - at[1]) - 1.1 * long
         };
         if far(1.0) <= 0.0 {
-            return q;
+            return (q, 1.0);
         }
+        let near = (-far(0.0) / (0.12 * long.max(1e-9))).clamp(0.0, 1.0);
+        let much = near * near * (3.0 - 2.0 * near);
         // (Out of reach where it ends, leaning a little, and in reach somewhere
         // before, or nowhere.)
         let (mut a, mut b) = (0.0, 1.0);
@@ -340,7 +350,7 @@ impl Solved {
             let f = 0.5 * (a + b);
             if far(f) <= 0.0 { a = f } else { b = f }
         }
-        mixed(from, q, a)
+        (mixed(from, q, a), much)
     }
 
     /// How large hold `i` has what it moves. It has the size it was taken
@@ -510,7 +520,7 @@ impl Solved {
                 let v = own.0.eval(at)?;
                 Some(([*v.first()?, *v.get(1)?], much(own, at)))
             }
-            Stand::On(i) => Some((self.spot(i, when), 1.0)),
+            Stand::On(i) => Some(self.taken(i, when)),
             Stand::Left(i) => {
                 let left = kept(&self.holds[i].left, || self.let_go(i));
                 let moved = self.since(i, self.end(i), when);

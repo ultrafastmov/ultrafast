@@ -527,9 +527,11 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     let frames = pair.frames();
     let counts = |f: &u64| solved.holding(When::at(fmt.time_of(*f))) == Stand::On(i);
     let told = told(&l.hold.what);
+    // (A second hand is there only when it gets near.)
+    let there = |f: &u64| pair.slides.is_none() || solved.taken(i, When::at(fmt.time_of(*f))).1 > 0.5;
     let apart: Vec<(u64, f64)> = frames
         .iter()
-        .filter(|f| !told && counts(f))
+        .filter(|f| !told && counts(f) && there(f))
         .filter_map(|f| Some((*f, pair.apart(When::at(fmt.time_of(*f)))?)))
         .collect();
     let off = stretches(&apart, near(&fmt), gap(&frames, fps));
