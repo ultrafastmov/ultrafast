@@ -262,8 +262,34 @@ pub struct Pack {
     pub manifest: Manifest,
     /// The SHA-256 of its `pack.json`, which holds that of every other file.
     digest: String,
-    /// The parts read so far, and whether each may be used.
-    parts: Mutex<HashMap<String, (Arc<Part>, bool)>>,
+    /// The parts read so far.
+    parts: Mutex<Read>,
+}
+
+/// The parts of a pack that were read.
+#[derive(Debug, Default)]
+struct Read {
+    parts: HashMap<String, Kept>,
+    /// Another number whenever one of them was read again, different.
+    turn: u64,
+}
+
+#[derive(Debug)]
+struct Kept {
+    part: Arc<Part>,
+    /// The turn it was found fit to use in (what one may hold depends on
+    /// those it uses).
+    fine: Option<u64>,
+    /// The file it was read from, in a pack that is still being drawn.
+    file: Option<Stamp>,
+}
+
+/// What tells one state of a file from another.
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 impl Pack {
@@ -300,7 +326,7 @@ impl Pack {
             dir: dir.to_path_buf(),
             digest: sha256(&bytes),
             manifest,
-            parts: Mutex::new(HashMap::new()),
+            parts: Mutex::default(),
         };
         if let Some(stage) = rules::stage_of(&pack.manifest)
             && let Some((at, why)) = pack.refusals(&stage).first()
@@ -372,11 +398,22 @@ impl Pack {
     /// A part by its name, if it holds nothing that packs may not
     /// ([`rules`]).
     pub fn part(&self, name: &str) -> Result<Arc<Part>, String> {
-        let known = self.parts.lock().unwrap().get(name).cloned();
-        if let Some((p, true)) = known {
+        let fine = |kept: &Read| kept.parts.get(name).is_some_and(|k| k.fine == Some(kept.turn));
+        let known = |kept: &Read| kept.parts.get(name).filter(|_| fine(kept)).map(|k| k.part.clone());
+        if self.is_built()
+            && let Some(p) = known(&self.parts.lock().unwrap())
+        {
             return Ok(p);
         }
         let part = self.read(name)?;
+        // (Read, in a pack being drawn, says whether it is still the same.)
+        let turn = {
+            let kept = self.parts.lock().unwrap();
+            if fine(&kept) {
+                return Ok(part);
+            }
+            kept.turn
+        };
         if let Some((at, why)) = self.refusals(&part).first() {
             let at = if at.is_empty() {
                 String::new()
@@ -389,8 +426,8 @@ impl Pack {
                 self.manifest.version
             )));
         }
-        if let Some((_, fine)) = self.parts.lock().unwrap().get_mut(name) {
-            *fine = true;
+        if let Some(k) = self.parts.lock().unwrap().parts.get_mut(name) {
+            k.fine = Some(turn);
         }
         Ok(part)
     }
@@ -433,8 +470,14 @@ impl Pack {
 
     /// A part by its name, as it is.
     pub fn read(&self, name: &str) -> Result<Arc<Part>, String> {
-        if let Some((p, _)) = self.parts.lock().unwrap().get(name) {
-            return Ok(p.clone());
+        let path = self.dir.join(PARTS).join(format!("{name}.json"));
+        // (Looked at before it is read: written again meanwhile, it is read
+        // once more.)
+        let state = if self.is_built() { None } else { stamp(&path) };
+        if let Some(k) = self.parts.lock().unwrap().parts.get(name)
+            && k.file == state
+        {
+            return Ok(k.part.clone());
         }
         let here = || format!("pack `{}` {}", self.name(), self.manifest.version);
         if !is_name(name) {
@@ -446,7 +489,6 @@ impl Pack {
             let have = self.manifest.parts.keys().map(String::as_str);
             return Err(format!("{} has no part `{name}`{}", here(), near(name, have)));
         }
-        let path = self.dir.join(PARTS).join(format!("{name}.json"));
         if !self.is_built() && !path.exists() {
             let have = self.files();
             let have = have.iter().map(String::as_str);
@@ -472,13 +514,28 @@ impl Pack {
             }
         }
         let part = Arc::new(part);
-        // (Those of a pack being drawn may be different the next time.)
-        if self.is_built() {
-            let mut kept = self.parts.lock().unwrap();
-            if kept.values().map(|(p, _)| p.bytes).sum::<u64>() + part.bytes <= READ_BYTES {
-                kept.insert(name.to_string(), (part.clone(), false));
+        let mut kept = self.parts.lock().unwrap();
+        let held = |r: &Read| r.parts.values().map(|k| k.part.bytes).sum::<u64>();
+        let mut room = held(&kept) + part.bytes <= READ_BYTES;
+        if !self.is_built() {
+            if kept.parts.remove(name).is_some() {
+                kept.turn += 1;
+            }
+            // (Somebody who looks through all of it is done with the first.)
+            if !room {
+                kept.parts.clear();
+                room = true;
             }
         }
+        if room {
+            let k = Kept {
+                part: part.clone(),
+                fine: None,
+                file: state,
+            };
+            kept.parts.insert(name.to_string(), k);
+        }
+        drop(kept);
         Ok(part)
     }
 
@@ -595,7 +652,8 @@ pub fn home() -> Option<PathBuf> {
 #[derive(Debug, Default)]
 pub struct Store {
     roots: Vec<PathBuf>,
-    open: Mutex<HashMap<PathBuf, Arc<Pack>>>,
+    /// The packs that were used, and which `pack.json` each was read from.
+    open: Mutex<HashMap<PathBuf, (Arc<Pack>, Option<Stamp>)>>,
     only: Option<Arc<Pack>>,
 }
 
@@ -697,7 +755,12 @@ impl Store {
             .map(|r| r.join(name).join(version))
             .find(|d| d.join(MANIFEST).is_file())
             .ok_or_else(|| format!("pack `{name}` {version} is not on this computer"))?;
-        if let Some(p) = self.open.lock().unwrap().get(&dir) {
+        // (A pack that is still being drawn is the same one as long as its
+        // manifest is: it looks at its parts' files itself.)
+        let file = stamp(&dir.join(MANIFEST));
+        if let Some((p, read)) = self.open.lock().unwrap().get(&dir)
+            && (p.is_built() || *read == file)
+        {
             return Ok(p.clone());
         }
         let pack = Arc::new(Pack::open(&dir)?);
@@ -709,9 +772,7 @@ impl Store {
                 pack.manifest.version
             ));
         }
-        if pack.is_built() {
-            self.open.lock().unwrap().insert(dir, pack.clone());
-        }
+        self.open.lock().unwrap().insert(dir, (pack.clone(), file));
         Ok(pack)
     }
 

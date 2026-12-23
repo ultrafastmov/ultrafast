@@ -212,6 +212,10 @@ pub struct FrameReport {
     /// Groups rendered with tier-0 kernels because their fused kernel was
     /// still compiling.
     pub groups_fallback: usize,
+    /// Ops of those groups that have no tier-0 kernel (custom shaders,
+    /// particles): left out until their fused kernel is ready, so a frame
+    /// with any is not whole yet.
+    pub ops_left_out: usize,
     /// Simulation steps taken, and frames rendered only to bring
     /// simulations up to this one (after a seek).
     pub sim_steps: usize,
@@ -862,7 +866,8 @@ struct Pass<'a> {
 
 pub struct Renderer {
     device: Device,
-    kernels: Kernels,
+    /// Shared with the renderers made beside this one.
+    kernels: Arc<Kernels>,
     active: Option<Active>,
     seen_revision: Option<(u64, u64)>,
     pool: TexturePool,
@@ -896,6 +901,9 @@ pub struct Renderer {
     /// groups whose ops all have tier-0 kernels render op by op while it
     /// compiles (a new look starts at once; see `set_wait_for_fused`).
     wait_fused: bool,
+    /// Groups run op by op where they can, and nothing is compiled for them
+    /// (see [`Renderer::set_op_by_op`]).
+    op_by_op: bool,
     fonts: geom::Fonts,
     base_dir: PathBuf,
     /// The geometry of each node as last placed, with its key.
@@ -1094,7 +1102,7 @@ pub fn media_path(base: &Path, src: &str) -> PathBuf {
 impl Renderer {
     pub fn new(device: Device) -> Result<Self, RenderError> {
         let kernels = Kernels::new(device.clone()).map_err(RenderError::Setup)?;
-        Self::with_kernels(device, kernels)
+        Self::with_kernels(device, Arc::new(kernels))
     }
 
     /// A renderer whose ops' tier-0 kernels compile only when a frame first
@@ -1105,10 +1113,26 @@ impl Renderer {
     /// all first, so a live session never waits on the compiler.
     pub fn new_on_demand(device: Device) -> Result<Self, RenderError> {
         let kernels = Kernels::on_demand(device.clone()).map_err(RenderError::Setup)?;
-        Self::with_kernels(device, kernels)
+        Self::with_kernels(device, Arc::new(kernels))
     }
 
-    fn with_kernels(device: Device, kernels: Kernels) -> Result<Self, RenderError> {
+    /// Another renderer on this one's queue, with its compiled kernels: it
+    /// starts in well under a millisecond and holds a document of its own.
+    /// For a program that shows many small documents at once (a wall of
+    /// previews): one renderer that takes turns between them would plan and
+    /// lay out each one anew at every turn.
+    pub fn beside(&self) -> Result<Self, RenderError> {
+        Self::with_kernels(self.device.clone(), self.kernels.clone())
+    }
+
+    /// Like [`Renderer::beside`], with a queue of its own: for another
+    /// thread. `small`: it draws small pictures.
+    pub fn apart(&self, small: bool) -> Result<Self, RenderError> {
+        let device = if small { self.device.fork_small()? } else { self.device.fork()? };
+        Self::with_kernels(device, self.kernels.clone())
+    }
+
+    fn with_kernels(device: Device, kernels: Arc<Kernels>) -> Result<Self, RenderError> {
         let placeholder = device.create_texture(TextureDesc {
             width: 1,
             height: 1,
@@ -1145,6 +1169,7 @@ impl Renderer {
             freed: Vec::new(),
             needs: Default::default(),
             wait_fused: true,
+            op_by_op: false,
             fonts: geom::Fonts::new(),
             base_dir: PathBuf::from("."),
             geometry: HashMap::new(),
@@ -1505,14 +1530,32 @@ impl Renderer {
     /// back (`set_wait_for_fused(false)`) and every op has a tier-0 kernel.
     fn fused_state(&self, plan: &Plan, gi: usize) -> KernelState {
         let g = &plan.groups[gi];
-        let op_by_op = || {
-            g.nodes
-                .iter()
-                .all(|&n| self.kernels.tier0(plan.nodes[n].def.func).is_some())
-        };
         match self.mode {
-            Mode::Exact if self.wait_fused || !op_by_op() => self.kernels.wait(&g.key),
+            Mode::Exact if (self.wait_fused && !self.op_by_op) || !self.runs_op_by_op(plan, g) => {
+                self.kernels.wait(&g.key)
+            }
             _ => self.kernels.get(&g.key).unwrap_or(KernelState::Pending),
+        }
+    }
+
+    /// Whether every op of a fused group has a tier-0 kernel.
+    fn runs_op_by_op(&self, plan: &Plan, g: &plan::Group) -> bool {
+        g.nodes
+            .iter()
+            .all(|&n| self.kernels.tier0(plan.nodes[n].def.func).is_some())
+    }
+
+    /// Runs groups op by op with the tier-0 kernels wherever that can be, and
+    /// compiles nothing for them: for a program that shows a great many
+    /// documents for a moment each, where compiling a kernel of its own for
+    /// every one (seconds of CPU) costs more than it ever gives back. The same
+    /// image to within half-float rounding of the intermediates, somewhat
+    /// slower. Off (the default), the next frame plans as ever.
+    pub fn set_op_by_op(&mut self, on: bool) {
+        if self.op_by_op != on {
+            self.op_by_op = on;
+            self.seen_revision = None;
+            self.active = None;
         }
     }
 
@@ -1911,6 +1954,7 @@ impl Renderer {
             .groups
             .iter()
             .filter(|g| g.kind == GroupKind::Fused || (g.kind == GroupKind::Sim && !g.key.is_empty()))
+            .filter(|g| !(self.op_by_op && g.kind == GroupKind::Fused && self.runs_op_by_op(&plan, g)))
             .map(|g| (g.key.clone(), g.body.clone()))
             .chain(
                 plan.groups
@@ -4642,10 +4686,15 @@ impl Renderer {
                             report.kernels_run += 1;
                         }
                         KernelState::Pending => {
-                            self.encode_fallback(plan, gi, &inputs, out, region, doc, t, list, &res_info)?;
+                            let left_out =
+                                self.encode_fallback(plan, gi, &inputs, out, region, doc, t, list, &res_info)?;
                             report.groups_fallback += 1;
-                            // A fallback result is not final: never cache it.
-                            cache[gi] = None;
+                            report.ops_left_out += left_out;
+                            // A fallback result is not final: never cache it
+                            // (unless no kernel is on its way).
+                            if !self.op_by_op || left_out > 0 {
+                                cache[gi] = None;
+                            }
                         }
                         KernelState::Failed(e) => {
                             self.diagnose(&plan.nodes[g.root].id.clone(), e);
@@ -4897,7 +4946,8 @@ impl Renderer {
     }
 
     /// Runs a fused group as a chain of tier-0 kernels (one per node, through
-    /// pooled temporaries) while its fused kernel compiles.
+    /// pooled temporaries) while its fused kernel compiles. Returns how many
+    /// of its ops have none, and were left out.
     #[allow(clippy::too_many_arguments)]
     fn encode_fallback(
         &mut self,
@@ -4910,8 +4960,9 @@ impl Renderer {
         t: f64,
         list: &mut CommandList,
         res_info: &HashMap<&str, ResourceInfo>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<usize, RenderError> {
         let g = &plan.groups[gi];
+        let mut left_out = 0;
         let desc = out.desc();
         // Temporaries sit where the output does.
         let origin = region.map_or([0.0, 0.0], |r| r.origin(self.view.px));
@@ -5002,7 +5053,10 @@ impl Renderer {
                     let refs: Vec<&Texture> = bound.iter().map(|b| &b.tex).collect();
                     list.dispatch(&k, &target, &refs, &p);
                 }
-                None => list.dispatch(&self.kernels.utility("k_clear"), &target, &[], &whole(&target, t)),
+                None => {
+                    left_out += 1;
+                    list.dispatch(&self.kernels.utility("k_clear"), &target, &[], &whole(&target, t))
+                }
             }
             value.insert(
                 ni,
@@ -5018,7 +5072,7 @@ impl Renderer {
         for tex in leased {
             self.pool.give_back(tex);
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Mean squared error (8-bit sRGB units, over black) between frame `t`

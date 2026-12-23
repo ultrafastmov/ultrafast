@@ -1100,6 +1100,17 @@ impl Encoder {
         Ok(())
     }
 
+    /// Gives out every frame it has been handed (blocks until they are
+    /// encoded) without ending the stream: for a live picture, whose watcher
+    /// waits for the newest frame. (B-frames still wait for the frame after
+    /// them.)
+    pub fn drain(&mut self, out: &mut dyn FnMut(Packet) -> Result<(), String>) -> Result<(), String> {
+        while self.ready > 0 {
+            self.drain_one(out)?;
+        }
+        Ok(())
+    }
+
     /// Reads back the oldest output buffer the encoder has a frame for
     /// (blocks until it is done with it) and lets go of that frame's input.
     fn drain_one(&mut self, out: &mut dyn FnMut(Packet) -> Result<(), String>) -> Result<(), String> {

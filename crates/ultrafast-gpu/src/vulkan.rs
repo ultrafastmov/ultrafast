@@ -46,6 +46,8 @@ pub type ExportedMemory = vk::HANDLE;
 /// of stays alive until its slot in this ring comes round again.
 pub const FRAMES_IN_FLIGHT: usize = 3;
 const ARENA_BYTES: usize = 32 << 20;
+/// For a lane of small pictures.
+const SMALL_ARENA_BYTES: usize = 4 << 20;
 const ARENA_ALIGN: usize = 256;
 /// Allocations at least this large get their own device memory.
 const DEDICATED_BYTES: u64 = 8 << 20;
@@ -504,12 +506,12 @@ impl Drop for Lane {
 }
 
 impl Lane {
-    fn new(inner: &Arc<Inner>) -> Result<Self, GpuError> {
+    fn new(inner: &Arc<Inner>, arena: usize) -> Result<Self, GpuError> {
         let n = inner.queues.len();
         let queue = inner.next_lane.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
         let mut slots = Vec::new();
         for _ in 0..FRAMES_IN_FLIGHT {
-            slots.push(inner.new_slot()?);
+            slots.push(inner.new_slot(arena)?);
         }
         Ok(Self {
             queue,
@@ -719,7 +721,7 @@ fn new_pool(
 impl Inner {
     /// A ring slot: its command pool and buffer, fence, timestamp queries
     /// and param arena.
-    fn new_slot(&self) -> Result<Slot, GpuError> {
+    fn new_slot(&self, arena: usize) -> Result<Slot, GpuError> {
         let (pool, cb, fence) = new_pool(&self.device, self.queue_family)?;
         let queries = unsafe {
             self.device.create_query_pool(
@@ -730,7 +732,7 @@ impl Inner {
             )
         }
         .map_err(err)?;
-        let arena = self.host_buffer(ARENA_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let arena = self.host_buffer(arena, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         Ok(Slot {
             pool,
             cb,
@@ -1328,7 +1330,7 @@ impl Device {
             cache_compile_us: Default::default(),
         };
         let inner = Arc::new(inner);
-        let lane = Arc::new(Lane::new(&inner)?);
+        let lane = Arc::new(Lane::new(&inner, ARENA_BYTES)?);
         Ok(Self { inner, lane })
     }
 
@@ -1337,7 +1339,16 @@ impl Device {
     pub fn fork(&self) -> Result<Device, GpuError> {
         Ok(Self {
             inner: self.inner.clone(),
-            lane: Arc::new(Lane::new(&self.inner)?),
+            lane: Arc::new(Lane::new(&self.inner, ARENA_BYTES)?),
+        })
+    }
+
+    /// Like [`Device::fork`], for small pictures: it sets little memory
+    /// aside for their data (a frame with more than that asks for it).
+    pub fn fork_small(&self) -> Result<Device, GpuError> {
+        Ok(Self {
+            inner: self.inner.clone(),
+            lane: Arc::new(Lane::new(&self.inner, SMALL_ARENA_BYTES)?),
         })
     }
 
@@ -1804,14 +1815,15 @@ impl Device {
     /// ring slot is still executing. Threads recording at once each get a
     /// slot of their own (the ring grows when more record than it has).
     pub fn begin(&self) -> Result<CommandList, GpuError> {
-        let (slot, cb, arena_ptr, arena_buf, queries) = {
+        let (slot, cb, arena, queries) = {
             let mut ring = self.lane.ring.lock().unwrap();
             let n = ring.1.len();
             let free = (0..n).map(|k| (ring.0 + k) % n).find(|&i| !ring.1[i].recording);
             let idx = match free {
                 Some(i) => i,
                 None => {
-                    ring.1.push(self.inner.new_slot()?);
+                    let arena = ring.1.first().map_or(ARENA_BYTES, |s| s.arena.len);
+                    ring.1.push(self.inner.new_slot(arena)?);
                     n
                 }
             };
@@ -1838,7 +1850,7 @@ impl Device {
             s.recording = true;
             s.generation += 1;
             s.pending = false;
-            (idx, s.cb, s.arena.ptr, s.arena.buffer, s.queries)
+            (idx, s.cb, (s.arena.ptr, s.arena.buffer, s.arena.len), s.queries)
         };
         Ok(CommandList {
             device: self.clone(),
@@ -1847,8 +1859,9 @@ impl Device {
             setup: Vec::new(),
             cb,
             fresh: 0,
-            arena_ptr,
-            arena_buf,
+            arena_ptr: arena.0,
+            arena_buf: arena.1,
+            arena_len: arena.2,
             arena_used: 0,
             overflow: None,
             written: Default::default(),
@@ -2335,6 +2348,7 @@ pub struct CommandList {
     fresh: u64,
     arena_ptr: *mut u8,
     arena_buf: vk::Buffer,
+    arena_len: usize,
     arena_used: usize,
     /// Where per-frame data goes once the arena is full (a frame drawing
     /// a lot of geometry): a buffer of its own, kept until the frame is done.
@@ -2531,7 +2545,7 @@ impl CommandList {
     fn arena_write(&mut self, data: &[u8]) -> (vk::Buffer, u64, u64) {
         let len = data.len().max(16);
         let offset = self.arena_used;
-        if offset + len <= ARENA_BYTES {
+        if offset + len <= self.arena_len {
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.arena_ptr.add(offset), data.len()) };
             self.arena_used = (offset + len).next_multiple_of(ARENA_ALIGN);
             return (self.arena_buf, offset as u64, len as u64);
@@ -2539,13 +2553,13 @@ impl CommandList {
         let fits = self.overflow.as_ref().is_some_and(|(b, used)| used + len <= b.raw.len);
         if !fits {
             let inner = self.device.inner.clone();
-            let raw = match inner.host_buffer(len.max(ARENA_BYTES), vk::BufferUsageFlags::STORAGE_BUFFER) {
+            let raw = match inner.host_buffer(len.max(self.arena_len), vk::BufferUsageFlags::STORAGE_BUFFER) {
                 Ok(raw) => raw,
                 Err(e) => {
                     // Recording goes on into a stand-in of the right size;
                     // the list is not executed (see `failed`).
                     self.failed.get_or_insert(e);
-                    return (self.arena_buf, 0, len.min(ARENA_BYTES) as u64);
+                    return (self.arena_buf, 0, len.min(self.arena_len) as u64);
                 }
             };
             let buf = Arc::new(BufInner { raw, device: inner });

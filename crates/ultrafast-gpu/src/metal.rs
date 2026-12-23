@@ -275,6 +275,11 @@ impl Device {
         Ok(self.clone())
     }
 
+    /// The same (what frames set aside is shared too).
+    pub fn fork_small(&self) -> Result<Device, GpuError> {
+        self.fork()
+    }
+
     /// The most bytes of one buffer a kernel can read (every Mac has more).
     pub fn max_buffer(&self) -> u64 {
         256 << 20

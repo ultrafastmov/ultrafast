@@ -37,7 +37,7 @@ pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef, names_apart};
 pub use mix::Mix;
 pub use points::Point;
-pub use stop::{stop, stopped};
+pub use stop::{stop, stop_here_by, stopped};
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
 pub use vals::Vals;
 
