@@ -1284,7 +1284,7 @@ fn solve(
         // nothing.)
         let left_out = |to: &To| matches!(to, To::Named(s) if scene.counts_elsewhere(l.graph, &l.hold.what, s));
         match found {
-            Ok((to, top, look)) => {
+            Ok((mut to, top, look)) => {
                 let mut hold = l.hold.clone();
                 if let Some(b) = &l.brings {
                     match between(laid, l.graph, b, hold.when.from) {
@@ -1311,6 +1311,11 @@ fn solve(
                         from: 0,
                         len: 1,
                     }));
+                }
+                // (What is told where it is has no place of its own that one of
+                // a line could be near to: it is where the point of that is.)
+                if hold.along.is_none() && !matches!(m.kind, Kind::Drawing | Kind::Limb(_)) {
+                    to.line = None;
                 }
                 read.push((hold, by, to, top, look, l))
             }

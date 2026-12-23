@@ -465,7 +465,7 @@ pub fn json_schema() -> Value {
                     "on": { "type": "string", "description": "an inner node, `node#bone`, or an inner component's `node.point`" },
                     "at": { "type": "array", "items": num, "minItems": 2, "maxItems": 2, "description": "px of what that moves" },
                     "angle": { "type": "number", "description": "the way it faces, degrees" },
-                    "along": { "type": "string", "description": "SVG path data, for a point that is a line" },
+                    "along": { "type": "string", "description": "SVG path data, for a point that is a line: what is stuck to it is at the nearest place on it, and a `position` that names it at `at`" },
                 },
                 "additionalProperties": false,
             },

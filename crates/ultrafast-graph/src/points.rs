@@ -24,7 +24,8 @@ pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f64>,
     /// SVG path data, for a point that is a line (a rail, a table's edge):
-    /// the nearest place on it.
+    /// what is stuck to it is at the nearest place on it, and what is told by
+    /// its name where to be (a `position`) is at `at`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub along: Option<String>,
 }

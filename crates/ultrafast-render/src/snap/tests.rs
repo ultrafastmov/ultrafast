@@ -385,6 +385,46 @@ fn formulas_read_where_a_named_place_is() {
     assert!(bad.len() == 1 && bad[0].contains("there is no `cup`"), "{bad:?}");
 }
 
+/// A thing told to be at a table's top is where that point is, wherever that
+/// line begins; one that is stuck to it from where it is drawn, and a hand,
+/// go to the place of it that is nearest.
+#[test]
+fn what_is_told_to_be_on_a_line_is_at_its_point() {
+    let table = json!({"output": "t", "params": {"position": [0, 0], "flip": false}, "points": {
+        "top": {"at": [30, -80], "along": "M-100 -80 H100"}},
+        "nodes": {"wood": art(), "t": {"op": "transform", "inputs": {"source": "wood"}, "params": {
+            "anchor": [0, 0], "position": "$position", "scale": {"expr": ["1 - 2 * $flip", "1"]}}}}});
+    let candle = json!({"output": "c", "params": {"position": [0, 0]}, "nodes": {"wax": art(),
+        "c": {"op": "transform", "inputs": {"source": "wax"}, "params": {"anchor": [0, 0], "position": "$position"}}}});
+    let line = json!({"output": "line", "params": {"to": [0, 0]}, "nodes": {
+        "line": {"op": "path", "params": {"kind": "polyline", "points": {"expr": ["0", "0", "$to.x", "$to.y"]}}}}});
+    let parts = json!({"table": table, "candle": candle, "line": line});
+    for (flip, x) in [(false, 730.0), (true, 670.0)] {
+        let nodes = json!({
+            "tb": {"op": "table", "params": {"position": {"keys": [[0, [700, 800]], [6, [760, 800]]]}, "flip": flip}},
+            "c": {"op": "candle", "params": {"position": "tb.top"}},
+            "smoke": {"op": "smoke", "params": {"position": "tb.top"}},
+            "string": {"op": "line", "params": {"to": "tb.top"}},
+            "cup": art(),
+            "cup_at": {"op": "transform", "inputs": {"source": "cup"}, "params": {"anchor": [0, 0], "position": [620, 500]}},
+            "out": {"op": "over", "inputs": ["tb", "c", "smoke", "string", "cup_at"]},
+            "holds": snap(json!([{"what": "cup_at", "to": "tb.top"}]))});
+        assert_eq!(said(nodes.clone(), parts.clone()), Vec::<String>::new());
+        let flat = laid(&film(nodes, parts.clone()));
+        for t in [0.0, 3.0, 5.9] {
+            let at = [x + 10.0 * t, 720.0];
+            assert!(far(lands(&flat, "c/wax", [0.0, 0.0], t), at) < 1e-6, "at {t}");
+            let u = |k: &str| flat.doc.nodes["smoke"].params[k].eval(t).unwrap()[0];
+            assert!(far([u("u0"), u("u1")], at) < 1e-6, "at {t}");
+            let string = flat.doc.nodes["string/line"].params["points"].eval(t).unwrap();
+            assert!(far([string[2], string[3]], at) < 1e-6, "at {t}: {string:?}");
+            // (The table is over it from 600 to 800 px, then further on.)
+            let cup = [f64::max(620.0, 600.0 + 10.0 * t), 720.0];
+            assert!(far(lands(&flat, "cup", [0.0, 0.0], t), cup) < 1e-6, "at {t}");
+        }
+    }
+}
+
 /// What is asked for while the film is laid out (an effect counts its numbers
 /// at 0 s) is not taken for what it is then.
 #[test]
