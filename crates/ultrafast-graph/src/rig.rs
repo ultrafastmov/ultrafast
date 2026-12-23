@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 mod acts;
 mod body;
 mod gait;
+mod low;
 mod things;
 
 pub use things::{Bringing, GOES, HELD_BY, LEFT_BY, THINGS, bringings, done_at, goes_by, handled, with_holds};
@@ -850,8 +851,8 @@ impl Rig {
     /// Where the figure itself (rest px, no bone's turn) is at `t`, as
     /// [`Rig::bone_at`] says it.
     pub fn root_at(&self, t: f64) -> [f64; 6] {
-        let (at, s) = self.root(t);
-        let (x, y) = match self.leant(t) {
+        let (at, s, turn) = self.stood(t);
+        let (x, y) = match turn {
             0.0 => ([s[0], 0.0], [0.0, s[1]]),
             turn => (turned([s[0], 0.0], turn), turned([0.0, s[1]], turn)),
         };
@@ -861,6 +862,18 @@ impl Rig {
     /// How far all of it is turned about where it stands, radians.
     fn leant(&self, t: f64) -> f64 {
         self.num("rotation", t, 0.0).to_radians()
+    }
+
+    /// Where its own (0, 0) is, its scale and its turn (radians), with how it
+    /// lies: that turns all of it about its hips.
+    fn stood(&self, t: f64) -> (P, P, f64) {
+        let ((at, s), leant) = (self.root(t), self.leant(t));
+        let Some((turn, [x, y])) = self.lying(t) else {
+            return (at, s, leant);
+        };
+        let all = leant + if s[0] < 0.0 { -turn } else { turn };
+        let hips = [x * s[0], y * s[1]];
+        (add(at, sub(turned(hips, leant), turned(hips, all))), s, all)
     }
 
     /// A point of the figure in what that stands in.
@@ -950,6 +963,15 @@ impl Rig {
 
     /// A point of the scene in the figure's own space.
     fn inward(&self, p: P, t: f64) -> P {
+        let p = self.upright(p, t);
+        match self.lying(t) {
+            Some((turn, hips)) => add(hips, turned(sub(p, hips), -turn)),
+            None => p,
+        }
+    }
+
+    /// The same as that is while it doesn't lie.
+    fn upright(&self, p: P, t: f64) -> P {
         let (at, s) = self.root(t);
         let d = match self.leant(t) {
             0.0 => sub(p, at),
@@ -1749,6 +1771,15 @@ impl Rig {
                 }),
             };
         }
+        // (Where they are in the scene, however all of it is turned.)
+        if let Some((turn, hips)) = self.lying(t) {
+            for b in &self.parts.legs {
+                if let Some(e) = &mut body.ends[*b] {
+                    e.to = add(hips, turned(sub(e.to, hips), -turn));
+                    e.pitch = e.pitch.map(|p| p - turn);
+                }
+            }
+        }
         // How far the body sinks so that the feet on the ground stay there.
         if planted > 0.0 {
             let up = self.place(t, &body, How::default());
@@ -1956,7 +1987,7 @@ impl Rig {
                     Looks::No => {}
                 }
             }
-            let mut scale = [1.0, 1.0];
+            let mut scale = [1.0, body.short[b]];
             if bone.breath != 0.0 && breathe != 0.0 {
                 let k = bone.breath * breathe * breath;
                 scale = [1.0 + 0.004 * k, 1.0 + 0.012 * k];
@@ -2034,6 +2065,7 @@ impl Rig {
             let mut bring = |slot: usize, point: P, to: P, w: f64| {
                 use std::f64::consts::{FRAC_PI_2, PI, TAU};
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
+                let (u, l) = ([u[0], u[1] * body.short[b]], [l[0], l[1] * body.short[low]]);
                 let (way, top, bottom) = two_bones(at, to, length(u), length(l), bend);
                 // (A point on the joint is brought by the upper bone alone:
                 // the lower one keeps its bend.)
@@ -2243,8 +2275,8 @@ struct Placed {
 
 impl Rig {
     fn numbers(&self, t: f64, how: How) -> Vec<f64> {
-        let (at, s) = self.root(t);
-        let mut out = vec![at[0], at[1], s[0], s[1], self.leant(t).to_degrees()];
+        let (at, s, turn) = self.stood(t);
+        let mut out = vec![at[0], at[1], s[0], s[1], turn.to_degrees()];
         let placed = self.solve(t, true, how);
         for p in &placed {
             out.extend([p.at[0], p.at[1], p.turn.to_degrees(), p.scale[0], p.scale[1]]);
@@ -2286,12 +2318,71 @@ impl Rig {
     /// The bones that are cloth over the legs, as their numbers come.
     pub fn draped(&self) -> impl Iterator<Item = usize> {
         let legs = !self.parts.legs.is_empty();
-        (0..self.bones.len()).filter(move |b| legs && (self.bones[*b].drape > 0.0 || self.skirt(*b)))
+        let cloth = |b: &usize| self.bones[*b].drape > 0.0 || self.skirt(*b) || self.tail(*b);
+        (0..self.bones.len()).filter(move |b| legs && cloth(b))
+    }
+
+    /// Where the ground is, or what the figure is on, in its own space: the
+    /// way down, and a point of it.
+    fn ground(&self, low: &low::Low, t: f64) -> (P, P) {
+        match self.lying(t) {
+            Some((turn, hips)) => {
+                let on = add(hips, turned(sub([hips[0], low.ground], hips), -turn));
+                (turned([0.0, 1.0], -turn), on)
+            }
+            None => ([0.0, 1.0], [0.0, low.ground]),
+        }
+    }
+
+    /// How cloth hangs that goes with no leg (a coat's tails, a cape), on a
+    /// figure so low that it gets to the ground: there it lies behind.
+    fn trails(&self, b: usize, t: f64, at: &Placed) -> [f64; PER_DRAPE] {
+        let (bone, low) = (&self.bones[b], self.low(t));
+        let (down, on) = self.ground(&low, t);
+        let long = bone.tip.map_or(0.0, |tip| length(sub(tip, bone.pivot))).max(1e-6);
+        // (Along the way it hangs; as it lies, all of it lies.)
+        let way = turned([0.0, 1.0], at.turn);
+        let slope = (way[0] * down[0] + way[1] * down[1]).max(0.0);
+        let d = sub(on, at.at);
+        let high = (d[0] * down[0] + d[1] * down[1]) / slope.max(0.2);
+        let lies = smooth((long - high) / (0.2 * long)) * smooth(slope / 0.5);
+        let thick = 0.13 * self.parts.leg;
+        let back = toward(0.0, angle(way) - angle(down) - std::f64::consts::FRAC_PI_2);
+        let ways = [0.0, back * lies];
+        let n = turned(down, -at.turn);
+        let c = {
+            let d = turned(sub(on, at.at), -at.turn);
+            let o = add(bone.pivot, [d[0] / at.scale[0].max(1e-6), d[1] / at.scale[1].max(1e-6)]);
+            n[0] * o[0] + n[1] * o[1]
+        };
+        let [x, y] = bone.pivot;
+        let to = (high - 0.6 * thick).clamp(0.1 * long, long);
+        let much = if low.laps > 0.0 { 1.0 } else { 0.0 };
+        [
+            x,
+            y,
+            to,
+            ways[0],
+            ways[1],
+            ways[0],
+            ways[1],
+            lies,
+            0.2 * self.parts.leg,
+            thick,
+            n[0],
+            n[1],
+            c,
+            much,
+            0.0,
+        ]
     }
 
     /// How cloth hangs: where its front and its back go.
     fn drape(&self, b: usize, t: f64, placed: &[Placed]) -> [f64; PER_DRAPE] {
         let (bone, at) = (&self.bones[b], &placed[b]);
+        if self.tail(b) {
+            return self.trails(b, t, at);
+        }
         // A place in the px the cloth is drawn in.
         let into = |p: P| {
             let d = turned(sub(p, at.at), -at.turn);
@@ -2300,13 +2391,17 @@ impl Rig {
         let (mut knees, mut ends) = (Vec::new(), Vec::new());
         for &l in &self.parts.legs {
             let Some((low, end)) = self.lower(l) else { continue };
-            let d = turned(sub(end, self.bones[low].pivot), placed[low].turn);
+            let d = sub(end, self.bones[low].pivot);
+            let d = turned([d[0], d[1] * placed[low].scale[1]], placed[low].turn);
             knees.push((into(placed[l].at), into(placed[low].at)));
             ends.push(into(add(placed[low].at, d)));
         }
         let Some((thigh, _)) = self.leg_bones(self.parts.legs[0]) else {
             return [0.0; PER_DRAPE];
         };
+        let short = (self.parts.legs.iter()).map(|l| placed[*l].scale[1]);
+        let thigh = thigh * short.fold(1.0, f64::min);
+        let low = self.low(t);
         // Forward of straight down.
         let way = |from: P, to: P| (to[0] - from[0]).atan2(to[1] - from[1]);
         let hang = at.turn;
@@ -2322,7 +2417,7 @@ impl Rig {
         let upper = |i: usize| way(knees[i].0, knees[i].1);
         let lower = |i: usize| way(knees[i].1, ends[i]);
         let front = [most(&upper, 1.0), most(&lower, 1.0)];
-        let sits = self.sits(t);
+        let sits = low.sits;
         // Sat on, its back goes under the legs.
         let under = |of: &dyn Fn(usize) -> f64| (0..knees.len()).map(of).fold(f64::MAX, f64::min);
         let back = [most(&upper, -1.0), most(&lower, -1.0)];
@@ -2335,20 +2430,23 @@ impl Rig {
         // A skirt that hangs (see `skirt`) is cloth over the legs only as
         // much as it sits or crouches; below the knees it falls, as far
         // forward as a shin takes it.
+        let laps = low.laps.max(self.crouches(t));
         let (much, falls) = match bone.drape > 0.0 {
             true => (bone.drape, 0.0),
-            false => (self.laps(t), self.laps(t)),
+            false => (laps, laps),
         };
         let front = [front[0], front[1] + (front[1].max(hang) - front[1]) * falls];
-        let back = [back[0], back[1] + (hang - back[1]) * falls];
+        // (Its back goes with shins that are behind it.)
+        let back = [back[0], back[1] + (hang - back[1]) * falls * (1.0 - low.kneels)];
         let hip = self.parts.hip;
         // (Over the knee that is furthest out.)
         let out = knees.iter().map(|k| length(sub(k.1, hip))).fold(thigh, f64::max);
         let thigh = thigh + (out - thigh) * falls;
-        // The ground (y 0), in the px it is drawn in.
-        let n = turned([0.0, 1.0], -at.turn);
+        // The ground (y 0, or what it is on), in the px it is drawn in.
+        let (down, on) = self.ground(&low, t);
+        let n = turned(down, -at.turn);
         let c = {
-            let o = into([0.0, 0.0]);
+            let o = into(on);
             n[0] * o[0] + n[1] * o[1]
         };
         let (half, thick) = (0.2 * self.parts.leg, 0.13 * self.parts.leg);
@@ -2424,7 +2522,8 @@ mod tests {
         let pivot = r.bones[k].pivot;
         let d = sub(p, pivot);
         let d = turned([d[0] * b[3], d[1] * b[4]], b[2].to_radians());
-        [all[0] + all[2] * (b[0] + d[0]), all[1] + all[3] * (b[1] + d[1])]
+        let own = [all[2] * (b[0] + d[0]), all[3] * (b[1] + d[1])];
+        add([all[0], all[1]], turned(own, all[4].to_radians()))
     }
 
     pub(super) fn close(a: P, b: P, by: f64) {

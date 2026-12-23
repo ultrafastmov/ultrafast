@@ -184,6 +184,7 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let slots: Vec<bool> = (0..bones.len()).map(|b| rig.is_slot(b)).collect();
     let draped: Vec<usize> = rig.draped().collect();
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
+    let turns = n.params.contains_key("rotation") || rig.lies();
     // (from, len) of the numbers a param is.
     let of: Box<dyn Fn(usize, usize) -> Param> = if rig.moves() {
         let shared: Arc<Shared> = Shared::new(rig);
@@ -275,7 +276,7 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
         ],
         [("source", all)],
     );
-    if n.params.contains_key("rotation") {
+    if turns {
         whole.params.insert("rotation".into(), of(4, 1));
     }
     whole.timing = clock;

@@ -31,6 +31,8 @@ pub(super) struct Body {
     pub mouth: f64,
     /// 0..1, how much something other than its legs holds it up.
     pub held_up: f64,
+    /// How long each bone looks, of its length (a leg that points toward us).
+    pub short: Vec<f64>,
 }
 
 /// How a body bends to get down or out to something.
@@ -284,6 +286,7 @@ impl Body {
             eyes: 0.0,
             mouth: 0.0,
             held_up: 0.0,
+            short: vec![1.0; bones],
         }
     }
 

@@ -15930,6 +15930,9 @@
                         {
                           "enum": [
                             "sit",
+                            "kneel",
+                            "squat",
+                            "lie",
                             "crouch",
                             "pick_up",
                             "hold",
@@ -15976,7 +15979,15 @@
                         {
                           "enum": [
                             "over",
-                            "under"
+                            "under",
+                            "chair",
+                            "floor",
+                            "heels",
+                            "out",
+                            "both",
+                            "one",
+                            "back",
+                            "front"
                           ]
                         },
                         {
@@ -15986,7 +15997,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "throw: over the shoulder, or tossed from below"
+                      "description": "throw: over the shoulder, or tossed from below (under). sit: on a chair (or any seat `to` is), on the floor with its legs crossed, on its heels, or on the ground with its legs out. kneel: on both knees, or one. lie: on its back (its head to its left as it faces right), or its front. One after another it goes from one to the next: `{do: lie, to: bed}`, then `{do: sit, how: out, to: bed, at: 3}`: it sits up"
                     },
                     "lag": {
                       "anyOf": [
@@ -16214,7 +16225,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "the lower bone of an arm or leg: where it ends (wrist, sole) px; a hand: its palm; the hips: the point they sit on"
+                      "description": "the lower bone of an arm or leg: where it ends (wrist, sole) px; a hand: its palm; the hips: the point they sit on; the trunk: a point of its back, what it lies on"
                     },
                     "to": {
                       "anyOf": [
@@ -16238,7 +16249,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)"
+                      "description": "a `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)"
                     },
                     "toe": {
                       "anyOf": [
@@ -16260,7 +16271,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "bring: degrees what it holds is turned there, from upright: a cup tips to a mouth, a jug over what it fills"
+                      "description": "bring: degrees what it holds is turned there, from upright: a cup tips to a mouth, a jug over what it fills. sit, kneel, squat: degrees its trunk leans forward (below 0: back); lie: how far its back is up from flat (on pillows: 40)"
                     },
                     "until": {
                       "anyOf": [

@@ -1,0 +1,888 @@
+//! A figure off its feet, or low on them: it sits (on a seat, or on the ground
+//! with its legs crossed, under it or out before it), kneels, squats, lies.
+//! One after another, each goes on from how the last has it.
+
+use super::acts::{Act, By::Both, By::Out, Does, Stand, bump, keyed, soft, step};
+use super::body::{Body, End, mid};
+use super::*;
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+/// Radians below level its thighs slope, at most, to put its feet on the
+/// ground from a seat: from one higher than that its feet hang.
+const PERCH: f64 = 0.6;
+/// Of a thigh's length: how high a knee is that stands on the ground.
+const KNEE: f64 = 0.2;
+/// The same of an ankle whose foot lies on its top, or its side.
+const FOOT: f64 = 0.19;
+
+/// How it is low.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Way {
+    /// On a seat.
+    Seat,
+    /// On the ground, its legs crossed, folded under it, or out before it.
+    Crossed,
+    Heels,
+    Ahead,
+    /// On its knees, or on one.
+    Knees,
+    Knee,
+    /// On its feet, as low as it gets.
+    Squat,
+    /// On its back, or its front.
+    Back,
+    Front,
+}
+
+impl Way {
+    /// The way `does` has it, by the word for `how`; none for what leaves it
+    /// on its feet.
+    pub fn of(does: Does, how: Option<&str>) -> Result<Option<Way>, String> {
+        let names: &[(&str, Way)] = match does {
+            Does::Sit => &[
+                ("chair", Way::Seat),
+                ("floor", Way::Crossed),
+                ("heels", Way::Heels),
+                ("out", Way::Ahead),
+            ],
+            Does::Kneel => &[("both", Way::Knees), ("one", Way::Knee)],
+            Does::Squat => &[("", Way::Squat)],
+            Does::Lie => &[("back", Way::Back), ("front", Way::Front)],
+            _ => return Ok(None),
+        };
+        match how {
+            Some(how) if names.len() > 1 => named(names, "`how`", how).map(Some),
+            _ => Ok(Some(names[0].1)),
+        }
+    }
+
+    /// Seconds it takes to get there, and up again.
+    pub fn takes(self) -> (f64, f64) {
+        match self {
+            Way::Seat | Way::Knees => (0.9, 0.9),
+            Way::Crossed | Way::Ahead => (1.3, 1.3),
+            Way::Heels => (1.2, 1.2),
+            Way::Knee => (0.8, 0.8),
+            Way::Squat => (0.7, 0.7),
+            Way::Back | Way::Front => (2.0, 2.0),
+        }
+    }
+
+    /// Whether it lies, all of it turned.
+    pub fn lies(self) -> bool {
+        matches!(self, Way::Back | Way::Front)
+    }
+
+    /// How much of its lean as it sits down, or gets up, it leans.
+    fn leans(self) -> f64 {
+        match self {
+            Way::Seat | Way::Back => 1.0,
+            Way::Crossed | Way::Ahead => 1.15,
+            Way::Heels | Way::Squat => 0.5,
+            Way::Knees | Way::Knee => 0.3,
+            Way::Front => 0.0,
+        }
+    }
+
+    /// When a leg (the far one is 0) goes to where it is then, and back, as
+    /// parts of the way there and back: from, and how long.
+    fn steps(self, k: usize, first: f64) -> [(f64, f64); 2] {
+        let k = k as f64;
+        match self {
+            // One foot, then the other; and back before it gets up.
+            Way::Seat => [(0.5 + 0.15 * k, 0.32), (0.5 * (0.15 * k), 0.26)],
+            // (Crossed as it goes down, not once it is there.)
+            Way::Crossed => [(0.2 + 0.12 * k, 0.5), (0.24 + 0.08 * (1.0 - k), 0.5)],
+            Way::Ahead => [(0.5 + 0.1 * k, 0.4), (0.08 * k, 0.42)],
+            Way::Heels => [(0.05 + 0.2 * k, 0.5), (0.25 + 0.2 * k, 0.5)],
+            Way::Knees => [(0.05 + 0.3 * k, 0.6), (0.05 + 0.3 * (1.0 - k), 0.6)],
+            Way::Knee => [(0.25 - 0.15 * k, 0.6), (0.1 + 0.2 * k, 0.6)],
+            Way::Squat => [(0.0, 0.5), (0.4, 0.5)],
+            Way::Back => [(first + 0.08 * k, 0.9 - first), (0.3 + 0.08 * k, 0.3)],
+            // (By way of its knees.)
+            Way::Front => [(0.02 + 0.15 * k, 0.32), (0.44 + 0.16 * (1.0 - k), 0.36)],
+        }
+    }
+}
+
+/// How low it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Low {
+    /// Its hips' way from where they are as it stands, own px.
+    pub by: P,
+    /// 0..1: how much something other than its feet holds it up, and how much
+    /// that is the ground, no seat.
+    pub held: f64,
+    pub down: f64,
+    /// 0..1, for cloth: how much it is sat on, how much lies over its legs,
+    /// and how much of that goes with shins that are behind it.
+    pub sits: f64,
+    pub laps: f64,
+    pub kneels: f64,
+    /// 0..1: how much its hands rest on its legs.
+    pub rests: f64,
+    /// Degrees its trunk leans forward.
+    pub lean: f64,
+    /// Radians it lies back (below 0: on its front).
+    pub lies: f64,
+    /// The height of what it is on, own px (below 0: above where it stands).
+    pub ground: f64,
+}
+
+/// How far it got from one way to be low to another, each part of it.
+#[derive(Clone, Copy)]
+struct Gone {
+    across: f64,
+    down: f64,
+    lies: f64,
+    rests: f64,
+}
+
+impl Gone {
+    /// All of it as far.
+    fn all(w: f64) -> Gone {
+        Gone {
+            across: w,
+            down: w,
+            lies: w,
+            rests: w,
+        }
+    }
+}
+
+impl Low {
+    fn to(self, o: Low, w: Gone) -> Low {
+        let of = |a: f64, b: f64, w: f64| a + (b - a) * w;
+        Low {
+            by: [of(self.by[0], o.by[0], w.across), of(self.by[1], o.by[1], w.down)],
+            held: of(self.held, o.held, w.down),
+            down: of(self.down, o.down, w.down),
+            sits: of(self.sits, o.sits, w.down),
+            laps: of(self.laps, o.laps, w.down),
+            kneels: of(self.kneels, o.kneels, w.down),
+            rests: of(self.rests, o.rests, w.rests),
+            lean: of(self.lean, o.lean, w.down),
+            lies: of(self.lies, o.lies, w.lies),
+            ground: of(self.ground, o.ground, w.down),
+        }
+    }
+}
+
+/// Where a leg is as it is low: its end (as it is upright), whether that is
+/// away from where it stands (0..1), its foot's turn, and how long its bones
+/// look.
+struct Folded {
+    to: P,
+    moves: f64,
+    pitch: f64,
+    short: [f64; 2],
+}
+
+/// How far to the side a bone of length `long` ends that goes `down` so far.
+fn side_of(long: f64, down: f64) -> f64 {
+    (long * long - down * down).max(0.0).sqrt()
+}
+
+impl Rig {
+    /// The things it does that have it low, in turn.
+    fn lows(&self) -> impl Iterator<Item = (&Act, Way)> {
+        self.acts.iter().filter_map(|a| Some((a, a.way?)))
+    }
+
+    /// Whether it lies at all.
+    pub fn lies(&self) -> bool {
+        self.lows().any(|(_, way)| way.lies())
+    }
+
+    /// Whether bone `b` is cloth that hangs, but over no leg (a coat's tails,
+    /// a cape), on a figure that gets so low that it lies on the ground.
+    pub(super) fn tail(&self, b: usize) -> bool {
+        let bone = &self.bones[b];
+        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0 && bone.tip.is_some();
+        cloth && self.lows().any(|(_, way)| way != Way::Seat) && !self.skirt(b)
+    }
+
+    /// How low it is at `t`.
+    pub(super) fn low(&self, t: f64) -> Low {
+        self.lows()
+            .fold(Low::default(), |was, (a, way)| self.lowers(a, way, t, was))
+    }
+
+    /// How far all of it is turned as it lies (radians, as it faces right),
+    /// and about which point of it.
+    pub(super) fn lying(&self, t: f64) -> Option<(f64, P)> {
+        if !self.lies() {
+            return None;
+        }
+        let low = self.low(t);
+        (low.lies != 0.0).then(|| (-low.lies, add(self.parts.hip, low.by)))
+    }
+
+    /// How much of the way down to its bed it sits down first: all of it that
+    /// it doesn't lie, unless it is down already.
+    fn first(way: Way, was: Low) -> f64 {
+        match way {
+            Way::Back => 0.45 * (1.0 - was.held),
+            _ => 0.0,
+        }
+    }
+
+    /// How low `a` has it at `t`, from how it was without.
+    fn lowers(&self, a: &Act, way: Way, t: f64, was: Low) -> Low {
+        let (there, back) = a.on_its_way(t);
+        if there <= 0.0 {
+            return was;
+        }
+        let first = Rig::first(way, was);
+        let sat = if first > 0.0 { (there / first).min(1.0) } else { there };
+        let lies = match way {
+            Way::Back => soft((there - 0.9 * first) / (1.0 - 0.9 * first)),
+            Way::Front => soft((there - 0.15) / 0.85),
+            _ => soft(there / 0.6),
+        };
+        let gets = Gone {
+            across: smooth(sat / 0.85),
+            down: soft((sat - 0.06) / 0.94),
+            lies,
+            rests: match way {
+                Way::Seat => smooth((there - 0.45) / 0.5),
+                _ => smooth((there - 0.5) / 0.5),
+            },
+        };
+        let goal = self.goal(a, way, t);
+        let mut now = was.to(goal, gets);
+        // (On its front by way of its knees.)
+        let knees = (way == Way::Front).then(|| self.on_knees(&goal));
+        if let Some(knees) = knees.filter(|_| was.held < 1.0) {
+            let (a, b) = (there / 0.5, (there - 0.4) / 0.6);
+            let gets = Gone {
+                across: smooth(a / 0.85),
+                down: soft((a - 0.06) / 0.94),
+                lies: 0.0,
+                rests: 0.0,
+            };
+            let on = Gone {
+                across: soft(b / 0.9),
+                down: soft(b),
+                lies: soft(b),
+                rests: 0.0,
+            };
+            now = was.to(knees, gets).to(goal, on).to(now, Gone::all(was.held));
+        }
+        // (To turn over it gets on its knees.)
+        let front = |low: &Low| (-low.lies / FRAC_PI_2).clamp(0.0, 1.0);
+        let over = (front(&goal) * (1.0 - was.kneels) - front(&was) * (1.0 - goal.kneels)).abs();
+        // (And off the ground a little to fold its legs another way.)
+        let over = over.max(0.4 * (goal.kneels - was.kneels).abs()) * was.held;
+        if over > 0.0 {
+            let half = 0.5 * self.parts.leg.max(1e-9);
+            let high = |low: &Low| (low.ground - self.parts.hip[1] - low.by[1]) / half;
+            let lies = (1.0 - high(&was).min(high(&goal))).clamp(0.0, 1.0);
+            now.by[1] -= 0.9 * half * over * lies * bump(there);
+        }
+        if back <= 0.0 {
+            return now;
+        }
+        // (From its bed it sits up first, or gets on its knees.)
+        let up = if way.lies() {
+            ((back - 0.4) / 0.6).max(0.0)
+        } else {
+            back
+        };
+        if let Some(knees) = knees {
+            now = now.to(knees, Gone::all(soft(back / 0.5)));
+        }
+        let gone = Gone {
+            across: smooth((up - 0.2) / 0.7),
+            down: soft((up - 0.16) / 0.84),
+            lies: if knees.is_some() { 0.0 } else { soft(back / 0.55) },
+            // (Its hands leave its legs before they fold under it.)
+            rests: match way {
+                Way::Seat => smooth((back - 0.3) / 0.35),
+                _ => smooth(back / 0.4),
+            },
+        };
+        now.to(Low::default(), gone)
+    }
+
+    /// How low it is on its knees, about to lie on its front as `goal` has it
+    /// (its knees stay where they are, its hips go on ahead of them).
+    fn on_knees(&self, goal: &Low) -> Low {
+        let thigh = self.thigh();
+        Low {
+            by: [
+                goal.by[0] - 0.9 * thigh,
+                goal.ground - (0.97 + KNEE) * thigh - self.parts.hip[1],
+            ],
+            kneels: 1.0,
+            lean: 14.0,
+            lies: 0.0,
+            ..*goal
+        }
+    }
+
+    /// How long its thighs are.
+    fn thigh(&self) -> f64 {
+        let leg = self.parts.legs.first();
+        leg.and_then(|b| self.leg_bones(*b)).map_or(1.0, |l| l.0)
+    }
+
+    /// How low `a` has it, once it is there.
+    fn goal(&self, a: &Act, way: Way, t: f64) -> Low {
+        let p = &self.parts;
+        let (thigh, shin) = p.legs.first().and_then(|b| self.leg_bones(*b)).unwrap_or((1.0, 1.0));
+        let rump = self.rump();
+        let to = a.to.as_ref().and_then(|s| self.upright_at(s, t));
+        let on = to.map_or(0.0, |p| p[1]);
+        let turn = a.turn.as_ref().and_then(|p| p.eval(t)).and_then(|v| v.first().copied());
+        let turn = turn.unwrap_or(0.0);
+        // (Where no place is said it stays about where it stands.)
+        let x = |back: f64| to.map_or(p.hip[0] - back * thigh, |p| p[0]);
+        let hips = match way {
+            // (No seat said: one as high as its knees, right behind it.)
+            Way::Seat => {
+                let on = to.unwrap_or([p.hip[0] - 0.9 * thigh, -(shin + p.ankle) + rump]);
+                [on[0], on[1] - rump]
+            }
+            Way::Crossed => [x(0.35), on - rump],
+            Way::Ahead => [x(0.45), on - rump],
+            Way::Heels => [x(0.0), on - rump - 0.18 * thigh],
+            Way::Knees => [x(0.0), on - (0.995 + KNEE) * thigh],
+            Way::Knee => [x(0.0), on - (0.985 + KNEE) * thigh],
+            Way::Squat => {
+                let feet = to.map_or(0.0, |p| p[0]) + self.feet_middle();
+                [feet - 0.42 * thigh, on - (0.42 * thigh).max(rump + 0.1 * thigh)]
+            }
+            // (On the back of its hips, or their corner.)
+            Way::Back | Way::Front => {
+                let flat = turn.to_radians();
+                let back = if way == Way::Back { 0.5 } else { -0.9 };
+                [x(back), on - self.depth() * flat.cos() - rump * flat.sin().abs()]
+            }
+        };
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let seated = matches!(way, Way::Seat | Way::Crossed | Way::Ahead);
+        Low {
+            by: sub(hips, p.hip),
+            held: 1.0,
+            down: flag(way != Way::Seat),
+            sits: flag(seated),
+            laps: 1.0,
+            kneels: flag(matches!(way, Way::Heels | Way::Knees)),
+            rests: flag(seated || matches!(way, Way::Heels | Way::Squat | Way::Knee)),
+            lean: match way {
+                Way::Crossed => 5.0 + turn,
+                Way::Squat => 20.0 + turn,
+                Way::Knee => 3.0 + turn,
+                Way::Back | Way::Front => 0.0,
+                _ => turn,
+            },
+            lies: match way {
+                Way::Back => FRAC_PI_2 - turn.to_radians(),
+                Way::Front => turn.to_radians() - FRAC_PI_2,
+                _ => 0.0,
+            },
+            ground: if way == Way::Seat { 0.0 } else { on },
+        }
+    }
+
+    /// Halfway between where its feet stand, from where it does.
+    fn feet_middle(&self) -> f64 {
+        let legs = &self.parts.legs;
+        let ends = legs.iter().filter_map(|b| Some(self.lower(*b)?.1[0]));
+        ends.sum::<f64>() / legs.len().max(1) as f64
+    }
+
+    /// A place of the scene in the figure's own space, as that is while it
+    /// doesn't lie.
+    fn upright_at(&self, p: &Param, t: f64) -> Option<P> {
+        let v = p.eval(t)?;
+        Some(self.upright([*v.first()?, *v.get(1)?], t))
+    }
+
+    /// How far its hips are from what it sits on.
+    pub(super) fn rump(&self) -> f64 {
+        let hips = self.parts.legs.first().and_then(|b| self.bones[*b].parent);
+        let told = hips.and_then(|b| self.bones[b].tip);
+        told.map_or(0.13 * self.parts.leg, |tip| tip[1] - self.parts.hip[1])
+    }
+
+    /// How far its back is from the middle of its trunk.
+    fn depth(&self) -> f64 {
+        let trunk = self.parts.spine.last();
+        let told = trunk.and_then(|s| self.bones[s.0].tip);
+        told.map_or(0.2 * self.parts.leg, |tip| (tip[0] - self.parts.hip[0]).abs())
+    }
+
+    /// Where a hand with nothing to do is as it lies (own px), and how much:
+    /// on its belly, beside it, or, on its front, before its shoulders.
+    pub(super) fn lies_with(&self, side: usize, arm: usize, body: &Body, low: &Low) -> Option<End> {
+        let much = (low.lies.abs() / FRAC_PI_2).min(1.0);
+        let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
+        let hips = add(self.parts.hip, low.by);
+        let long = self.parts.arm;
+        let to = match (low.lies > 0.0, side) {
+            (true, 0) => [hips[0] + 0.85 * self.depth(), hips[1] - 0.24 * self.parts.leg],
+            (true, _) => [shoulder[0], shoulder[1] + 0.98 * long],
+            // Its elbow and forearm on the ground before it.
+            (false, _) => {
+                let up = add(hips, turned(sub(shoulder, hips), -low.lies));
+                let (over, on) = (0.12 * long, low.ground - 0.12 * long);
+                let (upper, fore) = self.leg_bones(arm).unwrap_or((0.5 * long, 0.5 * long));
+                // (Its elbow under its shoulder, as it props itself up.)
+                let high = self.depth() - (self.bones[arm].pivot[0] - self.parts.hip[0]) - over;
+                let elbow = side_of(upper, high) * smooth(1.0 - 3.0 * (1.0 - much));
+                let ahead = elbow + fore + 0.03 * long;
+                add(hips, turned(sub([up[0] + ahead, on], hips), low.lies))
+            }
+        };
+        (much > 0.0).then_some(End { to, much, pitch: None })
+    }
+
+    /// Where a hand with nothing to do is, and how much, as it rests at `on`:
+    /// the same, or on the ground, where it would hang into that as its body
+    /// gets low.
+    pub(super) fn off_the_ground(
+        &self,
+        arm: usize,
+        on: Option<(P, f64)>,
+        body: &Body,
+        low: &Low,
+        t: f64,
+    ) -> Option<(P, f64)> {
+        if low.down <= 0.0 {
+            return on;
+        }
+        let long = self.parts.arm;
+        let hips = add(self.parts.hip, low.by);
+        let (fore, palm) = self.grasps(arm, &body.turn, t)?;
+        let (joint, turn) = self.joint(fore, body, 0.0, [0.0; 2]);
+        let hangs = add(joint, turned(sub(palm, self.bones[fore].pivot), turn));
+        let (to, much) = on.unwrap_or((hangs, 0.0));
+        let mut at = add(hips, turned(sub(mid(hangs, to, much), hips), -low.lies));
+        let (up, near) = (low.ground - 0.06 * long - at[1], 0.12 * long);
+        at[1] -= 0.5 * ((up * up + near * near).sqrt() - up);
+        let at = add(hips, turned(sub(at, hips), low.lies));
+        let down = smooth(low.down / 0.4);
+        Some((mid(to, at, down), much + (1.0 - much) * down))
+    }
+
+    /// Where a leg is once it is low, by its place among them: 0 is the far
+    /// one, its top at `hip`.
+    fn leg_low(&self, way: Way, b: usize, k: usize, low: &Low, stand: Stand, shift: f64) -> Folded {
+        let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
+        let top = turned(sub(self.bones[b].pivot, self.parts.hip), -low.lies);
+        let hip = add(add(self.parts.hip, low.by), top);
+        let far = k == 0;
+        let on = low.ground;
+        let (high, ankle) = (on - hip[1], self.parts.ankle);
+        // A leg folded on the ground: its knee so high, its end behind that.
+        let folded = |knee: f64, end: f64, short: [f64; 2], pitch: f64| {
+            let (thigh, shin) = (thigh * short[0], shin * short[1]);
+            let x = hip[0] + side_of(thigh, high - knee) - side_of(shin, knee - end);
+            Folded {
+                to: [x, on - end],
+                moves: 1.0,
+                pitch: pitch.to_radians(),
+                short,
+            }
+        };
+        let straight = |much: f64, end: f64, pitch: f64| {
+            let long = much.abs() * (thigh + shin);
+            Folded {
+                to: [hip[0] + much.signum() * side_of(long, high - end), on - end],
+                moves: 1.0,
+                pitch: pitch.to_radians(),
+                short: [1.0; 2],
+            }
+        };
+        // (On its heel.)
+        let heel = (1.4 * ankle).max(0.1 * thigh);
+        match way {
+            Way::Seat => {
+                let (to, moves) = self.footing(b, hip, stand);
+                Folded {
+                    to: mid(stand.to, to, moves),
+                    moves,
+                    pitch: 0.0,
+                    short: [1.0; 2],
+                }
+            }
+            Way::Crossed if far => folded(0.44 * thigh, ankle.max(0.12 * thigh), [0.88, 0.62], 6.0),
+            Way::Crossed => folded(0.36 * thigh, FOOT * thigh, [0.92, 0.7], 165.0),
+            Way::Heels | Way::Knees => folded(KNEE * thigh, FOOT * thigh, [1.0; 2], 172.0),
+            Way::Knee if far => folded(KNEE * thigh, (0.5 * thigh).min(0.6 * shin), [1.0; 2], 72.0),
+            Way::Knee => Folded {
+                to: [hip[0] + 0.97 * side_of(thigh, high - shin - ankle), on - ankle],
+                moves: 1.0,
+                pitch: 0.0,
+                short: [1.0; 2],
+            },
+            Way::Squat => Folded {
+                to: [stand.to[0] + shift, stand.to[1] + on],
+                moves: 1.0,
+                pitch: stand.pitch,
+                short: [1.0; 2],
+            },
+            Way::Ahead => straight(if far { 0.965 } else { 0.985 }, heel, if far { -60.0 } else { -68.0 }),
+            Way::Back => straight(if far { 0.985 } else { 0.992 }, heel, if far { -58.0 } else { -66.0 }),
+            // (Its knees on the ground, behind it as far as it is low.)
+            Way::Front => {
+                let flat = (low.lies.abs() / FRAC_PI_2).min(1.0);
+                let leg = folded(KNEE * thigh, FOOT * thigh, [1.0; 2], 172.0 - 20.0 * flat);
+                let behind = 2.0 * side_of(thigh, high - KNEE * thigh);
+                Folded {
+                    to: [leg.to[0] - behind, leg.to[1]],
+                    ..leg
+                }
+            }
+        }
+    }
+
+    /// How high a leg's end is at least, with its foot turned by `a`: its toes
+    /// or its heel don't go into the ground.
+    fn toes(&self, b: usize, a: f64) -> f64 {
+        let ankle = self.parts.ankle;
+        let (toe, heel) = self.sole(b).unwrap_or((0.0, 0.0));
+        let (sin, cos) = a.sin_cos();
+        (0.8 * toe * sin).max(-heel * sin) + ankle * cos
+    }
+
+    /// Where a leg's end is on its way from one way it is low to another: its
+    /// knee and hip turn from how the one has them to how the other does (its
+    /// end may pass its hip on a straight line), and it stays off the ground.
+    fn folds(&self, b: usize, from: (&Low, &Folded), to: (&Low, &Folded), now: &Low, x: f64) -> P {
+        let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
+        let bend = self.bones[b].bend.unwrap_or(1.0);
+        let top = |low: &Low| {
+            let of = sub(self.bones[b].pivot, self.parts.hip);
+            add(add(self.parts.hip, low.by), turned(of, -low.lies))
+        };
+        let of = |(low, leg): (&Low, &Folded)| {
+            let [a, b] = leg.short;
+            let (_, upper, lower) = two_bones(top(low), leg.to, thigh * a, shin * b, bend);
+            // (Legs go down, ahead or behind: never round over the head.)
+            let upper = (upper + 2.0).rem_euclid(TAU) - 2.0;
+            let fold = (bend * (lower - upper) + 1.0).rem_euclid(TAU) - 1.0;
+            [upper, fold, thigh * a, shin * b, low.ground - leg.to[1]]
+        };
+        let (a, b) = (of(from), of(to));
+        let [upper, fold, thigh, shin, high] = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * x);
+        let lower = upper + bend * fold;
+        let end = [
+            thigh * upper.cos() + shin * lower.cos(),
+            thigh * upper.sin() + shin * lower.sin(),
+        ];
+        let end = add(top(now), end);
+        [end[0], end[1].min(now.ground - high)]
+    }
+
+    /// Where a leg's end is once it sits on a seat with the leg's top at
+    /// `hip`, and how far that is from where it stands.
+    fn footing(&self, b: usize, hip: P, stand: Stand) -> (P, f64) {
+        let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
+        // Under its knee; on a low seat, further out.
+        let high = stand.to[1] - hip[1];
+        // On a seat so high that its thighs would slope down more than this
+        // to get its feet to the ground, they stay on the seat and its feet
+        // hang under its knees: it doesn't stand in a tall stool.
+        let (cos, sin) = (PERCH.cos(), PERCH.sin());
+        if high > shin + thigh * sin {
+            let to = [hip[0] + thigh * cos + 0.04 * shin, hip[1] + shin + thigh * sin];
+            return (to, 1.0);
+        }
+        let out = (thigh * thigh - (high - shin) * (high - shin)).max(0.0).sqrt();
+        let low = (1.0 - high / shin).clamp(0.0, 1.0);
+        let to = [hip[0] + out + 0.04 * shin + 0.42 * shin * low, stand.to[1]];
+        // Feet that are about there stay.
+        let far = (to[0] - stand.to[0]).abs() / self.parts.leg.max(1.0);
+        (to, smooth((far - 0.1) / 0.12))
+    }
+
+    /// Has the body as low at `t` as what it does until `a` has it, which is
+    /// the next of that: `was` is how the last left it. Its legs too.
+    pub(super) fn gets_low(&self, a: &Act, t: f64, was: Low, body: &mut Body, stands: &[Option<Stand>]) -> Low {
+        let Some(way) = a.way else { return was };
+        let (there, back) = a.on_its_way(t);
+        if there <= 0.0 {
+            return was;
+        }
+        let now = self.lowers(a, way, t, was);
+        let first = Rig::first(way, was);
+        // It gives a little as it lands.
+        let sat = if first > 0.0 {
+            a.at - (1.0 - first) * a.before
+        } else {
+            a.at
+        };
+        let land = (t - sat) / 0.32;
+        let give = match a.at.is_finite() && !matches!(way, Way::Squat | Way::Front) {
+            true => 0.02 * self.parts.leg * bump(land) * (1.0 - land.clamp(0.0, 1.0)) * (1.0 - was.held),
+            false => 0.0,
+        };
+        body.whole = add(body.whole, [now.by[0] - was.by[0], now.by[1] - was.by[1] + give]);
+        body.held_up = (body.held_up + now.held - was.held).clamp(0.0, 1.0);
+        // It leans forward to sit down, and before it gets up.
+        let mut lean = now.lean - was.lean;
+        let much = way.leans();
+        if a.at.is_finite() && much > 0.0 {
+            let b = sat - (a.at - a.before);
+            let s = sat - b;
+            let down = keyed(
+                t,
+                &[
+                    (s, 0.0, Both),
+                    (s + 0.56 * b, 30.0, Both),
+                    (sat, 9.0, Out),
+                    (sat + 0.28, -3.0, Both),
+                    (sat + 0.7, 0.0, Both),
+                ],
+            );
+            lean += down * much * (1.0 - was.held);
+        }
+        if a.until.is_finite() {
+            let late = if way.lies() { 0.4 * a.after } else { 0.0 };
+            let (s, b) = (a.until + late, a.after - late);
+            let up = keyed(
+                t,
+                &[
+                    (s, 0.0, Both),
+                    (s + 0.36 * b, 36.0, Both),
+                    (s + 0.74 * b, 16.0, Both),
+                    (s + b, 0.0, Both),
+                ],
+            );
+            lean += up * much;
+        }
+        self.leans(body, lean, 0.6, 0.75);
+        // Its legs, once it is there: the whole of it as low as `a` has it.
+        // (On its front, with its knees where they are on the way there.)
+        let goal = match way {
+            Way::Front => now,
+            _ => self.goal(a, way, t),
+        };
+        let shift = match (way, a.to.as_ref().and_then(|s| self.upright_at(s, t))) {
+            (Way::Squat, Some(to)) => to[0],
+            _ => 0.0,
+        };
+        for (k, &b) in self.parts.legs.iter().enumerate() {
+            let Some(stand) = stands[b] else { continue };
+            // (The far one first.)
+            let k = match self.bones[b].leg {
+                Some(Leg::Far) => 0,
+                Some(Leg::Near) => 1,
+                _ => k,
+            };
+            let leg = self.leg_low(way, b, k, &goal, stand, shift);
+            let [(goes, long), (comes, short)] = way.steps(k, first);
+            // (Down already, its legs go as its hips do.)
+            let (goes, long) = (
+                goes + (0.15 + 0.1 * k as f64 - goes) * was.held,
+                long + (0.6 - long) * was.held,
+            );
+            let (out, high) = step((there - goes) / long);
+            let (home, high2) = step((back - comes) / short);
+            let bones = [b, self.child[b].unwrap_or(b)];
+            let last = body.ends[b];
+            let from = Folded {
+                to: last.map_or(stand.to, |e| e.to),
+                moves: 0.0,
+                pitch: last.and_then(|e| e.pitch).unwrap_or(stand.pitch),
+                short: bones.map(|b| body.short[b]),
+            };
+            // (Down already, it slides them, and folds them on the way.)
+            let moves = leg.moves * (1.0 - was.held);
+            let up = 0.06 * self.parts.leg * (moves * high + leg.moves * high2);
+            let mut to = mid(from.to, leg.to, out);
+            if was.held > 0.0 && last.is_some() {
+                to = mid(to, self.folds(b, (&was, &from), (&goal, &leg), &now, out), was.held);
+            }
+            let of = |a: f64, b: f64, w: f64| a + (b - a) * w;
+            let pitch = match way {
+                // (On its way to a seat a foot is flat.)
+                Way::Seat if last.is_none() => leg.pitch,
+                _ => of(of(from.pitch, leg.pitch, out), stand.pitch, home),
+            };
+            // (From the ground, only as it stands: its feet go in no floor.)
+            let left = if way == Way::Seat { 0.15 } else { 0.03 };
+            let much = smooth(there / 0.12).max(last.map_or(0.0, |e| e.much));
+            let much = much * (1.0 - smooth((back - 1.0 + left) / left));
+            let mut to = sub(mid(to, stand.to, home), [0.0, up]);
+            if way != Way::Seat {
+                let high = now.ground - self.parts.hip[1] - now.by[1];
+                to[1] = to[1].min(now.ground - self.toes(b, pitch).min(0.6 * high));
+            }
+            body.ends[b] = (much > 0.0).then_some(End {
+                to,
+                much,
+                pitch: Some(pitch),
+            });
+            for (k, bone) in bones.into_iter().enumerate() {
+                body.short[bone] = of(of(from.short[k], leg.short[k], out), 1.0, home);
+            }
+        }
+        now
+    }
+
+    /// All that has it low at `t`, on a body that does nothing else.
+    pub(super) fn all_low(&self, t: f64, body: &mut Body, stands: &[Option<Stand>]) {
+        self.lows()
+            .fold(Low::default(), |was, (a, _)| self.gets_low(a, t, was, body, stands));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::acts::tests::{does, feet, flows, jumps, near};
+    use super::super::tests::{close, spot};
+    use super::*;
+
+    /// All ways to be low but on a seat.
+    const LOW: [&str; 8] = [
+        r#""do":"sit","how":"floor""#,
+        r#""do":"sit","how":"heels""#,
+        r#""do":"sit","how":"out""#,
+        r#""do":"kneel""#,
+        r#""do":"kneel","how":"one""#,
+        r#""do":"squat""#,
+        r#""do":"lie""#,
+        r#""do":"lie","how":"front""#,
+    ];
+
+    fn hip(r: &Rig, t: f64) -> P {
+        spot(r, "hips", [0.0, -100.0], t)
+    }
+
+    fn knee(r: &Rig, t: f64) -> P {
+        spot(r, "shin_n", [0.0, -50.0], t)
+    }
+
+    #[test]
+    fn it_gets_down_on_the_ground_and_up_again() {
+        for (k, act) in LOW.iter().enumerate() {
+            for gait in ["none", "idle"] {
+                let r = does(
+                    &format!(r#""gait":"{gait}","position":[500,800]"#),
+                    &format!(r#"{{{act},"at":3,"until":5}}"#),
+                );
+                close(hip(&r, 0.5), [500.0, 700.0], 0.2);
+                close(hip(&r, 7.5), [500.0, 700.0], 0.2);
+                for t in [3.0, 4.0, 4.9] {
+                    let low = hip(&r, t)[1];
+                    // On its knees it is as high as a thigh.
+                    let high = if act.contains("kneel") {
+                        740.0..745.0
+                    } else {
+                        760.0..792.0
+                    };
+                    assert!(high.contains(&low), "{act}: {low}");
+                }
+                // Nothing of it is ever in the ground, no knee, no foot, no
+                // hand.
+                for t in (0..80).map(|k| 0.1 * k as f64) {
+                    let all = feet(&r, t).into_iter().chain([knee(&r, t), near(&r, t)]);
+                    for (k, p) in all.enumerate() {
+                        assert!(p[1] < 801.0, "{act} at {t}, {k}: {p:?}");
+                    }
+                }
+                for t in [0.9, 7.2] {
+                    for foot in feet(&r, t) {
+                        close(foot, [500.0, 800.0], 0.4);
+                    }
+                }
+                flows(&r, 0.6, 7.6, 2.8);
+                assert_eq!(jumps(&r, 0.6, 7.6), Vec::new(), "{act} {k}");
+            }
+        }
+    }
+
+    /// From the start it is so, and nothing of it settles.
+    #[test]
+    fn low_from_the_start_it_is_still() {
+        for act in LOW {
+            let r = does("", &format!("{{{act}}}"));
+            let (a, b) = (r.at(0.0), r.at(3.0));
+            let off = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-9, "{act}: {off}");
+        }
+    }
+
+    #[test]
+    fn it_lies_with_its_head_behind_it_and_reaches_and_looks_from_there() {
+        for (flip, s) in [(false, 1.0), (true, -1.0)] {
+            let r = does(
+                &format!(
+                    r#""flip":{flip},"position":[500,800],"reach_arm":[{},700]"#,
+                    500.0 - s * 40.0
+                ),
+                r#"{"do":"lie","to":[520,740]}"#,
+            );
+            let head = spot(&r, "head", [0.0, -170.0], 1.0);
+            close(head, [520.0 - s * 70.0, 720.0], 0.5);
+            let [far, near_foot] = feet(&r, 1.0);
+            for foot in [far, near_foot] {
+                assert!(
+                    s * (foot[0] - 520.0) > 96.0 && (730.0..740.0).contains(&foot[1]),
+                    "{foot:?}"
+                );
+            }
+            close(near(&r, 1.0), [500.0 - s * 40.0, 700.0], 0.5);
+        }
+        // Its back up from flat, its legs still are.
+        let r = does("", r#"{"do":"lie","turn":40}"#);
+        let head = sub(spot(&r, "head", [0.0, -170.0], 1.0), hip(&r, 1.0));
+        close(
+            head,
+            [-70.0 * 50f64.to_radians().sin(), -70.0 * 50f64.to_radians().cos()],
+            0.5,
+        );
+        assert!(feet(&r, 1.0)[1][1] > -8.0);
+        // On its front, the head is where it faces, and its knees where it
+        // got on them.
+        let r = does("", r#"{"do":"lie","how":"front"}"#);
+        let head = spot(&r, "head", [0.0, -170.0], 1.0);
+        close(head, [115.0, -20.0], 0.5);
+        assert!(knee(&r, 1.0)[0].abs() < 5.0 && knee(&r, 1.0)[1] < -5.0);
+        assert!(feet(&r, 1.0).iter().all(|f| (-56.0..-48.0).contains(&f[0])));
+    }
+
+    /// One low thing after another, it doesn't get up in between: the last
+    /// needs no end.
+    #[test]
+    fn it_goes_from_one_low_way_to_the_next() {
+        for a in LOW {
+            for b in LOW.into_iter().chain([r#""do":"sit","to":[-24,-50]"#]) {
+                let r = does("", &format!(r#"{{{a}}},{{{b},"at":3}}"#));
+                let only = does("", &format!("{{{b}}}"));
+                let off = |t: f64| {
+                    let (x, y) = (r.at(t), only.at(t));
+                    x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+                };
+                assert!(off(6.0) < 1e-6, "{a}, {b}: {}", off(6.0));
+                let highest = (0..60).map(|k| hip(&r, 0.1 * k as f64)[1]).fold(f64::MAX, f64::min);
+                assert!(highest > -85.0, "{a}, {b}: it got up to {highest}");
+                assert_eq!(jumps(&r, 0.2, 5.0), Vec::new(), "{a}, {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn cloth_behind_a_low_figure_lies_on_the_ground() {
+        let cape = r#"{"id":"cape","parent":"torso","pivot":[0,-155],"tip":[0,-5],"hang":0.7,"source":"a"}"#;
+        let drape = |acts: &str, t: f64| {
+            let r = does("", &format!("{cape},{acts}"));
+            assert_eq!(r.draped().count(), 1);
+            r.at(t)[ROOT + PER_BONE * r.bones().count()..][..PER_DRAPE].to_vec()
+        };
+        let act = r#"{"do":"sit","how":"floor","at":3}"#;
+        // Standing it is as drawn; on the ground it goes down that far, and
+        // then along it, behind.
+        assert_eq!(drape(act, 0.5)[13], 0.0);
+        let d = drape(act, 4.0);
+        assert!((d[13], d[7]) == (1.0, 1.0) && (40.0..80.0).contains(&d[2]), "{d:?}");
+        assert!((d[4] + FRAC_PI_2).abs() < 0.2, "{d:?}");
+        // On a chair it hangs as it is drawn.
+        let r = does("", &format!(r#"{cape},{{"do":"sit","to":[-48,-50]}}"#));
+        assert_eq!(r.draped().count(), 0);
+    }
+}

@@ -115,7 +115,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "tip",
                 "vec2",
                 "the next bone's pivot",
-                "the lower bone of an arm or leg: where it ends (wrist, sole) px; a hand: its palm; the hips: the point they sit on",
+                "the lower bone of an arm or leg: where it ends (wrist, sole) px; a hand: its palm; the hips: the point they sit on; the trunk: a point of its back, what it lies on",
             ),
             (
                 "angle",
@@ -195,14 +195,14 @@ pub(super) const OPS: &[OpSchema] = &[
             ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
             (
                 "do",
-                "enum(sit|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
+                "enum(sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
                 "",
                 "something it does, by the moment `at`: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)",
             ),
             (
                 "at",
                 "number",
-                "sit, crouch, hold: from the start",
+                "sit, kneel, squat, lie, crouch, hold: from the start",
                 "a `do`: s, the moment that counts: it touches the seat, takes or leaves the thing, gets there with it, lets go of it, leaves the ground (0: sat or holding it from the first frame)",
             ),
             (
@@ -222,8 +222,8 @@ pub(super) const OPS: &[OpSchema] = &[
             (
                 "to",
                 "text|number[]",
-                "pick_up: where `what` is; sit: a seat right behind it",
-                "a `do`: a point, by name or [x, y]: the top of the seat, the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)",
+                "pick_up: where `what` is; sit: a seat right behind it; on the ground: where it stands",
+                "a `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)",
             ),
             (
                 "along",
@@ -241,7 +241,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "turn",
                 "number",
                 "as such a thing is used",
-                "bring: degrees what it holds is turned there, from upright: a cup tips to a mouth, a jug over what it fills",
+                "bring: degrees what it holds is turned there, from upright: a cup tips to a mouth, a jug over what it fills. sit, kneel, squat: degrees its trunk leans forward (below 0: back); lie: how far its back is up from flat (on pillows: 40)",
             ),
             ("lands", "number", "0.6 s later", "throw: s, when it lands"),
             ("arc", "number", "as it would fall", "throw: px it rises on its way"),
@@ -271,9 +271,9 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "how",
-                "enum(over|under)",
-                "over",
-                "throw: over the shoulder, or tossed from below",
+                "enum(over|under|chair|floor|heels|out|both|one|back|front)",
+                "over; chair; both; back",
+                "throw: over the shoulder, or tossed from below (under). sit: on a chair (or any seat `to` is), on the floor with its legs crossed, on its heels, or on the ground with its legs out. kneel: on both knees, or one. lie: on its back (its head to its left as it faces right), or its front. One after another it goes from one to the next: `{do: lie, to: bed}`, then `{do: sit, how: out, to: bed, at: 3}`: it sits up",
             ),
         ],
     },
