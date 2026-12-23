@@ -35,6 +35,8 @@ pub const PER_DRAPE: usize = 16;
 /// And after those, for each with other art while it holds something, the
 /// scale of its own art and of that.
 pub const PER_GRIP: usize = 4;
+/// And after those, for each that shows only while an arm is up, its scale.
+pub const PER_RAISED: usize = 2;
 
 /// Begins a param the engine gives a figure while a thing is stuck to one of
 /// its hands (`holds_arm_near`): 0..1, and that arm doesn't swing as it walks.
@@ -275,6 +277,8 @@ struct Bone {
     blinks: bool,
     mouth: bool,
     breath: f64,
+    /// The upper bone of an arm: this shows only while that is up.
+    raised: Option<usize>,
     turn: Option<Param>,
     shift: Option<Param>,
     reach: Option<(Param, Option<Param>)>,
@@ -309,6 +313,7 @@ impl Bone {
             blinks: false,
             mouth: false,
             breath: 0.0,
+            raised: None,
             turn: None,
             shift: None,
             reach: None,
@@ -438,7 +443,7 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
     "parent", "pivot", "tip", "angle", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink",
-    "mouth", "breath",
+    "mouth", "breath", "raised",
 ];
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
@@ -594,6 +599,13 @@ impl Rig {
                 (None, "torso" | "chest" | "body") => 1.0,
                 _ => 0.0,
             };
+            let raised = text(p, "raised").and_then(|name| {
+                if !place.contains_key(name) {
+                    let why = format!("`raised`: there is no bone `{name}`{}", near(name));
+                    bad.push(wrong(id, why, true));
+                }
+                place.get(name).copied()
+            });
             let bend = text(p, "bend").map(|b| if b == "back" { -1.0 } else { 1.0 });
             let pivot = pair(p, "pivot").unwrap_or([0.0; 2]);
             if !p.contains_key("pivot") && parent.is_some() {
@@ -627,6 +639,7 @@ impl Rig {
                 blinks: on(p, "blink").unwrap_or(false),
                 mouth: on(p, "mouth").unwrap_or(false),
                 breath,
+                raised,
                 turn: of("turn_"),
                 shift: of("move_"),
                 reach: of("reach_").map(|r| (r, of("reach_mix_"))),
@@ -651,8 +664,9 @@ impl Rig {
         for (b, _) in done.iter().enumerate().filter(|(_, d)| !**d) {
             bad.push(wrong(&out[b].id, "`parent`: these bones hold one another", true));
         }
+        // (An arm drawn again while it is up isn't the next bone of it.)
         let mut child = vec![None; out.len()];
-        for &b in &order {
+        for &b in order.iter().filter(|b| out[**b].raised.is_none()) {
             if let Some(p) = out[b].parent
                 && child[p].is_none()
             {
@@ -2589,7 +2603,25 @@ impl Rig {
                 false => [x, y, 0.0, 0.0],
             });
         }
+        for b in self.raised() {
+            let [x, y] = placed[b].scale;
+            let up = self.bones[b].raised.is_some_and(|arm| self.is_up(arm, &placed));
+            out.extend(if up { [x, y] } else { [0.0; 2] });
+        }
         out
+    }
+
+    /// The bones that show only while an arm is up, as their numbers come.
+    pub fn raised(&self) -> impl Iterator<Item = usize> {
+        (0..self.bones.len()).filter(|b| self.bones[*b].raised.is_some() && self.bones[*b].source.is_some())
+    }
+
+    /// Whether an arm is up: its upper bone past level, by the body it is on.
+    fn is_up(&self, arm: usize, placed: &[Placed]) -> bool {
+        const PAST: f64 = 0.2;
+        let turn = placed[arm].turn - self.bones[arm].parent.map_or(0.0, |p| placed[p].turn);
+        let way = sub(self.end(arm), self.bones[arm].pivot);
+        turned(way, turn)[1] < -PAST * length(way)
     }
 
     /// The bones with other art while they hold something, as their numbers
@@ -2894,6 +2926,47 @@ mod tests {
         assert!(
             (-60.0..-30.0).contains(&arm) && (-106.0..-60.0).contains(&fore),
             "{arm} {fore}"
+        );
+    }
+
+    #[test]
+    fn an_arm_drawn_again_shows_only_while_it_is_up() {
+        let of = |more: &str| {
+            let mut n = person(more);
+            let over = r#"{"id":"arm_over","parent":"arm","pivot":[0,-150],"source":"a","raised":"arm"}"#;
+            n.items.insert(4, serde_json::from_str(over).unwrap());
+            let (r, bad) = Rig::of(&n);
+            assert!(bad.is_empty(), "{bad:?}");
+            r.unwrap()
+        };
+        let shown = |more: &str| {
+            let r = of(more);
+            let all = r.at(0.0);
+            assert_eq!(all.len(), ROOT + PER_BONE * 12 + PER_RAISED);
+            all[ROOT + PER_BONE * 12..].to_vec()
+        };
+        for (turn, up) in [(0, 0.0), (-90, 0.0), (-120, 1.0), (-200, 1.0), (60, 0.0)] {
+            assert_eq!(shown(&format!(r#""turn_arm":{turn}"#)), [up, up], "{turn}");
+        }
+        // By the body it is on, however that lies.
+        assert_eq!(shown(r#""turn_arm":-60,"turn_torso":-80"#), [0.0, 0.0]);
+        assert_eq!(shown(r#""turn_arm":-120,"turn_torso":80"#), [1.0, 1.0]);
+        // The arm still ends in its lower bone, which gets where it reaches.
+        let r = of(r#""reach_arm":[30,-190],"lean":0"#);
+        assert_eq!(shown(r#""reach_arm":[30,-190],"lean":0"#), [1.0, 1.0]);
+        close(spot(&r, "fore", [0.0, -90.0], 0.0), [30.0, -190.0], 0.5);
+        close(
+            spot(&r, "arm_over", [0.0, -120.0], 0.0),
+            spot(&r, "arm", [0.0, -120.0], 0.0),
+            1e-9,
+        );
+        // An arm that isn't there is said.
+        let mut n = person("");
+        n.items[4].params.insert("raised".into(), Param::Text("wing".into()));
+        let (_, bad) = Rig::of(&n);
+        assert!(
+            bad.iter().any(|b| b.error && b.why.contains("no bone `wing`")),
+            "{bad:?}"
         );
     }
 

@@ -16313,6 +16313,20 @@
                       ],
                       "description": "a pose: its name; its other keys are bones and the degrees each turns"
                     },
+                    "raised": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`)"
+                    },
                     "rungs": {
                       "anyOf": [
                         {

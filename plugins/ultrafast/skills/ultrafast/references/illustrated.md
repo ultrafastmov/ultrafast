@@ -80,6 +80,10 @@ bones, back to front, then its poses, then what it does.
 
 - Names `arm_near`, `arm_far` and `leg` on the thighs are how it finds its
   limbs. A hand's `tip` is its palm; `with` is its fist.
+- Drawn under the head (a collar or a hood lies on it), an arm that goes up
+  would pass behind that: draw it again after the head, on a bone with
+  `raised` (`{ "id": "arm_over", "parent": "arm_near", "pivot": [0, -252],
+  "source": "arm", "raised": "arm_near" }`); it shows only while the arm is up.
 - `drape: 1` on skirts, robes, cloaks; `hang` on swords and braids; `lag` on
   tails and hair.
 - Walk with `gait: "walk"` and `travel` in px, and leave `stride` out: it steps

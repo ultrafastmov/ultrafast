@@ -8,7 +8,7 @@ use kurbo::{BezPath, PathEl, Point};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, ROOT, Rig};
+use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, PER_RAISED, ROOT, Rig};
 use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing, names_apart};
 
 pub fn used_by(doc: &Document) -> bool {
@@ -187,6 +187,7 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let slots: Vec<bool> = (0..bones.len()).map(|b| rig.is_slot(b)).collect();
     let draped: Vec<usize> = rig.draped().collect();
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
+    let raised: Vec<usize> = rig.raised().collect();
     let turns = n.params.contains_key("rotation") || rig.lies();
     // (from, len) of the numbers a param is.
     let of: Box<dyn Fn(usize, usize) -> Param> = if rig.moves() {
@@ -215,6 +216,7 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let mut known = HashMap::new();
     let drapes = ROOT + PER_BONE * bones.len();
     let gripping = drapes + PER_DRAPE * draped.len();
+    let raising = gripping + PER_GRIP * grips.len();
     for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
         let Some(mut source) = source else { continue };
         // (What a figure has is drawn in its place, as it is.)
@@ -241,6 +243,9 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
             let of = gripping + PER_GRIP * k;
             arts[0].2 = of;
             arts.push((format!("{id}/{name}/__with"), grips[k].1.clone(), of + 2));
+        }
+        if let Some(k) = raised.iter().position(|r| *r == b) {
+            arts[0].2 = raising + PER_RAISED * k;
         }
         for (name, source, scale) in arts {
             let mut t = node(
@@ -322,6 +327,29 @@ mod tests {
                 assert!(order.iter().any(|n| n == art), "{name}: {art} is not in {order:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_arm_drawn_again_has_a_size_only_while_it_is_up() {
+        let scale = |turn: f64| {
+            let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
+                "output": "o", "nodes": {"a": {"op": "solid"}, "b": {"op": "solid"}, "c": {"op": "solid"},
+                    "o": {"op": "rig", "params": {"turn_arm": turn}, "items": [
+                        {"id": "body", "pivot": [0, 0], "source": "a"},
+                        {"id": "arm", "parent": "body", "pivot": [0, -50], "tip": [0, -30], "source": "b"},
+                        {"id": "head", "parent": "body", "pivot": [0, -60], "source": "a"},
+                        {"id": "over", "parent": "arm", "pivot": [0, -50], "source": "b", "raised": "arm"},
+                        {"id": "hand", "parent": "arm", "pivot": [0, -30], "source": "b", "with": "c"}]}}});
+            let (d, problems) = expand(&Document::from_json(&text.to_string()).unwrap());
+            assert!(problems.is_empty(), "{problems:?}");
+            let of = |id: &str| d.nodes[id].params["scale"].eval(0.0).unwrap();
+            assert_eq!(
+                [of("o/arm"), of("o/hand"), of("o/hand/__with")],
+                [vec![1.0; 2], vec![1.0; 2], vec![0.0; 2]]
+            );
+            of("o/over")
+        };
+        assert_eq!([scale(-60.0), scale(-130.0)], [vec![0.0; 2], vec![1.0; 2]]);
     }
 
     #[test]

@@ -217,6 +217,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a bone: how much it moves with breath",
             ),
             (
+                "raised",
+                "text",
+                "",
+                "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`)",
+            ),
+            (
                 "pose",
                 "text",
                 "",
