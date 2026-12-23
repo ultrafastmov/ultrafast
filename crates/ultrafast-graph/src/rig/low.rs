@@ -15,6 +15,10 @@ const KNEE: f64 = 0.2;
 /// The same of an ankle whose foot lies on its top, or its side.
 const FOOT: f64 = 0.19;
 
+/// Of a leg's length: how far its hips are from what it sits on, where its
+/// art doesn't say.
+pub(super) const RUMP: f64 = 0.13;
+
 /// How it is low.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Way {
@@ -342,7 +346,8 @@ impl Rig {
             // (No seat said: one as high as its knees, right behind it.)
             Way::Seat => {
                 let on = to.unwrap_or([p.hip[0] - 0.9 * thigh, -(shin + p.ankle) + rump]);
-                [on[0], on[1] - rump]
+                // (What is thicker than usual gives a little on a seat.)
+                [on[0], on[1] - rump + 0.5 * (rump - RUMP * p.leg).max(0.0)]
             }
             Way::Crossed => [x(0.35), on - rump],
             Way::Ahead => [x(0.45), on - rump],
@@ -404,7 +409,7 @@ impl Rig {
     pub(super) fn rump(&self) -> f64 {
         let hips = self.parts.legs.first().and_then(|b| self.bones[*b].parent);
         let told = hips.and_then(|b| self.bones[b].tip);
-        told.map_or(0.13 * self.parts.leg, |tip| tip[1] - self.parts.hip[1])
+        told.map_or(RUMP * self.parts.leg, |tip| tip[1] - self.parts.hip[1])
     }
 
     /// How far its back is from the middle of its trunk.
@@ -760,7 +765,7 @@ impl Rig {
 #[cfg(test)]
 mod tests {
     use super::super::acts::tests::{does, feet, flows, jumps, near};
-    use super::super::tests::{close, spot};
+    use super::super::tests::{close, person, spot};
     use super::*;
 
     /// All ways to be low but on a seat.
@@ -922,6 +927,30 @@ mod tests {
         let more = r#",{"do":"put_down","to":[40,-70],"at":3}"#;
         let (busy, plain) = (sits(places, more), sits("", more));
         close(near(&busy, 3.0), near(&plain, 3.0), 1.0);
+    }
+
+    /// The hips' `tip` says how far under them it sits, all of it on the
+    /// ground; a seat gives a little.
+    #[test]
+    fn it_sits_as_high_as_it_is_thick() {
+        let high = |act: &str, tip: &str| {
+            let mut n = person("");
+            n.items
+                .extend(serde_json::from_str::<Vec<Item>>(&format!("[{act}]")).unwrap());
+            if !tip.is_empty() {
+                let more = serde_json::from_str(tip).unwrap();
+                n.items[0].params.insert("tip".into(), more);
+            }
+            let (rig, bad) = Rig::of(&n);
+            assert!(bad.is_empty(), "{bad:?}");
+            hip(&rig.unwrap(), 5.0)[1]
+        };
+        let (seat, floor) = (r#"{"do":"sit","to":[-48,-50]}"#, r#"{"do":"sit","how":"floor"}"#);
+        for (act, thin, thick) in [(seat, -63.0, -68.0), (floor, -13.0, -23.0)] {
+            assert!((high(act, "") - thin).abs() < 0.5, "{act}: {}", high(act, ""));
+            let got = high(act, "[0,-77]");
+            assert!((got - thick).abs() < 0.5, "{act}: {got}");
+        }
     }
 
     #[test]

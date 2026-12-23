@@ -5,7 +5,7 @@
 use kurbo::{BezPath, PathEl, Point, Vec2};
 
 /// The numbers a drape is.
-pub const NUMBERS: usize = 15;
+pub const NUMBERS: usize = 16;
 
 /// Where cloth goes, in the px it is drawn in.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +23,9 @@ pub struct Drape {
     /// middle.
     half: f64,
     thick: f64,
+    /// How far under the hips' joint the seat of what is sat in reaches: its
+    /// back goes round that.
+    under: f64,
     /// It stays on this side of the ground: x `n.x` + y `n.y` is at most `c`.
     ground: (Vec2, f64),
     /// 0..1, how much it follows at all.
@@ -90,7 +93,24 @@ impl Curve {
 
 impl Drape {
     pub fn of(n: &[f64]) -> Option<Drape> {
-        let [hx, hy, thigh, f0, f1, b0, b1, sits, half, thick, nx, ny, c, much, falls] = *n.first_chunk::<NUMBERS>()?;
+        let [
+            hx,
+            hy,
+            thigh,
+            f0,
+            f1,
+            b0,
+            b1,
+            sits,
+            half,
+            thick,
+            nx,
+            ny,
+            c,
+            much,
+            falls,
+            under,
+        ] = *n.first_chunk::<NUMBERS>()?;
         let all = n.iter().all(|v| v.is_finite());
         (all && thigh > 0.0 && half > 0.0 && much > 0.0).then_some(Drape {
             hip: Point::new(hx, hy),
@@ -100,6 +120,7 @@ impl Drape {
             sits: sits.clamp(0.0, 1.0),
             half,
             thick,
+            under: under.max(thick),
             ground: (Vec2::new(nx, ny), c),
             much: much.min(1.0),
             falls: falls.clamp(0.0, 1.0),
@@ -131,17 +152,20 @@ impl Drape {
             // (Its seat keeps its width; past a knee it falls.)
             let (most, lies) = match x > 0.0 {
                 true => (
-                    1.35 + 0.3 * self.falls - 0.5 * smooth((down - 0.7 * t) / (0.5 * t)),
+                    (1.35 + 0.3 * self.falls - 0.5 * smooth((down - 0.7 * t) / (0.5 * t))) * self.thick,
                     smooth(down / (0.5 * t) + 0.5),
                 ),
-                false => (1.1, smooth(down / (0.6 * t))),
+                false => (
+                    1.1 * (self.thick + (self.under - self.thick) * sat),
+                    smooth(down / (0.6 * t)),
+                ),
             };
             // (Hanging free below the knees, as much as it does: its back from
             // where it leaves the seat.)
             let early = if x > 0.0 { 0.0 } else { self.early() };
             let free = self.falls * smooth((down - 0.95 * t + early) / (0.4 * t)) * if x > 0.0 { 0.4 } else { 0.85 };
             let lies = lies * (1.0 - free);
-            let e = x + (close(x, most * self.thick) - x) * lies * curve.on.max(sat);
+            let e = x + (close(x, most) - x) * lies * curve.on.max(sat);
             c + e * Vec2::new(a.cos(), -a.sin())
         };
         let a = around(front, 0.0);
@@ -189,7 +213,7 @@ impl Drape {
         }
         let deep = low - self.hip.y + self.thigh / 10.0;
         // (A skirt sat in is sat on: its back goes down to the seat first.)
-        let late = 0.3 * self.thigh * self.falls * self.sits;
+        let late = (0.3 * self.thigh * self.falls).max(self.under - self.thick) * self.sits;
         let (front, back) = (
             Curve::new(self, self.front, deep, 0.0, 0.0),
             Curve::new(self, self.back, deep, late, self.early()),

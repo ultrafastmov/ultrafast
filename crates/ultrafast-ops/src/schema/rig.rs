@@ -193,7 +193,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "drape",
                 "number",
                 "0",
-                "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips",
+                "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips; a long skirt with `hang` too (.85) also falls from the knees as the figure sits",
             ),
             (
                 "swing",

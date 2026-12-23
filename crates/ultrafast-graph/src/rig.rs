@@ -31,7 +31,7 @@ pub const ROOT: usize = 5;
 pub const PER_BONE: usize = 5;
 /// After all bones: how each that is cloth hangs over the legs (as
 /// `ultrafast-geom`'s `drape` reads it).
-pub const PER_DRAPE: usize = 15;
+pub const PER_DRAPE: usize = 16;
 /// And after those, for each with other art while it holds something, the
 /// scale of its own art and of that.
 pub const PER_GRIP: usize = 4;
@@ -2672,6 +2672,7 @@ impl Rig {
             c,
             much,
             0.0,
+            thick,
         ]
     }
 
@@ -2727,11 +2728,13 @@ impl Rig {
         ];
         // A skirt that hangs (see `skirt`) is cloth over the legs only as
         // much as it sits or crouches; below the knees it falls, as far
-        // forward as a shin takes it.
+        // forward as a shin takes it. One that both hangs and drapes goes
+        // with the legs as it walks, and falls from the knees as it sits.
         let laps = low.laps.max(self.crouches(t));
-        let (much, falls) = match bone.drape > 0.0 {
-            true => (bone.drape, 0.0),
-            false => (laps, laps),
+        let (much, falls) = match (bone.drape > 0.0, bone.hang > 0.0) {
+            (true, false) => (bone.drape, 0.0),
+            (true, true) => (bone.drape.min(1.0).max(laps), laps),
+            _ => (laps, laps),
         };
         let front = [front[0], front[1] + (front[1].max(hang) - front[1]) * falls];
         // (Its back goes with shins that are behind it.)
@@ -2749,7 +2752,22 @@ impl Rig {
         };
         let (half, thick) = (0.2 * self.parts.leg, 0.13 * self.parts.leg);
         [
-            hip[0], hip[1], thigh, front[0], front[1], back[0], back[1], sits, half, thick, n[0], n[1], c, much, falls,
+            hip[0],
+            hip[1],
+            thigh,
+            front[0],
+            front[1],
+            back[0],
+            back[1],
+            sits,
+            half,
+            thick,
+            n[0],
+            n[1],
+            c,
+            much,
+            falls,
+            self.rump(),
         ]
     }
 

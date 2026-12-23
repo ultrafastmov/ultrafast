@@ -657,7 +657,7 @@ impl Rig {
         let (_, upper, lower) = two_bones(hip, foot, thigh, shin, bend);
         let way = |a: f64| [a.cos(), a.sin()];
         let knee = add(hip, [way(upper)[0] * thigh, way(upper)[1] * thigh]);
-        let over = 0.8 * self.rump();
+        let over = 0.8 * self.rump().min(super::low::RUMP * self.parts.leg);
         // Along the leg, 0..1 the thigh, 1..2 the shin, on its upper side.
         let on = |s: f64| {
             let turn = smooth((s - 0.85) / 0.3);
@@ -1881,6 +1881,11 @@ pub(super) mod tests {
         assert!(down > 0.0 && down < 1.0, "{down}");
         let r = does("", &format!(r#"{skirt},{{"do":"crouch","at":1,"until":2}}"#));
         assert_eq!(much(&r, 1.5), (1.0, 1.0));
+        // One that also drapes goes with the legs all the time, and falls from
+        // the knees as it sits.
+        let both = skirt.replace(r#""hang":0.85"#, r#""hang":0.85,"drape":1"#);
+        let r = does("", &format!(r#"{both},{{"do":"sit","at":2,"until":4,"to":[-48,-50]}}"#));
+        assert_eq!((much(&r, 0.0), much(&r, 3.0)), ((1.0, 0.0), (1.0, 1.0)));
         // A sword that hangs from the hips, or cloth from the shoulders, isn't
         // a skirt.
         let not = [

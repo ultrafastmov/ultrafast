@@ -16132,7 +16132,7 @@
                           "$ref": "#/$defs/animated"
                         }
                       ],
-                      "description": "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips"
+                      "description": "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips; a long skirt with `hang` too (.85) also falls from the knees as the figure sits"
                     },
                     "from": {
                       "anyOf": [
