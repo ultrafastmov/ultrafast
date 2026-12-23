@@ -18,6 +18,9 @@ const LIGHT: &str = "_light";
 /// The hidden param of a path in a limb: the limb's other paths, each with
 /// the transforms between it and the light.
 const LIMB: &str = "_limb";
+/// The hidden param of a copied path (cloth, where it hangs): what its id has
+/// that the id of the path it is a copy of, whose limbs it has, hasn't.
+pub(crate) const COPY_OF: &str = "_copy_of";
 /// Separates the paths of a limb.
 const PART: &str = "\u{1f}";
 
@@ -257,7 +260,12 @@ pub fn attach(flat: &mut Flat) -> Vec<(String, String)> {
             n.params
                 .insert(LIGHT.into(), Param::Text(ids.collect::<Vec<_>>().join("\n")));
             if let Some(Param::Text(limb)) = n.params.get("limb") {
-                let scope = id.rsplit_once('/').map_or("", |(s, _)| s);
+                // (Of the art it is a copy of, if it is one.)
+                let of = match n.params.get(COPY_OF) {
+                    Some(Param::Text(under)) => id.replacen(under.as_str(), "", 1),
+                    _ => id.to_string(),
+                };
+                let scope = of.rsplit_once('/').map_or("", |(s, _)| s);
                 let key = (light.to_string(), scope.to_string(), limb.clone());
                 limbs.entry(key).or_default().push((name.clone(), id.to_string(), *way));
             }

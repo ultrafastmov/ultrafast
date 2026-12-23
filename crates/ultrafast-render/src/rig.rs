@@ -74,6 +74,9 @@ fn cloth(
     let mut n = all[id].clone();
     if n.op == "path" {
         n.params.insert(crate::geom::DRAPE.into(), drape.clone());
+        // (Of the same limbs as the art it is a copy of.)
+        n.params
+            .insert(crate::light::COPY_OF.into(), Param::Text(format!("{under}/")));
     }
     out.insert(name.clone(), n.clone());
     for s in n.inputs.values_mut() {

@@ -208,6 +208,31 @@ fn cloth_goes_with_the_legs() {
 }
 
 #[test]
+fn cloth_that_goes_with_the_legs_is_lit_as_one_with_its_limb() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let mut stands = |drape: f64| {
+        let mut nodes = dressed();
+        for name in ["trunk", "skirt"] {
+            let p = nodes[name]["params"].as_object_mut().unwrap();
+            p.remove("color");
+            p.extend(
+                json!({"tones": "#ff0000 #0000ff #00ff00", "limb": "dress"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        let rig = json!({"op": "rig", "params": {"position": [160, 190]}, "items": person(drape, json!([]))});
+        let nodes = with(nodes, json!({"f": rig, "o": {"op": "toon", "inputs": {"source": "f"}}}));
+        draw(&mut r, nodes, 0.0)
+    };
+    // No shade where the one ends on the other, whether it bends or not.
+    let (stiff, cloth) = (stands(0.0), stands(1.0));
+    let off = stiff.iter().zip(&cloth).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+    assert!(off < 40, "{off}");
+}
+
+#[test]
 fn a_long_skirt_sits() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     // A skirt to the ground that hangs, as long skirts do, and isn't cloth over
