@@ -20,6 +20,11 @@ pub const HELD_BY: &str = "do_held_";
 pub const LEFT_BY: &str = "do_left_";
 /// The figure has a setting of its own for how it holds what it takes.
 pub(super) const POSED: &str = "do_posed_";
+/// The points of a seat for who sits on it: beside a point `x_seat` they are
+/// `x_hand_near` and so on, beside `seat_2` `hand_near_2`, or just `hand_near`.
+const SEAT: &str = "seat";
+const RESTS: [&str; 4] = ["hand_near", "hand_far", "foot_near", "foot_far"];
+const BACK: &str = "back";
 
 /// What such a param of a figure is for: what messages call what it does, and
 /// which of that's keys names the place.
@@ -281,7 +286,7 @@ pub fn with_holds(doc: &Document) -> Option<Document> {
     }
     let fps = doc.format.fps.max(1e-6);
     let graphs = graphs(doc);
-    let rigs: Vec<Rigs> = graphs.iter().map(|g| Rigs::of(g, fps)).collect();
+    let rigs: Vec<Rigs> = graphs.iter().map(|g| Rigs::of(doc, g, &graphs, fps)).collect();
     let events: Vec<Event> = (0..graphs.len())
         .flat_map(|k| rigs[k].events(doc, k, &graphs))
         .collect();
@@ -308,8 +313,58 @@ struct Rigs<'a> {
     told: Vec<(NodeId, Node)>,
 }
 
+/// The seat of a thing called `name`: the thing, its component, and which of
+/// its seats, as what is before `seat` in the point's name, and what after it.
+struct Seat<'a> {
+    thing: String,
+    of: &'a Component,
+    before: String,
+    after: String,
+}
+
+impl<'a> Seat<'a> {
+    fn of(doc: &'a Document, graph: &Graph<'a>, all: &[Graph<'a>], name: &str) -> Option<Seat<'a>> {
+        let (what, (prefix, node)) = thing(graph, all, name)?;
+        let nodes = all.iter().find(|g| g.prefix == prefix)?.nodes;
+        let of = used::part_of(doc, nodes, &node)?;
+        let (thing, point) = what.rsplit_once('.')?;
+        let (before, after) = point.split_once(SEAT)?;
+        Some(Seat {
+            thing: thing.to_string(),
+            of,
+            before: before.to_string(),
+            after: after.to_string(),
+        })
+    }
+
+    /// The name of its point `what`, when it has one.
+    fn point(&self, what: &str) -> Option<String> {
+        let (before, after) = (&self.before, &self.after);
+        let names = [format!("{before}{what}{after}"), format!("{before}{what}")];
+        names.into_iter().find(|p| self.of.points.contains_key(p))
+    }
+
+    /// The way who leans on its back faces, degrees.
+    fn leans(&self, doc: &Document) -> Option<f64> {
+        let (mut c, mut name) = (self.of, self.point(BACK)?);
+        // (One that is a point of what is in it is turned as that says.)
+        for _ in 0..16 {
+            let p = c.points.get(&name)?;
+            if p.angle.is_some() {
+                return p.angle;
+            }
+            let on = Name::of(p.on.as_deref()?, &c.nodes)?;
+            let crate::snap::Part::Point(point) = on.part else {
+                return None;
+            };
+            (c, name) = (used::part_of(doc, &c.nodes, &on.node)?, point);
+        }
+        None
+    }
+}
+
 impl<'a> Rigs<'a> {
-    fn of(graph: &Graph<'a>, fps: f64) -> Rigs<'a> {
+    fn of(doc: &'a Document, graph: &Graph<'a>, all: &[Graph<'a>], fps: f64) -> Rigs<'a> {
         let of: Vec<(&'a NodeId, &'a Node, Rig)> = graph
             .nodes
             .iter()
@@ -324,6 +379,25 @@ impl<'a> Rigs<'a> {
                 let taken = a.what.as_ref().filter(|_| a.does == Does::PickUp && a.to.is_none());
                 if let Some(to) = a.named.as_ref().or(taken) {
                     tell.params.insert(format!("{GOES}{}", a.name), Param::Text(to.clone()));
+                }
+                // What it sits on says where its hands and feet go, and how far
+                // it leans back.
+                let seat = a.named.as_ref().filter(|_| a.does == Does::Sit);
+                let Some(seat) = seat.and_then(|s| Seat::of(doc, graph, all, s)) else {
+                    continue;
+                };
+                for what in RESTS {
+                    if let Some(p) = seat.point(what) {
+                        let to = Param::Text(format!("{}.{p}", seat.thing));
+                        tell.params.insert(format!("{GOES}{}/{what}", a.name), to);
+                    }
+                }
+                let mut items = tell.items.iter_mut().enumerate();
+                if let Some((_, i)) = items.find(|(k, i)| is_act(i) && i.name(*k) == a.name)
+                    && !i.params.contains_key("turn")
+                    && let Some(turn) = seat.leans(doc)
+                {
+                    i.params.insert("turn".into(), Param::Number(turn));
                 }
             }
             if tell.params != n.params {
@@ -754,6 +828,54 @@ mod tests {
             ("||hat".into(), "[90.0, 0.0]".into())
         );
         assert!(!x.nodes["man"].params.contains_key("do_held_take"));
+    }
+
+    /// What a seat's own points say of who sits there.
+    #[test]
+    fn a_seat_says_how_it_is_sat_on() {
+        let part = |text: &str| -> Component { serde_json::from_str(text).unwrap() };
+        let nodes = r#""output":"a","nodes":{"a":{"op":"solid"},"b":{"op":"bench"}}"#;
+        let bench = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"points":{"seat":[0,-90],"seat_2":[60,-90],
+            "back":{"at":[-40,-150],"angle":-12},"hand_near":[30,-130],"hand_near_2":[90,-130],"foot_near":[40,-10]}}"#;
+        let yard = format!(
+            r#"{{{nodes},"points":{{"bench_seat":{{"on":"b.seat"}},"bench_back":{{"on":"b.back"}},"foot_far":[1,1],
+            "bench_foot_far":{{"on":"b.foot_near"}}}}}}"#
+        );
+        let said = |sit: &str| {
+            let mut d = doc(&[("man", &format!(r#"[{{"id":"s","do":"sit",{sit}}}]"#))]);
+            d.components = [("bench".to_string(), part(bench)), ("yard".to_string(), part(&yard))].into();
+            for (id, op) in [("bench1", "bench"), ("yard", "yard")] {
+                let node = Node {
+                    op: op.into(),
+                    ..Default::default()
+                };
+                d.nodes.insert(id.into(), node);
+            }
+            let n = with_holds(&d).unwrap().nodes["man"].clone();
+            let turn = n.items.last().unwrap().params.get("turn").and_then(|p| p.eval(0.0));
+            let mut out: Vec<String> = (n.params.iter())
+                .filter_map(|(k, v)| match v {
+                    Param::Text(s) => Some(format!("{} {s}", k.strip_prefix("do_to_s/")?)),
+                    _ => None,
+                })
+                .collect();
+            out.extend(turn.map(|v| format!("{}", v[0])));
+            out
+        };
+        assert_eq!(
+            said(r#""to":"bench1.seat""#),
+            ["foot_near bench1.foot_near", "hand_near bench1.hand_near", "-12"]
+        );
+        assert_eq!(
+            said(r#""to":"bench1.seat_2","turn":3"#),
+            ["foot_near bench1.foot_near", "hand_near bench1.hand_near_2", "3"]
+        );
+        // (Of a scene's own, not what else it has points for.)
+        assert_eq!(
+            said(r#""to":"yard.bench_seat""#),
+            ["foot_far yard.bench_foot_far", "-12"]
+        );
+        assert_eq!(said(r#""to":"bench1""#), Vec::<String>::new());
     }
 
     #[test]

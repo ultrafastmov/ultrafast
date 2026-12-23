@@ -439,6 +439,25 @@ impl Rig {
         (much > 0.0).then_some(End { to, much, pitch: None })
     }
 
+    /// Where a hand rests that would on its leg (at `on`): where what it sits
+    /// on has a place for it, if it gets there.
+    pub(super) fn armrest(&self, side: usize, arm: usize, on: P, body: &Body, t: f64) -> P {
+        let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
+        self.lows().fold(on, |to, (a, _)| {
+            let (there, back) = a.on_its_way(t);
+            let place = a.hands[side].as_ref().and_then(|p| p.eval(t));
+            let here = match place.as_deref() {
+                Some([x, y, ..]) => {
+                    let p = self.inward([*x, *y], t);
+                    let off = length(sub(p, shoulder)) / self.parts.arm.max(1e-9);
+                    mid(on, p, 1.0 - smooth((off - 0.98) / 0.1))
+                }
+                _ => on,
+            };
+            mid(to, here, smooth(there) * (1.0 - smooth(back)))
+        })
+    }
+
     /// Where a hand with nothing to do is, and how much, as it rests at `on`:
     /// the same, or on the ground, where it would hang into that as its body
     /// gets low.
@@ -468,8 +487,9 @@ impl Rig {
     }
 
     /// Where a leg is once it is low, by its place among them: 0 is the far
-    /// one, its top at `hip`.
-    fn leg_low(&self, way: Way, b: usize, k: usize, low: &Low, stand: Stand, shift: f64) -> Folded {
+    /// one, its top at `hip`. `place`: where what it sits on has one for its
+    /// foot.
+    fn leg_low(&self, way: Way, b: usize, k: usize, low: &Low, stand: Stand, place: Option<P>) -> Folded {
         let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
         let top = turned(sub(self.bones[b].pivot, self.parts.hip), -low.lies);
         let hip = add(add(self.parts.hip, low.by), top);
@@ -501,9 +521,15 @@ impl Rig {
         match way {
             Way::Seat => {
                 let (to, moves) = self.footing(b, hip, stand);
+                let to = mid(stand.to, to, moves);
+                // (If it gets there.)
+                let rest = place.map(|p| [p[0], p[1] - ankle]);
+                let gets = rest.map_or(0.0, |p| {
+                    1.0 - smooth((length(sub(p, hip)) / (thigh + shin) - 0.97) / 0.1)
+                });
                 Folded {
-                    to: mid(stand.to, to, moves),
-                    moves,
+                    to: mid(to, rest.unwrap_or(to), gets),
+                    moves: moves.max(gets),
                     pitch: 0.0,
                     short: [1.0; 2],
                 }
@@ -519,7 +545,7 @@ impl Rig {
                 short: [1.0; 2],
             },
             Way::Squat => Folded {
-                to: [stand.to[0] + shift, stand.to[1] + on],
+                to: [stand.to[0] + place.map_or(0.0, |p| p[0]), stand.to[1] + on],
                 moves: 1.0,
                 pitch: stand.pitch,
                 short: [1.0; 2],
@@ -661,10 +687,7 @@ impl Rig {
             Way::Front => now,
             _ => self.goal(a, way, t),
         };
-        let shift = match (way, a.to.as_ref().and_then(|s| self.upright_at(s, t))) {
-            (Way::Squat, Some(to)) => to[0],
-            _ => 0.0,
-        };
+        let squats = a.to.as_ref().filter(|_| way == Way::Squat);
         for (k, &b) in self.parts.legs.iter().enumerate() {
             let Some(stand) = stands[b] else { continue };
             // (The far one first.)
@@ -673,7 +696,9 @@ impl Rig {
                 Some(Leg::Near) => 1,
                 _ => k,
             };
-            let leg = self.leg_low(way, b, k, &goal, stand, shift);
+            let place = a.feet[1 - k.min(1)].as_ref().or(squats);
+            let place = place.and_then(|p| self.upright_at(p, t));
+            let leg = self.leg_low(way, b, k, &goal, stand, place);
             let [(goes, long), (comes, short)] = way.steps(k, first);
             // (Down already, its legs go as its hips do.)
             let (goes, long) = (
@@ -864,6 +889,38 @@ mod tests {
                 assert_eq!(jumps(&r, 0.2, 5.0), Vec::new(), "{a}, {b}");
             }
         }
+    }
+
+    /// Hands and feet go where a seat has places for them, if they get there.
+    #[test]
+    fn it_rests_its_hands_and_feet_where_a_seat_has_places() {
+        let sits = |places: &str, more: &str| {
+            let params = format!(r#""do_to_s":[-30,-60]{places}"#);
+            does(
+                &params,
+                &format!(r#"{{"id":"s","do":"sit","to":"x.seat","at":2,"until":4}}{more}"#),
+            )
+        };
+        let places = r#","do_to_s/hand_near":[8,-92],"do_to_s/hand_far":[90,-92],
+            "do_to_s/foot_near":[22,-20],"do_to_s/foot_far":[120,-20]"#;
+        let (r, plain) = (sits(places, ""), sits("", ""));
+        for t in [2.8, 3.9] {
+            close(near(&r, t), [8.0, -92.0], 0.5);
+            let [far, near_foot] = feet(&r, t);
+            close(near_foot, [22.0, -20.0], 0.5);
+            // (Too far: as without.)
+            close(far, feet(&plain, t)[0], 1e-9);
+            assert!(spot(&r, "fore_f", [0.0, -90.0], t)[0] < 20.0);
+        }
+        for t in [0.5, 5.5] {
+            close(near(&r, t), near(&plain, t), 1e-9);
+        }
+        flows(&r, 0.6, 5.6, 2.8);
+        assert_eq!(jumps(&r, 0.6, 5.6), Vec::new());
+        // A hand that has something to do does that.
+        let more = r#",{"do":"put_down","to":[40,-70],"at":3}"#;
+        let (busy, plain) = (sits(places, more), sits("", more));
+        close(near(&busy, 3.0), near(&plain, 3.0), 1.0);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::places::{Laid, Scene, When, local};
 use super::{Kind, Line, Mover, Problem};
 use ultrafast_graph::computed::Motion;
-use ultrafast_graph::rig::{Rig, goes_by, handled};
+use ultrafast_graph::rig::{GOES, Rig, goes_by, handled};
 use ultrafast_graph::snap::{To, unscoped};
 use ultrafast_graph::{Format, Node, NodeId, Param};
 
@@ -30,6 +30,10 @@ pub(super) fn missing(
     let (Kind::Param(param), To::Named(name)) = (&m.kind, &l.hold.to) else {
         return Some((None, why));
     };
+    // (Where a seat has places for hands and feet nobody has to go to them.)
+    if param.starts_with(GOES) && param.contains('/') {
+        return None;
+    }
     let Some((_, key)) = n.and_then(|n| goes_by(n, param)) else {
         return Some((None, why));
     };

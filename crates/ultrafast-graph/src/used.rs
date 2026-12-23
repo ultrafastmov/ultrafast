@@ -103,16 +103,19 @@ fn meet<'a>(thing: &'a Component, other: &'a Component) -> Option<(&'a str, &'a 
     MEET.iter().find_map(|name| Some((has(thing, name)?, there(name)?)))
 }
 
-/// The point of a thing a figure goes to by what it does, when the thing is
-/// named alone.
-fn done_at(does: &str) -> Option<&'static str> {
-    match does {
-        "sit" => Some("seat"),
-        "climb" | "put_down" => Some("top"),
-        "lie" => Some("lie"),
-        "lean" => Some("lean"),
-        _ => None,
-    }
+/// The point of the thing `c` a figure goes to by what it does (and how), when
+/// the thing is named alone.
+fn done_at(c: &Component, does: &str, how: Option<&str>) -> Option<&'static str> {
+    let names: &[&str] = match (does, how) {
+        ("sit", None | Some("chair")) => &["seat", "lie", "top"],
+        // (On the floor, its heels: on a bed, a mat, a rug.)
+        ("sit" | "kneel" | "lie", _) => &["lie", "seat", "top"],
+        // (A chair's top is its back's.)
+        ("put_down", _) if c.points.get("top").is_none_or(|p| p.along.is_none()) => &["seat", "top"],
+        ("climb" | "put_down" | "squat", _) => &["top"],
+        _ => &[],
+    };
+    names.iter().find(|p| c.points.contains_key(**p)).copied()
 }
 
 /// `doc` with lines that name a thing alone naming the point of it they mean.
@@ -196,7 +199,7 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: 
             }
         }
         if let Some(c) = alone(to) {
-            match done_at(does).filter(|p| c.points.contains_key(*p)) {
+            match done_at(c, does, text("how")) {
                 Some(p) => say("to", to, p),
                 None if does == "pick_up" && grip(&c) => say("to", to, GRIP),
                 None => {}
@@ -247,10 +250,11 @@ mod tests {
                 "points": {{"grip": [0, -8], "grip_far": [9, -8]}}}},
               "hat": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "sizes": {{"head": 7}}, "points": {{"head": [0, 0]}}}},
               "old": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"grip": [0, -8], "head": [0, 0]}}}},
-              "chair": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"seat": [0, -90], "top": [0, -9]}}}}}},
+              "chair": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"seat": [0, -90], "top": [0, -9]}}}},
+              "bed": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"lie": [0, -40], "top": {{"at": [0, -40], "along": "M-50 -40H50"}}}}}}}},
             "nodes": {{"man": {{"op": "man", "items": [{does}]}}, "cup1": {{"op": "cup"}}, "sack": {{"op": "sack"}},
               "put": {{"op": "transform", "inputs": {{"source": "cup1"}}}}, "hat1": {{"op": "hat"}}, "old1": {{"op": "old"}},
-              "chair": {{"op": "chair"}}, "l": {{"op": "snap", "items": [{list}]}}}}}}"#
+              "chair": {{"op": "chair"}}, "bed": {{"op": "bed"}}, "l": {{"op": "snap", "items": [{list}]}}}}}}"#
         ))
         .unwrap();
         let named = named(&doc).unwrap_or(doc);
@@ -274,7 +278,9 @@ mod tests {
                {"do": "pick_up", "what": "sack", "arm": "far", "at": 3}, {"do": "sit", "to": "chair", "at": 4},
                {"do": "put_down", "to": "chair", "at": 5}, {"do": "pick_up", "what": "old1", "at": 6},
                {"do": "hold", "what": "sack"}, {"do": "bring", "to": "head", "at": 7}, {"do": "bring", "to": "grip", "at": 8},
-               {"do": "put_down", "to": "nowhere", "at": 9}"#,
+               {"do": "put_down", "to": "nowhere", "at": 9}, {"do": "put_down", "to": "bed", "at": 9},
+               {"do": "lie", "to": "bed"}, {"do": "sit", "how": "out", "to": "bed", "at": 9}, {"do": "kneel", "to": "chair"},
+               {"do": "squat", "to": "bed"}, {"do": "sit", "to": "cup1"}"#,
         );
         assert_eq!(
             said,
@@ -293,13 +299,20 @@ mod tests {
                 "sack.grip - both",
                 "sack.grip - far",
                 "- chair.seat -",
-                "- chair.top -",
+                // (Not on its back.)
+                "- chair.seat -",
                 "old1 - -",
                 "sack.grip - both",
                 // (A place on itself, when nothing else is called so.)
                 "- man.head -",
                 "- man.grip_near -",
                 "- nowhere -",
+                "- bed.top -",
+                "- bed.lie -",
+                "- bed.lie -",
+                "- chair.seat -",
+                "- bed.top -",
+                "- cup1.top -",
             ]
         );
     }

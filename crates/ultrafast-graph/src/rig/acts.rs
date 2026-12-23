@@ -102,6 +102,9 @@ pub(super) struct Act {
     pub turn: Option<Param>,
     /// How far along the line it goes to that is.
     pub along: Option<Param>,
+    /// Where a seat has places for its hands and its feet (near, far).
+    pub hands: [Option<Param>; 2],
+    pub feet: [Option<Param>; 2],
     /// How far it must bend for it, and where what holds its arms is then
     /// (and its turn), once known.
     pub need: OnceLock<Bend>,
@@ -162,6 +165,10 @@ impl Act {
                 _ => "`to`: say where, [x, y] or the name of a point".into(),
             });
         }
+        let place = |what: &str| {
+            let p = params.get(&format!("{}{name}/{what}", super::things::GOES))?;
+            (!matches!(p, Param::Text(_))).then(|| p.clone())
+        };
         let arms = match text(p, "arm") {
             None | Some("near") => [true, false],
             Some("far") => [false, true],
@@ -192,6 +199,8 @@ impl Act {
             by: text(p, "by").map(str::to_string),
             turn: p.get("turn").cloned(),
             along: p.get("along").cloned(),
+            hands: [place("hand_near"), place("hand_far")],
+            feet: [place("foot_near"), place("foot_far")],
             need: OnceLock::new(),
             there: OnceLock::new(),
             left: OnceLock::new(),
@@ -645,7 +654,7 @@ impl Rig {
             // (One it is posed to do something with keeps doing that.)
             let free = (1.0 - body.aims[arm].map_or(0.0, |a| a.much)) * (1.0 - self.arm_posed(arm, t));
             let on = (sits > 0.0).then(|| self.rest(side, arm, body, stands)).flatten();
-            let sat = on.map(|to| (to, sits));
+            let sat = on.map(|to| (self.armrest(side, arm, to, body, t), sits));
             let lies = self.lies_with(side, arm, body, &low).map(|e| (e.to, e.much));
             let on = match (sat, lies) {
                 (Some((a, x)), Some((b, y))) => Some((mid(a, b, y / (x + y)), (x + y).min(1.0))),
