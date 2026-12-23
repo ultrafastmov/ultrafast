@@ -1802,7 +1802,7 @@ impl Rig {
     /// much as it goes fast. A run comes down onto a leg that bends under it,
     /// and pushes off from there: as fast as it came down and goes up.
     fn bob(&self, t: f64, plan: &gait::Plan) -> f64 {
-        use std::f64::consts::{PI, TAU};
+        use std::f64::consts::TAU;
         if self.legs > 2 {
             return 0.0;
         }

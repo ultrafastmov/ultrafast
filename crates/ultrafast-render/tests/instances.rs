@@ -78,6 +78,30 @@ fn a_camera_keeps_copies_sharp() {
     assert!(off(&a, &b) < 0.004, "{}", off(&a, &b));
 }
 
+/// The camera comes closer, and in the middle of a frame's shutter the copies
+/// are drawn sharper from there on: that frame shows them once, like any other.
+#[test]
+fn copies_drawn_sharper_from_a_frame_on_show_no_ghost_in_it() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let push = json!({"keys": [[0, 1, "linear"], [4, 1.5]]});
+    let film = |blur: bool| {
+        let mut d = json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 4}, "output": "o",
+            "nodes": with(figure(), json!({
+                "c": {"op": "instances", "inputs": {"source": "man"}, "params": {"points": [60, 120, 160, 150, 230, 90], "clock": [0, 1], "moments": 3}},
+                "o": {"op": "transform", "inputs": {"source": "c"}, "params": {"anchor": [160, 100], "position": [160, 100], "scale": push}}}))});
+        if blur {
+            d["format"]["motion_blur"] = json!({"samples": 8, "shutter": 0.5});
+        }
+        Document::from_json(&d.to_string()).unwrap()
+    };
+    // (At 1.3333 times it steps: at 2.6667 s, frame 80.)
+    for frame in [79, 80, 81] {
+        let t = frame as f64 / 30.0;
+        let (a, b) = (r.render_rgba8(&film(true), t).unwrap().0, r.render_rgba8(&film(false), t).unwrap().0);
+        assert!(off(&a, &b) < 0.004, "frame {frame}: {}", off(&a, &b));
+    }
+}
+
 #[test]
 fn a_flipped_copy_turns_and_its_light_does_not() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
