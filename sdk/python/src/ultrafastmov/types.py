@@ -327,6 +327,8 @@ class PathParams(TypedDict, total=False):
     kind: Union[Literal['star', 'polygon', 'circle', 'line', 'polyline', 'polygon_points'], Animated, ComponentParam]  # preset instead of d
     limb: Union[str, Animated, ComponentParam]  # under `toon`: paths with one name are shaded as one outline, so joints show no seams
     lit_width: Union[float, Animated, ComponentParam]  # under `toon`: width of its lit edge px. Default: the light's.
+    mix: Union[str, Animated, ComponentParam]  # other states of this outline (a mouth open, a smile, a cheek puffed), | between them: `d` with its points moved, the same commands in the same order; `mix_by` adds any of them together
+    mix_by: Union[Numbers, Animated, ComponentParam]  # how much of each shape of `mix`: 0 none, 1 all of it; animate it, or a formula for each. Default: 0.
     morph: Union[float, Animated, ComponentParam]  # 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it. Default: 0.
     opacity: Union[float, Animated, ComponentParam]  # 0..1, fades the whole node (animate for fades). Default: 1.
     points: Union[Numbers, Animated, ComponentParam]  # flat [x0,y0,x1,y1,...] for line/polyline/polygon_points
@@ -1340,9 +1342,11 @@ class HandParams(TypedDict, total=False):
     arm: Union[float, Animated, ComponentParam]  # mm of forearm drawn back from the wrist. Default: 230.
     arrive: Union[float, Animated, ComponentParam]  # s it takes to come from `position` to its first `touch`. Default: 0.35.
     cuff: Union[Color, Animated, ComponentParam]  # a band at the sleeve's end in this color
+    dim: Union[float, Animated, ComponentParam]  # 0..1: darker, as a figure's far hand is (0.2). Default: 0.
     in_front: Union[str, Animated, ComponentParam]  # the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2.
     index: Union[float, Numbers, Animated, ComponentParam]  # the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends
     layer: Union[Literal['all', 'behind', 'in_front'], Animated, ComponentParam]  # for a hand round a thing it holds: two `hand` nodes alike but for this, the thing between them; `in_front` draws only the pieces `in_front` names. Default: all.
+    limb: Union[str, Animated, ComponentParam]  # on a drawn arm: the `limb` of the forearm's path, so the toon lights arm and hand as one, with no edge at the wrist
     line: Union[Color, Animated, ComponentParam]  # the lines where fingers touch. Default: #6e3a30.
     lit_width: Union[float, Animated, ComponentParam]  # px of its lit edge under a `toon`. Default: 2.5.
     little: Union[float, Numbers, Animated, ComponentParam]  # as `index`

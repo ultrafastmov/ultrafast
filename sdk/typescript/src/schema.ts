@@ -698,6 +698,10 @@ export interface PathParams {
   limb?: Param<string>;
   /** under `toon`: width of its lit edge px. Default: the light's. */
   lit_width?: Param<number>;
+  /** other states of this outline (a mouth open, a smile, a cheek puffed), | between them: `d` with its points moved, the same commands in the same order; `mix_by` adds any of them together */
+  mix?: Param<string>;
+  /** how much of each shape of `mix`: 0 none, 1 all of it; animate it, or a formula for each. Default: 0. */
+  mix_by?: Param<number[]>;
   /** 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it. Default: 0. */
   morph?: Param<number>;
   /** 0..1, fades the whole node (animate for fades). Default: 1. */
@@ -3039,12 +3043,16 @@ export interface HandParams {
   arrive?: Param<number>;
   /** a band at the sleeve's end in this color */
   cuff?: Param<Color>;
+  /** 0..1: darker, as a figure's far hand is (0.2). Default: 0. */
+  dim?: Param<number>;
   /** the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2. */
   in_front?: Param<string>;
   /** the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends */
   index?: Param<number | number[]>;
   /** for a hand round a thing it holds: two `hand` nodes alike but for this, the thing between them; `in_front` draws only the pieces `in_front` names. Default: all. */
   layer?: Param<"all" | "behind" | "in_front">;
+  /** on a drawn arm: the `limb` of the forearm's path, so the toon lights arm and hand as one, with no edge at the wrist */
+  limb?: Param<string>;
   /** the lines where fingers touch. Default: #6e3a30. */
   line?: Param<Color>;
   /** px of its lit edge under a `toon`. Default: 2.5. */
