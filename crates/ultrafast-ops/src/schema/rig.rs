@@ -343,6 +343,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "its pose until an item says another; a closed pose's thumb rests on its finger",
             ),
             (
+                "pose_*",
+                "number",
+                "0",
+                "pose_<name>: 0..1, how much of another pose it has over that (`pose_fist`); several share the hand",
+            ),
+            (
                 "index",
                 "number|number[]",
                 "",

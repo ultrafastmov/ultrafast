@@ -971,6 +971,8 @@ struct Hand {
     wrist: Option<Value>,
     base: Pose,
     poses: Vec<PoseItem>,
+    /// How much of a pose there is over those.
+    weights: Vec<(Pose, Value)>,
     own: Vec<Own>,
     taps: Vec<Tap>,
     touches: Vec<Touch>,
@@ -1061,6 +1063,12 @@ impl Hand {
             format!("`point`: `{o}` is not wrist, palm, grip or a finger (thumb, index, middle, ring, little)")
         })?;
         let base = made_pose(text(p, "pose").unwrap_or("rest"), &BTreeMap::new())?;
+        let weights = (p.iter().filter_map(|(k, v)| Some((k.strip_prefix("pose_")?, v))))
+            .map(|(name, v)| {
+                let pose = made_pose(name, &BTreeMap::new()).map_err(|e| format!("`pose_{name}`: {e}"))?;
+                Ok((pose, Value::of_param(Some(v.clone()), &[0.0])))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let own: Vec<Own> = FINGERS
             .iter()
             .chain(&["thumb"])
@@ -1121,6 +1129,7 @@ impl Hand {
             wrist: p.get("wrist").map(|v| Value::of_param(Some(v.clone()), &[0.0, 0.0])),
             base,
             poses: Vec::new(),
+            weights,
             own,
             taps: Vec::new(),
             touches: Vec::new(),
@@ -1222,6 +1231,7 @@ impl Hand {
             || values.iter().any(|v| v.animated())
             || hand.position.as_ref().is_some_and(Value::animated)
             || hand.wrist.as_ref().is_some_and(Value::animated)
+            || hand.weights.iter().any(|w| w.1.animated())
             || hand.own.iter().any(|o| o.value.animated());
         Ok(hand)
     }
@@ -1239,6 +1249,15 @@ impl Hand {
                 }
                 break;
             }
+        }
+        // (Several share the hand; what is left is as it was.)
+        let much: Vec<f64> = self.weights.iter().map(|w| w.1.num(t).clamp(0.0, 1.0)).collect();
+        let all: f64 = much.iter().sum();
+        let mut has = (1.0 - all).max(0.0);
+        for ((pose, _), much) in self.weights.iter().zip(&much).filter(|w| *w.1 > 0.0) {
+            let share = much / all.max(1.0);
+            has += share;
+            p = p.mix(pose, share / has);
         }
         for o in &self.own {
             let v = o.value.at(t);
@@ -1947,6 +1966,34 @@ mod tests {
         let before = tip_px(&h, 0.1, 4);
         assert!((before[0] - 560.0).hypot(before[1] - 700.0) > off + 5.0);
         assert_eq!(tip_px(&h, 1.5, 4), tip_px(&h, 0.1, 4));
+    }
+
+    #[test]
+    fn weights_share_a_hand_between_poses() {
+        let of = |params: &str| {
+            let text = format!(r#"{{"op":"hand","params":{{{params}}}}}"#);
+            Hand::of(&serde_json::from_str::<Node>(&text).unwrap())
+        };
+        let near = |a: &Pose, b: &Pose| {
+            let of = |p: &Pose| [p.fingers.concat(), p.thumb.to_vec(), p.wrist.to_vec()].concat();
+            let off = of(a).iter().zip(&of(b)).fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+            assert!(off < 1e-9, "{a:?} {b:?}");
+        };
+        let (rest, fist, open) = (pose("rest"), pose("fist"), pose("open"));
+        near(&of(r#""pose_fist":0"#).unwrap().posed(0.0), &rest);
+        near(&of(r#""pose_fist":1"#).unwrap().posed(0.0), &fist);
+        near(&of(r#""pose_fist":0.3"#).unwrap().posed(0.0), &rest.mix(&fist, 0.3));
+        // Half of each, and nothing of what it had; the same when they are
+        // more than one hand can have.
+        let half = fist.mix(&open, 0.5);
+        near(&of(r#""pose_fist":0.5,"pose_open":0.5"#).unwrap().posed(0.0), &half);
+        near(&of(r#""pose_fist":1,"pose_open":1"#).unwrap().posed(0.0), &half);
+        // It changes over time, over the poses its items have it in.
+        let h = of(r#""pose":"flat","pose_fist":{"keys":[[1,0],[2,1]]}"#).unwrap();
+        assert!(h.moves);
+        near(&h.posed(0.0), &pose("flat"));
+        near(&h.posed(2.0), &fist);
+        assert!(of(r#""pose_claw":1"#).err().unwrap().contains("`claw` is not a pose"));
     }
 
     #[test]
