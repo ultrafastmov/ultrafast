@@ -398,6 +398,16 @@ impl Pack {
     /// What a part of it holds that packs may not: the node and param, and
     /// why.
     pub fn refusals(&self, part: &Part) -> Vec<(String, String)> {
+        // (What words another part takes isn't known when it isn't there:
+        // that is what is wrong then.)
+        let gone = |(id, n): (&String, &crate::Node)| {
+            let (_, name) = split(&n.op).filter(|(p, _)| *p == self.name())?;
+            Some((id.clone(), self.read(name).err()?))
+        };
+        let gone: Vec<(String, String)> = part.component.nodes.iter().filter_map(gone).collect();
+        if !gone.is_empty() {
+            return gone;
+        }
         let mut known = HashMap::new();
         rules::refused(part, &mut |name| self.slots(name, &mut known, &mut Vec::new()))
     }
@@ -1778,6 +1788,16 @@ mod tests {
         refused(
             "may hold no words",
             one(r#""n": {"op": "solid", "params": {"of_tomorrow": "/etc/passwd"}}"#, ""),
+            &[],
+        );
+        // What is said of a part that isn't there is that, not that it takes
+        // no words.
+        refused(
+            "has no part `mug`",
+            one(
+                r#""n": {"op": ":mug", "params": {"metal": "$metal"}}"#,
+                r#""params": {"metal": "brass"},"#,
+            ),
             &[],
         );
         refused(
