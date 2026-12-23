@@ -1007,6 +1007,11 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
             }
             let _ = m.numbers.cell.solved.set(solved);
         }
+        // (What no line of counts for is known now, too: asked for as if it
+        // weren't, it would be worked out again by all that asks for it.)
+        for m in &holds.movers {
+            let _ = m.numbers.cell.laid.set(());
+        }
         for (g, id, p) in &holds.figures {
             if laid.seen(&holds.scene.laid(*g, id)) > 0 && !problems.contains(p) {
                 problems.push(p.clone());

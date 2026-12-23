@@ -827,8 +827,7 @@ pub(crate) struct Handy {
 
 impl Motion for Handy {
     fn at(&self, _: f64) -> Vec<f64> {
-        let Some(s) = self.cell.solved.get() else {
-            guessed();
+        let Some(s) = self.cell.known() else {
             return vec![0.5];
         };
         let near = || {
@@ -848,8 +847,7 @@ struct Shown {
 
 impl Motion for Shown {
     fn at(&self, t: f64) -> Vec<f64> {
-        let Some(s) = self.cell.solved.get() else {
-            guessed();
+        let Some(s) = self.cell.known() else {
             return self.cell.rest.clone();
         };
         let when = s.when(t);
@@ -963,23 +961,34 @@ pub(crate) struct Cell {
     /// What messages call it.
     pub name: String,
     pub solved: OnceLock<Solved>,
+    /// Set once the film is laid out: from then on, what isn't solved stays as
+    /// it is without holds.
+    pub laid: OnceLock<()>,
     /// What it is until then.
     rest: Vec<f64>,
     /// A gaze: in a ring, it gives way.
     gaze: bool,
 }
 
+impl Cell {
+    /// What holds give, if any do. (While the film is still being laid out,
+    /// that isn't known.)
+    fn known(&self) -> Option<&Solved> {
+        let solved = self.solved.get();
+        if solved.is_none() && self.laid.get().is_none() {
+            guessed();
+        }
+        solved
+    }
+}
+
 struct Late(Arc<Cell>);
 
 impl Motion for Late {
     fn at(&self, t: f64) -> Vec<f64> {
-        match self.0.solved.get() {
+        match self.0.known() {
             Some(s) => s.at(t),
-            // (Asked while the film is still being laid out.)
-            None => {
-                guessed();
-                self.0.rest.clone()
-            }
+            None => self.0.rest.clone(),
         }
     }
 
@@ -1004,13 +1013,7 @@ struct Brought(Arc<Cell>);
 
 impl Motion for Brought {
     fn at(&self, t: f64) -> Vec<f64> {
-        match self.0.solved.get() {
-            Some(s) => s.brings(t),
-            None => {
-                guessed();
-                Vec::new()
-            }
-        }
+        self.0.known().map_or_else(Vec::new, |s| s.brings(t))
     }
 }
 
@@ -1026,6 +1029,7 @@ impl Numbers {
         let cell = Arc::new(Cell {
             name: name.to_string(),
             solved: OnceLock::new(),
+            laid: OnceLock::new(),
             rest,
             gaze,
         });

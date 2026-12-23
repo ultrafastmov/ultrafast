@@ -293,6 +293,36 @@ fn a_hand_brings_what_it_holds_by_the_point_that_goes_there() {
     }
 }
 
+/// A line that goes to nothing counts for nothing, and that is known: asked for
+/// as if it weren't, what it would have given was worked out again by each of
+/// the many that need it, which never ended.
+#[test]
+fn a_thing_for_two_hands_told_to_go_nowhere_stays_in_them() {
+    let doc = |more: &[Json]| {
+        let mut items = vec![json!({"do": "hold", "what": "sack"})];
+        items.extend(more.iter().cloned());
+        stage(json!({
+            "sack": {"op": "sack"},
+            "man": {"op": "person", "params": {"position": [700, 900]}, "items": items},
+            "out": {"op": "over", "inputs": {"in0": "man", "in1": "sack"}},
+        }))
+    };
+    let (told, plain) = (doc(&[json!({"do": "bring", "to": "ear", "at": 1.5})]), doc(&[]));
+    let ((told, bad), plain) = (lay(&told), laid(&plain));
+    assert!(bad.len() == 1 && bad[0].contains("there is no `ear`"), "{bad:?}");
+    let hand = "man/figure/__slot";
+    for k in 0..240 {
+        let t = k as f64 / 60.0;
+        let grip = |flat: &Flat| lands_by(flat, "sack/c", hand, [-20.0, -10.0], t);
+        // (All of it is known: nothing is left to be asked for again.)
+        let (there, known) = ultrafast_graph::computed::settled(|| grip(&told));
+        assert!(known, "at {t}");
+        assert!(far(there, grip(&plain)) < 1e-6, "at {t}");
+        let palm = lands(&told, "man/hand", [40.0, -190.0], t);
+        assert!(far(there, palm) < 1e-6, "at {t}");
+    }
+}
+
 #[test]
 fn a_thing_for_two_hands_is_in_both() {
     let doc = stage(json!({
