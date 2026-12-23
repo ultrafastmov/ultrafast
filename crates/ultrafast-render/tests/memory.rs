@@ -404,7 +404,7 @@ fn crowd(figures: usize, motion_blur: bool) -> Document {
             let part = format!("f{f}p{k}");
             n[&part] = json!({"op": "path", "params": {
                 "d": format!("M {} {} l 300 {} l -40 170 l -250 -12 Z", x + 9.0 * k as f64, y + 7.0 * k as f64, 20 + 3 * k),
-                "color": format!("#{:02x}{:02x}{:02x}", (40 + 9 * f) % 256, (90 + 37 * k) % 256, (200 - 5 * f) % 256)}});
+                "color": format!("#{:02x}{:02x}{:02x}", (40 + 9 * f) % 256, (90 + 37 * k) % 256, 200usize.wrapping_sub(5 * f) % 256)}});
             below = match k {
                 0 => part,
                 _ => {
@@ -615,7 +615,7 @@ fn still_layers_are_kept_while_there_is_room() {
         let (x, y) = ((37 * f) as f64 % 300.0 - 60.0, (23 * f) as f64 % 150.0 - 40.0);
         n[format!("f{f}")] = json!({"op": "path", "params": {
             "d": format!("M {x} {y} l 300 20 l -40 170 l -250 -12 Z"),
-            "color": format!("#{:02x}{:02x}{:02x}", (40 + 9 * f) % 256, (90 + 31 * f) % 256, (200 - 5 * f) % 256)}});
+            "color": format!("#{:02x}{:02x}{:02x}", (40 + 9 * f) % 256, (90 + 31 * f) % 256, 200usize.wrapping_sub(5 * f) % 256)}});
         n[format!("f{f}soft")] = json!({"op": "blur", "inputs": {"source": format!("f{f}")}, "params": {"radius": 6}});
         n[format!("f{f}in")] = json!({"op": "over", "inputs": {"fg": format!("f{f}soft"), "bg": under}});
         under = format!("f{f}in");
