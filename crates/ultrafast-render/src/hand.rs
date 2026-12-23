@@ -988,7 +988,54 @@ struct Hand {
     shade_width: Param,
     sleeve: Option<Param>,
     cuff: Option<Param>,
+    /// The limb its skin is a part of, when that is more than itself.
+    limb: Option<String>,
     moves: bool,
+}
+
+/// The dark that what is `dim` goes toward (sRGB).
+const DARK: [f64; 3] = [28.0 / 255.0, 16.0 / 255.0, 36.0 / 255.0];
+
+/// `color`, `dim` (0..1) of the way to the dark: as under a see-through layer
+/// of it.
+fn dimmed(color: Param, dim: f64) -> Param {
+    if dim <= 0.0 {
+        return color;
+    }
+    let linear = ultrafast_geom::srgb_to_linear;
+    let coded = |x: f64| match x <= 0.0031308 {
+        true => x * 12.92,
+        false => 1.055 * x.powf(1.0 / 2.4) - 0.055,
+    };
+    let mix = move |c: &[f64]| -> Vec<f64> {
+        let one = |(k, v): (usize, &f64)| match DARK.get(k) {
+            Some(d) => coded(linear(*v) * (1.0 - dim) + linear(*d) * dim),
+            None => *v,
+        };
+        c.iter().enumerate().map(one).collect()
+    };
+    match &color {
+        Param::Text(s) => match ultrafast_geom::parse_hex(s) {
+            Some(c) => {
+                let c = mix(&c);
+                let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                Param::Text(format!(
+                    "#{:02x}{:02x}{:02x}{:02x}",
+                    byte(c[0]),
+                    byte(c[1]),
+                    byte(c[2]),
+                    byte(c[3])
+                ))
+            }
+            None => color,
+        },
+        _ => {
+            let black = vec![0.0; color.eval(0.0).map_or(4, |v| v.len())];
+            let from = Value::of_param(Some(color), &black);
+            let [out] = worked(&[&from.clone()], false, [black.len()], move |t| mix(&from.at(t)));
+            out
+        }
+    }
 }
 
 fn text<'a>(params: &'a BTreeMap<String, Param>, name: &str) -> Option<&'a str> {
@@ -1117,6 +1164,11 @@ impl Hand {
             "in_front" => (0..24).filter(|k| !in_front.contains(k)).for_each(|k| drawn[k] = false),
             o => return Err(format!("`layer`: `{o}` is not all, behind or in_front")),
         }
+        let dim = number(p, "dim").unwrap_or(0.0).clamp(0.0, 1.0);
+        let color = |name: &str, usual: &str| {
+            let own = p.get(name).cloned();
+            dimmed(own.unwrap_or(Param::Text(usual.into())), dim)
+        };
         let mut hand = Hand {
             mirror,
             size: Value::of(n, "size", &[2.0]),
@@ -1136,15 +1188,16 @@ impl Hand {
             arrive: number(p, "arrive").unwrap_or(0.35).max(0.0),
             reaches: Vec::new(),
             drawn,
-            skin: p.get("skin").cloned().unwrap_or(Param::Text("#d09a78".into())),
-            nail: p.get("nail").cloned().unwrap_or(Param::Text("#f1c9b8".into())),
-            line: p.get("line").cloned().unwrap_or(Param::Text("#6e3a30".into())),
+            skin: color("skin", "#d09a78"),
+            nail: color("nail", "#f1c9b8"),
+            line: color("line", "#6e3a30"),
             tones: p.get("tones").cloned(),
             tones_in: p.get("tones_in").cloned(),
             lit_width: p.get("lit_width").cloned().unwrap_or(Param::Number(2.5)),
             shade_width: p.get("shade_width").cloned().unwrap_or(Param::Number(5.0)),
             sleeve: p.get("sleeve").cloned(),
             cuff: p.get("cuff").cloned(),
+            limb: text(p, "limb").filter(|s| !s.is_empty()).map(str::to_string),
             moves: false,
         };
         for (k, item) in n.items.iter().enumerate() {
@@ -1593,7 +1646,14 @@ impl Hand {
             x.params.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
             clocked(x)
         };
-        let limb = Param::Text(format!("{id}/skin"));
+        // (Paths are one limb where their ids have the same part before the
+        // last `/`: joined to a drawn arm, its pieces are beside that.)
+        let (limb, join) = match &hand.limb {
+            Some(limb) => (limb.clone(), "__"),
+            None => (format!("{id}/skin"), "/"),
+        };
+        let limb = Param::Text(limb);
+        let key_of = |name: &str| format!("{id}{join}{name}");
         let caps = bones(&Pose::named("rest").map(|p| p.0).unwrap_or(hand.base), FOREARM).caps;
         let nail_w = [THUMB_W[2], WIDTH[0][2], WIDTH[1][2], WIDTH[2][2], WIDTH[3][2]];
         // The widths of its lines (mm): the pieces', the seams', the nails'.
@@ -1632,7 +1692,7 @@ impl Hand {
             for (k, v) in [("tones", &hand.tones), ("tones_in", &hand.tones_in)] {
                 extra.extend(v.clone().map(|v| (k, v)));
             }
-            let key = format!("{id}/{name}");
+            let key = key_of(name);
             out.insert(key.clone(), path("line", points, extra));
             layers.push(key);
         }
@@ -1642,7 +1702,7 @@ impl Hand {
             if !drawn[bone(fa, 2)] || !drawn[bone(fb, 2)] {
                 continue;
             }
-            let key = format!("{id}/seam_{}_{}", fname(fa), fname(fb));
+            let key = key_of(&format!("seam_{}_{}", fname(fa), fname(fb)));
             let extra = vec![
                 ("color", hand.line.clone()),
                 ("stroke", stroke),
@@ -1662,7 +1722,7 @@ impl Hand {
             if !drawn[bone(f, 2)] {
                 continue;
             }
-            let key = format!("{id}/nail_{}", if f == 4 { "thumb" } else { FINGERS[f] });
+            let key = key_of(&format!("nail_{}", if f == 4 { "thumb" } else { FINGERS[f] }));
             let extra = vec![
                 ("color", hand.nail.clone()),
                 ("stroke", stroke),
@@ -1679,7 +1739,7 @@ impl Hand {
         if let Some(color) = &hand.sleeve
             && drawn[0]
         {
-            let key = format!("{id}/sleeve_cloth");
+            let key = key_of("sleeve_cloth");
             let x0 = -14.0;
             // On past the elbow and out of the frame, as an arm goes.
             let cloth_d = |arm: f64| {
@@ -1723,7 +1783,7 @@ impl Hand {
             out.insert(key.clone(), clocked(cloth));
             riding.push(key);
             if let Some(cuff) = &hand.cuff {
-                let key = format!("{id}/sleeve_cuff");
+                let key = key_of("sleeve_cuff");
                 let mut band = Node {
                     op: "path".into(),
                     ..Default::default()
@@ -1754,7 +1814,7 @@ impl Hand {
             for (k, r) in riding.iter().enumerate() {
                 group.inputs.insert(format!("in{k}"), r.clone());
             }
-            let gkey = format!("{id}/sleeve_art");
+            let gkey = key_of("sleeve_art");
             out.insert(gkey.clone(), clocked(group));
             let mut tr = Node {
                 op: "transform".into(),
@@ -1767,12 +1827,12 @@ impl Hand {
                 ("scale".to_string(), scale),
             ]);
             tr.inputs.insert("source".into(), gkey);
-            let key = format!("{id}/sleeve");
+            let key = key_of("sleeve");
             out.insert(key.clone(), clocked(tr));
             // Over the skin, under the seams and nails.
             let skin = layers
                 .iter()
-                .take_while(|l| PIECES.iter().any(|p| **l == format!("{id}/{p}")))
+                .take_while(|l| PIECES.iter().any(|p| **l == key_of(p)))
                 .count();
             layers.insert(skin, key);
         }
@@ -2087,6 +2147,60 @@ mod tests {
         assert!(!d.nodes.contains_key("h/thumb_2") && d.nodes.contains_key("h/thumb_0"));
         assert_eq!(d.nodes["h/index_2"].params["limb"], Param::Text("h/skin".into()));
         assert!(d.nodes.contains_key("h/sleeve_cuff"));
+    }
+
+    /// A hand that ends a drawn arm is lit as one with it: its pieces are of
+    /// the arm's limb, and beside it. A far one is darker.
+    #[test]
+    fn it_is_the_end_of_a_drawn_arm_and_a_far_one_is_darker() {
+        let hand = |id: &str, more: serde_json::Value| {
+            let mut n = serde_json::json!({"op": "hand", "params": {"position": [200, 200], "skin": "#c08060"}});
+            for (k, v) in more.as_object().unwrap() {
+                n["params"][k] = v.clone();
+            }
+            let doc: Document = serde_json::from_value(serde_json::json!({"version": 1,
+                "format": {"width": 400, "height": 400, "fps": 30, "duration": 1}, "nodes": {id: n}, "output": id}))
+            .unwrap();
+            let (d, problems) = expand(&doc);
+            assert!(problems.is_empty(), "{problems:?}");
+            d
+        };
+        let d = hand("man/hand", serde_json::json!({"limb": "arm_near"}));
+        assert_eq!(
+            d.nodes["man/hand__index_2"].params["limb"],
+            Param::Text("arm_near".into())
+        );
+        assert!(
+            !d.nodes.keys().any(|k| k.starts_with("man/hand/")),
+            "{:?}",
+            d.nodes.keys()
+        );
+        let paint = |d: &Document, name: &str| match &d.nodes[&format!("h/{name}")].params["color"] {
+            Param::Text(s) => ultrafast_geom::parse_hex(s).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let (near, far) = (
+            hand("h", serde_json::json!({})),
+            hand("h", serde_json::json!({"dim": 0.2})),
+        );
+        for name in ["meta_index", "index_2", "nail_index"]
+            .into_iter()
+            .filter(|n| near.nodes.contains_key(&format!("h/{n}")))
+        {
+            let (a, b) = (paint(&near, name), paint(&far, name));
+            assert!((0..3).all(|k| b[k] < a[k] && b[k] > 0.7 * a[k]), "{name}: {a:?} {b:?}");
+            assert_eq!(a[3], b[3]);
+        }
+        // A color that changes is darker at every moment.
+        let keys = serde_json::json!({"keys": [[0, "#c08060"], [1, "#804020"]]});
+        let (near, far) = (
+            hand("h", serde_json::json!({"skin": keys.clone()})),
+            hand("h", serde_json::json!({"skin": keys, "dim": 0.5})),
+        );
+        for t in [0.0, 0.5, 1.0] {
+            let at = |d: &Document| d.nodes["h/index_1"].params["color"].eval(t).unwrap()[0];
+            assert!(at(&far) < 0.85 * at(&near), "{} {}", at(&near), at(&far));
+        }
     }
 
     #[test]

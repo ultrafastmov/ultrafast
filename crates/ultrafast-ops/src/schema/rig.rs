@@ -405,6 +405,13 @@ pub(super) const OPS: &[OpSchema] = &[
             ("skin", "color", "#d09a78", "its skin"),
             ("nail", "color", "#f1c9b8", "its nails"),
             ("line", "color", "#6e3a30", "the lines where fingers touch"),
+            ("dim", "number", "0", "0..1: darker, as a figure's far hand is (0.2)"),
+            (
+                "limb",
+                "text",
+                "",
+                "on a drawn arm: the `limb` of the forearm's path, so the toon lights arm and hand as one, with no edge at the wrist",
+            ),
             (
                 "tones",
                 "text",
