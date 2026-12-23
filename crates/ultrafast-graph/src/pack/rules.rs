@@ -51,7 +51,7 @@ const MOST_TEXT: usize = 10_000;
 const MOST_PATH: usize = 1 << 20;
 /// Settings, presets, points, inputs or parts' notes: the most of each.
 const MOST_NAMES: usize = 300;
-pub(super) const MOST_PARTS: usize = 2_000;
+pub(super) const MOST_PARTS: usize = 4_000;
 const MOST_NOTES: usize = 20;
 /// Letters in a line a pack says about itself.
 pub const LINE: usize = 240;
