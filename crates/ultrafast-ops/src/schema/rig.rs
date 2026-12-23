@@ -1,6 +1,7 @@
 //! Figures with bones: people and animals.
 
 use super::OpSchema;
+use super::light::TONES_IN;
 
 pub(super) const OPS: &[OpSchema] = &[
     OpSchema {
@@ -357,6 +358,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "",
                 "under `toon`: the skin's own base, shade and lit colors instead of the mood's, as a path's `tones`: \"#c98a6a #8c4f33 #e6ad8a\"",
             ),
+            TONES_IN,
             ("lit_width", "number", "2.5", "px of its lit edge under a `toon`"),
             ("shade_width", "number", "5", "px of its shaded edge under a `toon`"),
             (

@@ -163,7 +163,7 @@ fn nodes(id: &str, n: &Node) -> Nodes {
     let outline = line.map(|color| {
         let mut l = n.clone();
         l.inputs.clear();
-        for k in ["feather", "stroke_color", "texture", "tones", "limb"] {
+        for k in ["feather", "stroke_color", "texture", "tones", "tones_in", "limb"] {
             l.params.remove(k);
         }
         l.params.insert("color".into(), color);

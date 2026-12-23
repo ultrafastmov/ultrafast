@@ -586,8 +586,8 @@ impl Paint {
             1.0
         };
         let unit = |v: f64| v.clamp(0.0, 1.0) as f32;
-        let tones = match ops::text(path, "tones") {
-            Some(s) => own_tones(s).unwrap_or_else(|| moods(light, lt, color)),
+        let tones = match Own::of(path) {
+            Some(own) => own.under(light, lt),
             None => moods(light, lt, color),
         };
         let mut limb = Vec::new();
@@ -972,24 +972,107 @@ pub(crate) fn moods(light: &Node, t: f64, color: [f32; 4]) -> [[f32; 3]; 3] {
     // Light past white keeps its strength: the rule is for colors.
     let over = c.iter().copied().fold(1.0, f64::max);
     let c = c.map(|v| to_srgb(v / over));
-    let named = |k: &str| {
-        let n = ops::text(light, k).unwrap_or("day");
-        MOODS.iter().find(|m| m.name == n).unwrap_or(&MOODS[0])
-    };
+    let out = in_mood(light, t, |m| split(c, m));
+    out.map(|c| linear(c).map(|v| v * over as f32))
+}
+
+/// Tones by the mood `light` is in, between its two while it changes from
+/// one to the other.
+fn in_mood(light: &Node, t: f64, tones: impl Fn(&Mood) -> [Rgb; 3]) -> [Rgb; 3] {
+    let named = |k: &str| mood_named(ops::text(light, k).unwrap_or("day")).unwrap_or(&MOODS[0]);
     let mix = num(light, "mood_mix", t, 0.0).clamp(0.0, 1.0);
-    let mut out = split(c, named("mood"));
+    let mut out = tones(named("mood"));
     if mix > 0.0 {
-        let other = split(c, named("mood_b"));
+        let other = tones(named("mood_b"));
         for (a, b) in out.iter_mut().flatten().zip(other.iter().flatten()) {
             *a += (b - *a) * mix;
         }
     }
-    out.map(|c| linear(c).map(|v| v * over as f32))
+    out
 }
 
-/// A path's own tones (linear).
-fn own_tones(s: &str) -> Option<[[f32; 3]; 3]> {
-    Some(ops::tones(s)?.map(|c| linear([c[0], c[1], c[2]])))
+fn mood_named(name: &str) -> Option<&'static Mood> {
+    MOODS.iter().find(|m| m.name == name)
+}
+
+/// A path's own tones.
+#[derive(Clone, Copy)]
+pub(crate) struct Own {
+    /// Base, shade and lit (sRGB).
+    tones: [Rgb; 3],
+    /// The mood they were mixed for (`tones_in`). None: they stay as they
+    /// are under every one.
+    mixed: Option<&'static Mood>,
+}
+
+impl Own {
+    pub fn of(path: &Node) -> Option<Own> {
+        Some(Own {
+            tones: ops::tones(ops::text(path, "tones")?)?.map(|c| [c[0], c[1], c[2]]),
+            mixed: ops::text(path, "tones_in").and_then(mood_named),
+        })
+    }
+
+    /// What they are under `light` (linear).
+    pub fn under(&self, light: &Node, t: f64) -> [[f32; 3]; 3] {
+        let out = match self.mixed {
+            Some(from) => in_mood(light, t, |to| moved(self.tones, from, to)),
+            None => self.tones,
+        };
+        out.map(linear)
+    }
+}
+
+/// Tones mixed for one mood, under another: each is taken for the tone the
+/// rule gives some paint under the first, and becomes the one it gives that
+/// paint under the second. A color's own tones come out as the rule's.
+fn moved(tones: [Rgb; 3], from: &Mood, to: &Mood) -> [Rgb; 3] {
+    if from.name == to.name {
+        return tones;
+    }
+    // A base under the one, under the other.
+    let rebased = |c: Rgb| -> Rgb {
+        let ((a, k), (b, l)) = (from.base, to.base);
+        std::array::from_fn(|i| {
+            let paint = ((c[i] - a[i] as f64 / 255.0 * k) / (1.0 - k)).max(0.0);
+            paint + (b[i] as f64 / 255.0 - paint) * l
+        })
+    };
+    let [base, shade, lit] = tones;
+    [
+        rounded(rebased(base)),
+        shade_moved(shade, from.shade, to.shade, rebased),
+        lit_moved(lit, from.lit, to.lit, rebased),
+    ]
+}
+
+/// A shade keeps its own hue, and is pulled only by how much more the other
+/// mood pulls one: what hue it had before the first did can't be told (near
+/// the hue opposite, two far apart end up side by side, and gold's brown
+/// shade would turn green at night).
+fn shade_moved(c: Rgb, from: [f64; 4], to: [f64; 4], rebased: impl Fn(Rgb) -> Rgb) -> Rgb {
+    let [h, s, v] = to_hsv(c);
+    let base = rebased(from_hsv([h, (s / from[3]).min(1.0), v / (1.0 + from[0])]));
+    let more = 1.0 - (1.0 - to[2]) / (1.0 - from[2]);
+    shifted(base, [to[0], to[1], more, to[3]], false)
+}
+
+/// A lit tone's hue before the first mood pulled it can be told: see
+/// [`shifted`]. One darker than the first mood lights black stays that much
+/// darker than the other lights it.
+fn lit_moved(c: Rgb, from: [f64; 4], to: [f64; 4], rebased: impl Fn(Rgb) -> Rgb) -> Rgb {
+    let [h, s, v] = to_hsv(c);
+    let d = (from[1] - h + 0.5).rem_euclid(1.0) - 0.5;
+    let pulled = |d: f64| d * (1.0 - from[2] * smooth((0.5 - d) / 0.25));
+    let (mut lo, mut hi) = (0.0, 0.5);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if pulled(mid) < d.abs() { lo = mid } else { hi = mid }
+    }
+    let h = (from[1] - lo.copysign(d)).rem_euclid(1.0);
+    let paint = [h, (s / from[3]).min(1.0), ((v - from[0]) / (1.0 - from[0])).max(0.0)];
+    let short = (v / from[0]).min(1.0);
+    rounded(shifted(rebased(from_hsv(paint)), to, true).map(|v| v * short))
 }
 
 #[cfg(test)]
@@ -1010,9 +1093,58 @@ mod tests {
     fn moods_split_colors_as_the_films_do() {
         for line in include_str!("../tests/data/moods.txt").lines() {
             let f: Vec<&str> = line.split(' ').collect();
-            let m = MOODS.iter().find(|m| m.name == f[0]).unwrap();
+            let m = mood_named(f[0]).unwrap();
             let got = split(rgb(f[1]), m).map(hex);
             assert_eq!(got.to_vec(), f[2..5].to_vec(), "{line}");
+        }
+    }
+
+    /// Tones mixed for one mood move to another as a color does: its own
+    /// split comes out as the other's (a shade's hue, that the first mood
+    /// pulled, nearly), and those a painter chose keep their characters.
+    #[test]
+    fn tones_mixed_for_a_mood_move_with_it() {
+        let far = |a: Rgb, b: Rgb| {
+            let d = (0..3).map(|i| (a[i] - b[i]).abs() * 255.0);
+            d.fold(0.0, f64::max).round()
+        };
+        let day = mood_named("day").unwrap();
+        for line in include_str!("../tests/data/moods.txt").lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            let (c, m) = (rgb(f[1]), mood_named(f[0]).unwrap());
+            let got = moved(split(c, day), day, m);
+            let want = [rgb(f[2]), rgb(f[3]), rgb(f[4])];
+            assert_eq!(far(got[0], want[0]), 0.0, "{line}: {:?}", got.map(hex));
+            assert!(far(got[2], want[2]) <= 7.0, "{line}: {:?}", got.map(hex));
+            assert!((to_hsv(got[1])[2] - to_hsv(want[1])[2]).abs() < 0.03, "{line}");
+        }
+        let under = |tones: [&str; 3], m: &str| moved(tones.map(rgb), day, mood_named(m).unwrap()).map(hex).join(" ");
+        let gold = ["#d9a93a", "#8a5a1e", "#fff0a8"];
+        assert_eq!(under(gold, "day"), gold.join(" "));
+        assert_eq!(under(gold, "night"), "#776449 #3c2726 #abac9f");
+        assert_eq!(under(gold, "fire"), "#9a7339 #4e2819 #dcba8e");
+        // Darker than black is lit by day: darker than it is at night too.
+        assert_eq!(
+            under(["#14110f", "#0a0807", "#4a3c34"], "night"),
+            "#181b34 #0b0d1b #242e5c"
+        );
+    }
+
+    #[test]
+    fn own_tones_stay_unless_they_say_what_they_were_mixed_for() {
+        let node = |json: &str| -> Node { serde_json::from_str(json).unwrap() };
+        let light = node(r#"{"op":"toon","params":{"mood":"day","mood_b":"night","mood_mix":{"expr":"t"}}}"#);
+        let path = |more: &str| {
+            let json = format!(r##"{{"op":"path","params":{{"tones":"#d9a93a #8a5a1e #fff0a8"{more}}}}}"##);
+            Own::of(&node(&json)).unwrap()
+        };
+        let (as_is, by_day) = (path(""), path(r#","tones_in":"day""#));
+        let day = as_is.under(&light, 0.0);
+        assert_eq!(as_is.under(&light, 1.0), day);
+        assert_eq!(by_day.under(&light, 0.0), day);
+        let (half, night) = (by_day.under(&light, 0.5), by_day.under(&light, 1.0));
+        for i in 0..3 {
+            assert!(day[i][0] > half[i][0] && half[i][0] > night[i][0], "{i}");
         }
     }
 

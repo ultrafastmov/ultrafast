@@ -557,6 +557,8 @@ export interface ShapeParams {
   stroke?: Param<number>;
   /** under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e" */
   tones?: Param<string>;
+  /** the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood */
+  tones_in?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
   /** false: no light falls on it. Default: true. */
   toon?: Param<boolean>;
 }
@@ -732,6 +734,8 @@ export interface PathParams {
   to?: Param<string>;
   /** under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e" */
   tones?: Param<string>;
+  /** the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood */
+  tones_in?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
   /** false: no light falls on it. Default: true. */
   toon?: Param<boolean>;
   /** 0..1 of length (animate for draw-on). Default: 1. */
@@ -3061,6 +3065,8 @@ export interface HandParams {
   thumb?: Param<number | number[]>;
   /** under `toon`: the skin's own base, shade and lit colors instead of the mood's, as a path's `tones`: "#c98a6a #8c4f33 #e6ad8a" */
   tones?: Param<string>;
+  /** the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood */
+  tones_in?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
   /** [degrees it bends back, degrees it bends to the side]. Default: the pose's. */
   wrist?: Param<number | [number, number]>;
   /** degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0. */

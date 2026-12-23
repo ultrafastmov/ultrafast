@@ -3,6 +3,13 @@
 
 use super::{OpSchema, P};
 
+pub(super) const TONES_IN: P = (
+    "tones_in",
+    "enum(day|morning|golden|dusk|fire|cave|night|flat)",
+    "",
+    "the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood",
+);
+
 /// How a path takes the light it is under.
 pub(super) const UNDER_LIGHT: &[P] = &[
     (
@@ -11,6 +18,7 @@ pub(super) const UNDER_LIGHT: &[P] = &[
         "",
         "under `toon`: its own base, shade and lit colors instead of the mood's, \"#a5543d #62304a #ffaa6e\"",
     ),
+    TONES_IN,
     ("toon", "bool", "true", "false: no light falls on it"),
     (
         "limb",

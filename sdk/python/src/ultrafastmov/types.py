@@ -264,6 +264,7 @@ class ShapeParams(TypedDict, total=False):
     softness: Union[float, Animated, ComponentParam]  # edge softness in output pixels. Default: 1.
     stroke: Union[float, Animated, ComponentParam]  # outline width px; 0 fills. Default: 0.
     tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+    tones_in: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
     toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
 
 
@@ -344,6 +345,7 @@ class PathParams(TypedDict, total=False):
     texture_scale: Union[float, Animated, ComponentParam]  # size of the marks. Default: 1.
     to: Union[str, Animated, ComponentParam]  # SVG path data to morph toward; several separated by | to morph through each in turn
     tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+    tones_in: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
     toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
     trim_end: Union[float, Animated, ComponentParam]  # 0..1 of length (animate for draw-on). Default: 1.
     trim_start: Union[float, Animated, ComponentParam]  # 0..1 of length. Default: 0.
@@ -1351,6 +1353,7 @@ class HandParams(TypedDict, total=False):
     sleeve: Union[Color, Animated, ComponentParam]  # a sleeve in this color from just short of the wrist on past the elbow and out of the frame (none: a bare arm). Or draw your own and give it as the `sleeve` input: drawn in mm with the wrist at (0, 0) and the forearm toward -x (it is about 56 mm across at the wrist), long enough to leave the frame, it rides the forearm
     thumb: Union[float, Numbers, Animated, ComponentParam]  # as `index`, five angles
     tones: Union[str, Animated, ComponentParam]  # under `toon`: the skin's own base, shade and lit colors instead of the mood's, as a path's `tones`: "#c98a6a #8c4f33 #e6ad8a"
+    tones_in: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
     wrist: Union[float, Vec2, Animated, ComponentParam]  # [degrees it bends back, degrees it bends to the side]. Default: the pose's.
     yaw: Union[float, Animated, ComponentParam]  # degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0.
 

@@ -262,15 +262,25 @@ fn moods_color_the_edges() {
     n["lit"] = json!({"op": "toon", "inputs": {"source": "a"}, "params": {
         "angle": 180, "mood": "fire", "lit_width": 6, "shade_width": 12}});
     let px = draw(&mut r, &doc(n.clone(), "lit"), 0.0);
-    let hex = |x: usize| {
+    let hex = |px: &[u8], x: usize| {
         let p = &px[(100 * W + x) * 4..][..3];
         format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
     };
+    let tones = |px: &[u8]| format!("{} {} {}", hex(px, 100), hex(px, 148), hex(px, 52));
     let want = include_str!("data/moods.txt")
         .lines()
         .find(|l| l.starts_with("fire #a5543d "))
         .unwrap();
-    assert_eq!(format!("fire #a5543d {} {} {}", hex(100), hex(148), hex(52)), want);
+    assert_eq!(format!("fire #a5543d {}", tones(&px)), want);
+    // A path's own stay as they are, or move with the mood from the one
+    // they were mixed for.
+    let mut own = n.clone();
+    own["a"]["params"]["tones"] = json!("#d9a93a #8a5a1e #fff0a8");
+    let px = draw(&mut r, &doc(own.clone(), "lit"), 0.0);
+    assert_eq!(tones(&px), "#d9a93a #8a5a1e #fff0a8");
+    own["a"]["params"]["tones_in"] = json!("day");
+    let px = draw(&mut r, &doc(own, "lit"), 0.0);
+    assert_eq!(tones(&px), "#9a7339 #4e2819 #dcba8e");
     // Opacity fades all three.
     n["a"]["params"]["opacity"] = json!(0.5);
     let px = draw(&mut r, &doc(n, "lit"), 0.0);

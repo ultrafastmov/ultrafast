@@ -1140,6 +1140,29 @@
                     ],
                     "description": "under `toon`: its own base, shade and lit colors instead of the mood's, \"#a5543d #62304a #ffaa6e\""
                   },
+                  "tones_in": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "golden",
+                          "dusk",
+                          "fire",
+                          "cave",
+                          "night",
+                          "flat"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood"
+                  },
                   "toon": {
                     "anyOf": [
                       {
@@ -2282,6 +2305,29 @@
                       }
                     ],
                     "description": "under `toon`: its own base, shade and lit colors instead of the mood's, \"#a5543d #62304a #ffaa6e\""
+                  },
+                  "tones_in": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "golden",
+                          "dusk",
+                          "fire",
+                          "cave",
+                          "night",
+                          "flat"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood"
                   },
                   "toon": {
                     "anyOf": [
@@ -17579,6 +17625,29 @@
                       }
                     ],
                     "description": "under `toon`: the skin's own base, shade and lit colors instead of the mood's, as a path's `tones`: \"#c98a6a #8c4f33 #e6ad8a\""
+                  },
+                  "tones_in": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "day",
+                          "morning",
+                          "golden",
+                          "dusk",
+                          "fire",
+                          "cave",
+                          "night",
+                          "flat"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood"
                   },
                   "wrist": {
                     "anyOf": [

@@ -981,6 +981,7 @@ struct Hand {
     nail: Param,
     line: Param,
     tones: Option<Param>,
+    tones_in: Option<Param>,
     lit_width: Param,
     shade_width: Param,
     sleeve: Option<Param>,
@@ -1130,6 +1131,7 @@ impl Hand {
             nail: p.get("nail").cloned().unwrap_or(Param::Text("#f1c9b8".into())),
             line: p.get("line").cloned().unwrap_or(Param::Text("#6e3a30".into())),
             tones: p.get("tones").cloned(),
+            tones_in: p.get("tones_in").cloned(),
             lit_width: p.get("lit_width").cloned().unwrap_or(Param::Number(2.5)),
             shade_width: p.get("shade_width").cloned().unwrap_or(Param::Number(5.0)),
             sleeve: p.get("sleeve").cloned(),
@@ -1608,8 +1610,8 @@ impl Hand {
                 ("lit_width", hand.lit_width.clone()),
                 ("shade_width", hand.shade_width.clone()),
             ];
-            if let Some(t) = &hand.tones {
-                extra.push(("tones", t.clone()));
+            for (k, v) in [("tones", &hand.tones), ("tones_in", &hand.tones_in)] {
+                extra.extend(v.clone().map(|v| (k, v)));
             }
             let key = format!("{id}/{name}");
             out.insert(key.clone(), path("line", points, extra));
