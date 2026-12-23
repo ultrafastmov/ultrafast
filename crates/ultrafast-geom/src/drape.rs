@@ -134,8 +134,9 @@ impl Drape {
         0.45 * self.thigh * self.falls * self.sits
     }
 
-    /// Where a point of the cloth goes.
-    fn moved(&self, p: Point, front: &Curve, back: &Curve) -> Point {
+    /// Where a point of the cloth goes. `waist`: how far forward the cloth is
+    /// at its top.
+    fn moved(&self, p: Point, front: &Curve, back: &Curve, waist: f64) -> Point {
         let down = p.y - self.hip.y;
         if down <= front.from {
             return p;
@@ -170,7 +171,19 @@ impl Drape {
         };
         let a = around(front, 0.0);
         let b = around(back, self.sits);
-        let q = b.lerp(a, w);
+        let mut q = b.lerp(a, w);
+        // (Over a lap, the front of it goes down from the waist until it meets
+        // that, and along it: inside the bend it would go up and back into a
+        // fold, and show what is behind it there.)
+        let lap = smooth((self.front[0] - 0.6) / 0.5) * (1.0 - smooth((down / t - 0.35) / 0.3));
+        if x > 0.0 && lap > 0.0 {
+            let (sin, cos) = self.front[0].sin_cos();
+            let up = Vec2::new(cos, -sin);
+            let lies = close(x, (1.35 + 0.3 * self.falls) * self.thick);
+            let over = (q - self.hip).dot(up) - (p - self.hip).dot(up).max(lies);
+            q -= lap * over.max(0.0) * up;
+            q.x += lap * (p.x.min(waist) - q.x).max(0.0);
+        }
         // Not into the ground.
         let (n, c) = self.ground;
         let over = n.x * q.x + n.y * q.y - c;
@@ -191,17 +204,17 @@ impl Drape {
         }
         let mut lines: Vec<PathEl> = Vec::new();
         kurbo::flatten(path.iter(), tolerance, |el| lines.push(el));
-        let (mut length, mut low) = (0.0, self.hip.y);
+        let (mut length, mut low, mut high) = (0.0, self.hip.y, self.hip.y);
         let (mut at, mut start) = (Point::ZERO, Point::ZERO);
         for el in &lines {
             match *el {
                 PathEl::MoveTo(p) => {
                     (at, start) = (p, p);
-                    low = low.max(p.y);
+                    (low, high) = (low.max(p.y), high.min(p.y));
                 }
                 PathEl::LineTo(p) => {
                     length += at.distance(p);
-                    low = low.max(p.y);
+                    (low, high) = (low.max(p.y), high.min(p.y));
                     at = p;
                 }
                 PathEl::ClosePath => {
@@ -218,8 +231,15 @@ impl Drape {
             Curve::new(self, self.front, deep, 0.0, 0.0),
             Curve::new(self, self.back, deep, late, self.early()),
         );
+        // (Its top: what is above where it starts to bend, or its first bit.)
+        let top = high.max(self.hip.y + front.from) + 0.05 * self.thigh;
+        let waist = lines.iter().filter_map(|el| match *el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) if p.y <= top => Some(p.x),
+            _ => None,
+        });
+        let waist = waist.fold(self.hip.x, f64::max);
         let step = (self.thigh / FINE).max(length / MOST).max(1e-3);
-        let moved = |p: Point| self.moved(p, &front, &back);
+        let moved = |p: Point| self.moved(p, &front, &back, waist);
         let mut out = BezPath::new();
         let line = |from: Point, to: Point, out: &mut BezPath| {
             let n = (from.distance(to) / step).ceil().max(1.0) as usize;
@@ -248,5 +268,40 @@ impl Drape {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurbo::Shape;
+
+    /// Sat on: thighs of 70 px level, shins straight down, the hips' joint at
+    /// the origin.
+    fn seated() -> Drape {
+        let (ahead, down) = (std::f64::consts::FRAC_PI_2, 0.0);
+        let n = [
+            0.0, 0.0, 70.0, ahead, down, ahead, down, 1.0, 28.0, 18.0, 0.0, 1.0, 1000.0, 1.0, 0.0, 18.0,
+        ];
+        Drape::of(&n).unwrap()
+    }
+
+    #[test]
+    fn the_front_of_a_waist_meets_the_lap_without_a_fold() {
+        // (As wide as the body at its waist; a hoop's skirt, much wider below.)
+        for wide in [44.0, 90.0] {
+            let cloth = BezPath::from_svg(&format!("M-38 -32H40L{wide} 60H-{wide}Z")).unwrap();
+            let q = seated().over(&cloth);
+            let at = |x: f64, y: f64| q.winding(Point::new(x, y)) != 0;
+            // Straight down from the waist there is cloth until the lap, and
+            // nothing stands out over that.
+            for y in [-30.0, -26.0, -22.0, -18.0, -10.0] {
+                assert!(at(38.5, y), "{wide}: nothing at 38.5 {y}");
+            }
+            let lap = (44..56).map(|x| (-40..20).find(|y| at(x as f64, *y as f64)).unwrap());
+            for (x, y) in (44..56).zip(lap) {
+                assert!((-25..=-12).contains(&y), "{wide}: the lap is at {y} over {x}");
+            }
+        }
     }
 }
