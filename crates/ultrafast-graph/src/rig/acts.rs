@@ -2088,15 +2088,21 @@ pub(super) mod tests {
     /// round as it must, but never turns over at once.
     #[test]
     fn an_arm_goes_round_with_a_shoulder_that_passes_its_hand() {
-        for below in [5.0, 1.0, 12.0] {
+        // (A free arm that has only half taken it, folded at its shoulder,
+        // turns its forearm over as its hand goes out behind.)
+        let free = r#","elbows":"free""#;
+        for (below, until, more) in [5.0, 1.0, 12.0, -6.0]
+            .iter()
+            .flat_map(|b| [(b, 1.5, ""), (b, 1.3, free)])
+        {
             let r = does(
                 &format!(
-                    r#""position":{{"keys":[[0,[-30,0]],[2,[30,0]]]}},"reach_arm":[0,{}],"reach_mix_arm":{{"keys":[[0,0],[1.5,1]]}}"#,
+                    r#""position":{{"keys":[[0,[-30,0]],[2,[30,0]]]}},"reach_arm":[0,{}],"reach_mix_arm":{{"keys":[[0,0],[{until},1]]}}{more}"#,
                     -150.0 + below
                 ),
                 r#"{"do":"crouch","at":9}"#,
             );
-            assert_eq!(jumps(&r, 0.0, 2.0), Vec::new(), "{below}");
+            assert_eq!(jumps(&r, 0.0, 2.0), Vec::new(), "{below}{more}");
             close(near(&r, 1.8), [0.0, -150.0 + below], 0.5);
         }
     }

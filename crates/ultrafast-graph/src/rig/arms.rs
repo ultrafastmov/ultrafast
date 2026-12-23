@@ -29,6 +29,10 @@ const SOFT: f64 = 0.1;
 /// How much more a hand ahead or below keeps its elbow on its usual side than
 /// one behind (see [`Supple::side`]).
 const USUAL: f64 = 0.57;
+/// How near its shoulder a hand is, of the length of its arm, that has its arm
+/// folded, and from where on it folds.
+const FOLDED: f64 = 0.05;
+const FOLDS: f64 = 0.45;
 
 /// Two bones from a joint to a place, as they are drawn.
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +69,15 @@ fn drawn(own: P, more: P, long: f64) -> (f64, P) {
     (looks, [whole[0], own[1] * looks + more[1]])
 }
 
+/// Where the elbow of a folded arm is, from its shoulder: straight down (as
+/// `down` goes to 0 toward us, and up at -1), its upper bone, `a` long, turned
+/// toward us as far as its hand at `to` asks of its lower one, `b` long.
+fn folded(to: P, [a, b]: [f64; 2], down: f64) -> P {
+    let way = down.signum();
+    let most = to[1] * way + (b * b - to[0] * to[0]).max(0.0).sqrt();
+    [0.0, way * most.clamp(0.0, a * down.abs())]
+}
+
 /// How much longer an arm of length `long` gets to be `far` long, at most
 /// `most` times.
 fn gives(far: f64, long: f64, most: f64) -> f64 {
@@ -88,27 +101,28 @@ impl Supple {
     }
 
     /// Which side of the way to its hand an elbow is on: 1 the one it `bend`s
-    /// to, -1 the other, between them toward us. `to`: its hand, from its
+    /// to, -1 the other, between them toward us; and which way it goes as the
+    /// hand comes to its shoulder: 1 down, -1 up. `to`: its hand, from its
     /// shoulder; `long`: the length of the arm; `arm`: near or far.
-    fn side(&self, arm: usize, to: P, long: f64, bend: f64, t: f64) -> f64 {
+    fn side(&self, arm: usize, to: P, long: f64, bend: f64, t: f64) -> [f64; 2] {
+        let usual = -bend.signum();
         let told = self.told.get(arm).and_then(|p| p.as_ref()?.eval(t)?.first().copied());
         if let Some(told) = told {
-            return told.clamp(-1.0, 1.0);
+            let told = told.clamp(-1.0, 1.0);
+            return [told, usual * told];
         }
         let far = length(to);
         if !self.free || far < 1e-9 {
-            return 1.0;
+            return [1.0, usual];
         }
         // (Below the way to a hand ahead, behind one that is below, before one
         // that is above: only a hand well behind has it on the other side. One
-        // near its shoulder has it turn as it goes round that, not at once,
-        // and one that goes by it has its elbow toward us.)
+        // near its shoulder has it turn as it goes round that, not at once.)
         let (c, s) = (to[0] / far, to[1] / far);
         let suits = c + USUAL * s * s;
         let near = far / long.max(1e-9);
         let soft = 0.2 + 0.8 * (1.0 - smooth(near / 0.5));
-        let by = smooth((near - 0.05) / 0.17);
-        -bend.signum() * by * ((suits / soft).clamp(-1.0, 1.0) * FRAC_PI_2).sin()
+        [usual * ((suits / soft).clamp(-1.0, 1.0) * FRAC_PI_2).sin(), 1.0]
     }
 
     /// The two bones of an arm from its shoulder, `from`, to what its hand
@@ -120,10 +134,18 @@ impl Supple {
         let whole = add(lower[0], lower[1]);
         let (a, b) = (length(upper), length(whole));
         let more = gives(length(d), a + b, 1.0 + self.longer);
-        let (a, b) = (a * more, b * more);
+        let long = [a * more, b * more];
+        let [a, b] = long;
         let (way, top, bottom) = two_bones(from, to, a, b, bend);
-        let side = self.side(arm, d, a + b, bend, t);
-        if more == 1.0 && side >= 1.0 {
+        let [side, down] = self.side(arm, d, a + b, bend, t);
+        // (The way to a hand that goes by its shoulder turns round at once: a
+        // free elbow doesn't go with that, it hangs, as that of a folded arm.)
+        let near = length(d) / (a + b).max(1e-9);
+        let folds = match self.free {
+            true => 1.0 - smooth((near - FOLDED) / (FOLDS - FOLDED)),
+            false => 0.0,
+        };
+        if more == 1.0 && side >= 1.0 && folds <= 0.0 {
             return Bent {
                 way,
                 top,
@@ -141,13 +163,24 @@ impl Supple {
         let of = |own: f64, whole: f64| part * own + (whole - part * own) * side.abs();
         let (along, past) = (of(a, a * off.cos()), of(b, b * (bottom - way).cos()));
         let beside = a * off.sin() * side;
-        let (a, b) = (along.hypot(beside), past.hypot(beside));
-        let ((upper_looks, upper), (lower_looks, whole)) = (drawn(upper, [0.0; 2], a), drawn(lower[0], lower[1], b));
         let (mut way, mut top, mut bottom) = (way, way + beside.atan2(along), way + (-beside).atan2(past));
+        let (mut a, mut b) = (along.hypot(beside), past.hypot(beside));
+        // (A folded arm bends as it usually does, its hand before or behind.)
+        let side = if folds > 0.3 { -bend.signum() * down } else { side };
+        if folds > 0.0 {
+            let on = |way: f64, long: f64| [way.cos() * long, way.sin() * long];
+            let elbow = body::mid(on(top, a), folded(d, long, down), folds);
+            let fore = sub(body::mid(on(way, along + past), d, folds), elbow);
+            (a, b) = (length(elbow), length(fore));
+            let turned = |was: f64, now: P, long: f64| was + if long > 1e-9 { toward(was, angle(now)) } else { 0.0 };
+            (top, bottom) = (turned(top, elbow, a), turned(bottom, fore, b));
+        }
+        let ((upper_looks, upper), (lower_looks, whole)) = (drawn(upper, [0.0; 2], a), drawn(lower[0], lower[1], b));
         // (Drawn so short a bone may be longer than that.)
         let (u, l) = (length(upper), length(whole));
         if (u - a).abs() > 1e-6 || (l - b).abs() > 1e-6 {
-            (way, top, bottom) = two_bones(from, to, u, l, if side < 0.0 { -bend } else { bend });
+            let bend = if (top - way).sin() < 0.0 { 1.0 } else { -1.0 };
+            (way, top, bottom) = two_bones(from, to, u, l, bend);
         }
         Bent {
             way,
@@ -272,6 +305,33 @@ mod tests {
                 assert!(jump < 6.0, "{far} px at {deg}: {jump}");
             }
         }
+    }
+
+    #[test]
+    fn a_hand_that_goes_by_its_shoulder_leaves_its_elbow_there() {
+        // Up and down past its shoulder, before and behind it and right over
+        // it, and across, a pixel at a time.
+        for more in ["", r#","elbow_near":1"#, r#","elbow_near":-1"#, r#","elbow_near":0.5"#] {
+            for by in [-9.0, -4.0, -1.0, 0.0, 0.5, 2.0, 6.0, 12.0] {
+                for across in [false, true] {
+                    let at = |k: i32| {
+                        let k = k as f64;
+                        let to = if across { [k, by - 150.0] } else { [by, k - 150.0] };
+                        let r = rig(&format!(r#"{SUPPLE}{more},"lean":0,"reach_arm":[{},{}]"#, to[0], to[1]));
+                        (spot(&r, "arm", [0.0, -120.0], 0.0), off(&r, to))
+                    };
+                    for k in -40..40 {
+                        let ((a, off), (b, _)) = (at(k), at(k + 1));
+                        let jump = length(sub(a, b));
+                        assert!(jump < 7.0 && off < 0.6, "{more} {by} {across} at {k}: {jump} {off}");
+                    }
+                }
+            }
+        }
+        // At its shoulder its elbow hangs, its upper arm as long as ever.
+        let r = rig(r#""elbows":"free","reach_arm":[1,-151]"#);
+        let elbow = spot(&r, "arm", [0.0, -120.0], 0.0);
+        assert!(length(sub(elbow, [0.0, -120.0])) < 2.0, "{elbow:?}");
     }
 
     #[test]
