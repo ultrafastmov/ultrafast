@@ -97,7 +97,7 @@ fn drawn(id: &str, all: &BTreeMap<NodeId, Node>, t: f64, out: &mut Vec<BezPath>,
     match n.op.as_str() {
         _ if !shown => {}
         "path" => {
-            let moved = ["to", "morph", "kind", "position", "anchor", "scale", "rotation"];
+            let moved = ["to", "morph", "mix", "kind", "position", "anchor", "scale", "rotation"];
             if moved.iter().any(|k| n.params.contains_key(*k)) {
                 return None;
             }

@@ -1,7 +1,7 @@
 //! What figures have: what one is given on an input that a slot of its rig
-//! shows is stuck to the slot's point ([`given`]), and who has a thing in a
-//! hand has the setting for how that is held (`cup_near`) at 1 for as long
-//! ([`styles`]).
+//! shows is stuck to the slot's point ([`given`]), who has a thing in a hand
+//! has the setting for how that is held (`cup_near`) at 1 for as long, and who
+//! wears one has the setting for where (`wears_head`) ([`styles`]).
 
 use super::hands;
 use super::places::{Scene, film_time, local};
@@ -17,22 +17,32 @@ const GIVEN: &str = "/__given";
 /// and after it lets go until it is as before.
 const READY: f64 = 0.3;
 const DONE: f64 = 0.35;
+/// Begins the setting of a figure that is 1 while a thing sits on a point of
+/// it: `wears_head` while a hat does.
+const WEARS: &str = "wears_";
 
 /// Whether any part of `doc` says how it is used, or any figure has a place
 /// for it.
 pub(crate) fn used_by(doc: &Document) -> bool {
     let slots = |nodes: &BTreeMap<NodeId, Node>| nodes.values().any(|n| n.op == "rig" && n.items.iter().any(is_slot));
-    slots(&doc.nodes) || doc.components.values().any(|c| c.tells() || slots(&c.nodes))
+    slots(&doc.nodes) || doc.components.values().any(|c| c.tells() || slots(&c.nodes)) || wearing(doc).next().is_some()
 }
 
-/// The settings figures have for things in their hands: what these are isn't
-/// known until all that is held is.
+/// The settings figures have for things on them.
+fn wearing(doc: &Document) -> impl Iterator<Item = &String> {
+    let all = doc.components.values().flat_map(|c| c.params.keys());
+    all.filter(|k| k.starts_with(WEARS))
+}
+
+/// The settings figures have for things in their hands and on them: what
+/// these are isn't known until all that is held is.
 pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     let words: BTreeSet<&String> = doc.components.values().filter_map(|c| c.held.as_ref()).collect();
     let all = words
         .into_iter()
         .flat_map(|w| ["near", "far"].map(|side| format!("{w}_{side}")));
     all.filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
+        .chain(wearing(doc).cloned())
         .collect()
 }
 
@@ -163,18 +173,18 @@ fn part_given<'a>(scene: &'a Scene, g: usize, thing: &str) -> Option<&'a Compone
     }
 }
 
-/// What the settings of figures that hold things are: the component of each,
-/// the setting, and its value.
+/// What the settings of figures that hold or wear things are: the component
+/// of each, the setting, and its value.
 fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param)> {
     let mut all: BTreeMap<(String, String), Vec<(f64, f64)>> = BTreeMap::new();
     for g in 0..scene.graphs.len() {
         for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "snap") {
             for hold in Hold::all(id, n).0 {
-                let Some((component, name, span)) = style(scene, g, &hold) else {
-                    continue;
-                };
-                if later.contains(&name) && scene.doc.components[&component].params.contains_key(&name) {
-                    all.entry((component, name)).or_default().push(span);
+                let both = [style(scene, g, &hold), worn(scene, g, &hold)];
+                for (component, name, span) in both.into_iter().flatten() {
+                    if later.contains(&name) && scene.doc.components[&component].params.contains_key(&name) {
+                        all.entry((component, name)).or_default().push(span);
+                    }
                 }
             }
         }
@@ -200,15 +210,34 @@ fn style(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, 
     let arm = hands::arm(scene, k, &on.node, &on.part, 0)?;
     let rig = scene.rig(arm.graph, &arm.rig)?;
     let side = if rig.is_far(arm.top) { "far" } else { "near" };
-    let component = scene.graphs[arm.graph].component.clone()?;
-    let own = &scene.graphs[arm.graph].chain;
-    let list = &scene.graphs[g].chain;
+    let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
+    Some((component, format!("{word}_{side}"), span))
+}
+
+/// The setting a hold gives who wears a thing by it: one that sits on a point
+/// of its by its own point of that name (a hat's `head`).
+fn worn(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f64))> {
+    let To::Named(to) = &hold.to else { return None };
+    let (k, on) = scene.find(g, to).ok()?;
+    let Part::Point(place) = &on.part else { return None };
+    let (_, thing) = scene.moved(g, &hold.what).ok()?;
+    if !matches!(&thing.part, Part::Point(by) if by == place) {
+        return None;
+    }
+    let (component, span) = on_its_clock(scene, g, hold, scene.inside(k, &on.node)?)?;
+    Some((component, format!("{WEARS}{place}"), span))
+}
+
+/// The component of graph `own`, and from when until when a hold of graph `g`
+/// lasts on its clock.
+fn on_its_clock(scene: &Scene, g: usize, hold: &Hold, own: usize) -> Option<(String, (f64, f64))> {
+    let component = scene.graphs[own].component.clone()?;
+    let (own, list) = (&scene.graphs[own].chain, &scene.graphs[g].chain);
     let there = |t: f64| match t.is_finite() {
         true => local(own, film_time(list, t)),
         false => t,
     };
-    let span = (there(hold.when.from), there(hold.when.until));
-    Some((component, format!("{word}_{side}"), span))
+    Some((component, (there(hold.when.from), there(hold.when.until))))
 }
 
 /// 1 during `spans`, and 0 between them; a little before each it is on its

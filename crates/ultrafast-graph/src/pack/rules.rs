@@ -436,7 +436,7 @@ fn outsized(key: &str, v: &Param) -> Option<String> {
             Param::Vector(n) => (n.clone(), n.len()),
             Param::Animated { keys, .. } => (keys.iter().flat_map(|k| k.v.iter().copied()).collect(), keys.len()),
             Param::Text(t) => {
-                let path = ["d", "to", "along", "inside"].contains(&key);
+                let path = ["d", "to", "mix", "along", "inside"].contains(&key);
                 let most = if path { MOST_PATH } else { MOST_TEXT };
                 if t.len() > most {
                     why.get_or_insert(format!("{} letters (at most {most})", t.len()));

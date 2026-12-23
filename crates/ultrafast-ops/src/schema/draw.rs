@@ -167,6 +167,18 @@ pub(super) const OPS: &[OpSchema] = &[
                 "0",
                 "0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it",
             ),
+            (
+                "mix",
+                "text",
+                "",
+                "other states of this outline (a mouth open, a smile, a cheek puffed), | between them: `d` with its points moved, the same commands in the same order; `mix_by` adds any of them together",
+            ),
+            (
+                "mix_by",
+                "number[]",
+                "0",
+                "how much of each shape of `mix`: 0 none, 1 all of it; animate it, or a formula for each",
+            ),
             ("d", "text", "", "SVG path data"),
             (
                 "kind",

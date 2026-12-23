@@ -369,3 +369,33 @@ fn hands_are_where_they_are_whoever_asks_first() {
         }
     });
 }
+
+#[test]
+fn a_figure_knows_what_it_wears() {
+    let mut parts = parts();
+    parts["person"]["params"]["wears_head"] = json!(0);
+    let bare = json!({"expr": "1 - step(0.5, $wears_head)"});
+    parts["person"]["nodes"]["skull"]["params"]["opacity"] = bare;
+    let hair = |on_head: &str, holds: Json, times: &[f64]| {
+        let doc = film(
+            json!({
+                "hat1": {"op": "hat"}, "stone1": {"op": "stone"},
+                "man": {"op": "person", "inputs": if on_head.is_empty() { json!({}) } else { json!({"on_head": on_head}) }},
+                "on": {"op": "snap", "items": holds},
+                "out": {"op": "over", "inputs": {"bg": "man", "fg": "hat1"}},
+            }),
+            parts.clone(),
+        );
+        let flat = laid(&doc);
+        let skull = &flat.doc.nodes["man/skull"].params["opacity"];
+        times.iter().map(|t| skull.eval(*t).unwrap()[0]).collect::<Vec<_>>()
+    };
+    // Its hair is pressed under a hat it is given, and under one it puts on,
+    // for as long as that is on.
+    assert_eq!(hair("hat1", json!([]), &[0.0, 1.5, 3.5]), [0.0, 0.0, 0.0]);
+    let puts_on = json!([{"what": "hat1.head", "to": "man.head", "from": 1, "until": 2}]);
+    assert_eq!(hair("", puts_on, &[0.2, 1.0, 1.5, 3.0]), [1.0, 0.0, 0.0, 1.0]);
+    // What lies on its head by another point of its own isn't worn.
+    let lies = json!([{"what": "stone1.grip", "to": "man.head"}]);
+    assert_eq!(hair("", lies, &[0.0, 2.0]), [1.0, 1.0]);
+}

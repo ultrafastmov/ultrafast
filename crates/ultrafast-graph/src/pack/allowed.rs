@@ -202,7 +202,7 @@ pub const OPS: &[(&str, &str)] = &[
     ),
     (
         "path",
-        "cap:W color:C d:P fill_rule:W join:W kind:W limb:W stroke_color:C texture:W texture_color:C to:M tones:C tones_in:W",
+        "cap:W color:C d:P fill_rule:W join:W kind:W limb:W mix:M stroke_color:C texture:W texture_color:C to:M tones:C tones_in:W",
     ),
     ("rain", "color:C"),
     ("relight", "color:C"),

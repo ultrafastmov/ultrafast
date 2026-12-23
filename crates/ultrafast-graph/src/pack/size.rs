@@ -435,10 +435,10 @@ fn pieces(n: &Node) -> u64 {
         Some(p) => segments += most(n, "points").unwrap_or(1e6).max(held_in(p)),
         None => {}
     }
-    for key in ["d", "to"] {
+    for key in ["d", "to", "mix"] {
         match n.params.get(key) {
             Some(Param::Text(d)) if !d.starts_with('$') => {
-                // (A morph's targets, `|` between them, each.)
+                // (A morph's targets, or other states, `|` between them, each.)
                 for d in d.split('|') {
                     let m = measure(d);
                     segments += m.0 as f64;

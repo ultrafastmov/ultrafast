@@ -2230,6 +2230,8 @@ pub const STROKE_PARAMS: &[&str] = &["stroke", "join", "cap", "dash", "dash_offs
 
 /// The param that makes a path's edge uneven.
 const ROUGH: &str = "rough";
+/// The param that holds other states of a path's outline.
+const MIX: &str = "mix";
 /// The hidden param that says how cloth hangs (see [`crate::drape`]).
 pub const DRAPE: &str = "drape";
 
@@ -2544,6 +2546,7 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
     };
     // (Before its length is measured, or its edge is worked on.)
     let local = r.drawn(local)?;
+    let plain = node.params.contains_key(MIX).then(|| local.clone());
     // Shape morphing toward `to` (another path's data).
     let local = match r.text("to") {
         // Several targets (`|`-separated): `morph` runs 0..n through them.
@@ -2567,6 +2570,31 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
             }
         }
         None => local,
+    };
+    // Other states of the outline, all at once, each by its own amount.
+    let local = match (plain, r.text(MIX)) {
+        (Some(plain), Some(mix)) => {
+            let by = r.vecn("mix_by", &vec![0.0; mix.matches('|').count() + 1]);
+            let mut out = local;
+            for (k, (state, by)) in mix.split('|').zip(by.iter()).enumerate() {
+                if *by == 0.0 {
+                    continue;
+                }
+                let state = r.svg(MIX, state.trim())?;
+                out = add_state(&out, &plain, &state, *by).ok_or_else(|| {
+                    r.bad(
+                        MIX,
+                        format!(
+                            "shape {} isn't built like `d`: write it with the same commands in the same order, only the points moved{}",
+                            k + 1,
+                            if alike(&plain, &state) { " (`to` has to be, too)" } else { "" }
+                        ),
+                    )
+                })?;
+            }
+            r.drawn(out)?
+        }
+        _ => local,
     };
     let local = trim(&local, r.num("trim_start", 0.0), r.num("trim_end", 1.0)).map_err(|_| r.endless())?;
     let local = match node.params.contains_key(ROUGH) {
@@ -2733,6 +2761,37 @@ fn resample(c: &[Point], n: usize) -> Vec<Point> {
     out
 }
 
+/// Whether two paths have the same commands in the same order.
+fn alike(a: &BezPath, b: &BezPath) -> bool {
+    let (a, b) = (a.elements(), b.elements());
+    let same = |(x, y): (&PathEl, &PathEl)| std::mem::discriminant(x) == std::mem::discriminant(y);
+    a.len() == b.len() && a.iter().zip(b).all(same)
+}
+
+/// `path` with each point moved by what moves `plain`'s to `state`'s, `by`
+/// times. None unless the three are built alike.
+fn add_state(path: &BezPath, plain: &BezPath, state: &BezPath, by: f64) -> Option<BezPath> {
+    if !alike(path, plain) || !alike(plain, state) {
+        return None;
+    }
+    let l = |p: Point, a: Point, b: Point| p + (b - a) * by;
+    let mut out = BezPath::new();
+    for ((p, a), b) in path.elements().iter().zip(plain.elements()).zip(state.elements()) {
+        match (*p, *a, *b) {
+            (PathEl::MoveTo(p), PathEl::MoveTo(a), PathEl::MoveTo(b)) => out.move_to(l(p, a, b)),
+            (PathEl::LineTo(p), PathEl::LineTo(a), PathEl::LineTo(b)) => out.line_to(l(p, a, b)),
+            (PathEl::QuadTo(p, p1), PathEl::QuadTo(a, a1), PathEl::QuadTo(b, b1)) => {
+                out.quad_to(l(p, a, b), l(p1, a1, b1))
+            }
+            (PathEl::CurveTo(p, p1, p2), PathEl::CurveTo(a, a1, a2), PathEl::CurveTo(b, b1, b2)) => {
+                out.curve_to(l(p, a, b), l(p1, a1, b1), l(p2, a2, b2))
+            }
+            _ => out.close_path(),
+        }
+    }
+    Some(out)
+}
+
 /// Morphs `a` into `b` at `m` (0..1): contours are paired largest to
 /// largest (missing partners grow from a point), resampled to matching
 /// point counts, wound the same way and rotated to line up, then blended.
@@ -2743,15 +2802,10 @@ pub fn morph(a: &BezPath, b: &BezPath, m: f64) -> BezPath {
     if m >= 1.0 {
         return b.clone();
     }
-    // Paths built alike (same commands in the same order) interpolate point
-    // for point: exact, and how Lottie and most editors morph.
+    // Paths built alike interpolate point for point: exact, and how Lottie
+    // and most editors morph.
     let (ea, eb) = (a.elements(), b.elements());
-    if ea.len() == eb.len()
-        && ea
-            .iter()
-            .zip(eb)
-            .all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
-    {
+    if alike(a, b) {
         let l = |p: Point, q: Point| p.lerp(q, m);
         let mut out = BezPath::new();
         for (x, y) in ea.iter().zip(eb) {
@@ -3989,6 +4043,63 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
+    /// The other states of an outline add up: a mouth opens while it smiles,
+    /// and each moves the points it moves, whatever the others do.
+    #[test]
+    fn states_of_an_outline_add_up() {
+        let fmt = picture();
+        let at = |json: &str, t: f64| local_path("lips", &node(json), &fmt, t);
+        let lips = r#""d": "M0 0C1 0 2 0 3 0L3 3Z", "mix": "M0 0C1 0 2 0 3 0L3 9Z | M-2 -4C1 0 2 0 3 0L3 3Z""#;
+        let point = |p: &BezPath, i: usize| match p.elements()[i] {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::CurveTo(_, _, p) => (p.x, p.y),
+            _ => panic!(),
+        };
+        // Both at once, then only the second, then none: `d` as it is.
+        let p = at(
+            &format!(r#"{{"op": "path", "params": {{{lips}, "mix_by": [0.5, 1]}}}}"#),
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (point(&p, 0), point(&p, 1), point(&p, 2)),
+            ((-2.0, -4.0), (3.0, 0.0), (3.0, 6.0))
+        );
+        let p = at(
+            &format!(r#"{{"op": "path", "params": {{{lips}, "mix_by": {{"expr": ["0", "t / 4"]}}}}}}"#),
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((point(&p, 0), point(&p, 2)), ((-0.5, -1.0), (3.0, 3.0)));
+        let p = at(&format!(r#"{{"op": "path", "params": {{{lips}}}}}"#), 0.0).unwrap();
+        assert_eq!(
+            p.elements(),
+            at(r#"{"op": "path", "params": {"d": "M0 0C1 0 2 0 3 0L3 3Z"}}"#, 0.0)
+                .unwrap()
+                .elements()
+        );
+        // On top of a morph, too.
+        let p = at(
+            &format!(
+                r#"{{"op": "path", "params": {{{lips}, "mix_by": [1, 0], "to": "M9 9C1 0 2 0 3 0L3 3Z", "morph": 1}}}}"#
+            ),
+            0.0,
+        )
+        .unwrap();
+        assert_eq!((point(&p, 0), point(&p, 2)), ((9.0, 9.0), (3.0, 9.0)));
+        // A state that is built otherwise is refused, and which one is said.
+        let wrong = |more: &str| {
+            let e = at(
+                &format!(r#"{{"op": "path", "params": {{"d": "M0 0L3 3Z", "mix_by": [1, 1], {more}}}}}"#),
+                0.0,
+            );
+            e.unwrap_err().to_string()
+        };
+        let e = wrong(r#""mix": "M0 0L4 4Z|M0 0L3 3L4 4Z""#);
+        assert!(e.contains("shape 2 isn't built like `d`"), "{e}");
+        let e = wrong(r#""mix": "M0 0L4 4Z|M0 0L5 4Z", "to": "M0 0H4V9Z", "morph": 0.5"#);
+        assert!(e.contains("`to` has to be, too"), "{e}");
+    }
+
     /// Path data that was looked at once is answered for again from memory, and
     /// only for that data: the same data with one number made too large is
     /// refused, however often the first was read.
@@ -4430,6 +4541,10 @@ mod tests {
             ),
             ("placed", path(format!(r#""d": "M0 0h9v9Z", "position": [{n}, 0]"#))),
             ("arc", path(format!(r#""d": "M0 0A{n} {n} 0 1 1 {n} {n}Z""#))),
+            (
+                "other states of a shape",
+                path(format!(r#""d": "M0 0L9 9", "mix": "M0 0L9 10", "mix_by": {n}"#)),
+            ),
             (
                 "morph into an arc",
                 path(format!(

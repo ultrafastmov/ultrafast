@@ -539,6 +539,8 @@ fn merged(flat: &Flat, n: &Node, source: &str) -> Option<Node> {
         "kind",
         "to",
         "morph",
+        "mix",
+        "mix_by",
         "position",
         "anchor",
         "scale",
