@@ -408,6 +408,12 @@ impl Expander<'_> {
         if snap::held::used_by(own.as_ref().unwrap_or(doc)) {
             own = Some(snap::held::told(own.unwrap_or_else(|| doc.clone()), &later));
         }
+        // What nothing of ever shows costs nothing from here on.
+        if unseen::used_by(own.as_ref().unwrap_or(doc)) {
+            let mut d = own.unwrap_or_else(|| doc.clone());
+            unseen::leave_out(&mut d);
+            own = Some(d);
+        }
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
         if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), written, self.inspect) {

@@ -62,6 +62,7 @@ pub mod swarm;
 pub mod tables;
 mod texture;
 pub mod transitions;
+mod unseen;
 
 // Text, vector geometry, the face camera and the op vocabulary live in CPU
 // crates (tools use them without a GPU), re-exported at
