@@ -1314,6 +1314,7 @@ class RigParams(TypedDict, total=False):
     """Params of a `rig` node."""
     blink: Union[float, Animated, ComponentParam]  # 1: it blinks now and then. Default: 0.
     breathe: Union[float, Animated, ComponentParam]  # how much it breathes; 1 is calm. Default: 0.
+    dangle: Union[float, Animated, ComponentParam]  # 0..1: its legs swing where they hang from a seat that is high for it (nowhere else). Default: 0.
     elbow_far: Union[float, Animated, ComponentParam]  # the same of the far arm. Default: by `elbows`.
     elbow_near: Union[float, Animated, ComponentParam]  # the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it. Default: by `elbows`.
     elbows: Union[Literal['back', 'free'], Animated, ComponentParam]  # back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other. Default: back.
@@ -1372,6 +1373,7 @@ class HandParams(TypedDict, total=False):
     tones_in: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
     wrist: Union[float, Vec2, Animated, ComponentParam]  # [degrees it bends back, degrees it bends to the side]. Default: the pose's.
     yaw: Union[float, Animated, ComponentParam]  # degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0.
+    young: Union[float, Animated, ComponentParam]  # 0 a grown person's hand .. 1 a small child's: its fingers shorter and fuller (give it a child's `size` too). Default: 0.
 
 
 class DropShadowParams(TypedDict, total=False):

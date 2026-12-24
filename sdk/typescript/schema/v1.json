@@ -16729,6 +16729,20 @@
                     ],
                     "description": "how much it breathes; 1 is calm. Default: 0."
                   },
+                  "dangle": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1: its legs swing where they hang from a seat that is high for it (nowhere else). Default: 0."
+                  },
                   "elbow_far": {
                     "anyOf": [
                       {
@@ -18058,6 +18072,20 @@
                       }
                     ],
                     "description": "degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0."
+                  },
+                  "young": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0 a grown person's hand .. 1 a small child's: its fingers shorter and fuller (give it a child's `size` too). Default: 0."
                   }
                 },
                 "type": "object"

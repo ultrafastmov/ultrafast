@@ -2970,6 +2970,8 @@ export interface RigParams {
   blink?: Param<number>;
   /** how much it breathes; 1 is calm. Default: 0. */
   breathe?: Param<number>;
+  /** 0..1: its legs swing where they hang from a seat that is high for it (nowhere else). Default: 0. */
+  dangle?: Param<number>;
   /** the same of the far arm. Default: by `elbows`. */
   elbow_far?: Param<number>;
   /** the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it. Default: by `elbows`. */
@@ -3103,6 +3105,8 @@ export interface HandParams {
   wrist?: Param<number | [number, number]>;
   /** degrees it turns on the screen, clockwise. All 0: the fingers point right and the back of the hand faces the camera (a right hand's thumb up, a left hand's down). Default: 0. */
   yaw?: Param<number>;
+  /** 0 a grown person's hand .. 1 a small child's: its fingers shorter and fuller (give it a child's `size` too). Default: 0. */
+  young?: Param<number>;
   /** Keys matching `^pose_.+$`: pose_<name>: 0..1, how much of another pose it has over that (`pose_fist`); several share the hand. Default: 0. */
   [key: `pose_${string}`]: Param<number>;
 }

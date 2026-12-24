@@ -132,7 +132,7 @@ One line each. `at` is the moment that counts; the body gets there by then
 - Seated, its hands rest on its legs unless its arms are posed or told to do
   something (`pose_arms_up`, crossed arms, an arm turned or bent). On a seat
   higher than its legs reach (a tall stool, a chair for a child) its feet hang;
-  `turn_shin_near` (`{"expr": "18 * sin(t * 3.4)"}`) swings a leg that does.
+  `dangle: 1` swings its legs there, `turn_shin_near` one of them.
 - A pose with `yields: true` (a hand made ready for a broom) gives way to what
   else turns that arm; mark how it stands with `rest: true`, so that nothing
   gives way to that. One with `idle: true` is only of a figure that has nothing
