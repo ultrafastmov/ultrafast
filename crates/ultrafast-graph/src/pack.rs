@@ -72,8 +72,8 @@ pub fn sheet_name(group: &str, page: usize) -> String {
         false => words.join("-"),
     };
     match page {
-        0 | 1 => format!("sheet-{slug}.png"),
-        n => format!("sheet-{slug}.{n}.png"),
+        0 | 1 => format!("sheet-{slug}.jpg"),
+        n => format!("sheet-{slug}.{n}.jpg"),
     }
 }
 
@@ -631,7 +631,7 @@ impl Pack {
     /// Pictures of the parts of one group.
     pub fn sheets_of(&self, group: &str) -> Vec<PathBuf> {
         let own = sheet_name(group, 1);
-        let own = own.trim_end_matches(".png");
+        let own = own.trim_end_matches(".jpg");
         let of = |p: &PathBuf| {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
             match stem.strip_prefix(own) {

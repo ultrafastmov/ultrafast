@@ -775,7 +775,7 @@ mod tests {
             "sheet-trees.png",
             "sheet-trees.2.png",
             "sheet-trees-old.png",
-            "sheet-people-rome.png",
+            "sheet-people-rome.jpg",
         ] {
             std::fs::write(f.0.join(SHEETS).join(s), "").unwrap();
         }
@@ -804,7 +804,7 @@ mod tests {
         assert!(!md.contains("`toys:peoplerome00`"), "{md}");
         // A group, by its name, in any letters.
         let (md, pictures) = list(&pack, Some("people: rome"), &ask).unwrap();
-        assert_eq!(files(&pictures), ["sheet-people-rome.png"]);
+        assert_eq!(files(&pictures), ["sheet-people-rome.jpg"]);
         assert!(
             md.contains("## People: Rome\n- `toys:peoplerome00` (20x20): a ball\n"),
             "{md}"

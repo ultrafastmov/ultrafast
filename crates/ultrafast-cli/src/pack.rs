@@ -14,9 +14,14 @@ use ultrafast_render::Renderer;
 
 /// The extension of a pack in one file (a zip).
 const FILE: &str = "ufpack";
-/// The most a pack may weigh, packed and not.
-const PACKED_BYTES: u64 = 96 << 20;
-const PLAIN_BYTES: u64 = 192 << 20;
+/// The most a pack may weigh, packed and not, and the most files it may have.
+const PACKED_BYTES: u64 = 256 << 20;
+const PLAIN_BYTES: u64 = 512 << 20;
+const FILES: usize = 10_000;
+/// The longest one may take to come from the web.
+const DOWNLOAD: std::time::Duration = std::time::Duration::from_secs(900);
+/// How well the pictures of parts are kept, of 100.
+const PICTURE: u8 = 90;
 
 pub struct Args<'a> {
     pub pos: &'a [String],
@@ -173,18 +178,46 @@ fn copy_pack(from: &Path, to: &Path) -> Result<Vec<String>> {
     }
     left.sort();
     let mut total = 0;
+    for name in &names {
+        total += std::fs::metadata(from.join(name))?.len();
+    }
+    fits(from, names.len(), total)?;
     for name in names {
         let (src, dst) = (from.join(&name), to.join(&name));
-        total += std::fs::metadata(&src)?.len();
-        if total > PLAIN_BYTES {
-            bail!("{}: more than {PLAIN_BYTES} bytes", from.display());
-        }
         if let Some(d) = dst.parent() {
             std::fs::create_dir_all(d)?;
         }
         std::fs::copy(&src, &dst).with_context(|| src.display().to_string())?;
     }
     Ok(left)
+}
+
+/// Refuses what is more than a pack may be: a pack that is built can be
+/// added.
+fn fits(from: &Path, files: usize, bytes: u64) -> Result<()> {
+    if files > FILES {
+        bail!("{}: {files} files, and a pack has at most {FILES}", from.display());
+    }
+    if bytes > PLAIN_BYTES {
+        bail!(
+            "{}: {} MiB, and a pack has at most {} MiB",
+            from.display(),
+            bytes.div_ceil(1 << 20),
+            PLAIN_BYTES >> 20
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a packed file that is larger than a pack may be.
+fn fits_packed(from: &str, bytes: u64) -> Result<()> {
+    if bytes > PACKED_BYTES {
+        bail!(
+            "{from}: more than {} MiB, the most a packed pack may have",
+            PACKED_BYTES >> 20
+        );
+    }
+    Ok(())
 }
 
 /// Says what is not part of a pack, and was left where it is.
@@ -220,25 +253,20 @@ fn download(url: &str, to: &Path) -> Result<()> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .https_only(true)
-            .timeout_global(Some(std::time::Duration::from_secs(300)))
+            .timeout_global(Some(DOWNLOAD))
             .build(),
     );
     let mut resp = agent.get(url).call().with_context(|| format!("downloading {url}"))?;
     let mut body = resp.body_mut().with_config().limit(PACKED_BYTES + 1).reader();
     let mut f = std::fs::File::create(to)?;
     let n = std::io::copy(&mut body, &mut f).with_context(|| format!("downloading {url}"))?;
-    if n > PACKED_BYTES {
-        bail!("{url}: more than {PACKED_BYTES} bytes");
-    }
-    Ok(())
+    fits_packed(url, n)
 }
 
 fn unpack(file: &Path, to: &Path) -> Result<()> {
-    if std::fs::metadata(file)?.len() > PACKED_BYTES {
-        bail!("{}: more than {PACKED_BYTES} bytes", file.display());
-    }
+    fits_packed(&file.display().to_string(), std::fs::metadata(file)?.len())?;
     let limits = ultrafast_service::config::Limits {
-        archive_entries: 4000,
+        archive_entries: FILES,
         archive_bytes: PLAIN_BYTES,
         archive_ratio: 100,
         ..Default::default()
@@ -392,6 +420,7 @@ fn build_to(dir: &Path, out: Option<PathBuf>) -> Result<(PathBuf, Pack)> {
     }
     let file = scratch.0.join("file");
     zip_pack(&new, &file)?;
+    fits_packed(&out.display().to_string(), std::fs::metadata(&file)?.len())?;
     std::fs::rename(&file, &out).with_context(|| out.display().to_string())?;
     Ok((out, p))
 }
@@ -411,6 +440,7 @@ fn zip_pack(dir: &Path, to: &Path) -> Result<()> {
     let mut z = zip::ZipWriter::new(std::fs::File::create(to)?);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(9))
         .last_modified_time(zip::DateTime::default())
         .unix_permissions(0o644);
     for name in names {
@@ -593,7 +623,7 @@ fn sheet(p: &Arc<Pack>, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
         // (Pages of an earlier drawing.)
         for old in std::fs::read_dir(to)?.flatten() {
             let name = old.file_name().to_string_lossy().into_owned();
-            if name.starts_with("sheet-") && name.ends_with(".png") {
+            if name.starts_with("sheet-") && [".png", ".jpg"].iter().any(|e| name.ends_with(e)) {
                 let _ = std::fs::remove_file(old.path());
             }
         }
@@ -608,11 +638,27 @@ fn sheet(p: &Arc<Pack>, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
             };
             let path = to.join(name);
             let (h, px) = draw(&mut r, p, page)?;
-            crate::write_png(&path, PAGE as u32, h as u32, &px)?;
+            match only {
+                Some(_) => crate::write_png(&path, PAGE as u32, h as u32, &px)?,
+                None => write_jpeg(&path, PAGE as u32, h as u32, &px)?,
+            }
             out.push(path);
         }
     }
     Ok(out)
+}
+
+/// Writes a page of a pack's pictures, which weigh more than its drawings do
+/// when nothing of them may be lost.
+fn write_jpeg(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    let _writing = Unfinished::file(path);
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, PICTURE)
+        .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .with_context(|| path.display().to_string())?;
+    file.flush()?;
+    Ok(())
 }
 
 /// A page: groups, each under its name.
@@ -936,6 +982,28 @@ mod tests {
         let home2 = d.0.join("home2");
         add_to(&home2, &hosted.to_string_lossy(), false).unwrap();
         assert_eq!(d.files("home2"), ["toys/1.1.0/pack.json", "toys/1.1.0/parts/ball.json"]);
+    }
+
+    #[test]
+    fn a_pack_that_is_built_is_not_too_large_to_be_added() {
+        let at = Path::new("toys");
+        assert!(fits(at, FILES, PLAIN_BYTES).is_ok() && fits_packed("toys.ufpack", PACKED_BYTES).is_ok());
+        let e = fits(at, FILES + 1, 0).unwrap_err().to_string();
+        assert_eq!(e, "toys: 10001 files, and a pack has at most 10000");
+        let e = fits(at, 1, PLAIN_BYTES + 1).unwrap_err().to_string();
+        assert_eq!(e, "toys: 513 MiB, and a pack has at most 512 MiB");
+        let e = fits_packed("toys.ufpack", PACKED_BYTES + 1).unwrap_err().to_string();
+        assert!(e.contains("more than 256 MiB"), "{e}");
+        // Thousands of parts go through a file and back.
+        let d = Dir::new("many");
+        let part = br#"{"about": "a dot", "nodes": {"x": {"op": "solid"}}, "output": "x"}"#;
+        let manifest = br#"{"pack": 1, "name": "toys", "version": "1.0.0"}"#;
+        let names: Vec<String> = (0..4100).map(|k| format!("parts/dot{k}.json")).collect();
+        let mut entries: Vec<(&str, &[u8])> = vec![("pack.json", manifest)];
+        entries.extend(names.iter().map(|n| (n.as_str(), &part[..])));
+        let file = d.zip("many.zip", &entries);
+        unpack(&file, &d.0.join("many")).unwrap();
+        assert_eq!(d.files("many").len(), 4101);
     }
 
     #[test]
