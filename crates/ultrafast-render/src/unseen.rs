@@ -56,7 +56,11 @@ fn leave_out_of(c: &mut Component) {
     }
     // A place is looked for where it is shown: what a point is on, and what a
     // line or a formula names, stays in what shows it when nothing else does.
-    let mut from: Vec<NodeId> = c.rest.iter().chain([&c.output]).cloned().collect();
+    // (Nothing reads a list of lines: what a figure takes is told by one.)
+    let read: BTreeSet<&NodeId> = c.nodes.values().flat_map(Node::sources).collect();
+    let alone = |id: &&NodeId| !read.contains(*id) && !unseen.contains(*id);
+    let ends = c.rest.iter().chain([&c.output]);
+    let mut from: Vec<NodeId> = ends.chain(c.nodes.keys().filter(alone)).cloned().collect();
     let kept = loop {
         let kept = below(c, from.clone(), &unseen);
         let mut lost = places(c, &kept);
@@ -255,6 +259,18 @@ mod tests {
           "night":{"op":"opacity","params":{"opacity":0},"inputs":{"source":"dark"}},
           "all":{"op":"over","inputs":["yard","night"]}}"##;
         assert_eq!(left(nodes, "{}"), ["all", "crew", "well", "yard"]);
+    }
+
+    #[test]
+    fn a_list_of_lines_stays_and_what_they_name() {
+        let nodes = r##"{
+          "table":{"op":"path","params":{"kind":"circle","radius":9}},
+          "mark":{"op":"path","params":{"kind":"circle","radius":1,"opacity":0}},
+          "gone":{"op":"path","params":{"kind":"circle","radius":1,"opacity":0}},
+          "cup":{"op":"path","params":{"kind":"circle","radius":2}},
+          "list":{"op":"snap","items":[{"what":"cup","to":"mark"}]},
+          "all":{"op":"over","inputs":["table","mark","gone","cup"]}}"##;
+        assert_eq!(left(nodes, "{}"), ["all", "cup", "list", "mark", "table"]);
     }
 
     #[test]

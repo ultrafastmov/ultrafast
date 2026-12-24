@@ -560,6 +560,34 @@ fn what_a_figure_takes_is_drawn_in_its_hand_for_as_long() {
     assert!(order(&flat, "bob/figure/__figure", "mug/c", "bob/body").is_lt());
 }
 
+/// (A cap it could wear, and doesn't, is left out of it.)
+#[test]
+fn a_figure_with_something_hidden_takes_things_too() {
+    let mut parts = parts();
+    let nodes = &mut parts["person"]["nodes"];
+    nodes["cap"] = with(art(), json!({"op": "path"}));
+    nodes["cap"]["params"]["opacity"] = json!({"expr": "$cup_far"});
+    nodes["bald"] = nodes["skull"].take();
+    nodes["skull"] = json!({"op": "over", "inputs": ["bald", "cap"]});
+    let doc = film(
+        json!({
+            "cup": {"op": "transform", "inputs": {"source": "mug"}, "params": {"anchor": [0, 0], "position": [760, 700]}},
+            "mug": {"op": "cup"},
+            "ann": {"op": "person", "params": {"position": [700, 900]}, "items": [{"do": "pick_up", "what": "cup", "at": 1}]},
+            "out": {"op": "over", "inputs": ["ann", "cup"]},
+        }),
+        parts,
+    );
+    let flat = laid(&doc);
+    assert!(!flat.doc.nodes.contains_key("ann/cap"));
+    for t in [1.0, 1.7, 5.0] {
+        assert!(shows(&flat, "mug/c", "ann/figure/__slot", t), "at {t}");
+        let palm = lands(&flat, "ann/hand", [40.0, -190.0], t);
+        let grip = lands_by(&flat, "mug/c", "ann/figure/__slot", [0.0, -8.0], t);
+        assert!(far(grip, palm) < 1e-6, "at {t}");
+    }
+}
+
 /// Degrees what is drawn at (0, 0) to (10, 0) of a picture is turned, and
 /// whether it is mirrored.
 fn turn(flat: &Flat, id: &str, through: &str, t: f64) -> f64 {
