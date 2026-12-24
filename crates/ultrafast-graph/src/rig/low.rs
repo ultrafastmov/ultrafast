@@ -1052,6 +1052,21 @@ mod tests {
     }
 
     #[test]
+    fn cloth_moved_out_of_the_picture_meets_no_ground() {
+        let skirt = r#"{"id":"skirt","parent":"hips","pivot":[0,-100],"tip":[0,-20],"drape":1,"source":"a"}"#;
+        let cape = r#"{"id":"cape","parent":"torso","pivot":[0,-155],"tip":[0,-5],"hang":0.7,"source":"a"}"#;
+        let floor = |cloth: &str, more: &str| {
+            let r = does(more, &format!(r#"{cloth},{{"do":"sit","how":"floor","at":1}}"#));
+            assert_eq!(r.draped().count(), 1);
+            r.at(3.0)[ROOT + PER_BONE * r.bones().count()..][12]
+        };
+        for (cloth, put_away) in [(skirt, r#""move_skirt":[0,3000]"#), (cape, r#""move_cape":[0,3000]"#)] {
+            assert!(floor(cloth, "").abs() < 200.0, "{}", floor(cloth, ""));
+            assert_eq!(floor(cloth, put_away), 1e6);
+        }
+    }
+
+    #[test]
     fn cloth_behind_a_low_figure_lies_on_the_ground() {
         let cape = r#"{"id":"cape","parent":"torso","pivot":[0,-155],"tip":[0,-5],"hang":0.7,"source":"a"}"#;
         let drape = |acts: &str, t: f64| {

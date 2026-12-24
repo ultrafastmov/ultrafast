@@ -2710,6 +2710,17 @@ impl Rig {
         is.turn + if off < 0.0 { -to } else { to } - off
     }
 
+    /// How far down the ground is for cloth that starts at `at`, in the px it is
+    /// drawn in (`n` its way down there). Cloth moved under it (a skirt put away
+    /// with `move_skirt`) goes in no ground: it would show as a bar on it.
+    fn floor(&self, at: &Placed, on: P, down: P, n: P, into: P) -> f64 {
+        let d = sub(at.at, on);
+        match d[0] * down[0] + d[1] * down[1] > 0.3 * self.parts.leg {
+            true => 1e6,
+            false => n[0] * into[0] + n[1] * into[1],
+        }
+    }
+
     /// How cloth hangs that goes with no leg (a coat's tails, a cape), on a
     /// figure so low that it gets to the ground: there it lies behind.
     fn trails(&self, b: usize, t: f64, at: &Placed) -> [f64; PER_DRAPE] {
@@ -2729,12 +2740,16 @@ impl Rig {
         let c = {
             let d = turned(sub(on, at.at), -at.turn);
             let o = add(bone.pivot, [d[0] / at.scale[0].max(1e-6), d[1] / at.scale[1].max(1e-6)]);
-            n[0] * o[0] + n[1] * o[1]
+            self.floor(at, on, down, n, o)
         };
         // (It bends about its middle, down there.)
         let (x, y) = (bone.tip.map_or(bone.pivot[0], |tip| tip[0]), bone.pivot[1]);
         let to = (high - 0.6 * thick).clamp(0.1 * long, long);
-        let much = if high < long || low.laps > 0.0 { 1.0 } else { 0.0 };
+        let much = if c < 1e6 && (high < long || low.laps > 0.0) {
+            1.0
+        } else {
+            0.0
+        };
         [
             x,
             y,
@@ -2826,10 +2841,7 @@ impl Rig {
         // The ground (y 0, or what it is on), in the px it is drawn in.
         let (down, on) = self.ground(&low, t);
         let n = turned(down, -at.turn);
-        let c = {
-            let o = into(on);
-            n[0] * o[0] + n[1] * o[1]
-        };
+        let c = self.floor(at, on, down, n, into(on));
         let (half, thick) = (0.2 * self.parts.leg, 0.13 * self.parts.leg);
         [
             hip[0],
