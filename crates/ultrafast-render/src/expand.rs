@@ -376,26 +376,34 @@ impl Expander<'_> {
             shots = x.doc;
             doc = &shots;
         }
+        // Cues are read before nodes that expand from their times: on the clock
+        // of each copy that is made, then those of the document's own nodes.
+        let mut unread = None;
+        let heard;
+        if doc.cues_unread() {
+            let mut d = doc.clone();
+            unread = d.load_cues(self.base_dir).err();
+            heard = d;
+            doc = &heard;
+        }
+        let mut cues = doc.cue_reader();
         // Components whose nodes expand from their params get a copy per
         // instance with the instance's values in, so those nodes expand
         // wherever they are.
         let later = snap::held::settings(doc);
-        let mut own = specialize::per_instance(doc, &snap::Given::of(doc), &later, |n| {
+        let mut own = specialize::per_instance(doc, &snap::Given::of(doc), &later, &mut cues, |n| {
             PER_INSTANCE.contains(&n.op.as_str())
                 || effects::is(&n.op)
                 || snap::used_by_node(n)
                 || snap::held::reads_turn(n, &later)
         });
-        // Cues are read before nodes that expand from their times.
-        if doc.uses_cues() {
+        if let Some(cues) = cues {
             let mut d = own.unwrap_or_else(|| doc.clone());
-            let failed = d.load_cues(self.base_dir).err();
-            let mut problems = d.read_cues();
-            if let Some(message) = failed {
-                problems = vec![(
-                    String::new(),
-                    ultrafast_graph::cues::CueProblem { error: true, message },
-                )];
+            let mut problems = cues.problems();
+            problems.extend(d.read_cues());
+            if let Some(message) = unread {
+                let error = true;
+                problems = vec![(String::new(), ultrafast_graph::cues::CueProblem { error, message })];
             }
             self.report_cues(problems);
             own = Some(d);

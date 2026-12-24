@@ -6,8 +6,9 @@
 
 use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
+use ultrafast_graph::cues::CueReader;
 use ultrafast_graph::rig::{is_slot, mark_things, names_things, posing};
-use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param, outside};
+use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param, Timing, outside};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
@@ -17,11 +18,13 @@ const DEPTH: usize = 32;
 /// own, named `component@instance/path`; None when there is none. Names of
 /// points an instance gives are noted as its graph's. Settings named in
 /// `later` that an instance doesn't give are left as they are written: what
-/// they are is known later.
+/// they are is known later. Cues in the copies are read, each on its own clock,
+/// by `cues`.
 pub fn per_instance(
     doc: &Document,
     given: &Given,
     later: &BTreeSet<String>,
+    cues: &mut Option<CueReader>,
     takes: impl Fn(&Node) -> bool,
 ) -> Option<Document> {
     // (What an instance has a figure do names what is around it: its copy
@@ -62,7 +65,8 @@ pub fn per_instance(
             };
             let mut items = given_items(doc, node);
             mark_things(&mut items, "");
-            node.op = from.copy_for(node, &items, id, 0, &mut made);
+            let clock = inside(cues, node, &mut items, id, &[]);
+            node.op = from.copy_for(node, &items, (id, &clock), 0, cues, &mut made);
         }
     }
     // Every use now has its own copy; the originals' nodes could not expand.
@@ -102,6 +106,15 @@ fn given_items(doc: &Document, node: &mut Node) -> Vec<Item> {
     }
 }
 
+/// The clock of what is in an instance (in a graph on the clock `chain`), with
+/// the cues of the items it gives read on it.
+fn inside(cues: &mut Option<CueReader>, n: &Node, items: &mut [Item], id: &str, chain: &[Timing]) -> Vec<Timing> {
+    let Some(cues) = cues else { return Vec::new() };
+    let clock = cues.inside(n, id, chain);
+    cues.items(items, id, &clock);
+    clock
+}
+
 struct Copied<'a> {
     doc: &'a Document,
     given: &'a Given,
@@ -110,13 +123,15 @@ struct Copied<'a> {
 }
 
 impl Copied<'_> {
-    /// A copy of what `node` is an instance of, with what it gives: its name.
+    /// A copy of what `node` is an instance of, with what it gives, on the
+    /// clock `clock`: its name.
     fn copy_for(
         &self,
         node: &Node,
         items: &[Item],
-        path: &str,
+        (path, clock): (&str, &[Timing]),
         depth: usize,
+        cues: &mut Option<CueReader>,
         made: &mut BTreeMap<String, Component>,
     ) -> String {
         let (name, params) = (node.op.as_str(), &node.params);
@@ -187,7 +202,11 @@ impl Copied<'_> {
                 self.given.scope(&op, &mut n.params, &format!("{path}/"));
                 let mut items = given_items(self.doc, n);
                 mark_things(&mut items, &format!("{path}/"));
-                n.op = self.copy_for(n, &items, &format!("{path}/{id}"), depth + 1, made);
+                let id = format!("{path}/{id}");
+                let clock = inside(cues, n, &mut items, &id, clock);
+                n.op = self.copy_for(n, &items, (&id, &clock), depth + 1, cues, made);
+            } else if let Some(cues) = cues.as_mut().filter(|_| !self.doc.components.contains_key(&n.op)) {
+                cues.node(n, &format!("{path}/{id}"), clock);
             }
         }
         let named = format!("{name}@{path}");
@@ -233,7 +252,7 @@ mod tests {
         )
         .unwrap();
         let (given, none) = (Given::of(&doc), BTreeSet::new());
-        let d = per_instance(&doc, &given, &none, |n| n.op == "captions").unwrap();
+        let d = per_instance(&doc, &given, &none, &mut None, |n| n.op == "captions").unwrap();
         assert_eq!(d.nodes["a"].op, "subs@a");
         assert_eq!(d.nodes["b"].op, "card@b");
         assert_eq!(d.nodes["p"].op, "plain");
@@ -248,7 +267,53 @@ mod tests {
         );
         assert!(!d.components.contains_key("subs") && !d.components.contains_key("card"));
         assert!(d.components.contains_key("plain"));
-        assert!(per_instance(&doc, &given, &none, |n| n.op == "block").is_none());
+        assert!(per_instance(&doc, &given, &none, &mut None, |n| n.op == "block").is_none());
+    }
+
+    /// What figures do is timed by cues wherever they are: each copy reads
+    /// them on its own clock, before its figure is made.
+    #[test]
+    fn cues_in_copies_are_read_on_their_clocks() {
+        let doc = Document::from_json(
+            r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":9},"output":"a",
+            "cues":{"names":{"one":3.0}},
+            "components":{
+              "who":{"output":"fig","rest":"fig","params":{"pose_bow":0},"nodes":{
+                "fig":{"op":"rig","params":{"pose_bow":"$pose_bow"},"items":[{"id":"body","pivot":[0,0]},{"pose":"bow","body":9}]}}},
+              "room":{"output":"in","nodes":{
+                "in":{"op":"who","timing":{"offset":"@one-2.5"},"items":[{"id":"low","do":"crouch","at":"@one"}],
+                  "params":{"pose_bow":{"keys":[["@one",0],["@one+1",1]]}}}}}},
+            "nodes":{
+              "a":{"op":"who","items":[{"id":"low","do":"crouch","at":"@one+0.5"},{"do":"bow","at":"@one"},{"do":"bow","at":1,"until":2.8}]},
+              "b":{"op":"room","timing":{"offset":1,"in":1,"out":8}},
+              "c":{"op":"room","timing":{"speed":2}}}}"##,
+        )
+        .unwrap();
+        let mut cues = doc.cue_reader();
+        let d = per_instance(&doc, &Given::of(&doc), &BTreeSet::new(), &mut cues, |n| n.op == "rig").unwrap();
+        assert_eq!(cues.unwrap().problems(), []);
+        let fig = |of: &str| &d.components[of].nodes["fig"];
+        let low = |of: &str| {
+            let low = fig(of).items.iter().find(|i| i.id.as_deref() == Some("low")).unwrap();
+            low.params["at"].clone()
+        };
+        let keys = |of: &str| match &fig(of).params["pose_bow"] {
+            Param::Animated { keys, .. } => {
+                assert!(keys.iter().all(|k| k.cue.is_none()), "{of}");
+                keys.iter().map(|k| k.t).collect::<Vec<_>>()
+            }
+            p => panic!("{of}: {p:?}"),
+        };
+        assert_eq!(low("who@a"), Param::Number(3.5));
+        // (Into it, out of it a little, and in it again: in that order.)
+        assert_eq!(keys("who@a").len(), 5);
+        assert!(keys("who@a").is_sorted(), "{:?}", keys("who@a"));
+        // On the clock of the room, which began 1 s in, then on its own, that
+        // began half a second in on the film's.
+        assert_eq!(low("who@b/in"), Param::Number(3.0 - 1.0 - (0.5 - 1.0)));
+        assert_eq!(keys("who@b/in"), [2.5, 3.5]);
+        assert_eq!(low("who@c/in"), Param::Number(3.0 * 2.0 - 0.5 * 2.0));
+        assert_eq!(keys("who@c/in"), [5.0, 7.0]);
     }
 
     #[test]
@@ -262,11 +327,11 @@ mod tests {
         )
         .unwrap();
         let (given, none) = (Given::of(&doc), BTreeSet::new());
-        let d = per_instance(&doc, &given, &none, |n| n.op == "captions").unwrap();
+        let d = per_instance(&doc, &given, &none, &mut None, |n| n.op == "captions").unwrap();
         // (Its items are in the copy, once.)
         let mut with = doc.clone();
         with.nodes.get_mut("a").unwrap().items = serde_json::from_str(r#"[{"do": "wave", "at": 1}]"#).unwrap();
-        let mut w = per_instance(&with, &Given::of(&with), &none, |n| n.op == "captions").unwrap();
+        let mut w = per_instance(&with, &Given::of(&with), &none, &mut None, |n| n.op == "captions").unwrap();
         assert!(w.nodes["a"].items.is_empty());
         assert_eq!(w.components["subs@a"].nodes["c"].items.len(), 1);
         w.output = "a".into();

@@ -16,7 +16,8 @@
 //! and names moments of its own. [`crate::Document::load_cues`] reads the
 //! file; flattening turns each cue into seconds on its node's own clock.
 
-use crate::Timing;
+use crate::flatten::Reader;
+use crate::{Document, Item, Node, NodeId, Timing};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -519,6 +520,57 @@ impl Cues {
 /// (A loop's time is its first pass.)
 pub fn on_clock(chain: &[Timing], t: f64) -> f64 {
     chain.iter().fold(t, |t, c| (t - c.offset) * c.speed)
+}
+
+/// Turns cues into seconds before the document is flattened, for what is made
+/// from times until then. Whoever reads them says on which clocks.
+pub struct CueReader<'a>(Reader<'a>);
+
+impl Document {
+    /// A reader of its cues; none when it has none. (Their words are loaded:
+    /// [`Document::load_cues`].)
+    pub fn cue_reader(&self) -> Option<CueReader<'_>> {
+        self.uses_cues().then(|| {
+            CueReader(Reader {
+                cues: self.cues.as_ref(),
+                problems: Vec::new(),
+                missing: Vec::new(),
+            })
+        })
+    }
+}
+
+impl CueReader<'_> {
+    /// Reads all of a node's cues, in a graph on the clock `chain`.
+    pub fn node(&mut self, n: &mut Node, id: &str, chain: &[Timing]) {
+        n.timing = self.0.timing(n, id, chain);
+        n.timing_cues = None;
+        let own: Vec<Timing> = chain.iter().copied().chain(n.timing).collect();
+        self.0.params(&mut n.params, id, &own);
+        self.items(&mut n.items, id, &own);
+    }
+
+    /// Reads the cues of items of a node that is on the clock `own` itself.
+    pub fn items(&mut self, items: &mut [Item], id: &str, own: &[Timing]) {
+        for i in items {
+            self.0.params(&mut i.params, id, own);
+        }
+    }
+
+    /// The clock of what is in an instance, in a graph on the clock `chain`.
+    pub fn inside(&mut self, n: &Node, id: &str, chain: &[Timing]) -> Vec<Timing> {
+        let clock = self.0.timing(n, id, chain).map(|t| Timing {
+            in_point: None,
+            out_point: None,
+            ..t
+        });
+        chain.iter().copied().chain(clock).collect()
+    }
+
+    /// What was wrong with them.
+    pub fn problems(self) -> Vec<(NodeId, CueProblem)> {
+        self.0.problems
+    }
 }
 
 /// The cues in a node's `timing`, as they are written.

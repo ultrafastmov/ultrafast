@@ -181,7 +181,10 @@ mod tests {
             "nodes":{{"a":{{"op":"who"}}}}}}"##
         ))
         .unwrap();
-        doc = crate::specialize::per_instance(&doc, &crate::snap::Given::of(&doc), &BTreeSet::new(), |_| true).unwrap();
+        doc = crate::specialize::per_instance(&doc, &crate::snap::Given::of(&doc), &BTreeSet::new(), &mut None, |_| {
+            true
+        })
+        .unwrap();
         let (used, all) = (used_by(&doc), doc.components["who@a"].nodes.len());
         leave_out(&mut doc);
         doc.flatten().unwrap();
