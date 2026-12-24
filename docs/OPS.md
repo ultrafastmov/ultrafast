@@ -33,6 +33,8 @@ analytic rectangle / rounded rect / ellipse (SDF, antialiased)
 - `stroke`: number = 0 - outline width px; 0 fills
 - `softness`: number = 1 - edge softness in output pixels
 - `tones`: text - under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+- `tones_in`: enum(day|morning|golden|dusk|fire|cave|night|flat) - the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
+- `warm_shade`: bool = false - under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet
 - `toon`: bool = true - false: no light falls on it
 - `limb`: text - under `toon`: paths with one name are shaded as one outline, so joints show no seams
 - `lit_width`: number = the light's - under `toon`: width of its lit edge px
@@ -77,8 +79,10 @@ video clip, hardware decoded
 
 ## path(fill)
 vector path (SVG data or preset), GPU exact-coverage raster; `fill` paints it with any node, in the path's own space
-- `to`: text - SVG path data to morph toward; several separated by | to morph through each in turn
+- `to`: text - SVG path data to morph toward; several separated by | to morph through each in turn. Written with the same commands as `d`, each piece becomes the one at its place in there; else pieces are paired so that they move least, or by size
 - `morph`: number = 0 - 0 = this path, 1 = `to` (with several targets, 2 = the second, ...); animate it
+- `mix`: text - other states of this outline (a mouth open, a smile, a cheek puffed), | between them: `d` with its points moved, the same commands in the same order; `mix_by` adds any of them together
+- `mix_by`: number[] = 0 - how much of each shape of `mix`: 0 none, 1 all of it; animate it, or a formula for each
 - `d`: text - SVG path data
 - `kind`: enum(star|polygon|circle|line|polyline|polygon_points) - preset instead of d
 - `center`: vec2 = frame center - preset center
@@ -110,6 +114,8 @@ vector path (SVG data or preset), GPU exact-coverage raster; `fill` paints it wi
 - `scale`: vec2|number = [1,1] - scale around the anchor
 - `rotation`: number = 0 - degrees, clockwise
 - `tones`: text - under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
+- `tones_in`: enum(day|morning|golden|dusk|fire|cave|night|flat) - the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
+- `warm_shade`: bool = false - under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet
 - `toon`: bool = true - false: no light falls on it
 - `limb`: text - under `toon`: paths with one name are shaded as one outline, so joints show no seams
 - `lit_width`: number = the light's - under `toon`: width of its lit edge px
@@ -446,14 +452,16 @@ deterministic particle system (closed form: scrub anywhere), drawn as sprites
 - `speed`: vec2 = [200,400] - initial speed range, px/s
 - `gravity`: vec2 = [0,300] - px/s^2
 - `drag`: number = 0 - linear drag, 1/s
-- `size`: vec2 = [8,2] - size at birth and death, px
+- `size`: vec2 = [8,2] - size at birth and death, px (of a sprite with a `box`: its longer side)
 - `size_jitter`: number = 0.3 - 0..1 random size reduction
+- `rotation`: vec2|number = [0,360] - how one is turned at birth, degrees: [least, most], or one for all
 - `spin`: vec2 = [0,0] - rotation speed range, deg/s
 - `color_start`: color = #ffffff - color at birth
 - `color_end`: color = color_start - color at death
 - `fade_in`: number = 0.1 - fraction of life fading in
 - `fade_out`: number = 0.3 - fraction of life fading out
 - `shape`: enum(circle|square|spark|sprite) = circle - sprite uses the `sprite` input
+- `box`: text|vec4 - the part of the sprite's layer a particle shows, in its shape: "picture" (all that is drawn) or [x,y,w,h] px. Without it a particle is a square of the layer with room around it, so smaller than its `size`
 - `stretch`: number = 0 - spark stretch along velocity
 - `blend`: enum(over|add) = over - how particles combine
 - `emit_start`: number = 0 - emission start, s (negative pre-warms)
@@ -470,6 +478,7 @@ many copies of a layer: crowds, herds, grass, stars, streets. One still path is 
 - `along`: text - SVG path data: copies `spacing` apart along it, moving at `speed`
 - `points`: number[] - [x0,y0,x1,y1,...] places of your own
 - `count`: number = 40 (along: as many as fit) - copies
+- `most`: number = 20000 - no more copies than this, where a formula or a setting says how many (a part of a pack is counted by it)
 - `spacing`: vec2|number = 100 - grid, along: px between copies
 - `position`: vec2 = [0,0] - grid: the first copy px
 - `speed`: number = 0 - along: px/s; round again at its end
@@ -481,7 +490,7 @@ many copies of a layer: crowds, herds, grass, stars, streets. One still path is 
 - `depth`: number[] - [y far, scale there, y near, scale there]: copies farther up are smaller
 - `rotation`: vec2|number = 0 - degrees, or [least, most]
 - `flip`: number = 0 - 0..1, share that face the other way
-- `clock`: vec2|number = 0 - [least, most] s each copy is ahead, so they don't move as one
+- `clock`: vec2|number = 0 - [least, most] s each copy is ahead, so they don't move as one (inside a component, what it is given is read on the component's clock)
 - `moments`: number = 8 - how many different starts there are (fewer when they don't fit)
 - `colors`: text - "#eadcc0 #b44a3e": each copy is multiplied by one of them
 - `opacity`: number = 1 - 0..1
@@ -635,7 +644,7 @@ a flat drawn water surface from `horizon` down: marks of light and dark that flo
 - `background`: text = environment - environment, transparent (to composite over 2D), or a color
 - `background_level`: number = 0.35 - brightness of an environment background
 - `exposure`: number = 1 - before tone mapping
-- `samples`: number = 2 - rays per pixel (1..8), jittered
+- `samples`: number = 2 - rays per pixel (1..8), jittered; a pixel that meets glass takes 16, and the export's quality level sets both (draft: as asked, high: 8 and 64, master: 32 and 256)
 - `bounce`: bool = true - trace one reflection bounce for glossy surfaces
 - `ior`: number = 1.5 - glass index of refraction (materials with metallic < 0, preset 9)
 - `dispersion`: number = 1 - glass color splitting (0 none, 2 strong)
