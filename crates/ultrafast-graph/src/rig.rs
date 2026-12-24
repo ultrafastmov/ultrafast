@@ -287,6 +287,7 @@ struct Bone {
     /// when it ends near it.
     stands: bool,
     turn: Option<Param>,
+    long: Option<Param>,
     shift: Option<Param>,
     reach: Option<(Param, Option<Param>)>,
     /// The point of it that its limb brings to what it reaches (rest px),
@@ -323,6 +324,7 @@ impl Bone {
             raised: None,
             stands: false,
             turn: None,
+            long: None,
             shift: None,
             reach: None,
             reach_at: None,
@@ -346,6 +348,8 @@ struct Pose {
     /// How it is while nothing poses it: others don't yield to it.
     rest: bool,
     angles: Vec<(usize, Param)>,
+    /// How long bones look in it.
+    long: Vec<(usize, Param)>,
     shift: Option<Param>,
 }
 
@@ -464,7 +468,10 @@ const BONE_KEYS: &[&str] = &[
 pub const SLOT: &str = "slot";
 const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
-const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_"];
+const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_", LONG];
+/// Before a bone's name, among the params or in a pose: how long it looks, of
+/// its length (one that points toward us, or away, is shorter to us).
+const LONG: &str = "long_";
 const OF_POSES: &str = "pose_";
 
 fn is_pose(i: &Item) -> bool {
@@ -656,6 +663,7 @@ impl Rig {
                 raised,
                 stands: on(p, "stands").unwrap_or(false),
                 turn: of("turn_"),
+                long: of(LONG),
                 shift: of("move_"),
                 reach: of("reach_").map(|r| (r, of("reach_mix_"))),
                 reach_at: of("reach_at_"),
@@ -703,12 +711,17 @@ impl Rig {
                 continue;
             };
             names.push(name);
-            let mut angles = Vec::new();
+            let (mut angles, mut long) = (Vec::new(), Vec::new());
             for (k, v) in &item.params {
-                match place.get(k.as_str()) {
-                    Some(b) => angles.push((*b, v.clone())),
-                    None if POSE_KEYS.contains(&k.as_str()) => {}
-                    None => bad.push(wrong(name, format!("there is no bone `{k}`{}", near(k)), false)),
+                let looks = k.strip_prefix(LONG).and_then(|b| place.get(b));
+                match (place.get(k.as_str()), looks) {
+                    (Some(b), _) => angles.push((*b, v.clone())),
+                    (None, Some(b)) => long.push((*b, v.clone())),
+                    _ if POSE_KEYS.contains(&k.as_str()) => {}
+                    _ => {
+                        let bone = k.strip_prefix(LONG).unwrap_or(k);
+                        bad.push(wrong(name, format!("there is no bone `{bone}`{}", near(bone)), false));
+                    }
                 }
             }
             // (One of a figure that does nothing goes as soon as it does.)
@@ -719,6 +732,7 @@ impl Rig {
                 yields: matches!(item.params.get("yields"), Some(Param::Bool(true))),
                 rest: matches!(item.params.get("rest"), Some(Param::Bool(true))),
                 angles,
+                long,
                 shift: item.params.get("shift").cloned(),
             });
         }
@@ -847,8 +861,9 @@ impl Rig {
         if is_slot(item) {
             return k == SLOT;
         }
+        let of = |k: &str| (n.items.iter().enumerate()).any(|(i, b)| is_bone(b) && b.name(i) == k);
         match is_pose(item) {
-            true => POSE_KEYS.contains(&k) || n.items.iter().enumerate().any(|(i, b)| is_bone(b) && b.name(i) == k),
+            true => POSE_KEYS.contains(&k) || of(k) || k.strip_prefix(LONG).is_some_and(of),
             false => BONE_KEYS.contains(&k),
         }
     }
@@ -1717,7 +1732,13 @@ impl Rig {
     /// A body by its poses and its joints' own params, at `t`.
     fn posed(&self, t: f64) -> Body {
         let mut body = Body::new(self.bones.len());
-        let Body { turn, shift, whole, .. } = &mut body;
+        let Body {
+            turn,
+            shift,
+            whole,
+            short,
+            ..
+        } = &mut body;
         let num = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
         let two = |p: &Param| match p.eval(t).as_deref() {
             Some([a, b, ..]) => [*a, *b],
@@ -1748,6 +1769,10 @@ impl Rig {
                     let free = 1.0 - self.arm_with(*b).filter(|_| yields).map_or(0.0, |arm| busy[arm]);
                     turn[*b] += w * free * num(a);
                 }
+                for (b, l) in &p.long {
+                    let free = 1.0 - self.arm_with(*b).filter(|_| yields).map_or(0.0, |arm| busy[arm]);
+                    short[*b] += w * free * (num(l) - 1.0);
+                }
                 if let Some(s) = &p.shift {
                     let s = two(s);
                     *whole = add(*whole, [w * s[0], w * s[1]]);
@@ -1756,6 +1781,7 @@ impl Rig {
         }
         for (b, bone) in self.bones.iter().enumerate() {
             turn[b] += bone.turn.as_ref().map_or(0.0, num);
+            short[b] = short[b].max(0.02) * bone.long.as_ref().map_or(1.0, num).max(0.02);
             if let Some(s) = &bone.shift {
                 shift[b] = two(s);
             }
@@ -2267,6 +2293,7 @@ impl Rig {
         let mut folds: Vec<[Option<(f64, f64)>; 3]> = held.clone();
         // How long each bone of an arm looks, of its length.
         let mut looks = vec![1.0; self.bones.len()];
+        let mut short = body.short.clone();
         let breathe = self.num("breathe", t, 0.0);
         let breath = (t * std::f64::consts::TAU / 3.4 + self.seed).sin();
         // (A keyed look turns the head from where one key has it to where
@@ -2342,7 +2369,7 @@ impl Rig {
                     Looks::No => {}
                 }
             }
-            let mut scale = [1.0, body.short[b]];
+            let mut scale = [1.0, short[b]];
             if bone.breath != 0.0 && breathe != 0.0 {
                 let k = bone.breath * breathe * breath;
                 scale = [1.0 + 0.004 * k, 1.0 + 0.012 * k];
@@ -2399,7 +2426,8 @@ impl Rig {
                 let (u, l) = (sub(self.bones[low].pivot, bone.pivot), sub(own, self.bones[low].pivot));
                 let fore = facing + body.turn[low];
                 let fore = held[low][0].map_or(fore, |(a, w)| mixed(fore, a, w));
-                let hand = add(turned(u, facing), turned(l, fore));
+                let looks = |v: P, k: usize| [v[0], v[1] * short[k]];
+                let hand = add(turned(looks(u, b), facing), turned(looks(l, low), fore));
                 let mut along = self.supple.along(hand, length(u) + length(l));
                 let ends = [rests.map(|e| (e.to, e.much)), end.map(|e| (e.to, e.much)), reach];
                 for (k, (to, w)) in ends.into_iter().enumerate().filter_map(|(k, e)| Some((k, e?))) {
@@ -2419,6 +2447,18 @@ impl Rig {
                 continue;
             }
             let Some((low, own)) = self.lower(b) else { continue };
+            // (Brought somewhere, an arm is as long as that takes, however
+            // short it is posed.)
+            if side.is_some() {
+                let brought = [reach.map(|r| r.1), end.map(|e| e.much), rests.map(|e| e.much)];
+                let free = 1.0 - brought.into_iter().flatten().fold(0.0, f64::max).clamp(0.0, 1.0);
+                for k in [b, low] {
+                    let was = std::mem::replace(&mut short[k], 1.0 + (body.short[k] - 1.0) * free);
+                    if k == b {
+                        out[b].scale[1] *= short[b] / was;
+                    }
+                }
+            }
             let knee = self.bones[low].pivot;
             // Elbows bend back, knees forward, unless they say.
             let bend = bone.bend.unwrap_or(if bone.leg.is_some() { 1.0 } else { -1.0 });
@@ -2450,7 +2490,7 @@ impl Rig {
             // however long that is drawn.)
             let bent = |point: P, fixed: P, to: P| {
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
-                let (u, l) = ([u[0], u[1] * body.short[b]], [l[0], l[1] * body.short[low]]);
+                let (u, l) = ([u[0], u[1] * short[b]], [l[0], l[1] * short[low]]);
                 if let Some(side) = side {
                     return self.supple.bent(side, [at, to], u, [sub(l, fixed), fixed], bend, t);
                 }
@@ -3079,6 +3119,29 @@ mod tests {
         close(spot(&r, "shin_f", [0.0, 0.0], 0.0), [500.0, 800.0], 1e-9);
         let left = rig(r#""position":[500,800],"flip":true"#);
         close(spot(&left, "head", [3.0, -170.0], 0.0), [497.0, 630.0], 1e-9);
+    }
+
+    /// A bone that points toward us is shorter to us: its own param says so, or
+    /// a pose. What hangs from it goes along; an arm that is brought somewhere
+    /// is as long as that takes.
+    #[test]
+    fn a_bone_looks_as_long_as_it_is_said() {
+        let r = rig(r#""long_arm":0.5"#);
+        close(spot(&r, "arm", [0.0, -120.0], 0.0), [0.0, -135.0], 1e-9);
+        close(spot(&r, "fore", [0.0, -120.0], 0.0), [0.0, -135.0], 1e-9);
+        close(spot(&r, "fore", [0.0, -90.0], 0.0), [0.0, -105.0], 1e-9);
+        let mut n = person(r#""pose_out":0.5,"turn_arm":-90"#);
+        n.items
+            .push(serde_json::from_str(r#"{"pose":"out","long_fore":0.2}"#).unwrap());
+        let (r, bad) = Rig::of(&n);
+        assert!(bad.is_empty(), "{bad:?}");
+        close(spot(&r.unwrap(), "fore", [0.0, -90.0], 0.0), [48.0, -150.0], 1e-9);
+        for long in ["", r#","long_arm":0.5"#] {
+            let r = rig(&format!(r#""reach_arm":[40,-130]{long}"#));
+            close(spot(&r, "fore", [0.0, -90.0], 0.0), [40.0, -130.0], 0.1);
+        }
+        let (_, bad) = Rig::of(&person(r#""long_nose":0.5"#));
+        assert!(bad[0].why.contains("no bone `nose`"), "{bad:?}");
     }
 
     #[test]

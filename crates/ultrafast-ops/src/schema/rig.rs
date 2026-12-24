@@ -67,6 +67,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "pose_<name>: 0..1, how much of a pose; several add up",
             ),
             ("turn_*", "number", "0", "turn_<bone>: degrees on top of its poses"),
+            (
+                "long_*",
+                "number",
+                "1",
+                "long_<bone>: how long it looks, of its length: less for one that points toward us or away (an arm held out to us: .5); a pose may say it too",
+            ),
             ("move_*", "vec2", "[0,0]", "move_<bone>: px, with all it holds"),
             (
                 "reach_*",
