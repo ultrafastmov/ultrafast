@@ -455,7 +455,7 @@ const BONE_KEYS: &[&str] = &[
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
 pub const SLOT: &str = "slot";
-const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest"];
+const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
 const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_"];
 const OF_POSES: &str = "pose_";
@@ -683,6 +683,8 @@ impl Rig {
         }
         let mut poses = Vec::new();
         let mut names: Vec<&str> = Vec::new();
+        let steps = text(&n.params, "gait").is_some_and(|g| g != "none" && !g.starts_with('$'));
+        let busy = steps || n.items.iter().any(is_act);
         for item in n.items.iter().filter(|i| is_pose(i)) {
             let Some(name) = text(&item.params, "pose") else {
                 bad.push(wrong("", "`pose`: a name, as text", true));
@@ -697,8 +699,11 @@ impl Rig {
                     None => bad.push(wrong(name, format!("there is no bone `{k}`{}", near(k)), false)),
                 }
             }
+            // (One of a figure that does nothing goes as soon as it does.)
+            let idle = on(&item.params, "idle").unwrap_or(false);
+            let weight = n.params.get(&format!("{OF_POSES}{name}"));
             poses.push(Pose {
-                weight: n.params.get(&format!("{OF_POSES}{name}")).cloned(),
+                weight: weight.filter(|_| !idle || !busy).cloned(),
                 yields: matches!(item.params.get("yields"), Some(Param::Bool(true))),
                 rest: matches!(item.params.get("rest"), Some(Param::Bool(true))),
                 angles,
@@ -3094,6 +3099,27 @@ mod tests {
             r.at(1.0)[ROOT + PER_BONE * b + 2].round()
         };
         assert_eq!(bent, -180.0);
+        // One of a figure that does nothing goes as it does something.
+        let sits = |more: &str, does: &str| {
+            let mut n = person(&format!(r#""pose_idle":1{more}"#));
+            let idle = r#"{"pose":"idle","idle":true,"torso":-20}"#;
+            for i in [idle, does].into_iter().filter(|i| !i.is_empty()) {
+                n.items.push(serde_json::from_str(i).unwrap());
+            }
+            let (r, bad) = Rig::of(&n);
+            assert!(bad.is_empty(), "{bad:?}");
+            let r = r.unwrap();
+            let b = r.bones().position(|b| b.0 == "torso").unwrap();
+            r.at(1.0)[ROOT + PER_BONE * b + 2].round()
+        };
+        assert_eq!((sits("", ""), sits(r#","gait":"none""#, "")), (-20.0, -20.0));
+        let walks = [
+            ("", r#"{"do":"walk","to":[400,0],"at":9}"#),
+            (r#","gait":"walk","torso":0"#, ""),
+        ];
+        for (more, does) in walks {
+            assert_eq!(sits(more, does), 0.0, "{more}{does}");
+        }
         // So does one that has it nearly hang.
         assert_eq!(of(r#""pose_holds":1,"pose_low":1"#), [0.0, 4.0, -32.0]);
         // Half way to the other pose, half way there.

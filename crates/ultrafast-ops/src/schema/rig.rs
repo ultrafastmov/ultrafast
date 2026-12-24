@@ -272,6 +272,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a pose: how it is while nothing poses it (it stands): those that yield don't yield to it",
             ),
             (
+                "idle",
+                "bool",
+                "false",
+                "a pose: only of a figure that does nothing (no `do`, no `gait`): what sits by itself stands up to walk",
+            ),
+            (
                 "do",
                 "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
                 "",
