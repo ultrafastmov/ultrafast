@@ -755,6 +755,24 @@ fn words_document(words: &[(String, u32, u32, usize, usize)], height: usize) -> 
     Ok(Document::from_json(&doc.to_string())?)
 }
 
+/// How large a part is drawn in a cell of a page: as large as all of it fits.
+/// Of a rope, which would be a line there, and of ground wider than two films
+/// and a half, the middle is shown, up to three times as large.
+fn fitted([l, t, r, b]: [f64; 4], cell: [f64; 2]) -> f64 {
+    let wide = (cell[0] - 20.0) / (r - l).max(0.01);
+    let high = (cell[1] - 20.0) / (b - t).max(0.01);
+    let all = wide.min(high).min(8.0);
+    if wide >= 0.4 * high {
+        return all;
+    }
+    let strip = (0.7 * high).min(3.0 * wide).max(all);
+    match r - l > 2.5 * FRAME[0] {
+        true => strip,
+        // (A pen or a train is known by its whole, if it is this high.)
+        false => strip.min(14.0 / (b - t).max(0.01)).max(all),
+    }
+}
+
 /// One part, as its picture shows it.
 fn cell_document(p: &Arc<Pack>, name: &str, part: &pack::Part, size: [usize; 2]) -> Result<Document> {
     let m = &p.manifest;
@@ -781,14 +799,7 @@ fn cell_document(p: &Arc<Pack>, name: &str, part: &pack::Part, size: [usize; 2])
     }
     if !scene {
         let [l, t, r, b] = bounds(part);
-        let wide = (format[0] - 20.0) / (r - l).max(0.01);
-        let high = (format[1] - 20.0) / (b - t).max(0.01);
-        // All of it; of a long strip, its middle.
-        let all = wide.min(high).min(8.0);
-        let fit = match wide < 0.4 * high {
-            true => (0.7 * high).min(3.0 * wide).max(all),
-            false => all,
-        };
+        let fit = fitted(bounds(part), format);
         nodes.insert(
             "placed".into(),
             json!({ "op": "transform", "inputs": { "source": shown }, "params": {
@@ -1030,6 +1041,22 @@ mod tests {
         }
         assert!(is_scene(&part([0.0, 0.0, 1920.0, 1080.0])));
         assert!(!is_scene(&part([-2600.0, -40.0, 2600.0, 700.0])));
+        // All of a pen, a train and a hill; of a rope and a ground, the middle.
+        let drawn = |b: [f64; 4]| {
+            let k = fitted(b, [300.0, 222.0]);
+            ((b[2] - b[0]) * k, (b[3] - b[1]) * k)
+        };
+        for whole in [
+            [0.0, 0.0, 29.0, 2.0],
+            [-2100.0, -1090.0, 2100.0, 0.0],
+            [-100.0, -90.0, 100.0, 0.0],
+        ] {
+            let (w, h) = drawn(whole);
+            assert!(w < 280.1 && h < 202.1 && h > 14.0, "{whole:?}: {w} x {h}");
+        }
+        assert_eq!(drawn([0.0, -6.0, 360.0, 0.0]), (840.0, 14.0));
+        let (w, h) = drawn([-2600.0, -40.0, 2600.0, 700.0]);
+        assert!((w - 840.0).abs() < 0.1 && h > 100.0, "{w} x {h}");
         // Pages are no higher than they may be, and hold every part once.
         let groups = [
             group("a", 70, [0.0, 0.0, 10.0, 10.0]),
