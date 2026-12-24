@@ -1334,7 +1334,7 @@ impl Rig {
             let gone = gait::Gone {
                 at: &|t| trip.gone(t),
                 span: Some(trip.span()?),
-                walks_in: false,
+                by_travel: false,
             };
             let plan = gait::Plan::new(&self.stepped(trip.gaits(), gone), t);
             // (Not held while it is worked out: what that asks for may ask.)
@@ -1372,7 +1372,7 @@ impl Rig {
         let gone = gait::Gone {
             at: &at,
             span,
-            walks_in: true,
+            by_travel: true,
         };
         let plan = Arc::new(gait::Plan::new(
             &self.stepped(vec![(f64::NEG_INFINITY, self.gait)], gone),

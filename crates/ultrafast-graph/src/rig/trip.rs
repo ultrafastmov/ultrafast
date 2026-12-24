@@ -972,6 +972,18 @@ mod tests {
     }
 
     #[test]
+    fn it_stands_where_it_got_to_however_fast_it_came() {
+        for by in [0.05, 0.2, 0.5, 1.5] {
+            let r = does("", &format!(r#"{{"do":"walk","to":[700,400],"at":{by}}}"#));
+            for t in [by + 1.5, by + 4.0] {
+                close(spot(&r, "torso", [0.0, -100.0], t), [700.0, 300.0], 1.0);
+                close(spot(&r, "foot_n", [0.0, 0.0], t), [700.0, 400.0], 1.0);
+                close(spot(&r, "shin_f", [0.0, 0.0], t), [700.0, 400.0], 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn it_goes_straight_on_without_a_stop_and_nothing_jumps() {
         let r = does("", r#"{"do":"walk","to":[500,400]},{"do":"run","to":[1700,400]}"#);
         let trip = r.trip().unwrap();

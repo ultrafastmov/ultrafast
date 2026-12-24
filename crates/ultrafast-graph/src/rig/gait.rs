@@ -52,9 +52,9 @@ pub(super) struct Gone<'a> {
     pub at: &'a dyn Fn(f64) -> f64,
     /// When it first and last goes anywhere, when that is known.
     pub span: Option<(f64, f64)>,
-    /// Whether it may be under way where that begins, before anything is
-    /// shown.
-    pub walks_in: bool,
+    /// Whether a `travel` says it: that may be under way where it begins,
+    /// before anything is shown, and may start over.
+    pub by_travel: bool,
 }
 
 /// What the plan is worked out from.
@@ -281,7 +281,7 @@ impl Plan {
         let vhat = |v: f64| v.abs() / leg * (metres / G).sqrt();
         // Under way where its keys begin, before anything is shown (a shot
         // starts at 0): it walks in from before at that speed.
-        let walks_in = keys.filter(|k| told.gone.walks_in && k.0 <= 1e-9).and_then(|(a, _)| {
+        let walks_in = keys.filter(|k| told.gone.by_travel && k.0 <= 1e-9).and_then(|(a, _)| {
             let v = (x(a + 0.02) - x(a)) / 0.02;
             (vhat(v) > 0.05).then_some((a, v))
         });
@@ -300,7 +300,7 @@ impl Plan {
         for k in 0..n {
             if k > 0 {
                 let d = raw[k] - raw[k - 1];
-                if d.abs() > JUMP * leg {
+                if told.gone.by_travel && d.abs() > JUMP * leg {
                     off += d;
                     jumps.push((at(k) - 0.5 * DT, d));
                 }
