@@ -24,6 +24,8 @@ const GIVEN: &str = "/__given";
 /// and after it lets go until it is as before.
 const READY: f64 = 0.3;
 const DONE: f64 = 0.35;
+/// What a figure calls the place of what it has in its hand.
+const PALM: [&str; 2] = ["hand", GRIP];
 /// Begins the setting of a figure that is 1 while a thing sits on a point of
 /// it: `wears_head` while a hat does.
 const WEARS: &str = "wears_";
@@ -313,7 +315,11 @@ fn given(scene: &Scene) -> (Vec<List>, Vec<SlotOf>) {
                 // (Its own place there, when there is one for how it is held.)
                 let held = part.and_then(|c| c.held.as_deref());
                 let kept = names.iter().filter(|n| held == Some(sided(n).0)).find(has);
-                let on = kept.or_else(|| names.iter().find(has)).or(names.first());
+                // (And its hand, wherever among the bones that is drawn, before the
+                // places of things held in other ways.)
+                let hand = || (names.iter()).filter(|n| PALM.contains(&sided(n).0)).find(has);
+                let first = || names.iter().find(has).or(names.first());
+                let on = kept.or_else(hand).or_else(first);
                 let Some(on) = on else { continue };
                 // (Said by the film where it goes, it goes there.)
                 let moved = is_moved(scene, *up, thing);
@@ -328,7 +334,8 @@ fn given(scene: &Scene) -> (Vec<List>, Vec<SlotOf>) {
                 if moved {
                     continue;
                 }
-                let by = part.and_then(|c| names.iter().find_map(|n| c.goes_to(n)));
+                // (By its point for that place, before those for others.)
+                let by = part.and_then(|c| std::iter::once(on).chain(&names).find_map(|n| c.goes_to(n)));
                 let what = match by {
                     Some(by) => format!("{thing}.{by}"),
                     None => thing.clone(),

@@ -218,6 +218,47 @@ fn what_a_figure_is_given_is_drawn_once_in_its_own_place() {
     }
 }
 
+/// A figure may draw what it has in one hand at several places among its bones,
+/// by how that is held. What is held in a way it has no place for is in its
+/// hand, wherever among them that is, by the point it is held by.
+#[test]
+fn what_a_figure_has_no_place_for_is_in_its_hand() {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    for (place, y) in [("back_near", -300), ("pen_near", -230)] {
+        man["points"][place] = json!({"on": "figure#fore_near", "at": [40, y], "angle": 0});
+    }
+    let items = man["nodes"]["figure"]["items"].as_array_mut().unwrap();
+    items.insert(
+        0,
+        json!({"id": "deep", "slot": "back_near pen_near", "source": "$holds"}),
+    );
+    let thing = |held: &str| {
+        json!({"output": "c", "nodes": {"c": art()}, "held": held,
+            "points": {"grip": {"at": [0, -4], "angle": -90}, "back": [0, 30], "pen": [9, 9]}})
+    };
+    parts["pen"] = thing("pen");
+    parts["satchel"] = thing("bag");
+    let doc = film(
+        json!({
+            "pen1": {"op": "pen"}, "bag1": {"op": "satchel"}, "stone1": {"op": "stone"},
+            "a": {"op": "person", "inputs": {"holds": "pen1"}},
+            "b": {"op": "person", "inputs": {"holds": "bag1"}},
+            "c": {"op": "person", "inputs": {"holds": "stone1"}},
+            "out": {"op": "over", "inputs": ["a", "b", "c"]},
+        }),
+        parts,
+    );
+    let flat = laid(&doc);
+    let pen = lands_by(&flat, "a/arm", "fore_near", [40.0, -230.0], 0.0);
+    assert!(far(lands(&flat, "pen1/c", [0.0, -4.0], 0.0), pen) < 1e-6);
+    for (thing, by, man) in [("bag1/c", -4.0, "b"), ("stone1/c", -8.0, "c")] {
+        let palm = lands(&flat, &format!("{man}/hand"), [40.0, -190.0], 0.0);
+        let at = lands(&flat, thing, [0.0, by], 0.0);
+        assert!(far(at, palm) < 1e-6, "{thing}: {at:?} {palm:?}");
+    }
+}
+
 /// A staff stands on the ground its holder does, however low the hand gets:
 /// it is had higher up then. Lifted, it is off the ground, had by its grip.
 #[test]
@@ -929,8 +970,10 @@ fn a_figure_knows_what_it_wears() {
             parts.clone(),
         );
         let flat = laid(&doc);
-        let skull = &flat.doc.nodes["man/skull"].params["opacity"];
-        times.iter().map(|t| skull.eval(*t).unwrap()[0]).collect::<Vec<_>>()
+        // (Pressed for good, it isn't there at all.)
+        let skull = flat.doc.nodes.get("man/skull").map(|n| &n.params["opacity"]);
+        let shows = |t: &f64| skull.map_or(0.0, |o| o.eval(*t).unwrap()[0]);
+        times.iter().map(shows).collect::<Vec<_>>()
     };
     // Its hair is pressed under a hat it is given, and under one it puts on,
     // for as long as that is on.
