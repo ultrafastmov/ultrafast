@@ -563,6 +563,8 @@ export interface ShapeParams {
   tones_in?: Param<"day" | "morning" | "golden" | "dusk" | "fire" | "cave" | "night" | "flat">;
   /** false: no light falls on it. Default: true. */
   toon?: Param<boolean>;
+  /** under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet. Default: false. */
+  warm_shade?: Param<boolean>;
 }
 
 /** A `shape` node. */
@@ -748,6 +750,8 @@ export interface PathParams {
   trim_end?: Param<number>;
   /** 0..1 of length. Default: 0. */
   trim_start?: Param<number>;
+  /** under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet. Default: false. */
+  warm_shade?: Param<boolean>;
 }
 
 /** A `path` node. */
@@ -3026,6 +3030,8 @@ export interface RigParams {
   tilt_near?: Param<number>;
   /** px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0. */
   travel?: Param<number>;
+  /** how it is drawn: from the side, facing right; from the front; or from behind (its feet around (0, 0), a leg and an arm to each side). From the front it walks toward us, down the picture, and gets bigger; from behind it walks away (`{do: walk, to: [900, 1000], at: 4}`; or `gait: walk` and `position` and `scale` keyed). It sits, kneels, squats, leans, takes, holds and brings things as one from the side does; it doesn't lie down or turn round. A seat is drawn after one seen from behind, what it takes from the ground after one seen from the front. Default: side. */
+  view?: Param<"side" | "front" | "behind">;
   /** Keys matching `^grip_.+$`: grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself. */
   [key: `grip_${string}`]: Param<number>;
   /** Keys matching `^long_.+$`: long_<bone>: how long it looks, of its length: less for one that points toward us or away (an arm held out to us: .5); a pose may say it too. Default: 1. */

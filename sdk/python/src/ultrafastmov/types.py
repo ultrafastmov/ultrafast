@@ -267,6 +267,7 @@ class ShapeParams(TypedDict, total=False):
     tones: Union[str, Animated, ComponentParam]  # under `toon`: its own base, shade and lit colors instead of the mood's, "#a5543d #62304a #ffaa6e"
     tones_in: Union[Literal['day', 'morning', 'golden', 'dusk', 'fire', 'cave', 'night', 'flat'], Animated, ComponentParam]  # the mood its `tones` were mixed for: under another each of them changes as a color does; left out, they stay the same in every mood
     toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
+    warm_shade: Union[bool, Animated, ComponentParam]  # under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet. Default: false.
 
 
 class CheckerParams(TypedDict, total=False):
@@ -352,6 +353,7 @@ class PathParams(TypedDict, total=False):
     toon: Union[bool, Animated, ComponentParam]  # false: no light falls on it. Default: true.
     trim_end: Union[float, Animated, ComponentParam]  # 0..1 of length (animate for draw-on). Default: 1.
     trim_start: Union[float, Animated, ComponentParam]  # 0..1 of length. Default: 0.
+    warm_shade: Union[bool, Animated, ComponentParam]  # under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet. Default: false.
 
 
 class TextParams(TypedDict, total=False):
@@ -1342,6 +1344,7 @@ class RigParams(TypedDict, total=False):
     tilt_far: Union[float, Animated, ComponentParam]  # the same of its far hand. Default: 0.
     tilt_near: Union[float, Animated, ComponentParam]  # degrees clockwise that its near hand leans what it keeps upright (a broom, a cup, a tray). Default: 0.
     travel: Union[float, Animated, ComponentParam]  # px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0.
+    view: Union[Literal['side', 'front', 'behind'], Animated, ComponentParam]  # how it is drawn: from the side, facing right; from the front; or from behind (its feet around (0, 0), a leg and an arm to each side). From the front it walks toward us, down the picture, and gets bigger; from behind it walks away (`{do: walk, to: [900, 1000], at: 4}`; or `gait: walk` and `position` and `scale` keyed). It sits, kneels, squats, leans, takes, holds and brings things as one from the side does; it doesn't lie down or turn round. A seat is drawn after one seen from behind, what it takes from the ground after one seen from the front. Default: side.
 
 
 class HandParams(TypedDict, total=False):

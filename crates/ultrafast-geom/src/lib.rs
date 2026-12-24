@@ -14,6 +14,7 @@
 pub mod drape;
 pub mod fontfetch;
 pub mod geom;
+mod lap;
 pub mod lru;
 pub mod markup;
 pub mod rough;

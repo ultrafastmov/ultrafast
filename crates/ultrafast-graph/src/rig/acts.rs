@@ -132,7 +132,7 @@ pub(super) struct Act {
 /// What a line may say.
 pub(super) const KEYS: &[&str] = &[
     "do", "from", "at", "until", "before", "after", "to", "what", "by", "turn", "along", "lands", "arc", "arm",
-    "carry", "apart", "size", "rungs", "how",
+    "carry", "apart", "size", "scale", "rungs", "how",
 ];
 
 /// Seconds a hand stays with what it takes or leaves.
@@ -239,6 +239,7 @@ impl Act {
                 back: place("back"),
                 front: place(super::things::FRONT),
                 turns,
+                scale: p.get("scale").cloned(),
             },
             need: OnceLock::new(),
             there: OnceLock::new(),
@@ -255,6 +256,13 @@ impl Act {
             Ok(_) => name.to_string(),
             Err(_) => self.name.clone(),
         }
+    }
+
+    /// What they call where it goes.
+    pub fn toward(&self) -> String {
+        self.named
+            .as_ref()
+            .map_or_else(|| "there".into(), |s| format!("to `{s}`"))
     }
 
     /// How far it got there, and back from when it ends, at `t`: both 0..1.
@@ -458,6 +466,11 @@ fn sway(c: f64) -> f64 {
 impl Rig {
     /// What a figure lacks to do this.
     pub(super) fn lacks(&self, a: &Act) -> Option<String> {
+        if self.slope != 0.0
+            && let Some(why) = super::view::cannot(a.does)
+        {
+            return Some(why);
+        }
         let p = &self.parts;
         let legs = match a.does {
             Does::Go(_) | Does::Sit | Does::Crouch | Does::Startle | Does::Climb => !p.legs.is_empty(),
@@ -588,7 +601,7 @@ impl Rig {
             return false;
         };
         let thigh = length(sub(knee, self.bones[leg].pivot));
-        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0 && !bone.open;
+        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0 && !bone.open && self.deep.is_none();
         let hips = (-thigh..0.5 * thigh).contains(&(bone.pivot[1] - p.hip[1]));
         let down = |tip: P| {
             let d = sub(tip, bone.pivot);
@@ -705,16 +718,6 @@ impl Rig {
         }
         // (Bent down so far that its legs are at its chest, they hang.)
         let folded = smooth((body.tipped.to_degrees() - 48.0) / 24.0);
-        // (So does one it stoops to take or leave something with.)
-        let takes = |side: usize| {
-            let does = |a: &&Act| a.arms[side] && matches!(a.does, Does::PickUp | Does::PutDown);
-            let much = |a: &Act| {
-                let (from, to) = (a.at - a.before - 0.25, a.at + GRAB + a.after);
-                smooth((t - from) / 0.25) * (1.0 - smooth((t - to) / 0.25))
-            };
-            let most = self.acts.iter().filter(does).map(much).fold(0.0, f64::max);
-            most * (1.0 - low.rests)
-        };
         for (side, arm) in self.parts.arms.iter().enumerate() {
             let Some(arm) = *arm else { continue };
             let on = (sits > 0.0).then(|| self.rest(side, arm, body, stands)).flatten();
@@ -722,7 +725,7 @@ impl Rig {
                 let [x, y] = self.joint(arm, body, 0.0, [0.0; 2]).0;
                 let (long, ground) = (self.parts.arm, low.ground);
                 let hangs = [x + 0.12 * long, (y + 0.94 * long).min(ground - 0.1 * long).max(y)];
-                mid(on, hangs, folded.max(takes(side)))
+                mid(on, hangs, folded.max(self.fetches(side, t) * (1.0 - low.rests)))
             });
             let sat = on.map(|to| (self.armrest(side, arm, to, body, t), sits));
             let lies = self.lies_with(side, arm, body, &low, t);
@@ -746,6 +749,16 @@ impl Rig {
                 body.rests[arm] = Some(End { to, much, pitch });
             }
         }
+    }
+
+    /// 0..1, how much it stoops to take or leave something with that arm.
+    pub(super) fn fetches(&self, side: usize, t: f64) -> f64 {
+        let does = |a: &&Act| a.arms[side] && matches!(a.does, Does::PickUp | Does::PutDown);
+        let much = |a: &Act| {
+            let (from, to) = (a.at - a.before - 0.25, a.at + GRAB + a.after);
+            smooth((t - from) / 0.25) * (1.0 - smooth((t - to) / 0.25))
+        };
+        self.acts.iter().filter(does).map(much).fold(0.0, f64::max)
     }
 
     /// Leans it `deg` forward; its head and arms keep `head` and `arms` of
@@ -796,7 +809,7 @@ impl Rig {
     /// kept level).
     fn side(&self, a: &Act, side: usize) -> P {
         match a.arms == [true, true] && side == 1 {
-            true => [a.apart.unwrap_or(0.2 * self.parts.arm), 0.0],
+            true => [a.apart.unwrap_or(0.2 * self.parts.arm) * self.beside_it(), 0.0],
             false => [0.0; 2],
         }
     }
@@ -813,7 +826,11 @@ impl Rig {
             ],
         );
         body.bends = body.bends.or(need.times(much));
-        // It looks where its hand goes, first.
+        self.glances(a, t, body);
+    }
+
+    /// It looks where its hand goes, first.
+    pub(super) fn glances(&self, a: &Act, t: f64, body: &mut Body) {
         let look = smooth((t - a.at + a.before + LOOKS) / (LOOKS + 0.16));
         let look = look * (1.0 - smooth((t - a.at - 0.2) / (LOOKED - 0.2)));
         if let Some(to) = a.to.as_ref().and_then(|p| self.own(p, a.when(t), t)) {
@@ -825,6 +842,7 @@ impl Rig {
     fn carry(&self, a: &Act, arm: usize) -> P {
         let long = self.parts.arm;
         let to = match a.arms == [true, true] {
+            _ if self.deep.is_some() => self.carries_before_it(arm, a.arms == [true, true], self.side(a, 1)[0]),
             // (Its middle in front of it.)
             true => [0.55 * long - 0.5 * self.side(a, 1)[0], 0.54 * long],
             false => [0.5 * long, 0.58 * long],
@@ -842,7 +860,7 @@ impl Rig {
     }
 
     /// Where a hand is at `t`, by all it does with it.
-    fn carries(&self, side: usize, arm: usize, t: f64, body: &mut Body) {
+    pub(super) fn carries(&self, side: usize, arm: usize, t: f64, body: &mut Body) {
         fn go<'a>(keys: &mut Vec<(f64, Spot<'a>)>, t: f64, s: Spot<'a>) {
             let t = keys.last().map_or(t, |k| t.max(k.0));
             keys.push((t, s));
@@ -962,8 +980,9 @@ impl Rig {
             (None, Some(b)) => (b, u),
             (None, None) => return,
         };
-        let pitch = None;
         let to = add(p, beside);
+        let (to, much) = self.straight_there(arm, to, much, t, body);
+        let pitch = None;
         body.put(arm, End { to, much, pitch });
     }
 
@@ -1272,6 +1291,8 @@ impl Rig {
         // A small one only starts; a big one jumps back.
         let jump = smooth((a.size - 0.2) / 0.3) * (1.0 - body.held_up);
         let (back, high) = (0.8 * a.size * tall * jump, 0.2 * a.size * tall * jump);
+        // (Away from us that looks like being off the ground: only a little.)
+        let back = if self.is_deep() { 0.3 * back } else { back };
         let air = 0.46 * a.size.sqrt() * jump;
         let (at, land) = (a.at, a.at + air);
         // (Told to be quicker, every part of it is.)

@@ -29,6 +29,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "degrees all of it is turned about where it stands, clockwise",
             ),
             (
+                "view",
+                "enum(side|front|behind)",
+                "side",
+                "how it is drawn: from the side, facing right; from the front; or from behind (its feet around (0, 0), a leg and an arm to each side). From the front it walks toward us, down the picture, and gets bigger; from behind it walks away (`{do: walk, to: [900, 1000], at: 4}`; or `gait: walk` and `position` and `scale` keyed). It sits, kneels, squats, leans, takes, holds and brings things as one from the side does; it doesn't lie down or turn round. A seat is drawn after one seen from behind, what it takes from the ground after one seen from the front",
+            ),
+            (
                 "gait",
                 "enum(none|idle|walk|run|trot|gallop)",
                 "none",
@@ -252,7 +258,13 @@ pub(super) const OPS: &[OpSchema] = &[
                 "raised",
                 "text",
                 "",
-                "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`)",
+                "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`). Seen from the front or from behind, a foot: its sole, drawn down from its ankle, heel first, shows where that is turned to us",
+            ),
+            (
+                "shows",
+                "enum(ahead|aside)",
+                "",
+                "a bone of an arm of a figure seen from behind: `ahead`, only while what it does has that hand before its body (its forearm again, drawn before that body); `aside`, only while it hasn't",
             ),
             (
                 "stands",
@@ -277,6 +289,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "vec2",
                 "[0,0]",
                 "a pose: px the whole figure moves. bring: px it stays off the place, so a formula keeps it moving there (`[\"26 * cos(t * 6)\", \"6 * sin(t * 6)\"]` stirs)",
+            ),
+            (
+                "leans",
+                "number",
+                "0",
+                "a pose: degrees it leans forward from its hips, its arms hanging, its head up until it bows (35)",
             ),
             (
                 "yields",
@@ -371,6 +389,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "number",
                 "1",
                 "crouch, throw, startle: how much (a startle under 0.3 stays where it is, over that it jumps back for good)",
+            ),
+            (
+                "scale",
+                "number",
+                "",
+                "walk, run of one seen from the front or from behind (`view`): its size there. Left out, it gets bigger as it comes nearer and smaller as it goes away, as we see it from the height of a grown-up's eyes",
             ),
             (
                 "rungs",

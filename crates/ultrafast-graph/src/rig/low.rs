@@ -4,6 +4,7 @@
 
 use super::acts::{Act, By::Both, By::Out, Does, Stand, bump, keyed, soft, step};
 use super::body::{Body, End, mid};
+use super::view::Spread;
 use super::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -137,6 +138,10 @@ pub(super) struct Low {
     pub lies: f64,
     /// The height of what it is on, own px (below 0: above where it stands).
     pub ground: f64,
+    /// One that comes toward us (see `view`): how far to the side it goes, and
+    /// how its legs do, the far one's and the near one's.
+    pub aside: f64,
+    pub spread: [Spread; 2],
 }
 
 /// How far it got from one way to be low to another, each part of it.
@@ -174,6 +179,8 @@ impl Low {
             lean: of(self.lean, o.lean, w.down),
             lies: of(self.lies, o.lies, w.lies),
             ground: of(self.ground, o.ground, w.down),
+            aside: of(self.aside, o.aside, w.across),
+            spread: std::array::from_fn(|k| self.spread[k].to(o.spread[k], w.down)),
         }
     }
 }
@@ -215,7 +222,7 @@ impl Rig {
     /// bows, what all but gets there from its shoulders.
     pub(super) fn tail(&self, b: usize) -> bool {
         let bone = &self.bones[b];
-        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0;
+        let cloth = bone.hang > 0.0 && bone.hang < 1.0 && bone.drape <= 0.0 && self.deep.is_none();
         let Some(tip) = bone.tip.filter(|_| cloth) else {
             return false;
         };
@@ -227,6 +234,9 @@ impl Rig {
 
     /// How low it is at `t`.
     pub(super) fn low(&self, t: f64) -> Low {
+        if let Some(deep) = &self.deep {
+            return deep.rig.low(t);
+        }
         self.lows()
             .fold(Low::default(), |was, (a, way)| self.lowers(a, way, t, was))
     }
@@ -356,9 +366,12 @@ impl Rig {
         let (thigh, shin) = p.legs.first().and_then(|b| self.leg_bones(*b)).unwrap_or((1.0, 1.0));
         let rump = self.rump();
         let to = a.to.as_ref().and_then(|s| self.upright_at(s, t));
+        let to = to.map(|p| if way == Way::Seat { self.behind_it(p) } else { p });
         let on = to.map_or(0.0, |p| p[1]);
         let turn = a.turn.as_ref().and_then(|p| p.eval(t)).and_then(|v| v.first().copied());
-        let turn = turn.unwrap_or(0.0);
+        // (The back of a seat that is seen from the front says nothing of how
+        // far who leans on it does.)
+        let turn = turn.filter(|a| !self.is_deep() || a.abs() < 45.0).unwrap_or(0.0);
         // (Where no place is said it stays about where it stands.)
         let x = |back: f64| to.map_or(p.hip[0] - back * thigh, |p| p[0]);
         let hips = match way {
@@ -407,6 +420,12 @@ impl Rig {
                 _ => 0.0,
             },
             ground: if way == Way::Seat { self.under_a_seat(a, t) } else { on },
+            aside: self
+                .is_deep()
+                .then(|| self.aside_at(a.to.as_ref()?, t))
+                .flatten()
+                .unwrap_or(0.0),
+            spread: self.spreads(way),
         }
     }
 
@@ -417,7 +436,7 @@ impl Rig {
     /// as its shins go.
     fn under_a_seat(&self, a: &Act, t: f64) -> f64 {
         let sat = if a.at.is_finite() { a.at } else { 0.0 };
-        let high = |p: &Option<Param>, t: f64| self.upright_at(p.as_ref()?, t).map(|p| p[1]);
+        let high = |p: &Option<Param>, t: f64| self.upright_at(p.as_ref()?, t).map(|p| self.behind_it(p)[1]);
         let Some(seat) = high(&a.to, sat) else { return 0.0 };
         let leg = self.parts.legs.first().and_then(|b| self.leg_bones(*b));
         let (thigh, shin) = leg.unwrap_or((1.0, 1.0));
@@ -444,7 +463,9 @@ impl Rig {
     /// doesn't lie.
     fn upright_at(&self, p: &Param, t: f64) -> Option<P> {
         let v = p.eval(t)?;
-        Some(self.upright([*v.first()?, *v.get(1)?], t))
+        let p = self.upright([*v.first()?, *v.get(1)?], t);
+        // (One that comes toward us goes there with all of it.)
+        Some(if self.is_deep() { [0.0, p[1]] } else { p })
     }
 
     /// How far its hips are from what it sits on.
@@ -512,7 +533,7 @@ impl Rig {
         let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
         self.lows().fold(on, |to, (a, _)| {
             let (there, back) = a.on_its_way(t, self.ends(a));
-            let place = a.hands[side].as_ref().and_then(|p| p.eval(t));
+            let place = self.armrest_of(a, side, arm, t).and_then(|p| p.eval(t));
             let here = match place.as_deref() {
                 Some([x, y, ..]) => {
                     let p = self.inward([*x, *y], t);
@@ -541,16 +562,33 @@ impl Rig {
         }
         let long = self.parts.arm;
         let hips = add(self.parts.hip, low.by);
-        let (fore, palm) = self.grasps(arm, &body.turn, t)?;
-        let (joint, turn) = self.joint(fore, body, 0.0, [0.0; 2]);
-        let hangs = add(joint, turned(sub(palm, self.bones[fore].pivot), turn));
+        let hangs = self.hangs_at(arm, body, t)?;
         let (to, much) = on.unwrap_or((hangs, 0.0));
         let mut at = add(hips, turned(sub(mid(hangs, to, much), hips), -low.lies));
-        let (up, near) = (low.ground - 0.06 * long - at[1], 0.12 * long);
+        let (up, near) = (self.under_its_hands(low) - 0.06 * long - at[1], 0.12 * long);
         at[1] -= 0.5 * ((up * up + near * near).sqrt() - up);
         let at = add(hips, turned(sub(at, hips), low.lies));
         let down = smooth(low.down / 0.4);
         Some((mid(to, at, down), much + (1.0 - much) * down))
+    }
+
+    /// Where the hand of an arm is, as that is posed: before anything brings
+    /// it somewhere.
+    pub(super) fn hangs_at(&self, arm: usize, body: &Body, t: f64) -> Option<P> {
+        let (fore, palm) = self.grasps(arm, &body.turn, t)?;
+        let (joint, turn) = self.joint(fore, body, 0.0, [0.0; 2]);
+        let mut d = sub(palm, self.bones[fore].pivot);
+        // (One that points toward us looks shorter.)
+        if self.slope != 0.0 {
+            d[1] *= body.short[fore];
+        }
+        Some(add(joint, turned(d, turn)))
+    }
+
+    /// The height of the ground its hands are over, own px: seen from the
+    /// front, further back as it sits, that is higher in the picture.
+    fn under_its_hands(&self, low: &Low) -> f64 {
+        low.ground + self.slope * low.by[0]
     }
 
     /// A hand with something long hanging from it (a garland; a grown-up's bag,
@@ -572,15 +610,13 @@ impl Rig {
         let free = had.unwrap_or(1.0).clamp(0.0, 1.0)
             * (1.0 - body.aims[arm].map_or(0.0, |a| a.much))
             * (1.0 - smooth(low.lies.abs() / 0.5));
-        let Some((fore, palm)) = self.grasps(arm, &body.turn, t).filter(|_| free > 0.0) else {
+        // Where it is without that.
+        let Some(hand) = self.hangs_at(arm, body, t).filter(|_| free > 0.0) else {
             return;
         };
-        // Where it is without that.
-        let (joint, turn) = self.joint(fore, body, 0.0, [0.0; 2]);
         let was = body.rests[arm];
-        let hand = add(joint, turned(sub(palm, self.bones[fore].pivot), turn));
         let hand = was.map_or(hand, |e| mid(hand, e.to, e.much));
-        let ground = low.ground;
+        let ground = self.under_its_hands(&low);
         let (up, own) = (ground - hand[1] - long, self.parts.arm.max(1e-9));
         let much = free * (1.0 - smooth(up / (0.1 * own)));
         if much <= 0.0 {
@@ -594,6 +630,8 @@ impl Rig {
         let s = by / high.max(1e-9);
         let most = 0.72 * own;
         let ahead = most * s / (s + 0.08) * (s * (2.0 - s)).sqrt();
+        // (Toward us, or away, that is up.)
+        let ahead = if self.slope == 0.0 { ahead } else { 0.0 };
         let there = smooth((hand[0] - shoulder[0]) / most);
         let to = [hand[0] + ahead * (1.0 - there), hand[1] - by];
         // (As much as it is there, from where it rests.)
@@ -625,6 +663,16 @@ impl Rig {
         let far = k == 0;
         let on = low.ground;
         let (high, ankle) = (on - hip[1], self.parts.ankle);
+        if self.is_deep()
+            && let Some((to, pitch, short)) = self.folds_toward_us(way, far, on, hip)
+        {
+            return Folded {
+                to,
+                moves: 1.0,
+                pitch,
+                short,
+            };
+        }
         // A leg folded on the ground: its knee so high, its end behind that.
         let folded = |knee: f64, end: f64, short: [f64; 2], pitch: f64| {
             let (thigh, shin) = (thigh * short[0], shin * short[1]);
@@ -692,7 +740,8 @@ impl Rig {
                 to: [stand.to[0] + place.map_or(0.0, |p| p[0]), stand.to[1] + on],
                 moves: 1.0,
                 pitch: stand.pitch,
-                short: [1.0; 2],
+                // (Its knees go to the side.)
+                short: if self.is_deep() { [0.925, 0.96] } else { [1.0; 2] },
             },
             Way::Ahead => straight(if far { 0.965 } else { 0.985 }, heel, if far { -60.0 } else { -68.0 }),
             Way::Back => straight(if far { 0.985 } else { 0.992 }, heel, if far { -58.0 } else { -66.0 }),

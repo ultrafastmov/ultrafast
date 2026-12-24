@@ -207,7 +207,7 @@ pub const OPS: &[(&str, &str)] = &[
     ("rain", "color:C"),
     ("relight", "color:C"),
     ("repeater", ""),
-    ("rig", "elbows:W gait:W"),
+    ("rig", "elbows:W gait:W view:W"),
     ("ripples", "color:C"),
     ("scene2d", ""),
     ("shape", "color:C kind:W limb:W tones:C tones_in:W"),

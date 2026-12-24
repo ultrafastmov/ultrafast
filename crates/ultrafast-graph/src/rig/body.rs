@@ -393,7 +393,11 @@ impl Rig {
             None => (add(add(bone.pivot, body.whole), by), 0.0),
             Some(p) => {
                 let (at, t) = self.joint(p, body, lean, by);
-                (add(at, turned(sub(bone.pivot, self.bones[p].pivot), t)), t)
+                let mut d = sub(bone.pivot, self.bones[p].pivot);
+                if self.deep.is_some() {
+                    d[1] *= body.short[p];
+                }
+                (add(at, turned(d, t)), t)
             }
         };
         (add(at, body.shift[b]), base * (1.0 - bone.hang) + turn)

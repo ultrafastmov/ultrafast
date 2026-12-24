@@ -367,3 +367,106 @@ fn a_hand_is_a_fist_while_it_holds() {
         assert_eq!((palm > 0, hand > 0), (!fist, fist), "at {t}: {palm} {hand}");
     }
 }
+
+/// The same person drawn from the front, a leg and an arm to each side, the
+/// skirt to under the knees.
+fn facing(params: Value, acts: Value) -> Value {
+    let bar = |d: &str, color: &str| json!({"op": "path", "params": {"d": d, "color": color}});
+    let mut items = json!([{"id": "hips", "pivot": [0, -100]}]);
+    let all = items.as_array_mut().unwrap();
+    let mut nodes = json!({"trunk": bar("M-20 -160h40v62h-40Z", "#804020"),
+        "head": bar("M-14 -196h28v32h-28Z", "#0000ff"), "skirt": bar("M-22 -104h44l8 64h-60Z", "#00ff00")});
+    for (side, x) in [("near", -11), ("far", 11)] {
+        let mut put = |id: &str, on: &str, from: [i32; 2], to: [i32; 2], color: &str, more: Value| {
+            let name = format!("{id}_{side}");
+            let (x, y, long) = (from[0] - 6, from[1], to[1] - from[1]);
+            nodes[&name] = bar(&format!("M{x} {y}h12v{long}h-12Z"), color);
+            let on = if on.ends_with('_') {
+                format!("{on}{side}")
+            } else {
+                on.to_string()
+            };
+            let bone = json!({"id": name, "parent": on, "pivot": from, "tip": to, "source": name});
+            all.push(with(bone, more));
+        };
+        put("leg", "hips", [x, -100], [x, -52], "#ffffff", json!({"leg": side}));
+        put("shin", "leg_", [x, -52], [x, 0], "#ffffff", json!({}));
+        let out = 2 * x + x / 3;
+        put(
+            "arm",
+            "torso",
+            [out, -152],
+            [out, -124],
+            "#202020",
+            json!({"arm": side}),
+        );
+        put("fore", "arm_", [out, -124], [out, -96], "#202020", json!({}));
+    }
+    all.push(json!({"id": "torso", "parent": "hips", "pivot": [0, -100], "tip": [0, -160], "source": "trunk"}));
+    all.push(
+        json!({"id": "skirt", "parent": "hips", "pivot": [0, -104], "tip": [0, -40], "source": "skirt", "drape": 1}),
+    );
+    all.push(json!({"id": "head", "parent": "torso", "pivot": [0, -164], "source": "head", "looks": "head"}));
+    all.extend(acts.as_array().unwrap().clone());
+    let params = with(json!({"view": "front", "position": [160, 190]}), params);
+    with(nodes, json!({"o": {"op": "rig", "params": params, "items": items}}))
+}
+
+#[test]
+fn one_seen_from_the_front_sits_with_the_skirt_over_the_knees() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let is =
+        |px: &[u8], x: usize, y: usize, c: [u8; 3]| at(px, x, y)[..3].iter().zip(&c).all(|(a, b)| a.abs_diff(*b) < 40);
+    let (green, white, blue) = ([0, 255, 0], [255; 3], [0, 0, 255]);
+    let rows = |px: &[u8], c: [u8; 3]| -> Vec<usize> { (0..H).filter(|y| (0..W).any(|x| is(px, x, *y, c))).collect() };
+    let sits = json!([{"do": "sit", "to": [160, 143]}]);
+    let px = draw(&mut r, facing(json!({}), sits), 1.0);
+    // Its head, 196 px high as it stands, is lower by as much as the seat is.
+    assert!((28..44).contains(&rows(&px, blue)[0]), "{:?}", rows(&px, blue));
+    // The skirt is over its thighs and hangs a little past the knees; its shins
+    // stand on the ground under that.
+    let (cloth, legs) = (rows(&px, green), rows(&px, white));
+    assert!((118..140).contains(&cloth[0]), "{cloth:?}");
+    assert!((148..180).contains(cloth.last().unwrap()), "{cloth:?}");
+    assert!(
+        legs[0] > cloth.last().unwrap() - 4 && (185..=194).contains(legs.last().unwrap()),
+        "{legs:?}"
+    );
+    // It goes to both sides alike.
+    let row = (cloth[0] + cloth.last().unwrap()) / 2;
+    let xs: Vec<usize> = (0..W).filter(|x| is(&px, *x, row, green)).collect();
+    let (left, right) = (160 - xs[0], xs.last().unwrap() - 159);
+    assert!(left.abs_diff(right) < 3 && left > 18, "{left} {right}");
+}
+
+#[test]
+fn one_seen_from_the_front_walks_toward_us() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let walks = |more: Value| {
+        let act = with(json!({"do": "walk", "to": [200, 190], "at": 3.5}), more);
+        facing(json!({"position": [100, 90], "scale": 0.4}), json!([act]))
+    };
+    let blue = |px: &[u8]| -> Vec<(usize, usize)> {
+        let all = (0..H).flat_map(|y| (0..W).map(move |x| (x, y)));
+        all.filter(|&(x, y)| at(px, x, y)[2] > 200 && at(px, x, y)[0] < 60)
+            .collect()
+    };
+    let wide =
+        |all: &[(usize, usize)]| all.iter().map(|p| p.0).max().unwrap() - all.iter().map(|p| p.0).min().unwrap() + 1;
+    let (from, to) = (
+        blue(&draw(&mut r, walks(json!({})), 0.0)),
+        blue(&draw(&mut r, walks(json!({})), 3.9)),
+    );
+    // (Its head is 28 px wide.)
+    assert!((10..=12).contains(&wide(&from)), "{}", wide(&from));
+    // It is as much bigger as the ground there is nearer to us than that where
+    // it was, and its head stays about as high as our eyes are.
+    assert!((23..=28).contains(&wide(&to)), "{}", wide(&to));
+    let top = |all: &[(usize, usize)]| all.iter().map(|p| p.1).min().unwrap();
+    assert!(top(&from).abs_diff(top(&to)) < 20, "{} {}", top(&from), top(&to));
+    let middle = to.iter().map(|p| p.0).sum::<usize>() / to.len();
+    assert!((198..=202).contains(&middle), "{middle}");
+    // Or as big as it is told to be there.
+    let told = blue(&draw(&mut r, walks(json!({"scale": 0.7})), 3.9));
+    assert!((19..=21).contains(&wide(&told)), "{}", wide(&told));
+}

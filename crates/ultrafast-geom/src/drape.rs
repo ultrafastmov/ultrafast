@@ -2,6 +2,7 @@
 //! that its front goes with the leg that is further forward and its back with
 //! the one behind, or hangs.
 
+use crate::lap::Lap;
 use kurbo::{BezPath, PathEl, Point, Vec2};
 
 /// The numbers a drape is.
@@ -36,6 +37,8 @@ pub struct Drape {
     /// 0..1, how much of it hangs free below the knees (a long skirt sat
     /// in): its drawn width comes back there, behind the legs all of it.
     falls: f64,
+    /// Over legs that are seen from the front: then none of that says it.
+    lap: Option<Lap>,
 }
 
 /// Points a thigh's length of an edge gets.
@@ -120,6 +123,11 @@ impl Drape {
             under,
         ] = *n.first_chunk::<NUMBERS>()?;
         let all = n.iter().all(|v| v.is_finite());
+        let (lap, much) = match thigh < 0.0 {
+            true => Lap::of(n.first_chunk()?).map(|(lap, much)| (Some(lap), much))?,
+            false => (None, much),
+        };
+        let (thigh, half) = if lap.is_some() { (-thigh, 1.0) } else { (thigh, half) };
         (all && thigh > 0.0 && half > 0.0 && much > 0.0).then_some(Drape {
             hip: Point::new(hx, hy),
             thigh,
@@ -138,6 +146,7 @@ impl Drape {
             ground: (Vec2::new(nx, ny), c),
             much: much.min(1.0),
             falls: falls.clamp(0.0, 1.0),
+            lap,
         })
     }
 
@@ -146,6 +155,7 @@ impl Drape {
     /// below, and what is drawn ends there in a thin shade.
     pub fn unseen(mut self) -> Drape {
         self.ground.1 += 0.42 * self.thick;
+        self.lap = self.lap.map(|lap| lap.lower(0.42));
         self
     }
 
@@ -268,7 +278,10 @@ impl Drape {
         });
         let waist = waist.fold(self.hip.x, f64::max);
         let step = (self.thigh / FINE).max(length / MOST).max(1e-3);
-        let moved = |p: Point| self.moved(p, &front, &back, waist);
+        let moved = |p: Point| match &self.lap {
+            Some(lap) => p.lerp(lap.moved(p), self.much),
+            None => self.moved(p, &front, &back, waist),
+        };
         let mut out = BezPath::new();
         let line = |from: Point, to: Point, out: &mut BezPath| {
             let n = (from.distance(to) / step).ceil().max(1.0) as usize;

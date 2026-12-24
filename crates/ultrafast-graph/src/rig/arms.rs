@@ -59,7 +59,7 @@ impl Bent {
 /// How long a bone with its end at `own` is drawn, of its length, for what is
 /// fixed to its end (`more` from that) to be `long` from its start; and where
 /// that is then. (Only one drawn down or up gets longer or shorter.)
-fn drawn(own: P, more: P, long: f64) -> (f64, P) {
+pub(super) fn drawn(own: P, more: P, long: f64) -> (f64, P) {
     let whole = add(own, more);
     if own[1].abs() < 2.0 * own[0].abs() || own[1].abs() < 1e-6 {
         return (1.0, whole);
@@ -80,7 +80,7 @@ fn folded(to: P, [a, b]: [f64; 2], down: f64) -> P {
 
 /// How much longer an arm of length `long` gets to be `far` long, at most
 /// `most` times.
-fn gives(far: f64, long: f64, most: f64) -> f64 {
+pub(super) fn gives(far: f64, long: f64, most: f64) -> f64 {
     let from = (1.0 - SOFT) * long;
     if most <= 1.0 || far <= from {
         return 1.0;

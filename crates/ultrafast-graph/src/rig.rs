@@ -6,7 +6,7 @@
 //! unless it says otherwise. [`Rig::at`] gives each bone's place as a plain
 //! transform, so nothing here knows how bones are drawn.
 
-use crate::computed::Motion;
+use crate::computed::{self, Motion};
 use crate::{Item, Node, Param, used};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -16,13 +16,16 @@ mod arms;
 mod body;
 mod gait;
 mod low;
+mod nears;
 mod things;
 mod trip;
+mod view;
 
 pub use things::{Bringing, GOES, HELD_BY, LEFT_BY, ON, THINGS, bringings, done_at, goes_by, handled, with_holds};
 
 use acts::{Act, Stand};
 use body::{Bend, Body, End, Parts};
+use view::View;
 
 /// Numbers [`Rig::at`] gives the whole figure, then each bone: the figure's
 /// position, scale and rotation (degrees); a bone's position (where its pivot
@@ -283,6 +286,9 @@ struct Bone {
     breath: f64,
     /// The upper bone of an arm: this shows only while that is up.
     raised: Option<usize>,
+    /// Of an arm seen from behind: this shows only while that has its hand
+    /// before its body (true), or while it hasn't (false).
+    shows: Option<bool>,
     /// A stick, its tip its foot: that goes in no ground, and stands on it
     /// when it ends near it.
     stands: bool,
@@ -322,6 +328,7 @@ impl Bone {
             mouth: false,
             breath: 0.0,
             raised: None,
+            shows: None,
             stands: false,
             turn: None,
             long: None,
@@ -351,6 +358,8 @@ struct Pose {
     /// How long bones look in it.
     long: Vec<(usize, Param)>,
     shift: Option<Param>,
+    /// Degrees it leans forward from its hips, its head and arms giving way.
+    leans: Option<Param>,
 }
 
 /// What is worked out when bones are placed.
@@ -399,6 +408,12 @@ pub struct Rig {
     ways: Option<Arc<crate::computed::Shared>>,
     guess: Arc<RwLock<Option<Arc<trip::Trip>>>>,
     trip: std::sync::OnceLock<Arc<trip::Trip>>,
+    /// How much lower in the picture what is ahead of it is, of how far ahead:
+    /// 0 seen from the side; over 0 it faces us, under 0 it has its back to us.
+    slope: f64,
+    /// Seen so, the same figure from the side, which does what it does (see
+    /// `view`); none on that one.
+    deep: Option<Arc<view::Deep>>,
     /// The node it is, when an instance gave that what changes with time and
     /// copies may read it ahead ([`crate::outside`]).
     given: Option<Arc<Node>>,
@@ -461,12 +476,12 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
     "parent", "pivot", "tip", "angle", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink",
-    "mouth", "breath", "raised", "stands",
+    "mouth", "breath", "raised", "shows", "stands",
 ];
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
 pub const SLOT: &str = "slot";
-const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle"];
+const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle", "leans"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
 const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_", LONG];
 /// Before a bone's name, among the params or in a pose: how long it looks, of
@@ -551,6 +566,12 @@ impl Rig {
     /// The rig a node says, and what is wrong with it. None when that stops
     /// it.
     pub fn of(n: &Node) -> (Option<Rig>, Vec<Wrong>) {
+        Rig::made(n, 0.0)
+    }
+
+    /// The same. `slope`: of one from the side that another is seen by from the
+    /// front, or from behind (see `view`), how it is; else 0.
+    fn made(n: &Node, slope: f64) -> (Option<Rig>, Vec<Wrong>) {
         let mut bad: Vec<Wrong> = Vec::new();
         // (Slots are drawn among the bones, and are none.)
         let drawn = |i: &Item| is_bone(i) || is_slot(i);
@@ -627,6 +648,14 @@ impl Rig {
                 }
                 place.get(name).copied()
             });
+            let shows = text(p, "shows").and_then(|s| match s {
+                "ahead" => Some(true),
+                "aside" => Some(false),
+                _ => {
+                    bad.push(wrong(id, format!("unknown `shows` `{s}` (ahead | aside)"), true));
+                    None
+                }
+            });
             let bend = text(p, "bend").map(|b| if b == "back" { -1.0 } else { 1.0 });
             let pivot = pair(p, "pivot").unwrap_or([0.0; 2]);
             if !p.contains_key("pivot") && parent.is_some() {
@@ -661,6 +690,7 @@ impl Rig {
                 mouth: on(p, "mouth").unwrap_or(false),
                 breath,
                 raised,
+                shows,
                 stands: on(p, "stands").unwrap_or(false),
                 turn: of("turn_"),
                 long: of(LONG),
@@ -688,14 +718,15 @@ impl Rig {
             bad.push(wrong(&out[b].id, "`parent`: these bones hold one another", true));
         }
         // (An arm drawn again while it is up isn't the next bone of it, nor is
-        // the shawl that hangs from it.)
+        // the shawl that hangs from it, or what is drawn where it turns itself.)
         let mut child = vec![None; out.len()];
-        for hangs in [false, true] {
+        for (hangs, there) in [(false, false), (false, true), (true, false), (true, true)] {
             for &b in &order {
                 if let Some(p) = out[b].parent
                     && child[p].is_none()
                     && out[b].raised.is_none()
                     && (out[b].hang > 0.0) == hangs
+                    && (out[b].pivot == out[p].pivot) == there
                 {
                     child[p] = Some(b);
                 }
@@ -734,6 +765,7 @@ impl Rig {
                 angles,
                 long,
                 shift: item.params.get("shift").cloned(),
+                leans: item.params.get("leans").cloned(),
             });
         }
         for k in n.params.keys() {
@@ -773,6 +805,13 @@ impl Rig {
                 0.0
             }
             Some(p) => p.eval(0.0).and_then(|v| v.first().copied()).unwrap_or(0.0),
+        };
+        let view = match text(&n.params, "view") {
+            Some(s) if !s.starts_with('$') => named(View::NAMES, "view", s).unwrap_or_else(|why| {
+                bad.push(wrong("", why, true));
+                View::Side
+            }),
+            _ => View::Side,
         };
         let legs = out.iter().filter(|b| b.leg.is_some()).count();
         if gait != Gait::None && legs == 0 {
@@ -819,6 +858,8 @@ impl Rig {
             ways: None,
             guess: Default::default(),
             trip: Default::default(),
+            slope: if view == View::Side { slope } else { view.slope() },
+            deep: None,
             given: crate::outside::any(n).then(|| Arc::new(n.clone())),
         };
         rig.parts = Parts::of(&rig.bones, &rig.child, |b| rig.lower(b));
@@ -831,6 +872,10 @@ impl Rig {
         for a in &rig.acts {
             if let Some(why) = rig.lacks(a) {
                 bad.push(wrong(&a.name, why, true));
+            }
+            if a.going.scale.is_some() && rig.slope == 0.0 {
+                let why = "`scale`: how big it is where it goes to is said of one seen from the front, or from behind (`view`)";
+                bad.push(wrong(&a.name, why, false));
             }
         }
         if rig.goes() {
@@ -848,7 +893,25 @@ impl Rig {
         if bad.iter().any(|w| w.error) {
             return (None, bad);
         }
-        rig.ways = trip::Ways::of(&rig);
+        if view != View::Side {
+            // (Where it goes is in its place and its size.)
+            let near = rig.goes().then(|| nears::told(&rig, n));
+            if let Some((near, ways)) = &near {
+                rig.params = near.params.clone();
+                let gait = text(&near.params, "gait").and_then(|s| named(Gait::NAMES, "gait", s).ok());
+                rig.gait = gait.unwrap_or(rig.gait);
+                rig.ways = Some(ways.clone());
+            }
+            match view::Deep::of(&rig, near.as_ref().map_or(n, |near| &near.0)) {
+                Ok(deep) => rig.deep = Some(Arc::new(deep)),
+                Err(more) => {
+                    bad.extend(more);
+                    return (None, bad);
+                }
+            }
+        } else if slope == 0.0 {
+            rig.ways = trip::Ways::of(&rig);
+        }
         (Some(rig), bad)
     }
 
@@ -1095,6 +1158,7 @@ impl Rig {
             || ["breathe", "blink", "talk", "dangle"]
                 .iter()
                 .any(|k| self.num(k, 0.0, 0.0) != 0.0)
+            || self.deep.as_ref().is_some_and(|d| d.rig.moves())
     }
 
     fn num(&self, k: &str, t: f64, d: f64) -> f64 {
@@ -1118,10 +1182,16 @@ impl Rig {
         let told = || flipped(self.params.get("flip"), t);
         let side = trip.as_ref().and_then(|w| w.side(t)).unwrap_or_else(told);
         let went = trip.and_then(|w| w.at(t).or_else(|| self.starts(&w, t)));
+        let went = went.or_else(|| self.before_its_seat(t));
         let at = went.unwrap_or_else(|| {
             let mut at = self.two("position", t).unwrap_or([0.0; 2]);
             if !on(&self.params, "in_place").unwrap_or(false) {
-                at[0] += told() * self.num("travel", t, 0.0);
+                let far = self.num("travel", t, 0.0);
+                match self.slope {
+                    0.0 => at[0] += told() * far,
+                    // (It comes nearer, or goes away.)
+                    slope => at[1] += slope * far,
+                }
             }
             at
         });
@@ -1131,6 +1201,9 @@ impl Rig {
     /// A point of the scene in the figure's own space.
     fn inward(&self, p: P, t: f64) -> P {
         let p = self.upright(p, t);
+        if self.is_deep() {
+            return self.ahead_of_it(p);
+        }
         match self.lying(t) {
             Some((turn, hips)) => add(hips, turned(sub(p, hips), -turn)),
             None => p,
@@ -1177,13 +1250,19 @@ impl Rig {
             // (Where it stands may follow from where that is.)
             let known = a.at.is_finite() || self.params.contains_key(things::POSITION);
             let hip = self.parts.hip;
-            let at = [hip[0] - 0.9 * self.thigh(), hip[1]];
+            // (Seen from the front it is right behind it.)
+            let back = if self.deep.is_some() { 0.0 } else { 0.9 * self.thigh() };
+            let at = [hip[0] - back, hip[1]];
             return (known && !way.lies()).then(|| self.outward(at, t));
         }
         let long = self.parts.arm;
         let top = self.parts.arms.iter().flatten().next();
         let top = top.map_or([0.0, -1.5 * long], |a| self.bones[*a].pivot);
-        Some(self.outward(add(top, [0.6 * long, 0.5 * long]), t))
+        let at = match self.deep.is_some() {
+            true => [self.parts.hip[0], top[1] + 0.5 * long],
+            false => add(top, [0.6 * long, 0.5 * long]),
+        };
+        Some(self.outward(at, t))
     }
 
     /// Where the shoulder of an arm is as it is posed, and how long the arm is
@@ -1323,7 +1402,7 @@ impl Rig {
     /// Every step it takes as it travels, known at least until `t`; none
     /// while it doesn't step.
     fn plan(&self, t: f64) -> Option<Arc<gait::Plan>> {
-        if self.parts.legs.is_empty() {
+        if self.parts.legs.is_empty() || self.deep.is_some() {
             return None;
         }
         if self.goes() {
@@ -1343,24 +1422,30 @@ impl Rig {
         if matches!(self.gait, Gait::None | Gait::Idle) {
             return None;
         }
-        let travel = self.params.get("travel").filter(|p| p.is_animated())?;
+        // (One that comes toward us may go as fast as its place in the picture
+        // says: own px.)
+        let comes = self.params.get(view::COMES);
+        let travel = comes.or(self.params.get("travel")).filter(|p| p.is_animated())?;
         let known = |p: &Option<Arc<gait::Plan>>| p.as_ref().filter(|p| t <= p.until).cloned();
         if let Some(p) = self.steps.read().ok().and_then(|p| known(&p)) {
             return Some(p);
         }
-        let mut kept = self.steps.write().ok()?;
-        if let Some(p) = known(&kept) {
-            return Some(p);
-        }
-        // (A `travel` that never ends is worked out further each time.)
-        let until = kept.as_ref().map_or(t, |p| 2.0 * p.until.max(t));
+        // (A `travel` that never ends is worked out further each time. Not held
+        // while it is worked out: what that asks for may ask.)
+        let was = self.steps.read().ok().and_then(|p| Some(p.as_ref()?.until));
+        let until = was.map_or(t, |until| 2.0 * until.max(t));
         let scale = self.params.get("scale");
         let at = |t: f64| {
-            let s = gait::number(scale, t, 1.0).abs().max(1e-6);
+            let s = if comes.is_some() { None } else { scale };
+            let s = gait::number(s, t, 1.0).abs().max(1e-6);
             gait::number(Some(travel), t, 0.0) / s
         };
         // Where it changes: its keys, and its scale's.
-        let spans = [Some(travel), scale].into_iter().flatten();
+        let keys = match comes {
+            Some(_) => self.params.get("position"),
+            None => Some(travel),
+        };
+        let spans = [keys, scale].into_iter().flatten();
         let spans: Vec<Option<(f64, f64)>> = spans.filter(|p| p.is_animated()).map(gait::keyed).collect();
         let span = spans
             .iter()
@@ -1374,11 +1459,12 @@ impl Rig {
             span,
             by_travel: true,
         };
-        let plan = Arc::new(gait::Plan::new(
-            &self.stepped(vec![(f64::NEG_INFINITY, self.gait)], gone),
-            until,
-        ));
-        *kept = Some(plan.clone());
+        let gaits = || self.nears_so().unwrap_or_else(|| vec![(f64::NEG_INFINITY, self.gait)]);
+        let ((plan, round), known) =
+            computed::settled(|| computed::probe(|| Arc::new(gait::Plan::new(&self.stepped(gaits(), gone), until))));
+        if let Some(mut kept) = self.steps.write().ok().filter(|_| known && !round) {
+            *kept = Some(plan.clone());
+        }
         Some(plan)
     }
 
@@ -1438,6 +1524,9 @@ impl Rig {
         };
         if self.goes() {
             return self.way_notes(seen);
+        }
+        if let Some(deep) = &self.deep {
+            return self.comes_notes(deep, seen);
         }
         let Some(plan) = self.plan(last) else {
             return out;
@@ -1556,6 +1645,9 @@ impl Rig {
     fn went(&self, t: f64, plan: &gait::Plan) -> f64 {
         if self.goes() {
             return self.trip().map_or(0.0, |trip| trip.gone(t));
+        }
+        if self.params.contains_key(view::COMES) {
+            return self.num(view::COMES, t, 0.0) - plan.jumped(t);
         }
         let scale = self.num("scale", t, 1.0).abs().max(1e-6);
         self.num("travel", t, 0.0) / scale - plan.jumped(t)
@@ -1747,6 +1839,7 @@ impl Rig {
         // How much each arm is posed by those that don't yield: by where it is
         // then, and by the poses that turn anything of it far.
         let (mut taken, mut busy) = ([0.0; 2], [0.0; 2]);
+        let mut leans = 0.0;
         for (yields, rest) in [(false, false), (false, true), (true, false)] {
             if rest {
                 let posed = |a: usize| posed_arm(turn[a], self.child[a].map_or(0.0, |l| turn[l]));
@@ -1777,6 +1870,7 @@ impl Rig {
                     let s = two(s);
                     *whole = add(*whole, [w * s[0], w * s[1]]);
                 }
+                leans += p.leans.as_ref().map_or(0.0, |l| w * num(l));
             }
         }
         for (b, bone) in self.bones.iter().enumerate() {
@@ -1801,6 +1895,12 @@ impl Rig {
             if lean != 0.0 {
                 self.leans(&mut body, lean, 0.7, 0.8);
             }
+        }
+        // (Toward us, or away from us, it is the one from the side that does.)
+        if leans != 0.0 && self.deep.is_none() {
+            // (It looks where it did as it leans a little, down as it bows.)
+            let head = 0.6 * (1.0 - smooth((leans.abs() - 14.0) / 22.0));
+            self.leans(&mut body, leans, head, 0.75);
         }
         body
     }
@@ -2096,10 +2196,16 @@ impl Rig {
 
     /// A body at `t`, with what it does, and leaning to what it reaches.
     fn told(&self, t: f64, reach: bool) -> Body {
-        let (mut body, stands, bent) = self.trunk(t, reach);
-        if !stands.is_empty() {
-            self.hands(t, &mut body, &stands, bent);
-        }
+        let mut body = match &self.deep {
+            Some(deep) => self.seen(deep, t, reach, true),
+            None => {
+                let (mut body, stands, bent) = self.trunk(t, reach);
+                if !stands.is_empty() {
+                    self.hands(t, &mut body, &stands, bent);
+                }
+                body
+            }
+        };
         self.lifts(t, &mut body);
         body
     }
@@ -2107,6 +2213,9 @@ impl Rig {
     /// The same before its hands are: also where its legs stand (nothing,
     /// when it stands as it is posed), and how it bends.
     fn trunk(&self, t: f64, reach: bool) -> (Body, Vec<Option<Stand>>, Bend) {
+        if let Some(deep) = &self.deep {
+            return (self.seen(deep, t, reach, false), Vec::new(), Bend::default());
+        }
         let mut body = self.posed(t);
         let planted = self.planted(t);
         if self.acts.is_empty() && planted <= 0.0 && !(reach && self.reaches_out()) {
@@ -2349,6 +2458,8 @@ impl Rig {
             let acts = body.looks.iter().map(|(p, w)| ((*p, *p, 0.0), w / all.max(1.0)));
             for ((a, b, u), much) in own.into_iter().chain(acts) {
                 match bone.looks {
+                    // (It turns to us, or away: not in the picture.)
+                    Looks::Head if self.deep.is_some() => {}
                     Looks::Head => {
                         let (from, to) = (self.tilt(sub(a, at)), self.tilt(sub(b, at)));
                         facing += (from + (to - from) * u) * much;
@@ -2372,7 +2483,7 @@ impl Rig {
             let mut scale = [1.0, short[b]];
             if bone.breath != 0.0 && breathe != 0.0 {
                 let k = bone.breath * breathe * breath;
-                scale = [1.0 + 0.004 * k, 1.0 + 0.012 * k];
+                scale = [scale[0] * (1.0 + 0.004 * k), scale[1] * (1.0 + 0.012 * k)];
             }
             if bone.blinks {
                 let wide = 1.0 + 0.22 * body.eyes;
@@ -2491,6 +2602,9 @@ impl Rig {
             let bent = |point: P, fixed: P, to: P| {
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
                 let (u, l) = ([u[0], u[1] * short[b]], [l[0], l[1] * short[low]]);
+                if side.is_some_and(|side| self.deep.is_some() && self.supple.told[side].is_none()) {
+                    return self.hung(b, [at, to], u, [sub(l, fixed), fixed], bend);
+                }
                 if let Some(side) = side {
                     return self.supple.bent(side, [at, to], u, [sub(l, fixed), fixed], bend, t);
                 }
@@ -2521,7 +2635,7 @@ impl Rig {
                 // the lower one keeps its bend.)
                 let lower = length(l) > 1e-6;
                 if arm {
-                    let behind = base - body.tipped - 0.75 * PI - angle(u);
+                    let behind = base - body.tipped - self.over_its_shoulder(b) - angle(u);
                     let was = *swing.get_or_insert_with(|| shoulder(out[b].turn, behind));
                     let (was, now) = match round.filter(|_| slot == 2) {
                         // Counted on round with the throw, not from `behind`.
@@ -2735,8 +2849,13 @@ impl Rig {
         for p in &placed {
             out.extend([p.at[0], p.at[1], p.turn.to_degrees(), p.scale[0], p.scale[1]]);
         }
-        for b in self.draped() {
-            out.extend(self.drape(b, t, &placed));
+        match &self.deep {
+            Some(deep) => out.extend(self.laps(deep, t, how.reach, &placed)),
+            None => {
+                for b in self.draped() {
+                    out.extend(self.drape(b, t, &placed));
+                }
+            }
         }
         for b in self.grips() {
             let [x, y] = placed[b].scale;
@@ -2745,17 +2864,37 @@ impl Rig {
                 false => [x, y, 0.0, 0.0],
             });
         }
+        let ahead = self.before_its_body(t, how.reach, &placed);
         for b in self.raised() {
-            let [x, y] = placed[b].scale;
-            let up = self.bones[b].raised.is_some_and(|arm| self.is_up(arm, &placed));
-            out.extend(if up { [x, y] } else { [0.0; 2] });
+            let bone = &self.bones[b];
+            let up = bone
+                .raised
+                .is_none_or(|arm| self.is_sole(b) || self.is_up(arm, &placed));
+            let there = bone
+                .shows
+                .is_none_or(|yes| yes == self.on_arm(b).is_some_and(|side| ahead[side]));
+            out.extend(if up && there { placed[b].scale } else { [0.0; 2] });
         }
         out
     }
 
-    /// The bones that show only while an arm is up, as their numbers come.
+    /// The bones that show only at times (while an arm is up, or before its
+    /// body), as their numbers come.
     pub fn raised(&self) -> impl Iterator<Item = usize> {
-        (0..self.bones.len()).filter(|b| self.bones[*b].raised.is_some() && self.bones[*b].source.is_some())
+        let at_times = |b: &Bone| (b.raised.is_some() || b.shows.is_some()) && b.source.is_some();
+        (0..self.bones.len()).filter(move |b| at_times(&self.bones[*b]))
+    }
+
+    /// Which arm a bone is on: 0 its near one, 1 its far one.
+    fn on_arm(&self, b: usize) -> Option<usize> {
+        let mut on = Some(b);
+        while let Some(k) = on {
+            if let Some(side) = self.parts.arms.iter().position(|a| *a == Some(k)) {
+                return Some(side);
+            }
+            on = self.bones[k].parent;
+        }
+        None
     }
 
     /// Whether an arm is up: its upper bone past level, by the body it is on.
@@ -2789,6 +2928,7 @@ impl Rig {
 
     /// The bones that are cloth over the legs, as their numbers come.
     pub fn draped(&self) -> impl Iterator<Item = usize> {
+        // (Seen from the front, a skirt says `drape`: see `view`.)
         let legs = !self.parts.legs.is_empty();
         let cloth = |b: &usize| self.bones[*b].drape > 0.0 || self.skirt(*b) || self.tail(*b);
         (0..self.bones.len()).filter(move |b| legs && cloth(b))

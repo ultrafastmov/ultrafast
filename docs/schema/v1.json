@@ -1185,6 +1185,20 @@
                       }
                     ],
                     "description": "false: no light falls on it. Default: true."
+                  },
+                  "warm_shade": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet. Default: false."
                   }
                 },
                 "type": "object"
@@ -2410,6 +2424,20 @@
                       }
                     ],
                     "description": "0..1 of length. Default: 0."
+                  },
+                  "warm_shade": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet. Default: false."
                   }
                 },
                 "type": "object"
@@ -16220,6 +16248,17 @@
                       ],
                       "description": "throw: s, when it lands"
                     },
+                    "leans": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "a pose: degrees it leans forward from its hips, its arms hanging, its head up until it bows (35)"
+                    },
                     "leg": {
                       "anyOf": [
                         {
@@ -16339,7 +16378,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`)"
+                      "description": "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`). Seen from the front or from behind, a foot: its sole, drawn down from its ankle, heel first, shows where that is turned to us"
                     },
                     "rest": {
                       "anyOf": [
@@ -16366,6 +16405,17 @@
                       ],
                       "description": "climb: px between the rungs of a ladder, one of them at `to`"
                     },
+                    "scale": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        }
+                      ],
+                      "description": "walk, run of one seen from the front or from behind (`view`): its size there. Left out, it gets bigger as it comes nearer and smaller as it goes away, as we see it from the height of a grown-up's eyes"
+                    },
                     "shift": {
                       "anyOf": [
                         {
@@ -16391,6 +16441,23 @@
                         }
                       ],
                       "description": "a pose: px the whole figure moves. bring: px it stays off the place, so a formula keeps it moving there (`[\"26 * cos(t * 6)\", \"6 * sin(t * 6)\"]` stirs)"
+                    },
+                    "shows": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "ahead",
+                            "aside"
+                          ]
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a bone of an arm of a figure seen from behind: `ahead`, only while what it does has that hand before its body (its forearm again, drawn before that body); `aside`, only while it hasn't"
                     },
                     "size": {
                       "anyOf": [
@@ -17198,6 +17265,24 @@
                       }
                     ],
                     "description": "px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0."
+                  },
+                  "view": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "side",
+                          "front",
+                          "behind"
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "how it is drawn: from the side, facing right; from the front; or from behind (its feet around (0, 0), a leg and an arm to each side). From the front it walks toward us, down the picture, and gets bigger; from behind it walks away (`{do: walk, to: [900, 1000], at: 4}`; or `gait: walk` and `position` and `scale` keyed). It sits, kneels, squats, leans, takes, holds and brings things as one from the side does; it doesn't lie down or turn round. A seat is drawn after one seen from behind, what it takes from the ground after one seen from the front. Default: side."
                   }
                 },
                 "type": "object"

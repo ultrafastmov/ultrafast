@@ -69,6 +69,8 @@ pub(super) struct Going {
     pub front: Option<Param>,
     /// Which way it turns, when that is all.
     pub turns: Option<Turns>,
+    /// How big it is there, for one that comes nearer or goes away.
+    pub scale: Option<Param>,
 }
 
 /// Of how high its hips are: how far from a point its hand gets to it stops,
@@ -123,7 +125,7 @@ const PER_WAY: usize = 16;
 
 /// Seconds it takes to go `long` px at `pace` px a second, and those it takes
 /// to get going and to stop.
-fn takes(long: f64, pace: f64, [a, b]: [f64; 2]) -> f64 {
+pub(super) fn takes(long: f64, pace: f64, [a, b]: [f64; 2]) -> f64 {
     let least = 0.5 * pace * (a + b);
     match long >= least {
         true => long / pace.max(1e-6) + 0.5 * (a + b),
@@ -132,25 +134,35 @@ fn takes(long: f64, pace: f64, [a, b]: [f64; 2]) -> f64 {
     }
 }
 
+/// The seconds one who goes from `from` to `at` has for that, and those it gets
+/// going and stops in, no more than it has time for.
+fn eased([from, at]: [f64; 2], [a, b]: [f64; 2]) -> (f64, [f64; 2]) {
+    let all = (at - from).max(1e-6);
+    let less = (0.8 * all / (a + b).max(1e-9)).min(1.0);
+    (all, [a * less, b * less])
+}
+
+/// How far along such a way one is at `t`, 0..1.
+pub(super) fn part(when: [f64; 2], eases: [f64; 2], t: f64) -> f64 {
+    let (all, [a, b]) = eased(when, eases);
+    let t = (t - when[0]).clamp(0.0, all);
+    let v = 1.0 / (all - 0.5 * (a + b));
+    match t {
+        t if t < a => 0.5 * v * t * t / a,
+        t if t > all - b => 1.0 - 0.5 * v * (all - t).powi(2) / b,
+        t => v * (t - 0.5 * a),
+    }
+}
+
 impl Way {
     /// The seconds it gets going and stops in, no more than it has time for.
     fn eased(&self) -> (f64, [f64; 2]) {
-        let all = (self.at - self.from).max(1e-6);
-        let [a, b] = self.eases;
-        let less = (0.8 * all / (a + b).max(1e-9)).min(1.0);
-        (all, [a * less, b * less])
+        eased([self.from, self.at], self.eases)
     }
 
     /// How far along it is at `t`, 0..1.
     fn part(&self, t: f64) -> f64 {
-        let (all, [a, b]) = self.eased();
-        let t = (t - self.from).clamp(0.0, all);
-        let v = 1.0 / (all - 0.5 * (a + b));
-        match t {
-            t if t < a => 0.5 * v * t * t / a,
-            t if t > all - b => 1.0 - 0.5 * v * (all - t).powi(2) / b,
-            t => v * (t - 0.5 * a),
-        }
+        part([self.from, self.at], self.eases, t)
     }
 
     /// When it is that far along.
@@ -186,12 +198,6 @@ impl Way {
         length(sub(self.b, self.a)).max(self.up[0]).max(self.up[1])
     }
 
-    /// The most it goes in a second, px of the scene.
-    pub fn pace(&self) -> f64 {
-        let (all, [a, b]) = self.eased();
-        self.long() / (all - 0.5 * (a + b))
-    }
-
     fn write(&self, out: &mut Vec<f64>) {
         let gait = Gait::NAMES.iter().position(|g| g.1 == self.gait).unwrap_or(0);
         out.extend([self.act as f64, gait as f64, self.from, self.at]);
@@ -212,6 +218,26 @@ impl Way {
             treads: two(12),
             eases: two(14),
         }
+    }
+}
+
+/// A way it goes, for notes on that.
+pub(super) struct Went {
+    pub act: usize,
+    pub gait: Gait,
+    pub from: f64,
+    pub at: f64,
+    /// How far that is, own px, and px of the scene.
+    pub long: f64,
+    pub px: f64,
+    pub eases: [f64; 2],
+}
+
+impl Went {
+    /// Own px a second it goes at the most.
+    fn pace(&self) -> f64 {
+        let (all, [a, b]) = eased([self.from, self.at], self.eases);
+        self.long / (all - 0.5 * (a + b))
     }
 }
 
@@ -374,7 +400,7 @@ struct Goal {
 }
 
 /// How long it takes to get going at its usual pace, and to stop.
-fn eases(gait: Gait) -> [f64; 2] {
+pub(super) fn eases(gait: Gait) -> [f64; 2] {
     match gait {
         Gait::Run => [0.5, 0.6],
         Gait::Trot | Gait::Gallop => [0.6, 0.8],
@@ -748,14 +774,32 @@ impl Rig {
 
     /// From when to when it goes somewhere by itself.
     pub fn under_way(&self) -> Vec<(f64, f64)> {
+        self.its_ways().iter().map(|w| (w.from, w.at)).collect()
+    }
+
+    /// The ways it goes by itself.
+    fn its_ways(&self) -> Vec<Went> {
+        if self.deep.is_some() {
+            return self.near_ways();
+        }
+        let of = |w: &Way| Went {
+            act: w.act,
+            gait: w.gait,
+            from: w.from,
+            at: w.at,
+            // (Speeds are those of its size as it sets off.)
+            long: w.long() / self.num("scale", w.from, 1.0).abs().max(1e-6),
+            px: w.long(),
+            eases: w.eases,
+        };
         let trip = self.trip().filter(|_| self.goes());
-        trip.map_or_else(Vec::new, |trip| trip.ways.iter().map(|w| (w.from, w.at)).collect())
+        trip.map_or_else(Vec::new, |trip| trip.ways.iter().map(of).collect())
     }
 
     /// Where it goes by itself, and which way it faces for that; none when
     /// nothing it does says so.
     pub(super) fn trip(&self) -> Option<Arc<Trip>> {
-        let ways = self.ways.as_ref()?;
+        let ways = self.ways.as_ref().filter(|_| self.deep.is_none())?;
         if let Some(known) = self.trip.get() {
             return Some(known.clone());
         }
@@ -787,6 +831,9 @@ impl Rig {
 
     /// When something it does ends: when that says, or when it goes somewhere.
     pub(super) fn ends(&self, a: &Act) -> f64 {
+        if let Some(end) = self.leaves(a) {
+            return end;
+        }
         if a.until.is_finite() || a.way.is_none() || !self.goes() {
             return a.until;
         }
@@ -797,22 +844,23 @@ impl Rig {
 
     /// What looks wrong with the ways it goes, at moments it is seen.
     pub(super) fn way_notes(&self, seen: &[f64]) -> Vec<String> {
-        let mut out = Vec::new();
-        let Some(trip) = self.trip() else { return out };
+        let mut out = if self.deep.is_some() {
+            self.near_notes(seen)
+        } else {
+            Vec::new()
+        };
         let (two, tall) = (self.legs <= 2, self.metres());
         let shown = |from: f64, until: f64| seen.iter().any(|t| (from..=until).contains(t));
-        for w in trip.ways.iter().filter(|w| shown(w.from, w.at)) {
+        for w in self.its_ways().iter().filter(|w| shown(w.from, w.at)) {
             let a = &self.acts[w.act];
-            let to = a.named.as_ref().map_or_else(|| "there".into(), |s| format!("to `{s}`"));
-            let what = w.gait.goes();
+            let (to, what) = (a.toward(), w.gait.goes());
             // (Speeds over √(g × leg), as `Gait` has them.)
-            let size = self.tall() * self.num("scale", w.from, 1.0).abs().max(1e-6);
-            let unit = size / (tall.1 / gait::G).sqrt();
+            let unit = self.tall() / (tall.1 / gait::G).sqrt();
             let v = w.pace() / unit;
             let mps = v * (gait::G * tall.1).sqrt();
-            let needs = takes(w.long(), w.gait.usual(two) * unit, eases(w.gait));
+            let needs = takes(w.long, w.gait.usual(two) * unit, eases(w.gait));
             let (least, most) = w.gait.range(two);
-            let (from, at, long) = (w.from, w.at, w.long());
+            let (from, at, long) = (w.from, w.at, w.px);
             if v > most {
                 let runs = match (w.gait, two) {
                     (Gait::Walk, true) => ", or let it run (`do: run`)",
