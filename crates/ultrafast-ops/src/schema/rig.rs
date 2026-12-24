@@ -125,6 +125,12 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             ("tilt_far", "number", "0", "the same of its far hand"),
             (
+                "layer",
+                "number",
+                "0",
+                "what of it is drawn: 0 all, 1 all but its near arm and what that has, 2 that arm alone. For an arm over a table or a counter that hides the rest: the same figure again with `layer` 2, drawn after the table",
+            ),
+            (
                 "grip_*",
                 "number",
                 "by itself",

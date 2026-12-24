@@ -371,6 +371,8 @@ pub struct Rig {
     params: BTreeMap<String, Param>,
     gait: Gait,
     legs: usize,
+    /// What of it is drawn: 0 all, 1 all but its near arm, 2 that alone.
+    layer: u8,
     seed: f64,
     /// For each arm (near, far), how much something stuck to its hand keeps
     /// it from swinging.
@@ -728,6 +730,19 @@ impl Rig {
                 Gait::None
             }),
         };
+        let layer = match n.params.get("layer") {
+            // (In a component: what an instance gives it isn't known here.)
+            None | Some(Param::Text(_)) => 0.0,
+            Some(p) if p.is_animated() => {
+                bad.push(wrong(
+                    "",
+                    "`layer` says what of it is drawn at all: it can't change",
+                    true,
+                ));
+                0.0
+            }
+            Some(p) => p.eval(0.0).and_then(|v| v.first().copied()).unwrap_or(0.0),
+        };
         let legs = out.iter().filter(|b| b.leg.is_some()).count();
         if gait != Gait::None && legs == 0 {
             let why = "`gait`: no bone says which `leg` it is the top of, so nothing steps";
@@ -763,6 +778,7 @@ impl Rig {
             params: n.params.clone(),
             gait,
             legs,
+            layer: layer.round() as u8,
             seed: number(&n.params, "seed").unwrap_or(1.0),
             held: [None, None],
             level: [None, None],
@@ -866,6 +882,27 @@ impl Rig {
     /// The name of a bone.
     pub fn name(&self, b: usize) -> &str {
         &self.bones[b].id
+    }
+
+    /// Whether what is in place `b` of the order bones are drawn in is drawn:
+    /// a figure may be all but its near arm with what that has, or that alone
+    /// (its `layer`), to be drawn with something between the two.
+    pub fn shows(&self, b: usize) -> bool {
+        let Some(arm) = self.parts.arms[0].filter(|_| self.layer > 0) else {
+            return true;
+        };
+        let near = match &self.bones[b].slot {
+            None => b == arm || self.limb(b) == Some(arm),
+            // (Named by what is there: bones, or points of the arm.)
+            Some(words) => words.iter().any(|w| match self.bone(w) {
+                Some(b) => self.limb(b) == Some(arm),
+                None => match crate::used::sided(w) {
+                    (at, Some("near")) => ["hand", "finger", "grip", "wrist", "elbow", "pen", "shield"].contains(&at),
+                    _ => false,
+                },
+            }),
+        };
+        near == (self.layer > 1)
     }
 
     /// The top of the arm or leg that bone `b` is under: its lower bone, the

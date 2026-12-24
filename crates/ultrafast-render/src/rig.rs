@@ -185,6 +185,7 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
         .map(|(name, (_, source, pivot))| (name, source.cloned(), pivot))
         .collect();
     let slots: Vec<bool> = (0..bones.len()).map(|b| rig.is_slot(b)).collect();
+    let shows: Vec<bool> = (0..bones.len()).map(|b| rig.shows(b)).collect();
     let draped: Vec<usize> = rig.draped().collect();
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
     let raised: Vec<usize> = rig.raised().collect();
@@ -220,7 +221,9 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let gripping = drapes + PER_DRAPE * draped.len();
     let raising = gripping + PER_GRIP * grips.len();
     for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
-        let Some(mut source) = source else { continue };
+        let Some(mut source) = source.filter(|_| shows[b]) else {
+            continue;
+        };
         // (What a figure has is drawn in its place, as it is.)
         if slots[b] {
             shown.push(source);
@@ -378,6 +381,38 @@ mod tests {
         let figure = &d.nodes["o/__figure"];
         let drawn: Vec<&str> = figure.inputs.values().map(String::as_str).collect();
         assert_eq!(drawn, ["o/body", "cup", "o/hand"]);
+    }
+
+    #[test]
+    fn a_figure_may_be_drawn_in_two_layers() {
+        let of = |layer: Json| {
+            let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
+                "output": "o", "nodes": {"a": {"op": "solid"}, "cup": {"op": "solid"}, "ring": {"op": "solid"},
+                    "o": {"op": "rig", "params": {"layer": layer}, "items": [
+                        {"id": "arm_far", "parent": "body", "pivot": [0, -50], "tip": [0, -30], "arm": "far", "source": "a"},
+                        {"id": "body", "pivot": [0, 0], "source": "a"},
+                        {"id": "on_lap", "slot": "lap", "source": "ring"},
+                        {"id": "in_near", "slot": "hand_near pen_near", "source": "cup"},
+                        {"id": "hand_near", "parent": "fore_near", "pivot": [0, -10], "source": "a"},
+                        {"id": "arm_near", "parent": "body", "pivot": [0, -50], "tip": [0, -30], "arm": "near", "source": "a"},
+                        {"id": "fore_near", "parent": "arm_near", "pivot": [0, -30], "tip": [0, -10], "source": "a"},
+                        {"id": "on_wrist", "slot": "wrist_near", "source": "ring"}]}}});
+            let (d, problems) = expand(&Document::from_json(&text.to_string()).unwrap());
+            let drawn = |f: &Node| {
+                f.inputs
+                    .values()
+                    .map(|s| s.rsplit('/').next().unwrap().to_string())
+                    .collect()
+            };
+            let shown: Vec<String> = d.nodes.get("o/__figure").map(drawn).unwrap_or_default();
+            (shown.join(" "), problems.len())
+        };
+        let (behind, arm) = ("arm_far body ring", "cup hand_near arm_near fore_near ring");
+        let all = "arm_far body ring cup hand_near arm_near fore_near ring";
+        assert_eq!(of(json!(0)), (all.to_string(), 0));
+        assert_eq!(of(json!(1)), (behind.to_string(), 0));
+        assert_eq!(of(json!(2)), (arm.to_string(), 0));
+        assert_eq!(of(json!({"keys": [[0, 0], [1, 2]]})).1, 1);
     }
 
     #[test]
