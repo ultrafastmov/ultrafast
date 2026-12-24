@@ -443,6 +443,8 @@ fn pieces(n: &Node) -> u64 {
     }
     match n.params.get("points") {
         Some(Param::Vector(v)) => segments += v.len() as f64,
+        // (A formula for each number of a list.)
+        Some(Param::Expr { expr }) if expr.sources().len() > 1 => segments += expr.sources().len() as f64,
         Some(p) => segments += most(n, "points").unwrap_or(1e6).max(held_in(p)),
         None => {}
     }
@@ -646,6 +648,10 @@ mod tests {
             .pieces
                 >= 4_000
         );
+        // A formula for each number of a list, or one for all of them.
+        let curve = size(r#"{"op": "path", "params": {"points": {"expr": ["t", "0", "2 * t", "9"]}}}"#);
+        assert!(curve.pieces < 30, "{}", curve.pieces);
+        assert!(size(r#"{"op": "path", "params": {"points": {"expr": "t"}}}"#).pieces >= 1_000_000);
         let fine = size(r#"{"op": "path", "params": {"d": "M0 0H1000000", "rough": [2, 0.0001], "dash": [0, 0]}}"#);
         assert!(fine.pieces > 400_000 && fine.pieces < 500_000, "{}", fine.pieces);
         let drawn = |json: &str| {
