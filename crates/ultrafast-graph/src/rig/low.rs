@@ -1037,6 +1037,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stick_that_ends_a_little_above_the_ground_stands_on_it() {
+        let stick = |foot: f64, more: &str| {
+            let r = does(
+                "",
+                &format!(
+                    r#"{{"id":"stick","parent":"fore","pivot":[0,-90],"tip":[0,{foot}],"source":"a","stands":true}}{more}"#
+                ),
+            );
+            spot(&r, "stick", [0.0, foot], 1.0)
+        };
+        close(stick(-20.0, ""), [0.0; 2], 0.6);
+        close(stick(20.0, ""), [0.0; 2], 0.6);
+        // (A flag, not one to stand on.)
+        close(stick(-60.0, ""), [0.0, -60.0], 0.6);
+    }
+
+    #[test]
     fn a_sword_turns_up_behind_who_sits_on_the_ground() {
         let sword = r#"{"id":"sword","parent":"torso","pivot":[5,-110],"tip":[-30,-40],"hang":1,"source":"a"}"#;
         let r = does("", &format!(r#"{sword},{{"do":"sit","how":"floor","at":3}}"#));

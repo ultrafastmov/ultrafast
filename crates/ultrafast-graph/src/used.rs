@@ -30,10 +30,23 @@ pub fn upright(held: &str) -> bool {
     UPRIGHT.contains(&held)
 }
 
-/// Whether what is held so stands on the ground beside its holder: it doesn't
-/// go into it.
+/// Whether what is held so stands on the ground beside its holder: it neither
+/// goes into it nor ends a little above it ([`slides`]).
 pub fn stands(held: &str) -> bool {
     held == "staff"
+}
+
+/// How far a staff goes down through the hand that has it, `long` from its
+/// foot, when that is `gap` off the ground (< 0: in it, and it goes up): on to
+/// the ground, when that is near. One lifted off it is had as it is held, and
+/// on the way there nothing jumps.
+pub fn slides(gap: f64, long: f64) -> f64 {
+    let near = 0.35 * long;
+    if gap <= near {
+        return gap;
+    }
+    let off = ((gap - near) / (0.45 * long).max(1e-9)).min(1.0);
+    near * (1.0 - off * off * (3.0 - 2.0 * off))
 }
 
 /// How far from where the thumb points a hand has a thing held so, degrees.

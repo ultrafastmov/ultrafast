@@ -7,7 +7,7 @@
 //! transform, so nothing here knows how bones are drawn.
 
 use crate::computed::Motion;
-use crate::{Item, Node, Param};
+use crate::{Item, Node, Param, used};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
@@ -279,7 +279,8 @@ struct Bone {
     breath: f64,
     /// The upper bone of an arm: this shows only while that is up.
     raised: Option<usize>,
-    /// A stick, its tip its foot: that goes in no ground.
+    /// A stick, its tip its foot: that goes in no ground, and stands on it
+    /// when it ends near it.
     stands: bool,
     turn: Option<Param>,
     shift: Option<Param>,
@@ -2757,21 +2758,26 @@ impl Rig {
     }
 
     /// Where a stick has its pivot, its foot `foot` from there: through the
-    /// hand and up along itself, as far as that would be in the ground.
+    /// hand and up along itself, as far as that would be in the ground, or down
+    /// to it when it ends a little above.
     fn on_its_foot(&self, is: &Placed, foot: P, t: f64) -> P {
         let (down, on) = self.ground(&self.low(t), t);
         let dot = |a: P, b: P| a[0] * b[0] + a[1] * b[1];
         let foot = turned([foot[0] * is.scale[0], foot[1] * is.scale[1]], is.turn);
-        let deep = dot(sub(add(is.at, foot), on), down);
         let long = length(foot);
-        if deep <= 0.0 || long < 1e-9 {
+        if long < 1e-9 {
             return is.at;
         }
+        let deep = -used::slides(-dot(sub(add(is.at, foot), on), down), long);
         let way = [foot[0] / long, foot[1] / long];
         let falls = dot(way, down);
-        // (One that all but lies goes straight up, not off along itself.)
-        let w = smooth(falls / 0.5);
-        let (by, up) = (w * deep / falls.max(1e-6), (1.0 - w) * deep);
+        // (One that all but lies goes straight up, not off along itself, and
+        // stays where it is above the ground.)
+        let (w, up) = match deep > 0.0 {
+            true => (smooth(falls / 0.5), 1.0 - smooth(falls / 0.5)),
+            false => (smooth((falls - 0.5) / 0.4), 0.0),
+        };
+        let (by, up) = (w * deep / falls.max(1e-6), up * deep);
         sub(is.at, [by * way[0] + up * down[0], by * way[1] + up * down[1]])
     }
 

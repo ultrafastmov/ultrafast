@@ -30,6 +30,8 @@ struct Pair<'a> {
     /// Where the other hand has what a second one takes: it may have it
     /// anywhere between that and its own place.
     slides: Option<&'a Point>,
+    /// That is the foot of a staff the other hand has.
+    staff: bool,
     /// The foot of a staff: a hand may have that anywhere between its own
     /// place and there.
     foot: Option<Point>,
@@ -47,6 +49,13 @@ struct Way {
     beside: Beside,
     /// When both ends are on screen.
     shows: Shows,
+}
+
+/// How far up a staff with its foot at `foot` a hand may have it, that usually
+/// does at `at`: the staff comes down to the ground through it.
+fn above(foot: P, at: P) -> P {
+    let up = |k: usize| at[k] + 0.35 * (at[k] - foot[k]);
+    [up(0), up(1)]
 }
 
 impl Way {
@@ -124,6 +133,7 @@ impl<'a> Pair<'a> {
             by,
             to,
             slides: None,
+            staff: false,
             foot,
             brings: None,
             me,
@@ -181,7 +191,8 @@ impl<'a> Pair<'a> {
         let mut b = apply(theirs, at);
         if let Some(other) = self.slides {
             let theirs = shared.mul(of(&w.beside.theirs)).mul(of(&other.steps));
-            b = places::nearest(&[apply(theirs, other.at.at(when)), b], a);
+            let other = apply(theirs, other.at.at(when));
+            b = places::nearest(&[other, if self.staff { above(other, b) } else { b }], a);
         }
         if let Some([x, y, ..]) = eval(&self.hold.offset).as_deref() {
             let m = places::turns(shared.mul(of(&w.beside.mine)));
@@ -189,7 +200,7 @@ impl<'a> Pair<'a> {
             b = [b[0] + d[0], b[1] + d[1]];
         }
         // (A staff on the ground is had higher or lower.)
-        (foot.map_or(a, |foot| places::nearest(&[a, foot], b)), b)
+        (foot.map_or(a, |foot| places::nearest(&[above(foot, a), foot], b)), b)
     }
 
     /// How far apart they are, when either is on screen.
@@ -584,6 +595,7 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     // (On a staff that is anywhere down to its foot.)
     let h = &solved.holds[i];
     pair.slides = h.first.and(h.foot.as_ref()).or(h.slides.as_ref());
+    pair.staff = h.first.is_some();
     pair.brings = l.brings.is_some().then_some((solved, i));
     let mut out: Vec<Problem> = twice(&pair).into_iter().collect();
     let (fmt, fps) = (pair.fmt, pair.fmt.fps);

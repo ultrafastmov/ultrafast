@@ -232,7 +232,7 @@ fn a_staff_stays_out_of_the_ground() {
                 "man": {"op": "person", "inputs": {"holds": "mop1"}, "params": {
                     "position": [900, 900], "scale": 0.8, "flip": side < 0.0,
                     "tilt_near": {"keys": [[0, 0], [1, 0], [2, -30]]},
-                    "turn_arm_near": {"keys": [[0, 0], [3, 0], [4, -120]]}}},
+                    "turn_arm_near": {"keys": [[0, 0], [3, 0], [4, -160]]}}},
                 "out": {"op": "over", "inputs": ["man"]},
             }),
             parts,
@@ -259,6 +259,49 @@ fn a_staff_stays_out_of_the_ground() {
         assert!(far(grip, lands(&flat, "man/hand", [40.0, -190.0], 4.0)) < 0.01);
         assert!(lands(&flat, "mop1/c", [0.0, 0.0], 4.0)[1] < 880.0);
     }
+}
+
+/// One that would end a little above the ground stands on it too: the hand has
+/// it higher up. One with its grip near its foot is carried as it is, and none
+/// jumps as it is lifted.
+#[test]
+fn a_staff_comes_down_to_the_ground() {
+    let made = |grip: f64| {
+        let mut parts = parts();
+        parts["mop"] = json!({"output": "c", "nodes": {"c": art()}, "held": "staff",
+            "points": {"grip": {"at": [0, -grip], "angle": -90}, "foot": [0, 0]}});
+        let doc = film(
+            json!({
+                "mop1": {"op": "mop"},
+                "man": {"op": "person", "inputs": {"holds": "mop1"}, "params": {
+                    "position": [900, 900], "turn_arm_near": {"keys": [[0, 0], [2, 0], [4, -160]]}}},
+                "out": {"op": "over", "inputs": ["man"]},
+            }),
+            parts,
+        );
+        assert!(
+            misses(&doc, Path::new(".")).is_empty(),
+            "{:?}",
+            misses(&doc, Path::new("."))
+        );
+        doc
+    };
+    let flat = laid(&made(150.0));
+    let palm = |t: f64| lands(&flat, "man/hand", [40.0, -190.0], t);
+    let foot = |t: f64| lands(&flat, "mop1/c", [0.0, 0.0], t);
+    for t in [0.0, 1.0, 2.0] {
+        // (40 px above its grip.)
+        assert!((foot(t)[1] - 900.0).abs() < 0.01, "{:?} at {t}", foot(t));
+        assert!((foot(t)[0] - palm(t)[0]).abs() < 0.01, "{:?} {:?}", foot(t), palm(t));
+    }
+    let up: Vec<f64> = (0..=60).map(|k| foot(2.0 + k as f64 / 30.0)[1]).collect();
+    assert!(up.windows(2).all(|w| w[1] < w[0] + 1.5), "{up:?}");
+    assert!(up.windows(2).all(|w| w[0] - w[1] < 25.0), "{up:?}");
+    assert!((palm(4.0)[1] + 150.0 - foot(4.0)[1]).abs() < 0.01);
+    // (A flag on a short stick.)
+    let flat = laid(&made(80.0));
+    let palm = lands(&flat, "man/hand", [40.0, -190.0], 1.0);
+    assert!((lands(&flat, "mop1/c", [0.0, 0.0], 1.0)[1] - palm[1] - 80.0).abs() < 0.01);
 }
 
 /// The second hand on a staff stays by the first, however low that has it.

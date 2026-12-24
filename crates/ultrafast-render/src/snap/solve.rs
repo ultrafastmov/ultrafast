@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use ultrafast_graph::computed::{Motion, Shared, guessed, settled};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
-use ultrafast_graph::{Computed, Format, Param, Timing};
+use ultrafast_graph::{Computed, Format, Param, Timing, used};
 
 /// Seconds an arm or leg takes to get to what it is told to hold, and to let
 /// go, when its hold doesn't say.
@@ -377,7 +377,7 @@ impl Solved {
         Some(apply(onto, other.at.at(when)))
     }
 
-    /// How far down a staff the other hand has it from where a hand usually
+    /// How far along a staff the other hand has it from where a hand usually
     /// does (`grip`), this one's place on it being `own`.
     fn slips(&self, i: usize, when: When, grip: P, own: P) -> P {
         let (Moves::Limb { rig, chain, .. }, Some(first)) = (&self.moves, self.holds[i].first) else {
@@ -389,7 +389,7 @@ impl Solved {
         let long = x.hypot(y).max(1e-9);
         let down = ((palm[0] - grip[0]) * x + (palm[1] - grip[1]) * y) / long;
         // (Not so far as when it has nothing to do with it yet.)
-        let down = down.clamp(-4.0 * long, 0.0) / long;
+        let down = down.clamp(-4.0 * long, long) / long;
         [down * x, down * y]
     }
 
@@ -502,8 +502,9 @@ impl Solved {
         self.stood(i, when, self.hung(i, when))
     }
 
-    /// `m`, a staff in a hand, no deeper than the ground its holder stands on:
-    /// the hand has it higher up then. (Not where that brings it.)
+    /// `m`, a staff in a hand, with its foot on the ground its holder stands on
+    /// when that is near: the hand has it higher up or lower down then. (Not
+    /// where that brings it.)
     fn stood(&self, i: usize, when: When, m: Affine) -> Affine {
         let h = &self.holds[i];
         let figure = || Some((h.foot.as_ref()?, self.figure(i, when)?));
@@ -514,11 +515,19 @@ impl Solved {
         let at = |p: &Point| apply(back.mul(m), apply(product(&p.steps, &self.fmt, when), p.at.at(when)));
         let ([x, y], [fx, fy]) = (at(&h.by), at(foot));
         let brought = h.tips.as_ref().map_or(0.0, |tips| tips.there(when.t));
-        let deep = fy.max(0.0) * (1.0 - brought);
-        if deep <= 0.0 || fy <= y {
+        let long = (fx - x).hypot(fy - y);
+        if fy <= y || long < 1e-9 {
             return m;
         }
-        let up = deep / (fy - y).max(0.35 * (fx - x).hypot(fy - y));
+        let deep = -used::slides(-fy, long) * (1.0 - brought);
+        // (One that leans far stays where it is above the ground.)
+        let leans = (((fy - y) / long - 0.5) / 0.4).clamp(0.0, 1.0);
+        let w = if deep > 0.0 {
+            1.0
+        } else {
+            leans * leans * (3.0 - 2.0 * leans)
+        };
+        let up = w * deep / (fy - y).max(0.35 * long);
         let ([a, b], [ox, oy]) = (apply(figure, [-(fx - x) * up, -(fy - y) * up]), apply(figure, [0.0; 2]));
         Affine::translate(a - ox, b - oy).mul(m)
     }
