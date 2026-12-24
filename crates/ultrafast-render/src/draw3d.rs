@@ -492,7 +492,7 @@ impl Renderer {
         let seen_from = cam.seen_from();
         // Flat tones in place of shading, by the moods of `toon`.
         let toon = rp.text("shading") == Some("toon");
-        let tones = |c: [f32; 4]| light::moods(rp.node, root_t, [c[0], c[1], c[2], 1.0]);
+        let tones = |c: [f32; 4]| light::moods(rp.node, root_t, [c[0], c[1], c[2], 1.0], false);
         let shadow_color = rp.color("shadow_color", [0.0331, 0.0194, 0.0545, 0.5]);
 
         // Meshes: geometry from the cache, uploaded once.

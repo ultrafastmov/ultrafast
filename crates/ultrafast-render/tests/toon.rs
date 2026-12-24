@@ -281,6 +281,15 @@ fn moods_color_the_edges() {
     own["a"]["params"]["tones_in"] = json!("day");
     let px = draw(&mut r, &doc(own, "lit"), 0.0);
     assert_eq!(tones(&px), "#9a7339 #4e2819 #dcba8e");
+    // Gold's shade is brick red, or a warm brown when asked for one.
+    let mut gold = n.clone();
+    gold["a"]["params"]["color"] = json!("#d9a93a");
+    gold["lit"]["params"]["mood"] = json!("day");
+    let px = draw(&mut r, &doc(gold.clone(), "lit"), 0.0);
+    assert_eq!(tones(&px), "#d9a93a #983520 #e6ae3d");
+    gold["a"]["params"]["warm_shade"] = json!(true);
+    let px = draw(&mut r, &doc(gold, "lit"), 0.0);
+    assert_eq!(tones(&px), "#d9a93a #985c20 #e6ae3d");
     // Opacity fades all three.
     n["a"]["params"]["opacity"] = json!(0.5);
     let px = draw(&mut r, &doc(n, "lit"), 0.0);

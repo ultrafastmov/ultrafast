@@ -594,9 +594,10 @@ impl Paint {
             1.0
         };
         let unit = |v: f64| v.clamp(0.0, 1.0) as f32;
+        let warm = matches!(path.params.get("warm_shade"), Some(Param::Bool(true)));
         let tones = match Own::of(path) {
             Some(own) => own.under(light, lt),
-            None => moods(light, lt, color),
+            None => moods(light, lt, color, warm),
         };
         let mut limb = Vec::new();
         for (p, under) in &lit.limb {
@@ -928,14 +929,14 @@ fn smooth(x: f64) -> f64 {
 }
 
 /// A color's tone: its value moved, its hue pulled toward `hue` the short
-/// way round, its saturation scaled. A lit tone pulls a hue more than a
-/// quarter turn from the light's less, and one opposite it not at all:
-/// warm light turned blue cloth violet and teal a hard green, the long way
-/// round being as near.
-fn shifted(c: Rgb, [value, hue, amount, sat]: [f64; 4], lit: bool) -> Rgb {
+/// way round, its saturation scaled. With `near` a hue more than a quarter
+/// turn from it is pulled less, and one opposite it not at all, as a lit
+/// tone's is: warm light turned blue cloth violet and teal a hard green, the
+/// long way round being as near.
+fn shifted(c: Rgb, [value, hue, amount, sat]: [f64; 4], near: bool) -> Rgb {
     let [h, s, v] = to_hsv(c);
     let d = (hue - h + 0.5).rem_euclid(1.0) - 0.5;
-    let amount = match lit {
+    let amount = match near {
         true => amount * smooth((0.5 - d.abs()) / 0.25),
         false => amount,
     };
@@ -960,6 +961,18 @@ fn split(c: Rgb, m: &Mood) -> [Rgb; 3] {
     [base, shifted(base, m.shade, false), shifted(base, m.lit, true)]
 }
 
+/// `split`, the shade kept warm (`warm_shade`). The way from yellow to a
+/// shade's violet leads through red, and gold, brass and straw got a brick-red
+/// edge: by day a hue that far from the shade's is pulled less here, as a lit
+/// tone's is, and the brown it comes out as moves on to the other moods as a
+/// tone of its own.
+fn split_warm(c: Rgb, m: &Mood) -> [Rgb; 3] {
+    let [base, _, lit] = split(c, m);
+    let (day, c) = (&MOODS[0], rounded(c));
+    let [_, shade, _] = moved([c, shifted(c, day.shade, true), c], day, m);
+    [base, shade, lit]
+}
+
 pub(crate) fn to_srgb(v: f64) -> f64 {
     if v <= 0.003_130_8 {
         v * 12.92
@@ -973,14 +986,14 @@ fn linear(c: Rgb) -> [f32; 3] {
 }
 
 /// The tones a path's color (linear premultiplied, as packed) has under
-/// `light`.
-pub(crate) fn moods(light: &Node, t: f64, color: [f32; 4]) -> [[f32; 3]; 3] {
+/// `light`, its shade as the mood's or kept `warm`.
+pub(crate) fn moods(light: &Node, t: f64, color: [f32; 4], warm: bool) -> [[f32; 3]; 3] {
     let a = color[3].max(1e-6);
     let c: Rgb = std::array::from_fn(|i| (color[i] / a).max(0.0) as f64);
     // Light past white keeps its strength: the rule is for colors.
     let over = c.iter().copied().fold(1.0, f64::max);
     let c = c.map(|v| to_srgb(v / over));
-    let out = in_mood(light, t, |m| split(c, m));
+    let out = in_mood(light, t, |m| if warm { split_warm(c, m) } else { split(c, m) });
     out.map(|c| linear(c).map(|v| v * over as f32))
 }
 
@@ -1136,6 +1149,32 @@ mod tests {
             under(["#14110f", "#0a0807", "#4a3c34"], "night"),
             "#181b34 #0b0d1b #242e5c"
         );
+    }
+
+    /// Gold, brass and straw keep a brown shade in every mood; what is no
+    /// yellow gets the shade it had, and base and lit are the mood's.
+    #[test]
+    fn a_warm_shade_is_brown_where_it_was_brick_red() {
+        let hue = |c: Rgb| to_hsv(c)[0] * 360.0;
+        let under = |c: &str, m: &str| {
+            let m = mood_named(m).unwrap();
+            (split(rgb(c), m), split_warm(rgb(c), m))
+        };
+        for gold in ["#d9a93a", "#c9a24a", "#e8c878", "#f0d59a"] {
+            let ([base, red, lit], brown) = under(gold, "day");
+            assert_eq!([base, lit], [brown[0], brown[2]], "{gold}");
+            assert!(hue(red) < 16.0, "{gold}: {}", hue(red));
+            assert!((27.0..42.0).contains(&hue(brown[1])), "{gold}: {}", hue(brown[1]));
+            assert!((to_hsv(brown[1])[2] - to_hsv(red)[2]).abs() < 0.01, "{gold}");
+            for m in ["morning", "golden", "flat"] {
+                let ([_, red, _], [_, brown, _]) = under(gold, m);
+                assert!(hue(brown) > hue(red) + 6.0, "{gold} {m}: {}", hue(brown));
+            }
+        }
+        for other in ["#2a6fb8", "#8a4fa0", "#b8323e", "#808080", "#ffffff"] {
+            let (as_ever, warm) = under(other, "day");
+            assert_eq!(as_ever.map(hex), warm.map(hex), "{other}");
+        }
     }
 
     #[test]

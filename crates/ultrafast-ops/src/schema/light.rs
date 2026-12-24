@@ -19,6 +19,12 @@ pub(super) const UNDER_LIGHT: &[P] = &[
         "under `toon`: its own base, shade and lit colors instead of the mood's, \"#a5543d #62304a #ffaa6e\"",
     ),
     TONES_IN,
+    (
+        "warm_shade",
+        "bool",
+        "false",
+        "under `toon`: its shade turns no further than a warm brown (gold, brass, straw, bread), where a yellow's turns to brick red on its way to the mood's violet",
+    ),
     ("toon", "bool", "true", "false: no light falls on it"),
     (
         "limb",
