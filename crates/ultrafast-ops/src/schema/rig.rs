@@ -363,9 +363,9 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "point",
-                "enum(wrist|palm|grip|thumb|index|middle|ring|little)",
+                "enum(wrist|palm|grip|pen|thumb|index|middle|ring|little)",
                 "wrist",
-                "the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, or a fingertip",
+                "the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, where it holds a pen (between the tips of its thumb and index), or a fingertip",
             ),
             (
                 "yaw",
@@ -387,7 +387,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "pose",
-                "enum(rest|type|point|press|flat|grip|fist|pinch|hold|open)",
+                "enum(rest|type|point|press|flat|grip|fist|pinch|write|hold|open)",
                 "rest",
                 "its pose until an item says another; a closed pose's thumb rests on its finger",
             ),

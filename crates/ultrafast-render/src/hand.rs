@@ -237,6 +237,18 @@ const POSES: &[(&str, Pose, Option<On>)] = &[
         Some(On::Tip(0)),
     ),
     (
+        "write",
+        pose4(
+            [52., 50., 8., 0.],
+            [58., 62., 22., 0.],
+            [70., 82., 38., -0.1],
+            [76., 84., 40., -0.2],
+            [34., 46., 70., 14., 8.],
+            [8., 0.],
+        ),
+        Some(On::Tip(0)),
+    ),
+    (
         "hold",
         pose4(
             [40., 50., 22., 0.25],
@@ -934,11 +946,15 @@ pub(crate) enum Point {
     Wrist,
     Palm,
     Grip,
+    /// Between the tips of its thumb and index.
+    Pen,
     Tip(usize),
 }
 
 /// Its names, as `point` and a snap line's `to` take them.
-pub const POINTS: [&str; 8] = ["wrist", "palm", "grip", "thumb", "index", "middle", "ring", "little"];
+pub const POINTS: [&str; 9] = [
+    "wrist", "palm", "grip", "pen", "thumb", "index", "middle", "ring", "little",
+];
 
 impl Point {
     pub(crate) fn named(name: &str) -> Option<Point> {
@@ -946,6 +962,7 @@ impl Point {
             "wrist" => Some(Point::Wrist),
             "palm" => Some(Point::Palm),
             "grip" => Some(Point::Grip),
+            "pen" => Some(Point::Pen),
             o => finger_of(o).map(Point::Tip),
         }
     }
@@ -1107,7 +1124,7 @@ impl Hand {
         };
         let o = text(p, "point").unwrap_or("wrist");
         let point = Point::named(o).ok_or_else(|| {
-            format!("`point`: `{o}` is not wrist, palm, grip or a finger (thumb, index, middle, ring, little)")
+            format!("`point`: `{o}` is not wrist, palm, grip, pen or a finger (thumb, index, middle, ring, little)")
         })?;
         let base = made_pose(text(p, "pose").unwrap_or("rest"), &BTreeMap::new())?;
         let weights = (p.iter().filter_map(|(k, v)| Some((k.strip_prefix("pose_")?, v))))
@@ -1367,6 +1384,10 @@ impl Hand {
                 let g = |i: usize| (s.fingers[0][1][i] + s.fingers[1][2][i] + s.fingers[4][2][i]) / 3.0;
                 [g(0), g(1)]
             }
+            Point::Pen => {
+                let g = |i: usize| (s.fingers[0][3][i] + s.fingers[4][3][i]) / 2.0;
+                [g(0), g(1)]
+            }
             Point::Tip(f) => [s.fingers[f][3][0], s.fingers[f][3][1]],
         };
         let size = self.size(t);
@@ -1589,7 +1610,8 @@ impl Hand {
     /// Where `point` is at `t` as it is drawn (px), and the way it faces
     /// (degrees, clockwise from right): the wrist and palm along the middle
     /// finger's bone in the palm, the grip across the fist out of its thumb's
-    /// side (as a marker held in it), a fingertip the way its finger points.
+    /// side (as a marker held in it), a pen from the index's knuckle to its
+    /// tip, a fingertip the way its finger points.
     /// The grip is the pose's, as `point` puts it: what the hand holds stays
     /// in it while its fingers tap and reach.
     fn point_way(&self, t: f64, offsets: &[[f64; 2]], point: Point) -> ([f64; 2], f64) {
@@ -1607,6 +1629,8 @@ impl Hand {
                 (c.a, c.b)
             }
             Point::Grip => (s.fingers[3][0], s.fingers[0][0]),
+            // (A pen lies on the index's knuckle.)
+            Point::Pen => (s.fingers[0][0], lerp3(s.fingers[0][3], s.fingers[4][3], 0.5)),
             Point::Tip(f) => (s.fingers[f][2], s.fingers[f][3]),
         };
         let way = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
@@ -1903,6 +1927,7 @@ mod tests {
     fn a_closed_hands_thumb_lands_on_its_finger() {
         for (name, on) in [
             ("pinch", On::Tip(0)),
+            ("write", On::Tip(0)),
             ("fist", On::Middle(0)),
             ("grip", On::Middle(0)),
             ("point", On::Middle(1)),
