@@ -131,10 +131,12 @@ impl Component {
 
     /// The point of it that goes to a point called `to` of what it is on.
     pub fn goes_to<'a>(&self, to: &'a str) -> Option<&'a str> {
-        let base = match sided(to).0 {
-            "hand" | "finger" => GRIP,
-            base if self.held.as_deref() == Some(base) => GRIP,
-            base => base,
+        let base = match sided(to) {
+            ("hand" | "finger", _) => GRIP,
+            // (What is carried on the head has no grip there.)
+            (base @ ("head" | "shoulder"), None) => base,
+            (base, _) if self.held.as_deref() == Some(base) => GRIP,
+            (base, _) => base,
         };
         // (What stands on the top of another doesn't do so by its own top.)
         (base != "top" && self.points.contains_key(base)).then_some(base)

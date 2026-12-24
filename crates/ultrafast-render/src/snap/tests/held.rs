@@ -259,6 +259,38 @@ fn what_a_figure_has_no_place_for_is_in_its_hand() {
     }
 }
 
+/// What goes on a head by a point of its own does so by that, a hat by its
+/// `head`, a mask by its `nose`; a pot, or a basket for the head, stands on it.
+#[test]
+fn what_has_no_place_for_a_head_stands_on_it() {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    man["points"]["top"] = json!({"on": "figure#head", "at": [0, -310]});
+    man["points"]["nose"] = json!({"on": "figure#head", "at": [22, -276], "angle": 0});
+    let items = man["nodes"]["figure"]["items"].as_array_mut().unwrap();
+    let worn = items.iter_mut().find(|i| i["id"] == "worn").unwrap();
+    worn["slot"] = json!("head top nose");
+    let thing =
+        |held: &str, points: Json| json!({"output": "c", "nodes": {"c": art()}, "held": held, "points": points});
+    parts["pot"] = thing("load", json!({"grip": [-20, -10], "foot": [0, 0], "top": [0, -40]}));
+    parts["basket"] = thing("head", json!({"grip": [30, -10], "foot": [0, 0], "top": [0, -40]}));
+    parts["mask"] = thing("page", json!({"grip": [0, 30], "nose": [4, 6], "top": [0, -40]}));
+    for (thing, own, place) in [
+        ("hat", [0.0, 12.0], [0.0, -280.0]),
+        ("pot", [0.0, 0.0], [0.0, -310.0]),
+        ("basket", [0.0, 0.0], [0.0, -310.0]),
+        ("mask", [4.0, 6.0], [22.0, -276.0]),
+    ] {
+        let doc = film(
+            json!({"it": {"op": thing}, "out": {"op": "person", "inputs": {"on_head": "it"}}}),
+            parts.clone(),
+        );
+        let flat = laid(&doc);
+        let (at, to) = (lands(&flat, "it/c", own, 0.0), lands(&flat, "out/skull", place, 0.0));
+        assert!(far(at, to) < 1e-6, "{thing}: {at:?} {to:?}");
+    }
+}
+
 /// A staff stands on the ground its holder does, however low the hand gets:
 /// it is had higher up then. Lifted, it is off the ground, had by its grip.
 #[test]

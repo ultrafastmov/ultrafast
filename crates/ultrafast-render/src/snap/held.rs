@@ -334,8 +334,15 @@ fn given(scene: &Scene) -> (Vec<List>, Vec<SlotOf>) {
                 if moved {
                     continue;
                 }
-                // (By its point for that place, before those for others.)
-                let by = part.and_then(|c| std::iter::once(on).chain(&names).find_map(|n| c.goes_to(n)));
+                // By its point for that place, else for another where it has one: a mask
+                // with a `nose` goes to the nose. What has none for a head stands on it.
+                let mut places = std::iter::once(on).chain(names.iter().filter(has));
+                let named = places.find_map(|n| Some((n, part?.goes_to(n)?)));
+                let on_top = || names.iter().find(|n| **n == "top" && part.is_some() && has(n));
+                let (on, by) = match named {
+                    Some((on, by)) => (on, Some(by)),
+                    None => (on_top().unwrap_or(on), None),
+                };
                 let what = match by {
                     Some(by) => format!("{thing}.{by}"),
                     None => thing.clone(),
