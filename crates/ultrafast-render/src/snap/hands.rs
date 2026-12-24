@@ -8,7 +8,7 @@ use super::places::{Scene, film_time, local};
 use ultrafast_graph::computed::{Computed, Motion, Shared};
 use ultrafast_graph::rig::{Bringing, HOLDS, LEVEL, THINGS, bringings};
 use ultrafast_graph::snap::{Hold, Part, Span, Then, To, scoped, unscoped};
-use ultrafast_graph::used::{self, GRIP, part_of, sided};
+use ultrafast_graph::used::{self, GRIP, part_of, placed, sided};
 use ultrafast_graph::{Document, Ease, Key, NodeId, Param, Timing};
 
 /// Seconds a hand takes to get to what it takes, to bring it to where it
@@ -73,7 +73,7 @@ fn faces(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option
     };
     if n.op == "rig" {
         let rig = scene.rig(g, id)?;
-        return rig.faces(rig.bone(name)?);
+        return scene.faces(g, id, &rig, rig.bone(name)?);
     }
     if let Some(k) = scene.inside(g, id) {
         let component = scene.graphs[k].component.as_deref()?;
@@ -83,6 +83,28 @@ fn faces(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option
         };
     }
     faces(scene, g, n.inputs.get("source")?, part, depth + 1)
+}
+
+/// Whether the thing node `id` shows is drawn mirrored by itself: a part's
+/// setting `flip`, a scale below 0.
+fn mirrored(scene: &Scene, g: usize, id: &str) -> bool {
+    let nodes = scene.nodes(g);
+    let first = |p: &Param| p.eval(0.0).unwrap_or_default();
+    let (mut at, mut mirrored) = (id, false);
+    for _ in 0..=nodes.len() {
+        let Some(n) = nodes.get(at) else { break };
+        if let Some(c) = scene.doc.components.get(&n.op) {
+            let flip = n.params.get("flip").or(c.params.get("flip"));
+            let on = flip.is_some_and(|p| matches!(p, Param::Bool(true)) || first(p).first().is_some_and(|v| *v > 0.5));
+            return mirrored != on;
+        }
+        if let Some([x, y]) = n.params.get("scale").map(first).as_deref() {
+            mirrored ^= x * y < 0.0;
+        }
+        let Some(next) = placed(n) else { break };
+        at = next;
+    }
+    mirrored
 }
 
 /// The params of a figure that are how far its near and far hand lean what they
@@ -126,7 +148,13 @@ impl Read {
         let (k, on) = scene.find(g, to).ok()?;
         let held = c.held.as_ref().filter(|_| hold.turn.is_none())?;
         let to = faces(scene, k, &on.node, &on.part, 0)?;
-        let thumb = c.points.get(by)?.angle? - used::aside(held);
+        let way = c.points.get(by)?.angle?;
+        let way = if mirrored(scene, at, &thing.node) {
+            180.0 - way
+        } else {
+            way
+        };
+        let thumb = way - used::aside(held);
         Some(Kept {
             turn: thumb - to,
             thumb,
@@ -166,6 +194,9 @@ struct Brought {
     upright: bool,
     /// Px it stays off the place.
     shift: Option<Param>,
+    /// How what is flat is turned there, by its setting `side`, when that is
+    /// not how the hand has it.
+    side: Option<f64>,
     /// Nowhere, that: the figure points it (`tips` is [`AIM`] then), and its
     /// thumb goes this way along it as it is drawn.
     aimed: Option<f64>,
@@ -311,6 +342,14 @@ impl Tips {
     pub fn there(&self, film: f64) -> f64 {
         let t = local(&self.own, film);
         self.brings.iter().map(|b| b.there(t)).fold(0.0, f64::max)
+    }
+
+    /// How something flat it has is turned (its setting `side`), when the hand
+    /// has it turned `was`.
+    pub fn side(&self, was: f64, film: f64) -> f64 {
+        let t = local(&self.own, film);
+        let there = self.brings.iter().filter_map(|b| Some((b.side?, b.there(t))));
+        there.fold(was, |was, (side, much)| was + (side - was) * much)
     }
 
     pub fn moves(&self) -> bool {
@@ -556,7 +595,7 @@ impl Hands {
         for b in brings {
             let film = film_time(&own, b.at);
             // (What it has then.)
-            let holds = mine.iter().rfind(|r| {
+            let holds = mine.iter().filter(|_| !b.touches).rfind(|r| {
                 let t = local(&scene.graphs[r.graph].chain, film);
                 r.hold.when.from <= t && t < r.hold.when.until
             });
@@ -568,12 +607,21 @@ impl Hands {
                 To::Named(s) => s.rsplit(['.', '#']).next().map(|p| sided(p).0),
                 To::Place(_) => None,
             };
-            let by = holds.and_then(|r| Some((r, by(scene, r, b.by.as_deref(), point)?)));
             // (To its holder's own mouth.)
             let mouth = match &b.to {
                 Param::Text(s) if point == Some("mouth") => scene.find(g, s).ok(),
                 _ => None,
             };
+            let eats =
+                mouth.is_some_and(|(k, n)| scene.graphs[g].of == Some((k, n.node.clone())) || (k, &n.node) == (g, id));
+            let by = holds.and_then(|r| {
+                let of = |r: &Read| {
+                    let (k, thing) = r.thing.as_ref()?;
+                    part_of(&scene.doc, scene.nodes(*k), thing)?.at_mouth()
+                };
+                let before = of(r).filter(|_| eats && rig.faces_us().is_some());
+                Some((r, by(scene, r, b.by.as_deref().or(before), point)?))
+            });
             // (To a place worn or leant things go to, and how that faces.)
             let meets = match &to {
                 To::Named(s) if !point.is_some_and(|p| HANDS.contains(&p)) => {
@@ -583,8 +631,6 @@ impl Hands {
                 _ => None,
             };
             let same = point.map(str::to_string);
-            let eats =
-                mouth.is_some_and(|(k, n)| scene.graphs[g].of == Some((k, n.node.clone())) || (k, &n.node) == (g, id));
             let list = scene.graphs[g].chain.clone();
             let on = |t: f64| {
                 if t.is_finite() {
@@ -620,12 +666,15 @@ impl Hands {
                     upright: used::upright(&kept.word),
                     tips,
                     shift: b.shift.clone(),
+                    side: (same.as_deref()).and_then(|p| used::side_at(&kept.word, p, rig.faces_us())),
                     aimed: None,
                 }
             };
             let Some((r, by)) = by else {
                 // (Its hand goes there itself, by its palm or the point said.)
-                if let Some((bone, at)) = b.by.as_ref().and_then(|p| point_of(scene, g, id, p)) {
+                let finger = b.touches && used::touches(&b.to) == "point";
+                let by = b.by.as_deref().or(finger.then_some("finger"));
+                if let Some((bone, at)) = by.and_then(|p| point_of(scene, g, id, p, side)) {
                     line.what = format!("{id}#{bone}");
                     line.at = Some(Param::Vector(at.to_vec()));
                 }
@@ -658,8 +707,13 @@ impl Hands {
                 let eats = ends.map(|(p, grip)| (p[1] - grip[1]).atan2(p[0] - grip[0]).to_degrees());
                 let faces = part.and_then(|c| c.points.get(point)?.angle);
                 let there = same.as_deref().filter(|p| *p == point).and(meets);
-                let own = Param::Number(used::tips(word, point, faces, eats, there));
-                b.turn.clone().unwrap_or(own)
+                let mirrored = (r.thing.as_ref()).is_some_and(|(k, thing)| mirrored(scene, *k, thing));
+                let own = used::tips(word, point, faces, eats, there, mirrored);
+                let own = match rig.arm_out(side).filter(|_| point == "ear" && there.is_some()) {
+                    Some(out) => used::tips_beside(own, out),
+                    None => own,
+                };
+                b.turn.clone().unwrap_or(Param::Number(own))
             };
             let turns = r.turn.as_ref().map(|kept| brought(tips(&kept.word), kept));
             let held = scene.moved(r.graph, &r.hold.what).ok();
@@ -703,6 +757,7 @@ impl Hands {
                     upright: false,
                     tips: aim?.clone(),
                     shift: None,
+                    side: None,
                     aimed: Some(kept.thumb),
                 })
             });
@@ -943,11 +998,10 @@ fn by(scene: &Scene, r: &Read, told: Option<&str>, to: Option<&str>) -> Option<S
 
 /// A point of a figure's own component that is on one of its bones: the bone,
 /// and where on it.
-fn point_of(scene: &Scene, g: usize, id: &str, name: &str) -> Option<(String, [f64; 2])> {
+fn point_of(scene: &Scene, g: usize, id: &str, name: &str, side: usize) -> Option<(String, [f64; 2])> {
     let c = &scene.doc.components[scene.graphs[g].component.as_deref()?];
-    let p = ["", "_near", "_far"]
-        .iter()
-        .find_map(|side| c.points.get(&format!("{name}{side}")))?;
+    let own = used::place(name, ["near", "far"][side]);
+    let p = c.points.get(name).or_else(|| c.points.get(&own))?;
     let bone = p.on.as_deref()?.strip_prefix(id)?.strip_prefix('#')?;
     Some((bone.to_string(), p.at))
 }

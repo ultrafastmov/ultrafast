@@ -79,15 +79,25 @@ pub fn turned_for(held: &str) -> bool {
     held != PEN
 }
 
-/// How what is flat is turned while a hand has it so, by its setting `side`: a
-/// page to who reads it; a shield shows its face on the near arm (0), on the
-/// `far` one its inside (2). None: such things are not turned.
-pub fn side(held: &str, far: bool) -> Option<f64> {
-    match held {
-        "page" => Some(1.0),
-        "shield" => Some(if far { 2.0 } else { 0.0 }),
+/// How what is flat is turned while a hand has it so, by its setting `side`: 0
+/// its face to us, 1 narrow, as from beside it, 2 its back. A page turns to who
+/// reads it; a shield shows its face on the near arm and on the `far` one its
+/// inside. `faces_us`: whether they do, when they are not seen from the side.
+/// None: such things are not turned.
+pub fn side(held: &str, far: bool, faces_us: Option<bool>) -> Option<f64> {
+    match (held, faces_us) {
+        ("page", None) => Some(1.0),
+        ("page", Some(us)) => Some(if us { 2.0 } else { 0.0 }),
+        ("shield", None) => Some(if far { 2.0 } else { 0.0 }),
+        ("shield", Some(us)) => Some(if us { 0.0 } else { 2.0 }),
         _ => None,
     }
+}
+
+/// The same where a hand brings it to a point called `to`, when it is turned
+/// otherwise there: a phone lies on a cheek, that is across to who reads it.
+pub fn side_at(held: &str, to: &str, faces_us: Option<bool>) -> Option<f64> {
+    (held == "page" && sided(to).0 == "ear").then_some(if faces_us.is_some() { 1.0 } else { 2.0 })
 }
 
 /// How far a thing held so is turned from upright, when a hand brings its
@@ -96,11 +106,20 @@ pub fn side(held: &str, far: bool) -> Option<f64> {
 /// where the hand has it to that point, when it goes to its holder's own
 /// mouth: a spoon points there. `there`: how the place it goes to faces, when
 /// that is a point of the same name: it goes there as it would be stuck to it,
-/// an earpiece to an ear, a spade over a shoulder.
-pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>, there: Option<f64>) -> f64 {
+/// an earpiece to an ear, a spade over a shoulder. `mirrored`: it is drawn the
+/// other way round than those say.
+pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>, there: Option<f64>, mirrored: bool) -> f64 {
+    let across = |way: f64| if mirrored { 180.0 - way } else { way };
+    let (faces, eats) = (faces.map(across), eats.map(across));
     match (held, by) {
         ("cup", "mouth") => -40.0,
-        (_, "lip") => 65.0,
+        (_, "lip") => {
+            if mirrored {
+                -65.0
+            } else {
+                65.0
+            }
+        }
         _ if let Some(way) = eats.filter(|_| !upright(held)) => {
             // (What goes there as it is drawn does.)
             let off = 180.0 - way.rem_euclid(360.0);
@@ -114,10 +133,42 @@ pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>, there: 
     }
 }
 
+/// How far what is tipped by `off` along a cheek seen from the side is tipped
+/// on one seen from the front or from behind, on that side of the picture (1
+/// right, -1 left): it leans toward us, or away, and only a little to the side.
+pub fn tips_beside(off: f64, out: f64) -> f64 {
+    let upright = 180.0 * (off / 180.0).round();
+    upright - 0.35 * out * (off - upright)
+}
+
 /// Whether a hand has a thing held so the other way round than it says, when
 /// its thumb would point `thumb` along it there (degrees).
 pub fn turns_over(held: &str, thumb: f64) -> bool {
     turned_for(held) && !upright(held) && thumb.to_radians().sin() > DOWN.to_radians().sin()
+}
+
+/// What a place is called that a hand takes hold of.
+const HANDLES: &[&str] = &["handle", "grip", "hand", "knob", "rail", "rope", "lever", "latch"];
+
+/// How the hand of a figure is that touches a place called `to`, as the
+/// settings of figures call it (`point_near`): it takes hold of the handle of a
+/// door or a wheel, and points at others with a finger, that touches them.
+pub fn touches(to: &Param) -> &'static str {
+    let count = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let to = match to {
+        Param::Text(to) => to.as_str(),
+        _ => "",
+    };
+    let name = to.rsplit(['.', '#']).next().unwrap_or(to);
+    let name = name
+        .rsplit_once('_')
+        .filter(|(_, k)| count(k))
+        .map_or(name, |(name, _)| name);
+    let (name, _) = sided(name);
+    match HANDLES.contains(&name.rsplit('_').next().unwrap_or(name)) {
+        true => "fist",
+        false => "point",
+    }
 }
 
 /// The place a figure may have on one side for things held so, a bone or a
@@ -140,6 +191,16 @@ impl Component {
     /// Whether it says how it is used, so that its name alone will do.
     pub fn tells(&self) -> bool {
         self.held.is_some() || !self.sizes.is_empty()
+    }
+
+    /// The point of a cup that is at the mouth of one who faces us and drinks:
+    /// its edge is at one seen from the side, its middle hides one that looks
+    /// at us. The same of what is eaten out of the hand.
+    pub fn at_mouth(&self) -> Option<&'static str> {
+        let cup = self.held.as_deref() == Some("cup");
+        ["rim", "middle"]
+            .into_iter()
+            .find(|p| cup && self.points.contains_key(*p))
     }
 
     /// The point of it that goes to a point called `to` of what it is on.
@@ -200,15 +261,54 @@ fn meet<'a>(thing: &'a Component, other: &'a Component) -> Option<(&'a str, &'a 
 /// the thing is named alone.
 fn done_at(c: &Component, does: &str, how: Option<&str>) -> Option<&'static str> {
     let names: &[&str] = match (does, how) {
-        ("sit", None | Some("chair")) => &["seat", "lie", "top"],
-        // (On the floor, its heels: on a bed, a mat, a rug.)
-        ("sit" | "kneel" | "lie", _) => &["lie", "seat", "top"],
+        ("sit", _) => &["seat", "lie", "top"],
+        // (On a bed, a mat, a rug.)
+        ("kneel" | "lie", _) => &["lie", "seat", "top"],
         // (A chair's top is its back's.)
         ("put_down", _) if c.points.get("top").is_none_or(|p| p.along.is_none()) => &["seat", "top"],
         ("climb" | "put_down" | "squat", _) => &["top"],
         _ => &[],
     };
     names.iter().find(|p| c.points.contains_key(**p)).copied()
+}
+
+/// The point of a scene that what `i` does goes to, when it names a thing in
+/// there as if that were a point (`yard.charkha`): the scene calls the places
+/// of its things `charkha_seat`, `stand_charkha`.
+fn in_a_scene(doc: &Document, nodes: &BTreeMap<NodeId, Node>, n: &Node, i: &Item, does: &str) -> Option<String> {
+    let text = |i: &Item, k: &str| match i.params.get(k) {
+        Some(Param::Text(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let to = text(i, "to")?;
+    let name = Name::of(&to, nodes)?;
+    let Part::Point(p) = &name.part else { return None };
+    let c = part_of(doc, nodes, &name.node).filter(|c| !c.points.contains_key(p))?;
+    // (It goes to a seat it sits down on next.)
+    let mut next = n.items.iter().skip_while(|o| !std::ptr::eq(*o, i)).skip(1);
+    let sits = next
+        .find(|o| o.params.contains_key("do"))
+        .is_some_and(|o| text(o, "to").as_ref() == Some(&to));
+    let names: &[&str] = match does {
+        "sit" => &["seat", "lie", "top"],
+        "kneel" | "lie" => &["lie", "seat", "top"],
+        "put_down" => &["top", "seat"],
+        "climb" | "squat" => &["top"],
+        "bring" | "touch" => &["handle", "grip", "top"],
+        "walk" | "run" | "trot" | "gallop" if sits => &["seat", "lie", "stand"],
+        "walk" | "run" | "trot" | "gallop" | "turn" => &["stand", "door", "seat"],
+        _ => &[],
+    };
+    // (`chair_2`: `chair_2_seat`, or `chair_seat_2`.)
+    let count = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    let which = p.rsplit_once('_').filter(|(_, last)| count(last));
+    let called = |name: &str| {
+        let of = which.map(|(base, k)| format!("{base}_{name}_{k}"));
+        let all = [Some(format!("{name}_{p}")), Some(format!("{p}_{name}")), of];
+        all.into_iter().flatten().find(|p| c.points.contains_key(p))
+    };
+    let point = names.iter().find_map(|name| called(name))?;
+    Some(format!("{}{point}", to.strip_suffix(p.as_str())?))
 }
 
 /// `doc` with lines that name a thing alone naming the point of it they mean.
@@ -221,9 +321,13 @@ pub fn named(doc: &Document) -> Option<Document> {
             for (k, i) in n.items.iter().enumerate() {
                 for (key, v) in meant(doc, nodes, id, n, i) {
                     any = true;
-                    if let Some(i) = into.get_mut(id).and_then(|n| n.items.get_mut(k)) {
-                        i.params.insert(key.to_string(), Param::Text(v));
-                    }
+                    let Some(i) = into.get_mut(id).and_then(|n| n.items.get_mut(k)) else {
+                        continue;
+                    };
+                    match v {
+                        Some(v) => i.params.insert(key.to_string(), Param::Text(v)),
+                        None => i.params.remove(key),
+                    };
                 }
             }
         }
@@ -240,8 +344,12 @@ pub fn named(doc: &Document) -> Option<Document> {
 /// Whether a hand does it, so that it may go to its owner's own mouth: who sits
 /// or walks goes to what is not themselves.
 fn by_hand(does: &str) -> bool {
-    matches!(does, "pick_up" | "hold" | "bring" | "put_down" | "throw")
+    matches!(does, "pick_up" | "hold" | "bring" | "touch" | "put_down" | "throw")
 }
+
+/// What a figure has one of on each side that has a name without a side too:
+/// the only one seen from the side, the middle of both, the ground below them.
+const PAIRS: &[&str] = &["eye", "ear", "foot"];
 
 /// A point of the figure `id` itself that what it does goes to: `mouth`, when
 /// nothing around it is called so; of two, that of the arm that does it.
@@ -253,7 +361,11 @@ fn own(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: &I
         Some(Param::Text(s)) if s == "far" => "far",
         _ => "near",
     };
-    let names = [to.to_string(), format!("{to}_{side}")];
+    // (Of what it has two of, seen from the front, that arm's own first.)
+    let mut names = [to.to_string(), format!("{to}_{side}")];
+    if PAIRS.contains(&to) {
+        names.swap(0, 1);
+    }
     match doc.components.get(&n.op) {
         Some(c) => (names.iter().find(|p| c.points.contains_key(*p))).map(|p| format!("{id}.{p}")),
         None => {
@@ -264,9 +376,45 @@ fn own(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: &I
     }
 }
 
+/// What a hand takes that is only told where to go to take something
+/// (`{do: pick_up, to: cup}`): that, and the point it is had by; not when a
+/// list of the scene says where it is.
+fn taken<'a>(doc: &'a Document, nodes: &BTreeMap<NodeId, Node>, to: &str) -> Option<(&'a Component, String)> {
+    let name = Name::of(to, nodes)?;
+    let c = part_of(doc, nodes, &name.node).filter(|c| c.tells() && c.points.contains_key(GRIP))?;
+    let by = match &name.part {
+        Part::Itself => format!("{to}.{GRIP}"),
+        Part::Point(p) if p.starts_with(GRIP) => to.to_string(),
+        _ => return None,
+    };
+    let bare = |id: &str| {
+        let mut at = id.to_string();
+        for _ in 0..nodes.len() {
+            let Some(next) = nodes.get(&at).and_then(placed) else {
+                break;
+            };
+            at = next.to_string();
+        }
+        at
+    };
+    let of = bare(&name.node);
+    let mut listed = nodes.values().filter(|n| snap::is_list(n)).flat_map(|n| &n.items);
+    let listed = listed.any(|i| match i.params.get("what") {
+        Some(Param::Text(s)) => Name::of(s, nodes).is_some_and(|n| bare(&n.node) == of),
+        _ => false,
+    });
+    (!listed).then_some((c, by))
+}
+
 /// What a line of `n` means by the names in it that say too little: its keys,
-/// and what they are then.
-fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: &Item) -> Vec<(&'static str, String)> {
+/// and what they are then (none: it means nothing by that).
+fn meant(
+    doc: &Document,
+    nodes: &BTreeMap<NodeId, Node>,
+    id: &str,
+    n: &Node,
+    i: &Item,
+) -> Vec<(&'static str, Option<String>)> {
     let text = |k: &str| match i.params.get(k) {
         Some(Param::Text(s)) => Some(s.as_str()),
         _ => None,
@@ -282,18 +430,31 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: 
         .filter(|_| text("do").is_some_and(by_hand))
         .and_then(|to| own(doc, nodes, id, n, i, to))
     {
-        out.push(("to", own));
+        out.push(("to", Some(own)));
+    }
+    if let Some(point) = text("do").and_then(|does| in_a_scene(doc, nodes, n, i, does)) {
+        out.push(("to", Some(point)));
     }
     let mut say = |k: &'static str, s: Option<&str>, point: &str| {
-        out.extend(s.map(|s| (k, format!("{s}.{point}"))));
+        out.extend(s.map(|s| (k, Some(format!("{s}.{point}")))));
     };
     if let Some(does) = text("do") {
         let grip = |c: &&Component| c.tells() && c.points.contains_key(GRIP);
+        let takes = matches!(does, "pick_up" | "hold");
+        // (What takes two hands is taken with both.)
+        let both = |c: &Component| takes && c.points.contains_key(GRIP_FAR) && !i.params.contains_key("arm");
+        if let Some((c, thing)) = to
+            .filter(|_| takes && what.is_none())
+            .and_then(|to| taken(doc, nodes, to))
+        {
+            out.extend([("what", Some(thing)), ("to", None)]);
+            out.extend(both(c).then(|| ("arm", Some("both".into()))));
+            return out;
+        }
         if let Some(c) = alone(what).filter(grip) {
             say("what", what, GRIP);
-            // (What takes two hands is taken with both.)
-            if matches!(does, "pick_up" | "hold") && c.points.contains_key(GRIP_FAR) && !i.params.contains_key("arm") {
-                out.push(("arm", "both".into()));
+            if both(c) {
+                out.push(("arm", Some("both".into())));
                 return out;
             }
         }
@@ -335,7 +496,7 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: 
                 let there = |own: &String| part_of(doc, nodes, &node).is_some_and(|c| c.points.contains_key(own));
                 if let Some(own) = own.filter(there).filter(|_| !i.params.contains_key("to_at")) {
                     let of = to.and_then(|s| s.strip_suffix(p.as_str()));
-                    out.extend(of.map(|of| ("to", format!("{of}{own}"))));
+                    out.extend(of.map(|of| ("to", Some(format!("{of}{own}")))));
                 }
             }
         }
@@ -355,6 +516,38 @@ mod tests {
         assert!(upright("above") && upright("cup") && !upright("over") && !upright("tool"));
     }
 
+    /// A page turns to who reads it: from beside them it is narrow, one who
+    /// faces us shows its back, and over a shoulder it is read.
+    #[test]
+    fn a_page_and_a_shield_are_turned_to_who_has_them() {
+        let page = |us| side("page", false, us);
+        assert_eq!(
+            [page(None), page(Some(true)), page(Some(false))],
+            [Some(1.0), Some(2.0), Some(0.0)]
+        );
+        let shield = |far, us| side("shield", far, us);
+        assert_eq!([shield(false, None), shield(true, None)], [Some(0.0), Some(2.0)]);
+        assert_eq!(
+            [shield(true, Some(true)), shield(true, Some(false))],
+            [Some(0.0), Some(2.0)]
+        );
+        assert_eq!(side("cup", false, None), None);
+        // A phone at an ear lies on the cheek, that turns to the side.
+        let ear = |to, us| side_at("page", to, us);
+        assert_eq!([ear("ear", None), ear("ear_far", Some(true))], [Some(2.0), Some(1.0)]);
+        assert_eq!((ear("eye", None), side_at("tool", "ear", None)), (None, None));
+        // It leans toward us there, on one seen from the front, and only a
+        // little out; one that is upside down stays so.
+        for (off, right) in [(40.0, -14.0), (0.0, 0.0), (-150.0, -190.5), (150.0, 190.5)] {
+            assert!(
+                (tips_beside(off, 1.0) - right).abs() < 1e-9,
+                "{off}: {}",
+                tips_beside(off, 1.0)
+            );
+        }
+        assert!((tips_beside(40.0, -1.0) - 14.0).abs() < 1e-9);
+    }
+
     /// The lines of the list `l`, and of what `man` does, once their names
     /// say all they mean.
     fn lines(list: &str, does: &str) -> Vec<String> {
@@ -363,7 +556,8 @@ mod tests {
             "components": {{
               "man": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}},
                 "points": {{"grip_near": [1, 1], "hand_far": [2, 1], "pen_near": [1, 2], "pen_far": [2, 2],
-                  "head": [0, -9], "top": [0, -12]}}}},
+                  "head": [0, -9], "top": [0, -12], "ear": [0, -9], "ear_near": [1, -9], "ear_far": [2, -9],
+                  "hip": [0, -5], "hip_near": [1, -5]}}}},
               "quill": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "held": "pen", "points": {{"grip": [0, -8]}}}},
               "cup": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "held": "cup",
                 "points": {{"grip": [0, -8], "top": [0, -16]}}}},
@@ -372,11 +566,14 @@ mod tests {
               "hat": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "sizes": {{"head": 7}}, "points": {{"head": [0, 0]}}}},
               "old": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"grip": [0, -8], "head": [0, 0]}}}},
               "chair": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"seat": [0, -90], "top": [0, -9]}}}},
+              "yard": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"mat_seat": [0, 0], "stand_mat": [9, 9],
+                "stand_wheel": [0, 0], "wheel_handle": [0, 0], "chair_seat_2": [0, 0], "stool_1_seat": [0, 0], "table_top": [0, 0],
+                "spot": [0, 0], "spot_seat": [0, 0]}}}},
               "bed": {{"output": "a", "nodes": {{"a": {{"op": "solid"}}}}, "points": {{"lie": [0, -40], "top": {{"at": [0, -40], "along": "M-50 -40H50"}}}}}}}},
             "nodes": {{"man": {{"op": "man", "items": [{does}]}}, "cup1": {{"op": "cup"}}, "sack": {{"op": "sack"}},
               "quill1": {{"op": "quill"}},
               "put": {{"op": "transform", "inputs": {{"source": "cup1"}}}}, "hat1": {{"op": "hat"}}, "old1": {{"op": "old"}},
-              "chair": {{"op": "chair"}}, "bed": {{"op": "bed"}}, "l": {{"op": "snap", "items": [{list}]}}}}}}"#
+              "chair": {{"op": "chair"}}, "bed": {{"op": "bed"}}, "yard": {{"op": "yard"}}, "l": {{"op": "snap", "items": [{list}]}}}}}}"#
         ))
         .unwrap();
         let named = named(&doc).unwrap_or(doc);
@@ -400,6 +597,90 @@ mod tests {
                {"do": "walk", "to": "head", "at": 3}, {"do": "turn", "to": "left", "at": 4}"#,
         );
         assert_eq!(said, ["- man.head -", "- head -", "- head -", "- left -"]);
+        // Of two ears to that on its side; to a hip, and to one it names.
+        let said = lines(
+            "",
+            r#"{"do": "bring", "to": "ear", "at": 1}, {"do": "bring", "to": "ear", "arm": "far", "at": 2},
+               {"do": "bring", "to": "ear_near", "arm": "far", "at": 3}, {"do": "bring", "to": "hip", "at": 4}"#,
+        );
+        let own = [
+            "- man.ear_near -",
+            "- man.ear_far far",
+            "- man.ear_near far",
+            "- man.hip -",
+        ];
+        assert_eq!(said, own);
+    }
+
+    #[test]
+    fn a_hand_takes_hold_of_a_handle_and_points_at_a_switch() {
+        for to in [
+            "wheel_handle",
+            "yard.door_handle_2",
+            "car#grip",
+            "wheel_hand_near",
+            "knob",
+        ] {
+            assert_eq!(touches(&Param::Text(to.into())), "fist", "{to}");
+        }
+        for to in ["switch", "map.city_2", "handsaw", "grip.lamp"] {
+            assert_eq!(touches(&Param::Text(to.into())), "point", "{to}");
+        }
+        assert_eq!(touches(&Param::Vector(vec![3.0, 4.0])), "point");
+    }
+
+    /// A thing that stands in a scene is named as one of the film's own is.
+    #[test]
+    fn a_thing_in_a_scene_is_named_by_what_is_done_there() {
+        let said = lines(
+            "",
+            r#"{"do": "walk", "to": "yard.mat", "at": 1}, {"do": "sit", "to": "yard.mat", "at": 2},
+               {"do": "walk", "to": "yard.wheel", "at": 3}, {"do": "touch", "to": "yard.wheel", "at": 4},
+               {"do": "sit", "to": "yard.chair_2", "at": 5}, {"do": "sit", "to": "yard.stool", "at": 6},
+               {"do": "put_down", "to": "yard.table", "at": 7}, {"do": "walk", "to": "yard.spot", "at": 8},
+               {"do": "bring", "to": "yard.lamp", "at": 9}"#,
+        );
+        assert_eq!(
+            said,
+            [
+                "- yard.mat_seat -",
+                "- yard.mat_seat -",
+                "- yard.stand_wheel -",
+                "- yard.wheel_handle -",
+                "- yard.chair_seat_2 -",
+                "- yard.stool -",
+                "- yard.table_top -",
+                "- yard.spot -",
+                // (There is no such thing.)
+                "- yard.lamp -",
+            ]
+        );
+    }
+
+    /// Who goes to a thing to pick it up picks that up.
+    #[test]
+    fn a_hand_takes_what_it_goes_to() {
+        let does = r#"{"do": "pick_up", "to": "cup1", "at": 1}, {"do": "pick_up", "to": "put.grip", "at": 2},
+            {"do": "hold", "to": "sack"}, {"do": "pick_up", "to": "sack", "arm": "far", "at": 3},
+            {"do": "pick_up", "to": "cup1.top", "at": 4}, {"do": "pick_up", "to": "old1", "at": 5},
+            {"do": "pick_up", "to": "chair", "at": 6}"#;
+        assert_eq!(
+            lines("", does),
+            [
+                "cup1.grip - -",
+                "put.grip - -",
+                "sack.grip - both",
+                "sack.grip - far",
+                // (Not a part that doesn't say how it is held, nor by another
+                // point.)
+                "- cup1.top -",
+                "- old1 -",
+                "- chair -",
+            ]
+        );
+        // A list has it in the hand already.
+        let said = lines(r#"{"what": "put.grip", "to": "man.hand_far", "from": 1}"#, does);
+        assert_eq!(said[1..4], ["- cup1.grip -", "- put.grip -", "sack.grip - both"]);
     }
 
     #[test]

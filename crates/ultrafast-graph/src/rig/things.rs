@@ -98,6 +98,8 @@ pub struct Bringing {
     /// What it brings (else what it has in its hand), and by which point.
     pub what: Option<String>,
     pub by: Option<String>,
+    /// Its hand touches that itself.
+    pub touches: bool,
     /// How far that is turned from upright, degrees.
     pub turn: Option<Param>,
     /// Px it stays off the place, on the figure's own clock: it stirs, it saws.
@@ -120,11 +122,40 @@ pub fn bringings(n: &Node) -> Vec<Bringing> {
             along: a.along,
             what: a.what,
             by: a.by,
+            touches: a.touches,
             turn: a.turn,
             shift: i.params.get("shift").cloned(),
         })
     })
     .collect()
+}
+
+/// When the second hand of a figure has what both hold from the one time to the
+/// other, on the clock its node is on: it lets go while the first has that at
+/// an ear, which is no way for two arms.
+fn both(n: &Node, (from, until): (f64, f64)) -> Vec<(f64, f64)> {
+    let ear =
+        |to: &Param| matches!(to, Param::Text(s) if used::sided(s.rsplit(['.', '#']).next().unwrap_or(s)).0 == "ear");
+    let mut alone: Vec<(f64, f64)> = (bringings(n).iter())
+        .filter(|b| b.side == 0 && !b.touches && ear(&b.to))
+        .map(|b| {
+            (
+                outside(&n.timing, b.at - b.before),
+                outside(&n.timing, b.until + b.after),
+            )
+        })
+        .filter(|(gone, back)| *back > from && *gone < until)
+        .collect();
+    alone.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut since = from;
+    for (gone, back) in alone.into_iter().chain([(until, f64::INFINITY)]) {
+        if gone > since {
+            out.push((since, gone));
+        }
+        since = since.max(back);
+    }
+    out
 }
 
 /// The things a figure takes, brings, puts down and throws, as they are named:
@@ -778,7 +809,13 @@ impl<'a> Rigs<'a> {
                             };
                             let seconds = |s: f64| Param::Number(s);
                             let more = [("before", seconds(0.6)), ("after", seconds(0.4))];
-                            line(format!("{id}, far"), other, Param::Text(by), span, &more);
+                            for (k, span) in both(&graph.nodes[e.rig], span).into_iter().enumerate() {
+                                let id = match k {
+                                    0 => format!("{id}, far"),
+                                    k => format!("{id}, far {}", k + 1),
+                                };
+                                line(id, other, Param::Text(by.clone()), span, &more);
+                            }
                         }
                     }
                 }
@@ -1080,6 +1117,51 @@ mod tests {
             ("||hat".into(), "[90.0, 0.0]".into())
         );
         assert!(!x.nodes["man"].params.contains_key("do_held_take"));
+    }
+
+    /// The other hand lets go of what the first has at an ear, and only then.
+    #[test]
+    fn one_hand_has_what_is_at_an_ear() {
+        let far = |more: &str| {
+            let mut d = doc(&[(
+                "man",
+                &format!(
+                    r#"[{{"id":"arm_far","parent":"torso","pivot":[0,-150]}},
+                    {{"id":"fore_far","parent":"arm_far","pivot":[0,-120],"tip":[0,-90]}},
+                    {{"do":"hold","what":"sack.grip","arm":"both"}},{{"do":"put_down","at":8,"to":"table.top"}}{more}]"#
+                ),
+            )]);
+            let sack = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"held":"load","points":{"grip":[0,-8],"grip_far":[9,-8]}}"#;
+            d.components = [("sack".to_string(), serde_json::from_str(sack).unwrap())].into();
+            let node = Node {
+                op: "sack".into(),
+                ..Default::default()
+            };
+            d.nodes.insert("sack".into(), node);
+            let x = with_holds(&d).unwrap();
+            let all = lines(&x, "man/things").into_iter();
+            all.filter(|l| l.starts_with("man#fore_far")).collect::<Vec<_>>()
+        };
+        let all_the_time = ["man#fore_far sack.grip_far - [8.0] [0.6] -"];
+        assert_eq!(far(""), all_the_time);
+        assert_eq!(
+            far(r#",{"do":"bring","to":"man.mouth","at":2,"until":3}"#),
+            all_the_time
+        );
+        let brings = |to: &str, at: f64| {
+            format!(
+                r#",{{"do":"bring","to":"{to}","at":{at},"until":{},"before":0.5,"after":0.25}}"#,
+                at + 1.0
+            )
+        };
+        assert_eq!(
+            far(&(brings("man.ear", 2.0) + &brings("man.ear_near", 5.0))),
+            [
+                "man#fore_far sack.grip_far - [1.5] [0.6] -",
+                "man#fore_far sack.grip_far [3.25] [4.5] [0.6] -",
+                "man#fore_far sack.grip_far [6.25] [8.0] [0.6] -",
+            ]
+        );
     }
 
     /// What a seat's own points say of who sits there.

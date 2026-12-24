@@ -14,7 +14,7 @@ use crate::specialize::{of_one, waiting};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
-use ultrafast_graph::rig::{HANGS, is_slot, slot_names};
+use ultrafast_graph::rig::{HANGS, bringings, is_slot, slot_names};
 use ultrafast_graph::snap::{Hold, Name, Part, To};
 use ultrafast_graph::used::{self, FOOT, GRIP, GRIP_FAR, part_of, placed, sided};
 use ultrafast_graph::{Component, Document, Ease, Item, Key, Node, NodeId, Param, Timing};
@@ -30,6 +30,11 @@ const PALM: [&str; 2] = ["hand", GRIP];
 /// Begins the setting of a figure that is 1 while a thing sits on a point of
 /// it: `wears_head` while a hat does.
 const WEARS: &str = "wears_";
+/// The point of a thing that sits in who wears it and covers nothing of them:
+/// a comb in the hair.
+const IN_HAIR: &str = "hair";
+/// The settings of a figure that are how a hand is that touches something.
+const TOUCHES: [&str; 4] = ["point_near", "point_far", "fist_near", "fist_far"];
 /// The setting of a part that is how far what has it turns it: degrees
 /// clockwise in the picture, as it is drawn before it is mirrored. A jug's
 /// stream still falls straight down.
@@ -38,7 +43,7 @@ const TURNED: &str = "turned_by";
 /// figure does that faces the other way: letters on it are turned back.
 const MIRRORED: &str = "mirrored";
 /// The setting of a page or a shield that is how it is turned: 0 it is drawn
-/// flat, 1 as one sees it who stands beside its reader.
+/// flat, 1 as one sees it who stands beside its reader, 2 from behind it.
 const SIDE: &str = "side";
 /// These, as [`Turned`] has them.
 const TOLD: [&str; 3] = [TURNED, MIRRORED, SIDE];
@@ -46,7 +51,7 @@ const TOLD: [&str; 3] = [TURNED, MIRRORED, SIDE];
 /// The settings a part is told by what has it, but for those its instance `n`
 /// gives itself.
 fn told_of(c: &Component, n: Option<&Node>) -> Vec<&'static str> {
-    let flat = || c.held.as_deref().is_some_and(|h| used::side(h, false).is_some());
+    let flat = || c.held.as_deref().is_some_and(|h| used::side(h, false, None).is_some());
     let own = |k: &&str| c.params.contains_key(*k) && !n.is_some_and(|n| n.params.contains_key(*k));
     TOLD.into_iter().filter(|k| own(k) && (*k != SIDE || flat())).collect()
 }
@@ -107,7 +112,15 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
         .into_iter()
         .flat_map(|w| ["near", "far"].map(|side| format!("{w}_{side}")));
     let told = doc.components.values().flat_map(|c| told_of(c, None));
-    all.filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
+    let nodes = || {
+        doc.nodes
+            .values()
+            .chain(doc.components.values().flat_map(|c| c.nodes.values()))
+    };
+    let touch = |i: &Item| matches!(i.params.get("do"), Some(Param::Text(s)) if s == "touch");
+    let touch = nodes().any(|n| n.items.iter().any(touch)).then_some(TOUCHES);
+    all.chain(touch.into_iter().flatten().map(String::from))
+        .filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
         .chain(told.map(String::from))
         .chain(wearing(doc).cloned())
         .collect()
@@ -491,6 +504,30 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
             }
         }
     }
+    // (A hand that touches something points at it, or takes hold of it.)
+    for g in 0..scene.graphs.len() {
+        let Some(component) = &scene.graphs[g].component else {
+            continue;
+        };
+        for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "rig") {
+            let (own, chain) = (scene.clock(g, id), &scene.graphs[g].chain);
+            let there = |t: f64| {
+                if t.is_finite() {
+                    local(chain, film_time(&own, t))
+                } else {
+                    t
+                }
+            };
+            for b in bringings(n).iter().filter(|b| b.touches) {
+                let side = ["near", "far"][b.side];
+                let name = format!("{}_{side}", used::touches(&b.to));
+                if later.contains(&name) && scene.doc.components[component].params.contains_key(&name) {
+                    let span = (there(b.at), there(b.until));
+                    all.entry((component.clone(), name)).or_default().push(span);
+                }
+            }
+        }
+    }
     let kept = |(key, spans)| Some((key, during(spans)?));
     all.into_iter()
         .filter_map(kept)
@@ -542,8 +579,11 @@ fn worn(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f
     let To::Named(to) = &hold.to else { return None };
     let (k, on) = scene.find(g, to).ok()?;
     let Part::Point(place) = &on.part else { return None };
-    let (_, thing) = scene.moved(g, &hold.what).ok()?;
-    if !matches!(&thing.part, Part::Point(by) if by == place) {
+    let (at, thing) = scene.moved(g, &hold.what).ok()?;
+    let covers = |c: &Component| !c.points.contains_key(IN_HAIR);
+    if !matches!(&thing.part, Part::Point(by) if by == place)
+        || !part_of(&scene.doc, scene.nodes(at), &thing.node).is_none_or(covers)
+    {
         return None;
     }
     let (component, span) = on_its_clock(scene, g, hold, scene.inside(k, &on.node)?)?;

@@ -1390,6 +1390,7 @@ fn solve(
         let mut held = Held::new(hold, beside, to, by);
         held.slot = line.slot.is_some();
         let grip = matches!(&line.part, Part::Point(p) if sided(p).0 == GRIP);
+        held.gripped = grip;
         let on = match &line.hold.to {
             To::Named(s) => scene.find(line.graph, s).ok(),
             To::Place(_) => None,
@@ -1399,9 +1400,19 @@ fn solve(
         {
             held.aside = used::aside(word);
             held.eases = true;
-            let far = scene.rig(arm.graph, &arm.rig).is_some_and(|rig| rig.is_far(arm.top));
-            held.side = used::side(word, far).unwrap_or(0.0);
+            let rig = scene.rig(arm.graph, &arm.rig);
+            let far = rig.as_ref().is_some_and(|rig| rig.is_far(arm.top));
+            let faces_us = rig.as_ref().and_then(|rig| rig.faces_us());
+            held.side = used::side(word, far, faces_us).unwrap_or(0.0);
             held.stands = used::stands(word);
+            // (By what it does itself, it takes it with its palm.)
+            held.palm = match &on.part {
+                Part::Item(at) => rig.as_ref().and_then(|rig| {
+                    let hand = rig.hand(usize::from(far)).filter(|hand| hand != at)?;
+                    laid.point(*g, &on.node, &Part::Item(hand.into()), None).ok()
+                }),
+                Part::Point(_) | Part::Itself => None,
+            };
             let foot = Part::Point(used::FOOT.into());
             held.foot = laid.own_point(m.graph, &m.id, &foot, None, 0).ok();
             let end = Part::Point(used::END.into());

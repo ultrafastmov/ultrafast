@@ -44,6 +44,7 @@ impl Does {
         ("pick_up", Does::PickUp),
         ("hold", Does::Hold),
         ("bring", Does::Bring),
+        (TOUCH, Does::Bring),
         ("put_down", Does::PutDown),
         ("throw", Does::Throw),
         ("startle", Does::Startle),
@@ -114,6 +115,8 @@ pub(super) struct Act {
     /// turned then (degrees from upright).
     pub by: Option<String>,
     pub turn: Option<Param>,
+    /// Its hand itself goes there, not what that holds.
+    pub touches: bool,
     /// How far along the line it goes to that is.
     pub along: Option<Param>,
     /// Where a seat has places for its hands and its feet (near, far).
@@ -128,6 +131,9 @@ pub(super) struct Act {
     /// The same as its hand leaves with it.
     pub left: OnceLock<(P, f64)>,
 }
+
+/// [`Does::Bring`] with a fingertip, whatever the hand holds.
+const TOUCH: &str = "touch";
 
 /// What a line may say.
 pub(super) const KEYS: &[&str] = &[
@@ -223,6 +229,7 @@ impl Act {
             under: text(p, "how") == Some("under"),
             posed: on(params, &format!("{}{name}", super::things::POSED)).unwrap_or(false),
             by: text(p, "by").map(str::to_string),
+            touches: text(p, "do") == Some(TOUCH),
             turn: p.get("turn").cloned(),
             along: p.get("along").cloned(),
             hands: [place("hand_near"), place("hand_far")],
@@ -784,15 +791,20 @@ impl Rig {
         if let Some(need) = a.need.get() {
             return *need;
         }
-        let mut body = self.posed(a.at);
-        let stands = self.stands(a.at, &body);
-        self.all_low(a.at, &mut body, &stands);
-        let to = |side| self.grip(a, side, a.at);
-        let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91, true));
-        let arms = (0..2).filter(|s| a.arms[*s]).filter_map(of);
-        let need = arms.fold(Bend::default(), Bend::or);
         // (Not held while it is worked out: what that asks for may ask for it.)
-        *a.need.get_or_init(|| need)
+        let (need, lasts) = computed::lasting(|| {
+            let mut body = self.posed(a.at);
+            let stands = self.stands(a.at, &body);
+            self.all_low(a.at, &mut body, &stands);
+            let to = |side| self.grip(a, side, a.at);
+            let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91, true));
+            let arms = (0..2).filter(|s| a.arms[*s]).filter_map(of);
+            arms.fold(Bend::default(), Bend::or)
+        });
+        if lasts {
+            let _ = a.need.set(need);
+        }
+        need
     }
 
     /// Where a thing is taken or left, own px.
@@ -852,15 +864,15 @@ impl Rig {
     }
 
     /// Where what holds an arm is, and its turn.
-    fn holder(&self, arm: usize, body: &Body) -> (P, f64) {
+    pub(super) fn holder(&self, arm: usize, body: &Body) -> (P, f64) {
         match self.bones[arm].parent {
             None => (body.whole, 0.0),
             Some(b) => self.joint(b, body, 0.0, [0.0; 2]),
         }
     }
 
-    /// Where a hand is at `t`, by all it does with it.
-    pub(super) fn carries(&self, side: usize, arm: usize, t: f64, body: &mut Body) {
+    /// Where a hand is one after another, and by when.
+    fn spots(&self, side: usize) -> Vec<(f64, Spot<'_>)> {
         fn go<'a>(keys: &mut Vec<(f64, Spot<'a>)>, t: f64, s: Spot<'a>) {
             let t = keys.last().map_or(t, |k| t.max(k.0));
             keys.push((t, s));
@@ -931,6 +943,28 @@ impl Rig {
                 _ => {}
             }
         }
+        keys
+    }
+
+    /// When a hand goes to where something has it, or comes from there, that does
+    /// so at `t`.
+    pub(super) fn comes(&self, side: usize, t: f64) -> Option<When> {
+        let keys = self.spots(side);
+        let k = keys.iter().rposition(|k| k.0 <= t)?;
+        let (from, to) = (keys[k], *keys.get(k + 1)?);
+        let half = 0.5 * (from.0 + to.0);
+        let (none, whole) = match (from.1, to.1) {
+            (Spot::Free, Spot::Free) => return None,
+            (Spot::Free, _) => (from.0, to.0),
+            (_, Spot::Free) => (to.0, from.0),
+            _ => return None,
+        };
+        Some(When { none, half, whole })
+    }
+
+    /// Where a hand is at `t`, by all it does with it.
+    pub(super) fn carries(&self, side: usize, arm: usize, t: f64, body: &mut Body) {
+        let keys = self.spots(side);
         let Some(k) = keys.iter().rposition(|k| k.0 <= t) else {
             return;
         };
@@ -957,15 +991,15 @@ impl Rig {
             };
             // (Asked for as it is worked out, by a hand on what this one has:
             // that goes round once, and stops elsewhere.)
-            let there = match known.get() {
-                Some(there) => there,
-                None => {
-                    let there = self.holder(arm, &self.trunk(t, true).0);
-                    known.get_or_init(|| there)
+            let there = known.get().copied().unwrap_or_else(|| {
+                let (there, lasts) = computed::lasting(|| self.holder(arm, &self.trunk(t, true).0));
+                if lasts {
+                    let _ = known.set(there);
                 }
-            };
+                there
+            });
             let of = |p: P, (at, turn): (P, f64)| turned(sub(p, at), -turn);
-            on(mid(of(place, *there), of(q, now), u))
+            on(mid(of(place, there), of(q, now), u))
         };
         let ((p, beside), much) = match (at(from.1), at(to.1)) {
             (Some(a), Some(b)) => {
@@ -981,7 +1015,6 @@ impl Rig {
             (None, None) => return,
         };
         let to = add(p, beside);
-        let (to, much) = self.straight_there(arm, to, much, t, body);
         let pitch = None;
         body.put(arm, End { to, much, pitch });
     }
@@ -1647,8 +1680,9 @@ pub(super) mod tests {
     pub(in super::super) fn jumps(r: &Rig, from: f64, to: f64) -> Vec<(f64, f64)> {
         const SEEN: f64 = 2.5;
         let step = 1.0 / 120.0;
+        // (One that looks short goes that much less far as it turns.)
         let change = |a: &[f64], b: &[f64], k: usize| match k >= ROOT && (k - ROOT) % PER_BONE == 2 {
-            true => toward(a[k].to_radians(), b[k].to_radians()).to_degrees().abs(),
+            true => toward(a[k].to_radians(), b[k].to_radians()).to_degrees().abs() * b[k + 2].abs().min(1.0),
             false => (b[k] - a[k]).abs(),
         };
         let mut out = Vec::new();

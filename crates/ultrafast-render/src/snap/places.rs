@@ -211,6 +211,19 @@ impl Scene {
         self.graphs[g].chain.iter().copied().chain(own).collect()
     }
 
+    /// The way what is on the end of a bone of figure `id` faces, degrees at
+    /// rest: as the bone says, or the point its component has there under the
+    /// same name (`hand_near`), else the way the bone goes.
+    pub fn faces(&self, g: usize, id: &str, rig: &Rig, bone: usize) -> Option<f64> {
+        let point = || {
+            let c = self.doc.components.get(self.graphs[g].component.as_ref()?)?;
+            let on = format!("{id}#{}", rig.name(bone));
+            let p = c.points.get(rig.name(bone))?;
+            p.angle.filter(|_| p.on.as_ref() == Some(&on))
+        };
+        rig.faces(bone).or_else(point).or_else(|| rig.goes_by(bone))
+    }
+
     /// The figure a `rig` node is.
     pub fn rig(&self, g: usize, id: &str) -> Option<Arc<Rig>> {
         let key = (g, id.to_string());
@@ -686,6 +699,11 @@ fn shows_source(op: &str) -> bool {
     )
 }
 
+/// Ops that put what they show somewhere else.
+fn moves(op: &str) -> bool {
+    op == "transform" || loses(op)
+}
+
 /// Ops over which a point is not where it was drawn.
 fn loses(op: &str) -> bool {
     matches!(
@@ -835,7 +853,7 @@ impl<'a> Laid<'a> {
         }
         for r in (0..laid.ids.len()).rev() {
             let n = &flat.doc.nodes[laid.ids[r]];
-            let moves = n.op == "transform" || loses(&n.op);
+            let moves = moves(&n.op);
             for (k, w) in laid.ways[r].clone().into_iter().enumerate() {
                 let over = match moves {
                     false => w.moves,
@@ -1044,6 +1062,35 @@ impl<'a> Laid<'a> {
         ways
     }
 
+    /// The same with the ways that move it least first: as it is itself, not
+    /// its shadow or its image in a mirror.
+    pub fn itself_first(&self, id: &str) -> Vec<usize> {
+        let mut ways = self.top_first(id);
+        ways.sort_by_cached_key(|k| self.movers(id, *k).len());
+        ways
+    }
+
+    /// Whether a node's way `b` shows what its way `a` does once more, moved
+    /// besides: its shadow, its image in a mirror.
+    pub fn images(&self, id: &str, a: usize, b: usize) -> bool {
+        let (a, b) = (self.movers(id, a), self.movers(id, b));
+        let mut rest = b.iter();
+        b.len() > a.len() && a.iter().all(|n| rest.any(|m| m == n))
+    }
+
+    /// The nodes that move a node by one of its ways, the outermost first.
+    fn movers(&self, id: &str, way: usize) -> Vec<usize> {
+        let Some(&i) = self.index.get(id) else {
+            return Vec::new();
+        };
+        let mut path = self.path(i, way);
+        path.pop();
+        path.into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| moves(&self.flat.doc.nodes[self.ids[*n]].op))
+            .collect()
+    }
+
     /// Those that `keep`, and of them those that are seen at one of `when`
     /// first.
     pub fn seen_first(&self, id: &str, keep: &dyn Fn(usize) -> bool, when: &dyn Fn() -> Vec<When>) -> Vec<usize> {
@@ -1183,7 +1230,7 @@ impl<'a> Laid<'a> {
             };
             return Ok(Point {
                 at: at.unwrap_or_else(|| Spot::fixed(rig.end(bone))),
-                angle: rig.faces(bone),
+                angle: scene.faces(g, id, &rig, bone),
                 bone: Some(OfBone {
                     graph: g,
                     rig_id: id.to_string(),

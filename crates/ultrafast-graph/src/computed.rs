@@ -91,6 +91,18 @@ pub fn probe<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (v, round < depth)
 }
 
+/// Works out `f`, and whether that holds for good: all it asked for is known,
+/// and none of it is being worked out already.
+pub fn lasting<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let depth = BUSY.with_borrow(Vec::len);
+    let before = ROUND.replace(NOT_ROUND);
+    let (v, known) = settled(f);
+    let round = ROUND.get();
+    // (Who asks for this is told so too.)
+    ROUND.set(round.min(before));
+    (v, known && round >= depth)
+}
+
 /// What was worked out while nothing from before counts, by which motion and
 /// when: its numbers, and what is beside them.
 #[derive(Default)]
@@ -368,6 +380,44 @@ mod tests {
         assert_eq!(hand.ring(), None);
         // What was worked out before stays.
         assert_eq!(cup.at(0.0)[0], 2.0);
+    }
+
+    /// What is worked out within a ring counts for who asked just then; asked for
+    /// by itself, it holds for good.
+    #[test]
+    fn what_a_ring_cuts_short_does_not_last() {
+        use std::sync::{Mutex, OnceLock};
+        type Link = Arc<OnceLock<Arc<Shared>>>;
+        /// Follows another, and notes whether where that was holds.
+        struct Follows(Link, Arc<Mutex<Vec<bool>>>);
+        impl Motion for Follows {
+            fn at(&self, t: f64) -> Vec<f64> {
+                let (v, holds) = lasting(|| self.0.get().map_or(0.0, |o| o.at(t)[0]));
+                self.1.lock().unwrap().push(holds);
+                vec![1.0 + v]
+            }
+            fn rest(&self, _: f64) -> Vec<f64> {
+                vec![100.0]
+            }
+        }
+        let notes = || Arc::new(Mutex::new(Vec::new()));
+        let ((hand, cup), (by_hand, by_cup)) = ((Link::default(), Link::default()), (notes(), notes()));
+        let a = Shared::new(Follows(cup.clone(), by_hand.clone()));
+        let b = Shared::new(Follows(hand.clone(), by_cup.clone()));
+        // One follows the other, which follows nothing: both hold.
+        cup.set(b.clone()).ok();
+        assert_eq!(a.at(0.0)[0], 2.0);
+        assert_eq!(
+            (by_hand.lock().unwrap().clone(), by_cup.lock().unwrap().clone()),
+            (vec![true], vec![true])
+        );
+        // Each the other: the one within was cut short; the one that was asked
+        // has what it asked for itself.
+        hand.set(a.clone()).ok();
+        assert_eq!(a.at(1.0)[0], 102.0);
+        assert!(!by_cup.lock().unwrap()[1]);
+        // And what asked for something in no ring isn't told of one before.
+        assert!(lasting(|| ()).1);
     }
 
     /// Eyes on a mug, the mug in a hand, the hand at the mouth, the mouth turned

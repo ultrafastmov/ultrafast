@@ -218,13 +218,30 @@ fn foot_at(here: &Here, foot: usize) -> f64 {
 /// How long a bone drawn from its joint to `own` looks, of its length, and how
 /// far it is turned, to get from there to `to`. (It is drawn shorter along
 /// itself: how far it goes aside of that stays.)
-fn look(own: P, to: P) -> (f64, f64) {
+pub(super) fn look(own: P, to: P) -> (f64, f64) {
+    look_least(own, to, LEAST)
+}
+
+fn look_least(own: P, to: P, least: f64) -> (f64, f64) {
     if own[1].abs() < 1e-9 {
         return (1.0, toward(angle(own), angle(to)));
     }
-    let y = (to[0] * to[0] + to[1] * to[1] - own[0] * own[0]).max((LEAST * own[1]).powi(2));
+    let y = (to[0] * to[0] + to[1] * to[1] - own[0] * own[0]).max((least * own[1]).powi(2));
     let y = y.sqrt() * own[1].signum();
     (y / own[1], toward(angle([own[0], y]), angle(to)))
+}
+
+/// The same for a bone of an arm that something brings there, `much` of it
+/// (0..1), and how far its start goes aside: one that looks short is drawn to
+/// the side of that, under the end of the bone it is on, or it could not end
+/// nearer to its joint than it goes aside of itself.
+pub(super) fn look_aside(own: P, to: P, much: f64) -> (f64, f64, P) {
+    let looks = (length(to) / length(own).max(1e-9)).min(1.0);
+    let needs = (1.0 - 0.8 * length(to) / own[0].abs().max(1e-9)) / (1.0 - looks).max(1e-9);
+    let much = (smooth((0.6 - looks) / 0.4) * smooth(much / 0.3)).max(needs.clamp(0.0, 1.0));
+    let side = own[0] * (1.0 - much * (1.0 - looks));
+    let (long, turn) = look_least([side, own[1]], to, LEAST * (1.0 - 0.8 * much));
+    (long, turn, turned([side - own[0], 0.0], turn))
 }
 
 impl Rig {
@@ -248,7 +265,8 @@ impl Rig {
     /// Whether, seen from behind, what it does has each hand before its body.
     pub(super) fn before_its_body(&self, t: f64, reach: bool, placed: &[Placed]) -> [bool; 2] {
         let mut out = [false; 2];
-        if self.slope >= 0.0 || self.deep.is_none() || !self.bones.iter().any(|b| b.shows.is_some()) {
+        let asks = |b: &Bone| matches!(b.shows, Some(Shows::Ahead | Shows::Aside));
+        if self.slope >= 0.0 || self.deep.is_none() || !self.bones.iter().any(asks) {
             return out;
         }
         let body = self.told(t, reach);
@@ -270,7 +288,7 @@ impl Rig {
     }
 
     /// The side of the picture an arm or a leg is on: 1 right, -1 left.
-    fn out(&self, b: usize) -> f64 {
+    pub(super) fn out(&self, b: usize) -> f64 {
         if self.bones[b].pivot[0] < self.parts.hip[0] {
             -1.0
         } else {
@@ -1015,21 +1033,6 @@ impl Rig {
         }
     }
 
-    /// Where a hand is on its way between what it does by itself and `to`, and
-    /// how much its arm goes there for that. Seen from the front it goes
-    /// straight: its arm turns and looks longer or shorter as it does, and by
-    /// halves of both it would swing out.
-    pub(super) fn straight_there(&self, arm: usize, to: P, much: f64, t: f64, body: &Body) -> (P, f64) {
-        let itself = match self.deep.is_some() && much > 0.0 && much < 1.0 {
-            true => self.hangs_at(arm, body, t),
-            false => None,
-        };
-        itself.map_or((to, much), |hand| {
-            let hand = body.rests[arm].map_or(hand, |e| mid(hand, e.to, e.much));
-            (mid(hand, to, much), 1.0 - (1.0 - much).powi(3))
-        })
-    }
-
     /// How far round from straight ahead (right) the way up and back is that an
     /// arm never passes.
     pub(super) fn over_its_shoulder(&self, arm: usize) -> f64 {
@@ -1054,6 +1057,9 @@ impl Rig {
         let fore = sub(d, elbow);
         let (upper_looks, u) = arms::drawn(upper, [0.0; 2], length(elbow));
         let (lower_looks, l) = arms::drawn(lower[0], lower[1], length(fore));
+        // (An elbow gets as near to its shoulder as this: see `look_aside`.)
+        let near = (length(elbow) / length(u).max(1e-9)).min(1.0);
+        let u = [u[0] * near, u[1] * near];
         let mut way = if length(d) > 1e-9 { angle(d) } else { FRAC_PI_2 };
         let (mut top, mut bottom) = (way + toward(way, angle(elbow)), angle(fore));
         // (A hand on the end of it may be longer than all of it looks.)
@@ -1512,6 +1518,137 @@ pub(super) mod tests {
         for k in 0..40 {
             assert!(spot(&r, "hand_r", [21.0, -87.0], k as f64 / 10.0)[0] > 505.0);
         }
+    }
+
+    /// How a bone is turned, degrees, and how long it looks.
+    fn turned_so(r: &Rig, id: &str, t: f64) -> (f64, f64) {
+        let k = r.bones().position(|b| b.0 == id).unwrap();
+        let b = r.at(t)[ROOT + PER_BONE * k..][..PER_BONE].to_vec();
+        (b[2], b[4])
+    }
+
+    #[test]
+    fn a_hand_turns_the_short_way_as_it_takes_and_leaves_something() {
+        for (view, arm, x) in [
+            ("front", "l", -1.0),
+            ("front", "r", 1.0),
+            ("behind", "l", 1.0),
+            ("behind", "r", -1.0),
+        ] {
+            let side = if arm == "l" { "near" } else { "far" };
+            // On a table, on the ground, and up beside its head; the hand on it
+            // turned any way.
+            for ([px, py], turn) in [[30.0, 690.0], [26.0, 795.0], [40.0, 610.0]]
+                .into_iter()
+                .flat_map(|p| (-5..=6).map(move |k| (p, 30 * k)))
+            {
+                let r = front(
+                    &format!(
+                        r#""view":"{view}","level_arm_{arm}":{{"keys":[[1.5,[{turn},0]],[1.9,[{turn},1]],[2.15,[{turn},1]],[2.55,[{turn},0]]]}}"#
+                    ),
+                    &format!(
+                        r#"{{"do":"pick_up","to":[{},{py}],"at":2,"arm":"{side}"}}"#,
+                        500.0 + x * px
+                    ),
+                );
+                let of = |t: f64| turned_so(&r, &format!("hand_{arm}"), t).0.to_radians();
+                let fore = |t: f64| turned_so(&r, &format!("fore_{arm}"), t);
+                // (None is held turned back along its forearm.)
+                if toward(fore(2.0).0.to_radians(), f64::from(turn).to_radians()).abs() > 1.55 {
+                    continue;
+                }
+                let (fps, mut went) = (120.0, [0.0; 2]);
+                let mut last = of(0.8);
+                for k in 0..(2.4 * fps) as usize {
+                    let t = 0.8 + (k + 1) as f64 / fps;
+                    let now = of(t);
+                    let by = toward(last, now).to_degrees();
+                    // (A forearm that points to us goes to its other side at once.)
+                    let most = if fore(t).1 < 0.4 { 35.0 } else { 14.0 };
+                    assert!(by.abs() < most, "{view} {arm} {px} {py} {turn}: {by} at {t}");
+                    went[usize::from(t > 2.1)] += by;
+                    last = now;
+                }
+                for by in went {
+                    assert!(by.abs() < 215.0, "{view} {arm} {px} {py} {turn}: all of {by}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_arm_goes_straight_to_where_it_is_told() {
+        // Up, across its chest, over its head, toward us.
+        for to in [
+            [470.0, 600.0],
+            [530.0, 660.0],
+            [500.0, 590.0],
+            [482.0, 655.0],
+            [440.0, 700.0],
+        ] {
+            let r = front(
+                &format!(
+                    r#""reach_arm_l":[{},{}],"reach_mix_arm_l":{{"keys":[[1,0,"linear"],[2,1]]}},"lean":0"#,
+                    to[0], to[1]
+                ),
+                "",
+            );
+            // (Its wrist: nothing says where its palm is.)
+            let hand = |t: f64| spot(&r, "hand_l", [-21.0, -95.0], t);
+            let (from, goal) = (hand(1.0), hand(2.0));
+            close(goal, to, 1.5);
+            let way = sub(goal, from);
+            let mut last = [hand(0.98), hand(1.0)];
+            for k in 1..=60 {
+                let p = hand(1.0 + k as f64 / 60.0);
+                let d = sub(p, from);
+                let off = (d[0] * way[1] - d[1] * way[0]).abs() / length(way);
+                assert!(off < 9.0, "{to:?}: {off} beside its way at {k}");
+                // (At one pace, but for a hand that turns on its wrist.)
+                let jolt = length(sub(add(p, last[0]), [2.0 * last[1][0], 2.0 * last[1][1]]));
+                assert!(k == 1 || jolt < 2.5, "{to:?}: {jolt} at {k}");
+                last = [last[1], p];
+            }
+        }
+    }
+
+    /// A sleeve drawn once for a forearm we see along, and once for one that
+    /// points to us; a cuff on it is as long as it looks.
+    #[test]
+    fn a_bone_shows_only_while_it_points_to_us() {
+        let more = r#"{"id":"short","parent":"fore_l","pivot":[-20,-122],"source":"a","shows":"short"},
+            {"id":"long","parent":"fore_l","pivot":[-20,-122],"source":"a","shows":"long"}"#;
+        let shown = |to: Option<P>| {
+            let to = to.map_or(String::new(), |[x, y]| format!(r#""reach_arm_l":[{x},{y}],"lean":0"#));
+            let r = front(&to, more);
+            let looks = turned_so(&r, "fore_l", 0.0).1;
+            // (On its joint, it is as long as that looks.)
+            for id in ["short", "long"] {
+                close(
+                    spot(&r, id, [-21.0, -95.0], 0.0),
+                    spot(&r, "fore_l", [-21.0, -95.0], 0.0),
+                    1e-9,
+                );
+            }
+            let all = r.at(0.0);
+            (looks, all[all.len() - 4..].to_vec())
+        };
+        let (looks, long) = shown(None);
+        assert!(
+            (looks - 1.0).abs() < 1e-9 && long == [0.0, 0.0, 1.0, 1.0],
+            "{looks} {long:?}"
+        );
+        let (looks, short) = shown(Some([478.0, 672.0]));
+        assert!(
+            looks < 0.45 && short[..2] == [1.0, looks] && short[2..] == [0.0, 0.0],
+            "{looks} {short:?}"
+        );
+        // A word there is none of is said.
+        let (_, bad) = facing(
+            "",
+            r#"{"id":"cuff","parent":"fore_l","pivot":[-20,-122],"source":"a","shows":"tall"}"#,
+        );
+        assert!(bad[0].error && bad[0].why.contains("ahead"), "{:?}", bad[0].why);
     }
 
     #[test]

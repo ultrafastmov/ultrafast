@@ -127,6 +127,45 @@ fn what_a_figure_is_given_is_in_its_hand_and_on_its_head() {
     }
 }
 
+/// A thing it is told to hold is in its hand as one it is given is, though only
+/// its component says how that hand faces, not the figure's bone.
+#[test]
+fn a_hand_faces_as_its_component_says() {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    for i in man["nodes"]["figure"]["items"].as_array_mut().unwrap() {
+        i.as_object_mut().unwrap().remove("angle");
+    }
+    for (side, x) in [("near", 40), ("far", 20)] {
+        let on = format!("figure#hand_{side}");
+        man["points"][format!("hand_{side}")] = json!({"on": on, "at": [x, -190], "angle": 0});
+    }
+    let doc = film(
+        json!({
+            "cup1": {"op": "cup"}, "cup2": {"op": "cup"},
+            "a": {"op": "person", "inputs": {"holds": "cup1"}},
+            "b": {"op": "person", "items": [{"do": "hold", "what": "cup2"}]},
+            "out": {"op": "over", "inputs": ["a", "b", "cup2"]},
+        }),
+        parts,
+    );
+    let flat = laid(&doc);
+    for (man, cup) in [("a", "cup1/c"), ("b", "cup2/c")] {
+        // Upright, the thumb up along it, the fingers ahead.
+        let at = |id: &str, p: P| lands_by(&flat, id, &format!("{man}/"), p, 1.0);
+        let up = |a: P, b: P| [b[0] - a[0], b[1] - a[1]];
+        assert!(
+            far(up(at(cup, [0.0, 0.0]), at(cup, [0.0, -10.0])), [0.0, -10.0]) < 1e-6,
+            "{man}"
+        );
+        let hand = format!("{man}/hand");
+        assert!(
+            far(up(at(&hand, [40.0, -190.0]), at(&hand, [50.0, -190.0])), [0.0, -10.0]) < 1e-6,
+            "{man}"
+        );
+    }
+}
+
 /// A hat that was scaled as its wearer is, by hand, is as large as one that
 /// was not; one that is scaled otherwise is that much larger.
 #[test]
@@ -601,6 +640,114 @@ fn what_a_figure_takes_is_drawn_in_its_hand_for_as_long() {
     assert!(order(&flat, "bob/figure/__figure", "mug/c", "bob/body").is_lt());
 }
 
+/// What is had elsewhere on an arm than in its hand (a shield) goes there from
+/// the hand as it is taken, what lies on the ground gets up in the hand, and
+/// both go back that way to be left: nothing jumps.
+#[test]
+fn what_is_taken_and_left_does_not_jump() {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    man["points"]["shield_near"] = json!({"on": "figure#fore_near", "at": [40, -232], "angle": 0});
+    let items = man["nodes"]["figure"]["items"].as_array_mut().unwrap();
+    let hand = items.iter().position(|i| i["id"] == "hand_near").unwrap();
+    items.insert(
+        hand + 1,
+        json!({"id": "before", "slot": "shield_near", "source": "$holds"}),
+    );
+    parts["shield"] = json!({"output": "c", "nodes": {"c": art()}, "held": "shield",
+        "points": {"grip": {"at": [0, -60], "angle": -90}, "foot": [0, 0]}});
+    parts["rake"] = json!({"output": "c", "nodes": {"c": art()}, "held": "staff",
+        "points": {"grip": {"at": [0, -150], "angle": -90}, "top": [0, -200], "foot": [0, 0]}});
+    for (thing, grip, at, turned) in [
+        ("shield", -60.0, [790.0, 810.0], 0.0),
+        ("rake", -150.0, [720.0, 880.0], 75.0),
+        ("rake", -150.0, [830.0, 900.0], -12.0),
+    ] {
+        let doc = film(
+            json!({
+                "it": {"op": thing},
+                "put": {"op": "transform", "inputs": {"source": "it"},
+                    "params": {"anchor": [0, 0], "position": at, "rotation": turned}},
+                "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
+                    {"do": "pick_up", "what": "put", "at": 1.5}, {"do": "put_down", "to": [820, 900], "at": 4}]},
+                "out": {"op": "over", "inputs": ["man", "put"]},
+            }),
+            parts.clone(),
+        );
+        let said = misses(&doc, Path::new("."));
+        assert!(said.is_empty(), "{thing} {turned}: {said:?}");
+        let flat = laid(&doc);
+        let ways = ["put/__held", "man/figure/__slot", "man/figure/before"];
+        // (Four times a frame: how fast it goes is no jump.)
+        let along: Vec<[P; 2]> = (240..1100)
+            .map(|k| {
+                let t = k as f64 / 240.0;
+                let way = ways.into_iter().find(|w| shows(&flat, "it/c", w, t)).unwrap();
+                [[0.0, grip], [0.0, 0.0]].map(|p| lands_by(&flat, "it/c", way, p, t))
+            })
+            .collect();
+        let steps = |k: usize| along.windows(2).map(move |w| far(w[0][k], w[1][k]));
+        let (grips, feet) = (steps(0).fold(0.0, f64::max), steps(1).fold(0.0, f64::max));
+        assert!(grips < 8.0 && feet < 8.0, "{thing} {turned}: {grips} {feet}");
+    }
+}
+
+/// A hand touches a thing with its finger, whatever it holds, and takes hold
+/// of a handle; its owner is told how it is meanwhile.
+#[test]
+fn a_hand_touches_with_its_finger() {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    man["points"]["finger_near"] = json!({"on": "figure#hand_near", "at": [36, -176], "angle": 0});
+    man["points"]["finger_far"] = json!({"on": "figure#hand_far", "at": [16, -176], "angle": 0});
+    for (setting, shown) in [("point_near", "skull"), ("fist_near", "body"), ("point_far", "fingers")] {
+        man["params"][setting] = json!(0);
+        man["nodes"][shown]["params"]["opacity"] = json!({"expr": format!("0.2 + 0.8 * ${setting}")});
+    }
+    let items = man["nodes"]["figure"]["items"].as_array_mut().unwrap();
+    items.push(json!({"id": "more", "parent": "head", "source": "fingers"}));
+    let wall = json!({"switch": [0, 0], "door_handle": [40, 60]});
+    parts["wall"] = json!({"output": "c", "nodes": {"c": art()}, "points": wall});
+    for side in [1.0, -1.0] {
+        let (x, back) = (900.0 + side * 130.0, side < 0.0);
+        let doc = film(
+            json!({
+                "cup1": {"op": "cup"},
+                "wall": {"op": "transform", "inputs": {"source": "w"},
+                    "params": {"anchor": [0, 0], "position": [x, 560], "scale": [side, 1]}},
+                "w": {"op": "wall"},
+                "man": {"op": "person", "inputs": {"holds": "cup1"}, "params": {"position": [900, 900], "flip": back},
+                    "items": [{"do": "touch", "to": "wall.switch", "at": 1, "until": 2},
+                        {"do": "touch", "to": "wall.door_handle", "at": 3, "until": 4},
+                        {"do": "touch", "to": "wall.switch", "arm": "far", "at": 5, "until": 5.5}]},
+                "out": {"op": "over", "inputs": ["wall", "man"]},
+            }),
+            parts.clone(),
+        );
+        let bad = misses(&doc, Path::new("."));
+        assert!(bad.is_empty(), "{bad:?}");
+        let flat = laid(&doc);
+        let finger = lands(&flat, "man/hand", [36.0, -176.0], 1.5);
+        assert!(far(finger, [x, 560.0]) < 0.5, "{finger:?}");
+        let palm = lands(&flat, "man/hand", [40.0, -190.0], 3.5);
+        assert!(far(palm, [x + side * 40.0, 620.0]) < 0.5, "{palm:?}");
+        let other = lands_by(&flat, "man/far", "hand_far", [16.0, -176.0], 5.2);
+        assert!(far(other, [x, 560.0]) < 0.5, "{other:?}");
+        let how = |id: &str, t: f64| flat.doc.nodes[&format!("man/{id}")].params["opacity"].eval(t).unwrap()[0];
+        for (t, told) in [
+            (0.0, [0.2, 0.2, 0.2]),
+            (1.5, [1.0, 0.2, 0.2]),
+            (3.5, [0.2, 1.0, 0.2]),
+            (5.2, [0.2, 0.2, 1.0]),
+        ] {
+            assert_eq!(["skull", "body", "fingers"].map(|id| how(id, t)), told, "at {t}");
+        }
+        // (It has its cup all the while.)
+        let grip = lands(&flat, "cup1/c", [0.0, -8.0], 1.5);
+        assert!(far(grip, lands(&flat, "man/hand", [40.0, -190.0], 1.5)) < 1e-6);
+    }
+}
+
 /// (A cap it could wear, and doesn't, is left out of it.)
 #[test]
 fn a_figure_with_something_hidden_takes_things_too() {
@@ -824,6 +971,82 @@ fn a_spoon_goes_to_a_mouth_from_the_front() {
     }
 }
 
+/// From the front a cup is before the mouth of who drinks from it, upright, the
+/// middle of its rim at the lips (a fruit its own middle); from the side its
+/// edge is at them. To somebody else's mouth it goes by its edge.
+#[test]
+fn a_cup_is_before_the_mouth_of_one_who_faces_us() {
+    let mut parts = parts();
+    parts["glass"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup",
+        "points": {"grip": {"at": [0, -30], "angle": -90}, "foot": [0, 0], "middle": [0, -30],
+            "rim": [0, -60], "mouth": {"at": [12, -60], "angle": 0}}});
+    parts["fruit"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup",
+        "points": {"grip": {"at": [0, -10], "angle": -90}, "middle": [0, -14], "mouth": [9, -16]}});
+    // (200 px tall, its hands beside its hips.)
+    let mut items = vec![
+        json!({"id": "torso", "source": "body", "pivot": [0, -100], "tip": [0, -150]}),
+        json!({"id": "head", "parent": "torso", "source": "skull", "pivot": [0, -157]}),
+    ];
+    for (side, x) in [("near", -1.0), ("far", 1.0)] {
+        let mut bone = |id: &str, on: &str, at: [f64; 2], more: Json| {
+            let mut all = json!({"id": format!("{id}_{side}"), "source": "arm", "pivot": [x * at[0], at[1]],
+                "parent": if on == "torso" { on.to_string() } else { format!("{on}_{side}") }});
+            all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            items.push(all);
+        };
+        bone("leg", "torso", [10.0, -100.0], json!({"leg": side}));
+        bone("shin", "leg", [10.0, -52.0], json!({"tip": [x * 10.0, 0]}));
+        bone("arm", "torso", [18.0, -150.0], json!({"arm": side}));
+        bone("fore", "arm", [20.0, -122.0], json!({}));
+        bone(
+            "hand",
+            "fore",
+            [21.0, -95.0],
+            json!({"tip": [x * 21.0, -87], "angle": 90}),
+        );
+    }
+    items.push(json!({"id": "in_near", "slot": "grip_near hand_near", "source": "$holds"}));
+    let mut faces = person();
+    faces["nodes"]["figure"] = json!({"op": "rig", "params": {"view": "front"}, "items": items});
+    faces["params"] = json!({});
+    faces["inputs"] = json!(["holds"]);
+    faces["optional"] = json!(["holds"]);
+    faces["points"] = json!({
+        "grip_near": {"on": "figure#hand_near", "at": [-21, -87], "angle": 0},
+        "grip_far": {"on": "figure#hand_far", "at": [21, -87], "angle": 180},
+        "mouth": {"on": "figure#head", "at": [0, -165]},
+    });
+    parts["faces"] = faces;
+    let drinks = json!([{"do": "bring", "to": "mouth", "at": 2, "until": 3}]);
+    let doc = film(
+        json!({
+            "one": {"op": "glass"}, "other": {"op": "glass"}, "third": {"op": "glass"}, "apple": {"op": "fruit"},
+            "a": {"op": "faces", "inputs": {"holds": "one"}, "params": {"position": [300, 900]}, "items": drinks},
+            "b": {"op": "person", "inputs": {"holds": "other"}, "params": {"position": [600, 900]}, "items": drinks},
+            "c": {"op": "faces", "inputs": {"holds": "third"}, "params": {"position": [350, 900]},
+                "items": [{"do": "bring", "to": "a.mouth", "at": 2, "until": 3}]},
+            "d": {"op": "faces", "inputs": {"holds": "apple"}, "params": {"position": [800, 900]}, "items": drinks},
+            "out": {"op": "over", "inputs": ["a", "b", "c", "d"]},
+        }),
+        parts,
+    );
+    let flat = laid(&doc);
+    for t in [2.0, 2.5, 3.0] {
+        for (who, thing, y) in [("a", "one", -60.0), ("d", "apple", -14.0)] {
+            let lips = lands(&flat, &format!("{who}/skull"), [0.0, -165.0], t);
+            let [by, foot] = [[0.0, y], [0.0, 0.0]].map(|p| lands(&flat, &format!("{thing}/c"), p, t));
+            assert!(far(by, lips) < 0.5, "{thing}: {by:?} {lips:?} at {t}");
+            assert!(far(foot, [by[0], by[1] - y]) < 1e-3, "{thing}: {foot:?} {by:?}");
+        }
+        let lips = lands(&flat, "b/skull", [18.0, -270.0], t);
+        let edge = lands(&flat, "other/c", [12.0, -60.0], t);
+        assert!(far(edge, lips) < 0.5, "{edge:?} {lips:?} at {t}");
+        let lips = lands(&flat, "a/skull", [0.0, -165.0], t);
+        let edge = lands(&flat, "third/c", [12.0, -60.0], t);
+        assert!(far(edge, lips) < 0.5, "{edge:?} {lips:?} at {t}");
+    }
+}
+
 /// A tool a hand turns with is where it is told once it is brought somewhere,
 /// however far a wrist bends; pointing down, it is had with the thumb up. What
 /// is kept upright leans as far as its holder says.
@@ -867,6 +1090,59 @@ fn a_tool_points_where_it_is_told() {
         }
         let lean = way("cup1/c", [0.0, 0.0], [10.0, 0.0], 2.0);
         assert!((lean - 25.0).abs() < 1e-6, "{lean}");
+    }
+}
+
+/// What is drawn for the other side is brought there as it is mirrored: a
+/// ladle by its bowl, ahead of the hand, a jug that pours over its lip.
+#[test]
+fn a_mirrored_thing_is_brought_as_it_is_drawn() {
+    let mut parts = parts();
+    let flips = |points: Json, held: &str| {
+        json!({"output": "o", "params": {"flip": false}, "held": held, "points": points, "nodes": {"c": art(),
+            "o": {"op": "transform", "inputs": {"source": "c"},
+                "params": {"anchor": [0, 0], "scale": {"expr": ["1 - 2 * $flip", "1"]}}}}})
+    };
+    parts["ladle"] = flips(
+        json!({"grip": {"at": [60, 0], "angle": 180}, "tip": {"at": [0, 0], "angle": 180}, "foot": [0, 0]}),
+        "tool",
+    );
+    parts["jug"] = flips(
+        json!({"grip": {"at": [-20, -30], "angle": -90}, "lip": [15, -50], "foot": [0, 0]}),
+        "cup",
+    );
+    for side in [1.0, -1.0] {
+        let doc = film(
+            json!({
+                "ladle1": {"op": "ladle", "params": {"flip": true}}, "jug1": {"op": "jug", "params": {"flip": true}},
+                "man": {"op": "person", "inputs": {"holds": "ladle1", "holds_far": "jug1"},
+                    "params": {"position": [900, 900], "flip": side < 0.0},
+                    "items": [{"do": "bring", "by": "tip", "to": [900.0 + side * 150.0, 740], "at": 1, "until": 3},
+                        {"do": "bring", "by": "lip", "arm": "far", "to": [900.0 + side * 60.0, 720], "at": 1, "until": 3}]},
+                "out": {"op": "over", "inputs": ["man"]},
+            }),
+            parts.clone(),
+        );
+        let flat = laid(&doc);
+        let at = |id: &str, p: P| lands(&flat, id, p, 2.0);
+        let (bowl, grip, up) = (
+            at("ladle1/c", [0.0; 2]),
+            at("ladle1/c", [60.0, 0.0]),
+            at("ladle1/c", [0.0, -10.0]),
+        );
+        assert!(far(bowl, [900.0 + side * 150.0, 740.0]) < 0.5, "{bowl:?}");
+        assert!((side * (bowl[0] - grip[0]) - 60.0).abs() < 1e-6 && (bowl[1] - up[1] - 10.0).abs() < 1e-6);
+        // (Its handle is ahead of its lip: it pours toward its holder.)
+        let (lip, grip, foot) = (
+            at("jug1/c", [15.0, -50.0]),
+            at("jug1/c", [-20.0, -30.0]),
+            at("jug1/c", [0.0; 2]),
+        );
+        assert!(far(lip, [900.0 + side * 60.0, 720.0]) < 0.5, "{lip:?}");
+        assert!(
+            side * (grip[0] - lip[0]) > 0.0 && side * (foot[0] - lip[0]) > 40.0,
+            "{grip:?} {foot:?}"
+        );
     }
 }
 
@@ -1024,6 +1300,28 @@ fn a_thing_for_two_hands_is_in_both() {
     );
 }
 
+/// Bent down over what it has, straight below its shoulders, its other hand
+/// gets as near to that as it can: only of one who stands upright is that a
+/// thing the one hand has down by its side.
+#[test]
+fn both_hands_have_what_is_below_one_who_bends_down() {
+    for side in [1.0, -1.0] {
+        for lean in [50.0, 60.0, 70.0] {
+            let doc = stage(json!({
+                "bag": {"op": "sack"},
+                "man": {"op": "person", "inputs": {"holds": "bag"}, "params": {"position": [900, 900],
+                    "flip": side < 0.0, "turn_torso": lean, "turn_arm_near": 10.0 - lean, "turn_fore_near": -20}},
+                "out": {"op": "over", "inputs": ["man"]},
+            }));
+            let flat = laid(&doc);
+            let palm = lands_by(&flat, "man/far", "hand_far", [20.0, -190.0], 1.0);
+            let grip = lands(&flat, "bag/c", [20.0, -10.0], 1.0);
+            // (Its arm is that much too short.)
+            assert!(far(palm, grip) < 25.0, "{} at {lean}", far(palm, grip));
+        }
+    }
+}
+
 /// The same for what it is given on an input, wherever it stands; and what its
 /// other hand has stays there.
 #[test]
@@ -1106,10 +1404,12 @@ fn a_figure_knows_what_it_wears() {
     parts["person"]["params"]["wears_head"] = json!(0);
     let bare = json!({"expr": "1 - step(0.5, $wears_head)"});
     parts["person"]["nodes"]["skull"]["params"]["opacity"] = bare;
+    parts["comb"] = parts["hat"].clone();
+    parts["comb"]["points"]["hair"] = json!([0, 0]);
     let hair = |on_head: &str, holds: Json, times: &[f64]| {
         let doc = film(
             json!({
-                "hat1": {"op": "hat"}, "stone1": {"op": "stone"},
+                "hat1": {"op": "hat"}, "stone1": {"op": "stone"}, "comb1": {"op": "comb"},
                 "man": {"op": "person", "inputs": if on_head.is_empty() { json!({}) } else { json!({"on_head": on_head}) }},
                 "on": {"op": "snap", "items": holds},
                 "out": {"op": "over", "inputs": {"bg": "man", "fg": "hat1"}},
@@ -1130,6 +1430,8 @@ fn a_figure_knows_what_it_wears() {
     // What lies on its head by another point of its own isn't worn.
     let lies = json!([{"what": "stone1.grip", "to": "man.head"}]);
     assert_eq!(hair("", lies, &[0.0, 2.0]), [1.0, 1.0]);
+    // A comb sits in the hair, that stays.
+    assert_eq!(hair("comb1", json!([]), &[0.0, 2.0]), [1.0, 1.0]);
 }
 
 /// What has a thing turns it, and it is told how far: what falls out of a jug
@@ -1303,8 +1605,52 @@ fn a_page_is_turned_to_its_reader() {
         let all = ["book1", "book2", "book4", "shield1", "shield2", "peel1"].map(|id| side(id, t));
         assert_eq!(all, [1.0, 0.0, 0.4, 2.0, 0.0, 0.5], "at {t}");
     }
-    let taken = [0.5, 1.0, 1.14, 1.3, 2.7, 2.86, 3.0, 4.0].map(|t| side("book3", t));
-    assert_eq!(taken, [0.0, 0.0, 0.5, 1.0, 1.0, 0.5, 0.0, 0.0]);
+    let taken = [0.5, 1.0, 1.9, 2.1, 3.0, 4.0].map(|t| side("book3", t));
+    assert_eq!(taken, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+    // (Little at first, near where it lies.)
+    for t in [1.14, 2.86] {
+        assert!((0.1..0.4).contains(&side("book3", t)), "{t}: {}", side("book3", t));
+    }
+}
+
+/// Letters on what a figure has are read whichever way that faces. What one
+/// takes that faces the other way lies as it will have it, and doesn't turn
+/// round then; passed on to one that faces it, it does.
+#[test]
+fn what_is_worn_back_to_front_is_upright() {
+    // A hat, a feather in it ahead, and a pouch on a belt that hangs aslant.
+    let mut parts = parts();
+    let flips = || {
+        json!({"op": "transform", "inputs": {"source": "c"}, "params": {
+        "anchor": [0, 0], "position": [0, 0], "scale": {"expr": ["1 - 2 * $flip", "1"]}}})
+    };
+    let worn = |points: Json| {
+        json!({"output": "all", "params": {"flip": false}, "points": points, "sizes": {"head": 30},
+            "nodes": {"c": art(), "all": flips()}})
+    };
+    parts["hat"] = worn(json!({"head": {"at": [0, 12], "angle": 0}}));
+    parts["pouch"] = worn(json!({"head": {"at": [0, 12], "angle": 20}}));
+    for (thing, aslant) in [("hat", 0.0), ("pouch", 20f64)] {
+        for (flip, faces) in [(false, false), (true, false), (false, true), (true, true)] {
+            let doc = film(
+                json!({"it": {"op": thing, "params": {"flip": flip}},
+                    "man": {"op": "person", "inputs": {"on_head": "it"}, "params": {"position": [700, 900], "flip": faces}},
+                    "out": {"op": "opacity", "inputs": {"source": "man"}}}),
+                parts.clone(),
+            );
+            let flat = laid(&doc);
+            let at = |p: P| lands(&flat, "it/c", p, 0.0);
+            let skull = lands(&flat, "man/skull", [0.0, -280.0], 0.0);
+            assert!(far(at([0.0, 12.0]), skull) < 1e-6, "{thing} {flip} {faces}");
+            // (Drawn twice as large: it is made for a head half that.)
+            let (o, x, y) = (at([0.0, 0.0]), at([10.0, 0.0]), at([0.0, 10.0]));
+            let ahead = if flip == faces { 1.0 } else { -1.0 };
+            let (s, c) = aslant.to_radians().sin_cos();
+            let off = |p: P, to: P| far([p[0] - o[0], p[1] - o[1]], [to[0] * 20.0, to[1] * 20.0]);
+            assert!(off(x, [ahead * c, -s]) < 1e-6, "{thing} {flip} {faces}: {x:?} of {o:?}");
+            assert!(off(y, [ahead * s, c]) < 1e-6, "{thing} {flip} {faces}: {y:?} of {o:?}");
+        }
+    }
 }
 
 #[test]
@@ -1350,9 +1696,6 @@ fn a_part_of_a_thing_knows_when_that_is_mirrored() {
     }
 }
 
-/// Letters on what a figure has are read whichever way that faces. What one
-/// takes that faces the other way lies as it will have it, and doesn't turn
-/// round then; passed on to one that faces it, it does.
 #[test]
 fn a_thing_knows_when_it_is_mirrored() {
     let mut parts = parts();
@@ -1392,7 +1735,7 @@ fn a_thing_knows_when_it_is_mirrored() {
         let t = k as f64 / 60.0;
         // (How wide it is seen.)
         let wide = |id: &str| at(id, 10.0, t)[0] - at(id, 0.0, t)[0];
-        let sides = [("book1", t >= 2.0), ("book2", t < 3.145), ("book3", false)];
+        let sides = [("book1", t >= 2.0), ("book2", t < 3.175), ("book3", false)];
         for (book, mirrored) in sides {
             let (cover, words) = (wide(&format!("{book}/c")), wide(&format!("{book}/words")));
             assert_eq!(cover < 0.0, mirrored, "{book} at {t}: {cover}");

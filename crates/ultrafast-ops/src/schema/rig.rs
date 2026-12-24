@@ -262,9 +262,9 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "shows",
-                "enum(ahead|aside)",
+                "enum(ahead|aside|short|long)",
                 "",
-                "a bone of an arm of a figure seen from behind: `ahead`, only while what it does has that hand before its body (its forearm again, drawn before that body); `aside`, only while it hasn't",
+                "a bone of an arm, only at times. Of a figure seen from behind: `ahead`, while what it does has that hand before its body (its forearm again, drawn before that body); `aside`, while it hasn't. Of one that faces us: `short`, while the bone looks less than half as long as it is, pointing to us (its forearm again, drawn under its hand); `long`, while it doesn't",
             ),
             (
                 "stands",
@@ -316,9 +316,9 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "do",
-                "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
+                "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|touch|put_down|throw|startle|climb)",
                 "",
-                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks). Or the name of one of its poses: it is in that by `at`, as far as `size` says, until `until` (`{do: bow, at: 1, until: 2}`)",
+                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks); `touch`: the same with a fingertip, whatever the hand holds, or its hand closed round a handle. Or the name of one of its poses: it is in that by `at`, as far as `size` says, until `until` (`{do: bow, at: 1, until: 2}`)",
             ),
             (
                 "at",
@@ -343,14 +343,14 @@ pub(super) const OPS: &[OpSchema] = &[
             (
                 "what",
                 "text",
-                "put_down, throw, bring: what that hand has",
+                "put_down, throw, bring: what that hand has; pick_up, hold: the thing `to` names",
                 "a `do`: the thing, or a point of it (`log.grip`): it is stuck to the hand until that lets go. A thing whose component says how it is `held` is named alone: the hand has it by its `grip` (both do, when it has a `grip_far`) and it is put down by the point that goes there (a hat's `head` on a head), else by its `foot`",
             ),
             (
                 "to",
                 "text|number[]",
                 "pick_up: where `what` is; sit: a seat right behind it; on the ground: where it stands",
-                "walk: where it goes: a place [x, y] (or its x), a point people stand at (`house.door`, `yard.gate`: up a step when that is on one), or a thing by its name alone: its door, or beside it; before a seat it sits down on next; to somebody, as far as one stands to talk; to any other point (`shelf.top`) as near as a hand needs. turn: left, right, around, or what it turns to. Any other `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A point of its own needs no more than its name (`mouth`)",
+                "walk: where it goes: a place [x, y] (or its x), a point people stand at (`house.door`, `yard.gate`: up a step when that is on one), or a thing by its name alone: its door, or beside it; before a seat it sits down on next; to somebody, as far as one stands to talk; to any other point (`shelf.top`) as near as a hand needs. turn: left, right, around, or what it turns to. Any other `do`: a point, by name or [x, y]: the top of the seat, the ground or bed under its hips (squat: under its feet), the thing it takes, where its hand leaves or brings it, where what it throws lands, what startles it, the highest hold of what it climbs (x: its near side; a second climb goes on from there). A thing that stands in a scene is named as if it were the film's own (`yard.wheel`: sit at its seat, touch its handle, walk to where one stands at it). A point of its own needs no more than its name (`mouth`)",
             ),
             (
                 "along",
@@ -362,7 +362,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "by",
                 "text",
                 "the point that goes there",
-                "bring: the point of what it holds that gets there (`lip`, `tip`)",
+                "bring: the point of what it holds that gets there (`lip`, `tip`); with nothing in it, or `touch`: the point of the arm itself (`finger`, `hand`)",
             ),
             (
                 "turn",

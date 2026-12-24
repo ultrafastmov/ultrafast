@@ -29,6 +29,9 @@ const SOFT: f64 = 0.1;
 /// How much more a hand ahead or below keeps its elbow on its usual side than
 /// one behind (see [`Supple::side`]).
 const USUAL: f64 = 0.57;
+/// And one that is kept turned, for its elbow to be where its forearm points
+/// as it does.
+const KEPT: f64 = 0.6;
 /// How near its shoulder a hand is, of the length of its arm, that has its arm
 /// folded, and from where on it folds.
 const FOLDED: f64 = 0.05;
@@ -103,8 +106,9 @@ impl Supple {
     /// Which side of the way to its hand an elbow is on: 1 the one it `bend`s
     /// to, -1 the other, between them toward us; and which way it goes as the
     /// hand comes to its shoulder: 1 down, -1 up. `to`: its hand, from its
-    /// shoulder; `long`: the length of the arm; `arm`: near or far.
-    fn side(&self, arm: usize, to: P, long: f64, bend: f64, t: f64) -> [f64; 2] {
+    /// shoulder; `long`: the length of the arm; `arm`: near or far; `kept`: the
+    /// way that hand is kept pointing, and how much.
+    fn side(&self, arm: usize, to: P, long: f64, bend: f64, kept: Option<(P, f64)>, t: f64) -> [f64; 2] {
         let usual = -bend.signum();
         let told = self.told.get(arm).and_then(|p| p.as_ref()?.eval(t)?.first().copied());
         if let Some(told) = told {
@@ -119,17 +123,28 @@ impl Supple {
         // that is above: only a hand well behind has it on the other side. One
         // near its shoulder has it turn as it goes round that, not at once.)
         let (c, s) = (to[0] / far, to[1] / far);
-        let suits = c + USUAL * s * s;
+        // (A hand kept with its fingers ahead has it behind longer.)
+        let kept = kept.map_or(0.0, |([x, y], much)| KEPT * much * (s * x - c * y).max(0.0));
+        let suits = c + USUAL * s * s + kept;
         let near = far / long.max(1e-9);
-        let soft = 0.2 + 0.8 * (1.0 - smooth(near / 0.5));
+        let soft = 0.4 + 0.6 * (1.0 - smooth(near / 0.5));
         [usual * ((suits / soft).clamp(-1.0, 1.0) * FRAC_PI_2).sin(), 1.0]
     }
 
-    /// The two bones of an arm from its shoulder, `from`, to what its hand
-    /// goes to: how they go, and how long they are drawn. `upper`: its elbow
+    /// The two bones of an arm from its shoulder, `from`, to where its wrist or
+    /// a point beyond that goes, `to`: how they go, and how long they are drawn.
+    /// Its elbow is where that suits its hand at `by`. `upper`: its elbow
     /// from its shoulder at rest; `lower`: its wrist from its elbow, and what
-    /// goes there from its wrist.
-    pub fn bent(&self, arm: usize, [from, to]: [P; 2], upper: P, lower: [P; 2], bend: f64, t: f64) -> Bent {
+    /// goes there from its wrist; `kept` as [`Supple::side`] has it.
+    pub fn bent(
+        &self,
+        arm: usize,
+        [from, to, by]: [P; 3],
+        upper: P,
+        lower: [P; 2],
+        (bend, kept): (f64, Option<(P, f64)>),
+        t: f64,
+    ) -> Bent {
         let d = sub(to, from);
         let whole = add(lower[0], lower[1]);
         let (a, b) = (length(upper), length(whole));
@@ -137,7 +152,7 @@ impl Supple {
         let long = [a * more, b * more];
         let [a, b] = long;
         let (way, top, bottom) = two_bones(from, to, a, b, bend);
-        let [side, down] = self.side(arm, d, a + b, bend, t);
+        let [side, down] = self.side(arm, sub(by, from), a + b, bend, kept, t);
         // (The way to a hand that goes by its shoulder turns round at once: a
         // free elbow doesn't go with that, it hangs, as that of a folded arm.)
         let near = length(d) / (a + b).max(1e-9);
@@ -277,6 +292,55 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_hand_kept_level_has_its_palm_there_however_its_forearm_goes() {
+        let of = |to: P, turn: i32| {
+            let n = format!(
+                r#"{{"op":"rig","params":{{{SUPPLE},"lean":0,"rise":0,"reach_arm":[{},{}],
+                "reach_at_hand":[2,-126],"level_arm":[{turn},1]}},"items":[
+                {{"id":"hips","pivot":[0,-160]}},{{"id":"torso","parent":"hips","pivot":[0,-160]}},
+                {{"id":"arm","parent":"torso","pivot":[0,-250],"source":"a"}},
+                {{"id":"fore","parent":"arm","pivot":[3,-196],"source":"a"}},
+                {{"id":"hand","parent":"fore","pivot":[0,-144],"tip":[2,-126],"source":"a"}}]}}"#,
+                to[0], to[1]
+            );
+            let (rig, bad) = Rig::of(&serde_json::from_str(&n).unwrap());
+            assert!(bad.is_empty(), "{bad:?}");
+            let r = rig.unwrap();
+            let (wrist, palm) = (
+                spot(&r, "hand", [0.0, -144.0], 0.0),
+                spot(&r, "hand", [2.0, -126.0], 0.0),
+            );
+            (palm, spot(&r, "arm", [3.0, -196.0], 0.0), angle(sub(palm, wrist)))
+        };
+        // Right round its shoulder, 3 degrees at a time.
+        for far in [25.0, 45.0, 70.0, 100.0, 118.0] {
+            for turn in [-90, -150, 0, 60] {
+                let mut last: Option<(P, f64)> = None;
+                for deg in (-90..=270).step_by(3) {
+                    let a = (deg as f64).to_radians();
+                    let to = [far * a.cos(), -250.0 + far * a.sin()];
+                    let (palm, elbow, points) = of(to, turn);
+                    let off = length(sub(palm, to));
+                    assert!(off < 0.6, "{turn} {far} {deg}: {off}");
+                    // Its fingers ahead, ahead or below and a little behind it:
+                    // neither its elbow nor its hand goes there at once.
+                    if let Some((was, pointed)) = last.filter(|_| turn == -90 && far > 40.0 && deg <= 129) {
+                        let (jump, by) = (length(sub(elbow, was)), toward(pointed, points).abs());
+                        assert!(jump < 11.0 && by < 0.35, "{far} {deg}: {jump} {by}");
+                    }
+                    last = Some((elbow, points));
+                }
+            }
+        }
+        // (As far as its wrist lets it, they are ahead: below it, and beside
+        // it, too.)
+        for (to, off) in [([60.0, -200.0], 0.05), ([0.0, -180.0], 0.05), ([-20.0, -190.0], 0.3)] {
+            let points = of(to, -90).2 - (angle([2.0, 18.0]) - FRAC_PI_2);
+            assert!(points.abs() < off, "{to:?}: {points}");
         }
     }
 

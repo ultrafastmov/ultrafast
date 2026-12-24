@@ -1353,7 +1353,7 @@ fn of_two_places_the_one_on_top_counts() {
                 {"source": "cup"}, {"source": "right", "mode": "screen"}, {"source": "left"}, {"source": "sky", "mode": "multiply"}]}, "out": camera}),
             "left",
         ),
-        // Over its own shadow, in its own place.
+        // Over its own shadow, in its own place: that is no other.
         (
             json!({"soft": {"op": "blur", "inputs": {"source": "left"}}, "out": over(&["soft", "table", "cup"])}),
             "",
@@ -1369,6 +1369,10 @@ fn of_two_places_the_one_on_top_counts() {
             assert!(far(cup, table) < 1e-6, "{more} at {t}: {cup:?} {table:?}");
         }
         let twice = "list#0: `table` is shown in more than one place: `cup` goes by the one on top";
+        if on.is_empty() {
+            assert_eq!(said(places(more), json!({})), Vec::<String>::new());
+            continue;
+        }
         one(&said(places(more.clone()), json!({})), &[twice]);
         let touching = touch(json!([{"what": "cup", "to": "table"}]));
         let found = said(with(places(more), json!({"list": touching})), json!({}));
@@ -1829,6 +1833,36 @@ fn rings_and_two_cameras_are_named() {
         found.iter().any(|s| s.contains("two cameras show `cup_at` at once")),
         "{found:?}"
     );
+}
+
+/// A room shows who is in it once more, in its polished floor and in the shades
+/// they cast, without all they touch: those are no second place, and no second
+/// camera.
+#[test]
+fn a_shadow_and_a_mirror_image_have_nothing_to_say() {
+    let again = |source: &str, position: Json, scale: Json| {
+        json!({"op": "transform", "inputs": {"source": source},
+            "params": {"anchor": [0, 0], "position": position, "scale": scale}})
+    };
+    let holds = json!([
+        {"what": "man.hand_near", "to": "lamp_at", "until": 2},
+        {"what": "cup_at", "at": [0, -8], "to": "man.hand_near", "from": 3, "before": 0.5}]);
+    let nodes = with(
+        scene(snap(holds), json!({})),
+        json!({
+            "lamp": art(), "lamp_at": again("lamp", json!([830, 640]), json!([1, 1])),
+            "crew": over(&["stood"]), "there": {"op": "opacity", "inputs": {"source": "crew"}, "params": {"opacity": 0.9}},
+            "floor": again("crew", json!([0, 1800]), json!([1, -1])),
+            "shade": again("crew", json!([60, 300]), json!([1.2, 0.7])),
+            "wall": {"op": "mask", "inputs": {"source": "lamp", "matte": "shade"}},
+            "out": over(&["floor", "wall", "there", "lamp_at", "cup_at"]),
+        }),
+    );
+    let flat = laid(&film(nodes.clone(), json!({})));
+    let lamp = lands_by(&flat, "lamp", "lamp_at", [0.0, 0.0], 1.0);
+    let hand = lands_by(&flat, "hand", "there", [40.0, -190.0], 1.0);
+    assert!(far(hand, lamp) < 0.5, "{hand:?} {lamp:?}");
+    assert_eq!(said(nodes, json!({})), Vec::<String>::new());
 }
 
 /// The scenes that hold exactly have nothing to say.

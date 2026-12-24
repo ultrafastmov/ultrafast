@@ -13,6 +13,8 @@ use ultrafast_graph::{Flat, Format, Param, Timing};
 
 /// Stretches a message lists one by one.
 const LISTED: usize = 3;
+/// Seconds a second hand may be beside a thing on its way to it, or from it.
+const PASSING: f64 = 0.25;
 
 /// A line's two points.
 struct Pair<'a> {
@@ -49,6 +51,9 @@ struct Way {
     beside: Beside,
     /// When both ends are on screen.
     shows: Shows,
+    /// Those of the ways this is a shadow of, or an image in a mirror: while
+    /// one of them is on screen this doesn't count.
+    images: Vec<usize>,
 }
 
 /// How far up a staff with its foot at `foot` a hand may have it, that usually
@@ -102,12 +107,16 @@ impl<'a> Pair<'a> {
         };
         let mut ways: Vec<Way> = Vec::new();
         let mut others: Vec<(usize, Way)> = Vec::new();
-        for k in 0..laid.seen(&me) {
+        for k in laid.itself_first(&me) {
             let way = |beside: Beside| {
                 let mut both = vec![(me.as_str(), k)];
                 both.extend(other.as_ref().map(|o| (o.as_str(), beside.way)));
-                let shows = laid.shows(&both);
-                Way { mine: k, beside, shows }
+                Way {
+                    mine: k,
+                    beside,
+                    shows: laid.shows(&both),
+                    images: Vec::new(),
+                }
             };
             let when = || moments(&l.hold, clock, &scene.doc.format);
             let all = match &other {
@@ -116,9 +125,12 @@ impl<'a> Pair<'a> {
             };
             let mut all = all.into_iter();
             let Some(first) = all.next() else { continue };
-            let more = all.filter(|b| b.key() != first.key() && lost(&b.theirs).is_none());
+            let image = |b: &Beside| other.as_ref().is_some_and(|o| laid.images(o, first.way, b.way));
+            let more = all.filter(|b| b.key() != first.key() && lost(&b.theirs).is_none() && !image(b));
             others.extend(more.map(|b| (ways.len(), way(b))));
-            ways.push(way(first));
+            let mut first = way(first);
+            first.images = (0..ways.len()).filter(|i| laid.images(&me, ways[*i].mine, k)).collect();
+            ways.push(first);
         }
         let all = |w: &Way| [&w.beside.mine, &w.beside.theirs].into_iter().find_map(|s| lost(s));
         if let Some(why) = ways.iter().find_map(all).or(lost(&by.steps)).or(lost(&to.steps)) {
@@ -154,13 +166,17 @@ impl<'a> Pair<'a> {
         })
     }
 
-    /// Where the two points are in the frame, by each way that shows both.
+    /// The ways that show both at a moment, without shadows and images in
+    /// mirrors of what is there itself.
+    fn seen(&self, when: When) -> impl Iterator<Item = &Way> {
+        let seen: Vec<bool> = self.ways.iter().map(|w| w.seen(when)).collect();
+        let counts = move |(k, w): &(usize, &Way)| seen[*k] && !w.images.iter().any(|i| seen[*i]);
+        self.ways.iter().enumerate().filter(counts).map(|(_, w)| w)
+    }
+
+    /// Where the two points are in the frame, by each of them.
     fn ends(&self, when: When) -> Vec<(P, P)> {
-        self.ways
-            .iter()
-            .filter(|w| w.seen(when))
-            .map(|w| self.by_way(w, when))
-            .collect()
+        self.seen(when).map(|w| self.by_way(w, when)).collect()
     }
 
     fn by_way(&self, w: &Way, when: When) -> (P, P) {
@@ -596,20 +612,29 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     let h = &solved.holds[i];
     pair.slides = h.first.and(h.foot.as_ref()).or(h.slides.as_ref());
     pair.staff = h.first.is_some();
-    pair.brings = l.brings.is_some().then_some((solved, i));
+    pair.brings = (l.brings.is_some() || h.palm.is_some()).then_some((solved, i));
     let mut out: Vec<Problem> = twice(&pair).into_iter().collect();
     let (fmt, fps) = (pair.fmt, pair.fmt.fps);
     let frames = pair.frames();
     let counts = |f: &u64| solved.holding(When::at(fmt.time_of(*f))) == Stand::On(i);
     let told = told(&l.hold.what);
     // (A second hand is there only when it gets near.)
-    let there = |f: &u64| pair.slides.is_none() || solved.taken(i, When::at(fmt.time_of(*f))).1 > 0.5;
+    let there = |f: u64| match pair.slides {
+        Some(_) => solved.taken(i, When::at(fmt.time_of(f))).1,
+        None => 1.0,
+    };
     let apart: Vec<(u64, f64)> = frames
         .iter()
-        .filter(|f| !told && counts(f) && there(f))
+        .filter(|f| !told && counts(f) && there(**f) > 0.5)
         .filter_map(|f| Some((*f, pair.apart(When::at(fmt.time_of(*f)))?)))
         .collect();
-    let off = stretches(&apart, near(&fmt), gap(&frames, fps));
+    let mut off = stretches(&apart, near(&fmt), gap(&frames, fps));
+    // (And it isn't short of it as it lets go, or comes to it, nor for a moment
+    // on the way by so little that nobody sees it.)
+    off.retain(|s| {
+        let has = |(f, px): &(u64, f64)| (s.from..=s.to).contains(f) && *px > 2.0 * near(&fmt) && there(*f) > 0.98;
+        (s.to - s.from) as f64 > PASSING * fps || pair.slides.is_none() || apart.iter().any(has)
+    });
     if let Some(px) = off.iter().map(|s| s.px).reduce(f64::max) {
         let (what, to, when) = (&l.hold.what, pair.to_name(), times(&off, fps));
         out.push(warning(
@@ -625,7 +650,10 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
         ));
     }
     if solved.ways.len() > 1 {
-        let both = |f: &&u64| solved.seen_by(When::at(fmt.time_of(**f))).count() > 1;
+        let both = |f: &&u64| {
+            let keys: BTreeSet<_> = pair.seen(When::at(fmt.time_of(**f))).map(|w| w.beside.key()).collect();
+            keys.len() > 1
+        };
         if let Some(f) = frames.iter().filter(|f| counts(f)).find(both) {
             out.push(warning(
                 &l.hold.id,
@@ -804,7 +832,7 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
     };
     let chain = scene.clock(g, id);
     let fmt = scene.doc.format;
-    let ways: Vec<(Vec<Step>, Shows)> = (0..laid.seen(&top))
+    let ways: Vec<(Vec<Step>, Shows)> = (laid.itself_first(&top).into_iter())
         .map(|k| (laid.steps_over(&top, k, 0), laid.shows(&[(&top, k)])))
         .collect();
     let shown: Vec<u64> = (0..fmt.frame_count())
