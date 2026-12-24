@@ -672,13 +672,18 @@ impl Rig {
         for (b, _) in done.iter().enumerate().filter(|(_, d)| !**d) {
             bad.push(wrong(&out[b].id, "`parent`: these bones hold one another", true));
         }
-        // (An arm drawn again while it is up isn't the next bone of it.)
+        // (An arm drawn again while it is up isn't the next bone of it, nor is
+        // the shawl that hangs from it.)
         let mut child = vec![None; out.len()];
-        for &b in order.iter().filter(|b| out[**b].raised.is_none()) {
-            if let Some(p) = out[b].parent
-                && child[p].is_none()
-            {
-                child[p] = Some(b);
+        for hangs in [false, true] {
+            for &b in &order {
+                if let Some(p) = out[b].parent
+                    && child[p].is_none()
+                    && out[b].raised.is_none()
+                    && (out[b].hang > 0.0) == hangs
+                {
+                    child[p] = Some(b);
+                }
             }
         }
         let mut poses = Vec::new();
@@ -3363,6 +3368,14 @@ mod tests {
             assert_eq!(of(id), Some("arm_near"), "{id}");
         }
         assert_eq!((of("lower"), of("arm_near"), of("torso")), (Some("upper"), None, None));
+        // What hangs from its forearm isn't its hand, wherever it is listed.
+        for at in [2, 4] {
+            let mut n = long.clone();
+            let lace = r#"{"id":"lace","parent":"arm_near_fore","pivot":[0,-60],"tip":[0,-40],"hang":0.9}"#;
+            n.items.insert(at, serde_json::from_str(lace).unwrap());
+            let l = Rig::of(&n).0.unwrap();
+            assert_eq!(l.hand(0), Some("hand"), "{at}");
+        }
         assert_eq!(r.end(r.bone("fore").unwrap()), [0.0, -90.0]);
         assert_eq!(r.end(r.bone("arm").unwrap()), [0.0, -120.0]);
         assert_eq!(r.end(r.bone("head").unwrap()), [0.0, -160.0]);
