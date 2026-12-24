@@ -2966,6 +2966,10 @@ export interface SteamNode {
 
 /** Params of `rig`. */
 export interface RigParams {
+  /** the same of its far hand. Default: [0,0]. */
+  aim_far?: Param<number | [number, number]>;
+  /** the way its near hand points the working end of a tool it has, whatever its arm does (a ladle into a pot, a trowel into the ground, a torch at a wall): degrees (0 ahead, 90 down, -90 up), and how much, 0..1. Default: [0,0]. */
+  aim_near?: Param<number | [number, number]>;
   /** 1: it blinks now and then. Default: 0. */
   blink?: Param<number>;
   /** how much it breathes; 1 is calm. Default: 0. */
@@ -3024,6 +3028,8 @@ export interface RigParams {
   travel?: Param<number>;
   /** Keys matching `^grip_.+$`: grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself. */
   [key: `grip_${string}`]: Param<number>;
+  /** Keys matching `^long_.+$`: long_<bone>: how long it looks, of its length: less for one that points toward us or away (an arm held out to us: .5); a pose may say it too. Default: 1. */
+  [key: `long_${string}`]: Param<number>;
   /** Keys matching `^move_.+$`: move_<bone>: px, with all it holds. Default: [0,0]. */
   [key: `move_${string}`]: Param<number | [number, number]>;
   /** Keys matching `^pose_.+$`: pose_<name>: 0..1, how much of a pose; several add up. Default: 0. */

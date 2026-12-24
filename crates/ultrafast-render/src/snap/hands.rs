@@ -88,6 +88,9 @@ fn faces(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option
 /// The params of a figure that are how far its near and far hand lean what they
 /// keep upright.
 const TILT: [&str; 2] = ["tilt_near", "tilt_far"];
+/// And those that say which way they point the end of a tool they have,
+/// degrees, and how much.
+const AIM: [&str; 2] = ["aim_near", "aim_far"];
 
 /// A line of a list, read: the graph of the list, the thing it moves (none:
 /// it moves an arm, or nothing that is there), and the arm it is stuck to.
@@ -163,11 +166,20 @@ struct Brought {
     upright: bool,
     /// Px it stays off the place.
     shift: Option<Param>,
+    /// Nowhere, that: the figure points it (`tips` is [`AIM`] then), and its
+    /// thumb goes this way along it as it is drawn.
+    aimed: Option<f64>,
 }
 
 impl Brought {
     /// How much it is there, or on its way: 0..1.
     fn there(&self, t: f64) -> f64 {
+        if self.aimed.is_some() {
+            // (Taken, or let go of, it comes round to that and back.)
+            let (come, go) = (ease((t - self.at) / 0.3 + 1.0), ease((t - self.until) / 0.3 + 1.0));
+            let much = self.tips.eval(t).and_then(|v| v.get(1).copied()).unwrap_or(1.0);
+            return much.clamp(0.0, 1.0) * come * (1.0 - go);
+        }
         let (b, a) = (self.before.max(1e-3), self.after.max(1e-3));
         ease((t - self.at + 0.9 * b) / (0.5 * b)) * (1.0 - ease((t - self.until - 0.3 * a) / (0.6 * a)))
     }
@@ -176,6 +188,9 @@ impl Brought {
     /// there.
     fn tips(&self, t: f64) -> f64 {
         let most = self.tips.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
+        if let Some(thumb) = self.aimed {
+            return most - thumb;
+        }
         if !self.upright {
             return most;
         }
@@ -194,6 +209,20 @@ fn ease(x: f64) -> f64 {
 fn leans(tilt: &Option<Param>, t: f64) -> f64 {
     let v = tilt.as_ref().and_then(|p| p.eval(t));
     v.and_then(|v| v.first().copied()).unwrap_or(0.0)
+}
+
+/// Whether [`AIM`] ever points anything.
+fn aims(aim: &Param) -> bool {
+    let much = |v: Vec<f64>| v.get(1).is_none_or(|w| *w > 0.0);
+    aim.is_animated() || aim.eval(0.0).is_some_and(much)
+}
+
+/// The way it points things most of the time, degrees: which way round a hand
+/// has them for that doesn't change as it works.
+fn usual(aim: &Param) -> f64 {
+    let at = |k: usize| aim.eval(0.37 * k as f64).and_then(|v| v.first().copied());
+    let (sum, all) = (0..24).filter_map(at).fold((0.0, 0.0), |(s, n), a| (s + a, n + 1.0));
+    sum / f64::max(all, 1.0)
 }
 
 /// How a hand is turned for what it has, at each moment of its figure's clock:
@@ -265,8 +294,17 @@ impl Tips {
     /// Degrees, at a time of the film.
     pub fn at(&self, film: f64) -> f64 {
         let t = local(&self.own, film);
-        let brought: f64 = self.brings.iter().map(|b| b.tips(t)).sum();
-        brought + leans(&self.tilt, t) * (1.0 - self.there(film))
+        let upright: f64 = (self.brings.iter().filter(|b| b.upright)).map(|b| b.tips(t)).sum();
+        // (What isn't goes from how the one has it to how the next does.)
+        let mut others = self.brings.iter().filter(|b| !b.upright);
+        let first = others.next().map_or((0.0, 0.0), |b| (b.tips(t), b.there(t)));
+        let (turned, _) = others.fold(first, |(was, all), b| {
+            let w = b.there(t);
+            let now = 1.0 - (1.0 - all) * (1.0 - w);
+            let of = if now > 0.0 { w / now } else { 0.0 };
+            (was + (b.tips(t) - was) * of, now)
+        });
+        upright + turned + leans(&self.tilt, t) * (1.0 - self.there(film))
     }
 
     /// How much (0..1) what it has is where it brings it, or on its way.
@@ -582,6 +620,7 @@ impl Hands {
                     upright: used::upright(&kept.word),
                     tips,
                     shift: b.shift.clone(),
+                    aimed: None,
                 }
             };
             let Some((r, by)) = by else {
@@ -642,10 +681,33 @@ impl Hands {
             self.lines.push((g, line, brings));
             all.extend(turns);
         }
-        let has: Vec<Has> = mine.iter().filter_map(has).collect();
-        if has.is_empty() {
+        let mine: Vec<(&Kept, Has)> = (mine.iter())
+            .filter_map(|r| Some((r.turn.as_ref()?, has(r)?)))
+            .collect();
+        if mine.is_empty() {
             return;
         }
+        // (Where it points a tool counts less than where it brings it.)
+        let node = scene.node(g, id);
+        let aim = node.and_then(|n| n.params.get(AIM[side])).filter(|p| aims(p));
+        let aimed = mine
+            .iter()
+            .filter(|(_, h)| h.turns && !h.always)
+            .filter_map(|(kept, h)| {
+                Some(Brought {
+                    at: h.from,
+                    until: h.until,
+                    before: 0.0,
+                    after: 0.0,
+                    over: used::turns_over(&kept.word, usual(aim?)),
+                    upright: false,
+                    tips: aim?.clone(),
+                    shift: None,
+                    aimed: Some(kept.thumb),
+                })
+            });
+        let all: Vec<Brought> = aimed.chain(all).collect();
+        let has: Vec<Has> = mine.into_iter().map(|(_, h)| h).collect();
         let Some(top) = rig.bone(hand).and_then(|b| rig.limb(b)) else {
             return;
         };

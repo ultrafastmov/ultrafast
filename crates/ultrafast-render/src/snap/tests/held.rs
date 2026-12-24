@@ -829,6 +829,52 @@ fn a_tool_points_where_it_is_told() {
     }
 }
 
+/// A figure points a tool it has (`aim_near`) whatever its arm does, its thumb
+/// up when that is down; where it brings it counts more, and it comes back to
+/// that. What a hand keeps upright is not pointed.
+#[test]
+fn a_figure_points_a_tool_it_has() {
+    let mut parts = parts();
+    parts["ladle"] = json!({"output": "c", "nodes": {"c": art()}, "held": "tool",
+        "points": {"grip": {"at": [-20, 0], "angle": 0}, "tip": {"at": [40, 0], "angle": 0}, "foot": [0, 0]}});
+    for side in [1.0, -1.0] {
+        let doc = film(
+            json!({
+                "ladle1": {"op": "ladle"}, "cup1": {"op": "cup"},
+                "man": {"op": "person", "inputs": {"holds": "ladle1", "holds_far": "cup1"},
+                    "params": {"position": [900, 900], "flip": side < 0.0, "aim_near": {"expr": ["80 + 10 * sin(t * 3)", "step(0.5, t)"]},
+                        "aim_far": [80, 1], "turn_arm": {"expr": "-40 + 15 * sin(t * 2)"}},
+                    "items": [{"do": "bring", "by": "tip", "to": [900.0 + side * 90.0, 760], "turn": 10, "at": 3, "until": 4}]},
+                "out": {"op": "over", "inputs": ["man"]},
+            }),
+            parts.clone(),
+        );
+        let flat = laid(&doc);
+        let way = |id: &str, a: P, b: P, t: f64| {
+            let (a, b) = (lands(&flat, id, a, t), lands(&flat, id, b, t));
+            ((b[1] - a[1]).atan2(side * (b[0] - a[0]))).to_degrees()
+        };
+        for t in [1.0, 1.7, 2.2, 6.0] {
+            let along = way("ladle1/c", [-20.0, 0.0], [40.0, 0.0], t);
+            let told = 80.0 + 10.0 * (t * 3.0_f64).sin();
+            assert!((along - told).abs() < 1e-6, "{along} for {told} at {t}");
+            let thumb = way("man/hand", [40.0, -190.0], [50.0, -190.0], t);
+            assert!(thumb < 0.0, "its thumb goes {thumb} at {t}");
+        }
+        let there = way("ladle1/c", [-20.0, 0.0], [40.0, 0.0], 3.5);
+        assert!((there - 10.0).abs() < 1e-6, "{there}");
+        let mut was = way("ladle1/c", [-20.0, 0.0], [40.0, 0.0], 0.6);
+        for k in 37..420 {
+            let is = way("ladle1/c", [-20.0, 0.0], [40.0, 0.0], k as f64 / 60.0);
+            let step = (is - was + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(step.abs() < 25.0, "{step} degrees at frame {k}");
+            was = is;
+        }
+        let cup = way("cup1/c", [0.0, 0.0], [10.0, 0.0], 2.0);
+        assert!(cup.abs() < 1e-6, "{cup}");
+    }
+}
+
 /// What is brought to a place of the name of its own point, both of which say
 /// how they face, turns as if it were stuck there: an earpiece to an ear.
 #[test]

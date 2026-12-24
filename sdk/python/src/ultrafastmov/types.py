@@ -1312,6 +1312,8 @@ class SteamParams(TypedDict, total=False):
 
 class RigParams(TypedDict, total=False):
     """Params of a `rig` node."""
+    aim_far: Union[float, Vec2, Animated, ComponentParam]  # the same of its far hand. Default: [0,0].
+    aim_near: Union[float, Vec2, Animated, ComponentParam]  # the way its near hand points the working end of a tool it has, whatever its arm does (a ladle into a pot, a trowel into the ground, a torch at a wall): degrees (0 ahead, 90 down, -90 up), and how much, 0..1. Default: [0,0].
     blink: Union[float, Animated, ComponentParam]  # 1: it blinks now and then. Default: 0.
     breathe: Union[float, Animated, ComponentParam]  # how much it breathes; 1 is calm. Default: 0.
     dangle: Union[float, Animated, ComponentParam]  # 0..1: its legs swing where they hang from a seat that is high for it (nowhere else). Default: 0.
