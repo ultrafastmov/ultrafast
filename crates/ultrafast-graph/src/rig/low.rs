@@ -229,7 +229,7 @@ impl Rig {
         let ends = |high: f64| tip[1] > -high * self.parts.leg;
         let low = self.lows().any(|(_, way)| way != Way::Seat);
         let shoulders = bone.pivot[1] < self.parts.hip[1] - 0.2 * self.parts.leg;
-        (low || ends(0.4) && self.ever_sits() || ends(0.12) && shoulders) && !self.skirt(b)
+        (low || ends(0.7) && self.ever_sits() || ends(0.12) && shoulders) && !self.skirt(b)
     }
 
     /// How low it is at `t`.
@@ -374,12 +374,19 @@ impl Rig {
         let turn = turn.filter(|a| !self.is_deep() || a.abs() < 45.0).unwrap_or(0.0);
         // (Where no place is said it stays about where it stands.)
         let x = |back: f64| to.map_or(p.hip[0] - back * thigh, |p| p[0]);
+        let ground = if way == Way::Seat { self.under_a_seat(a, t) } else { on };
         let hips = match way {
             // (No seat said: one as high as its knees, right behind it.)
             Way::Seat => {
                 let on = to.unwrap_or([p.hip[0] - 0.9 * thigh, -(shin + p.ankle) + rump]);
-                // (What is thicker than usual gives a little on a seat.)
-                [on[0], on[1] - rump + 0.5 * (rump - RUMP * p.leg).max(0.0)]
+                // (What is thicker than usual gives a little on a seat, not on
+                // the ground.)
+                let room = if self.is_deep() {
+                    rump
+                } else {
+                    (ground - on[1]).max(0.0)
+                };
+                [on[0], on[1] - rump + (0.5 * (rump - RUMP * p.leg)).clamp(0.0, room)]
             }
             Way::Crossed => [x(0.35), on - rump],
             Way::Ahead => [x(0.45), on - rump],
@@ -419,7 +426,7 @@ impl Rig {
                 Way::Front => turn.to_radians() - FRAC_PI_2,
                 _ => 0.0,
             },
-            ground: if way == Way::Seat { self.under_a_seat(a, t) } else { on },
+            ground,
             aside: self
                 .is_deep()
                 .then(|| self.aside_at(a.to.as_ref()?, t))
@@ -433,7 +440,8 @@ impl Rig {
     /// stands on. When that was out of its legs' reach as it sat down (nobody
     /// said where it stands, or the seat is on another floor) it is what the
     /// seat stands on, or, below a seat that says nothing of that, as far down
-    /// as its shins go.
+    /// as its shins go. (And no higher than the seat has its feet: a stool
+    /// nearer to us than where it stands.)
     fn under_a_seat(&self, a: &Act, t: f64) -> f64 {
         let sat = if a.at.is_finite() { a.at } else { 0.0 };
         let high = |p: &Option<Param>, t: f64| self.upright_at(p.as_ref()?, t).map(|p| self.behind_it(p)[1]);
@@ -441,15 +449,20 @@ impl Rig {
         let leg = self.parts.legs.first().and_then(|b| self.leg_bones(*b));
         let (thigh, shin) = leg.unwrap_or((1.0, 1.0));
         let ankle = self.parts.ankle;
-        if (-(thigh + shin + ankle)..=0.0).contains(&seat) {
-            return 0.0;
-        }
+        let long = thigh + shin + ankle;
+        let near = |p: &&Option<Param>| high(p, sat).is_some_and(|y| y > seat && y < seat + long);
+        let feet = a.feet.iter().filter(near).filter_map(|p| high(p, t));
         let stands = high(&a.going.ground, sat).filter(|y| *y > seat);
-        match stands.and_then(|_| high(&a.going.ground, t)) {
+        // (Seen from the front, one right on the ground is up to that much
+        // below where it stands: that is before the seat.)
+        let level = self.behind_it([0.0; 2])[1].max(0.0);
+        let ground = match stands.and_then(|_| high(&a.going.ground, t)) {
+            _ if (-long..=level).contains(&seat) => 0.0,
             Some(y) => y,
-            None if seat > 0.0 => high(&a.to, t).map_or(0.0, |y| y + shin + ankle),
+            None if seat > level => high(&a.to, t).map_or(0.0, |y| y + shin + ankle),
             None => 0.0,
-        }
+        };
+        feet.fold(ground, f64::max)
     }
 
     /// Halfway between where its feet stand, from where it does.
@@ -536,7 +549,10 @@ impl Rig {
             let place = self.armrest_of(a, side, arm, t).and_then(|p| p.eval(t));
             let here = match place.as_deref() {
                 Some([x, y, ..]) => {
-                    let p = self.inward([*x, *y], t);
+                    let mut p = self.inward([*x, *y], t);
+                    if let Some(seat) = self.faces_back(a, t) {
+                        p[0] = p[0].max(2.0 * seat - p[0]);
+                    }
                     let off = length(sub(p, shoulder)) / self.parts.arm.max(1e-9);
                     mid(on, p, 1.0 - smooth((off - 0.98) / 0.1))
                 }
@@ -544,6 +560,22 @@ impl Rig {
             };
             mid(to, here, smooth(there) * (1.0 - smooth(back)))
         })
+    }
+
+    /// Where (x, own px) the middle of the seat it sits on is, when that has its
+    /// places for feet (or for both hands) behind it: they are for who faces
+    /// the other way, and for this one as far ahead.
+    fn faces_back(&self, a: &Act, t: f64) -> Option<f64> {
+        let seat = self.upright_at(a.to.as_ref().filter(|_| !self.is_deep())?, t)?[0];
+        let ahead = |of: &[Option<Param>; 2]| {
+            let all = of.iter().flatten().filter_map(|p| self.upright_at(p, t));
+            all.map(|p| p[0] - seat).reduce(|a, b| a + b)
+        };
+        let back = match ahead(&a.feet) {
+            Some(x) => x < 0.0,
+            None => a.hands.iter().all(Option::is_some) && ahead(&a.hands).is_some_and(|x| x < 0.0),
+        };
+        back.then_some(seat)
     }
 
     /// Where a hand with nothing to do is, and how much, as it rests at `on`:
@@ -843,7 +875,11 @@ impl Rig {
         }
         let out = (thigh * thigh - (high - shin) * (high - shin)).max(0.0).sqrt();
         let low = (1.0 - high / shin).clamp(0.0, 1.0);
-        let to = [hip[0] + out + 0.04 * shin + 0.42 * shin * low, stand.to[1]];
+        // (With its hips all but on the ground no nearer to them than this; and
+        // where its knees would be up before its chest, they are further down.)
+        let least = thigh * if self.is_deep() { 1.0 + 0.5 * low * low } else { 1.0 };
+        let out = (out + 0.04 * shin + 0.42 * shin * low).max(least);
+        let to = [hip[0] + out, stand.to[1]];
         // Feet that are about there stay.
         let far = (to[0] - stand.to[0]).abs() / self.parts.leg.max(1.0);
         (to, smooth((far - 0.1) / 0.12), None)
@@ -921,8 +957,10 @@ impl Rig {
                 Some(Leg::Near) => 1,
                 _ => k,
             };
-            let place = a.feet[1 - k.min(1)].as_ref().or(squats);
-            let place = place.and_then(|p| self.upright_at(p, t));
+            let rest = a.feet[1 - k.min(1)].as_ref();
+            let place = rest.or(squats).and_then(|p| self.upright_at(p, t));
+            let faces = rest.and_then(|_| self.faces_back(a, t));
+            let place = place.map(|p| faces.map_or(p, |seat| [2.0 * seat - p[0], p[1]]));
             let [much, fast, later] = DANGLES;
             let dangles = self.num("dangle", t, 0.0) * much * (fast * t + later * k as f64).sin();
             let leg = self.leg_low(way, (b, k), &goal, stand, place, (&body.turn, dangles));
@@ -1175,6 +1213,20 @@ mod tests {
         }
         flows(&r, 0.6, 5.6, 2.8);
         assert_eq!(jumps(&r, 0.6, 5.6), Vec::new());
+        // A bench has them for who faces the other way, too: there they are as
+        // far ahead of it.
+        let back = r#","do_to_s/hand_near":[-68,-92],"do_to_s/foot_near":[-82,-20],"do_to_s/foot_far":[-90,-20]"#;
+        let (back, ahead) = (sits(back, ""), sits(places, ""));
+        close(near(&back, 3.0), near(&ahead, 3.0), 0.5);
+        close(feet(&back, 3.0)[1], [22.0, -20.0], 0.5);
+        // (Behind who sits there, with its feet ahead: the tiller of a boat.)
+        let tiller = r#","do_to_s/hand_near":[-50,-80],"do_to_s/foot_near":[22,-20]"#;
+        close(near(&sits(tiller, ""), 3.0), [-50.0, -80.0], 0.5);
+        // What stands nearer to us than it does has its feet lower, and there
+        // is the ground for its skirts.
+        let nearer = r#","do_to_s/foot_near":[22,30],"do_to_s/foot_far":[30,24]"#;
+        let ground = |more: &str| sits(more, "").low(3.0).ground;
+        assert_eq!([ground(nearer), ground(places), ground("")], [30.0, 0.0, 0.0]);
         // One a little too far for its leg is as near as that gets.
         let top = hip(&plain, 3.0);
         for (far, gets) in [(0.99, true), (1.04, true), (1.12, false)] {
@@ -1321,9 +1373,37 @@ mod tests {
         assert_eq!(drape(chair, 0.5)[7], 0.0);
         let d = drape(chair, 5.0);
         assert!((d[13], d[7]) == (1.0, 1.0) && (90.0..120.0).contains(&d[2]), "{d:?}");
-        // There a short one hangs as it is drawn.
+        // There a short one hangs as it is drawn, but not on a low one.
         let short = cape.replace("-5]", "-50]");
-        let r = does("", &format!("{short},{chair}"));
-        assert_eq!(r.draped().count(), 0);
+        for (high, lies) in [(50, 0.0..0.01), (12, 0.9..1.01)] {
+            let r = does("", &format!(r#"{short},{{"do":"sit","to":[-48,-{high}],"at":3}}"#));
+            let d = &r.at(5.0)[ROOT + PER_BONE * r.bones().count()..][..PER_DRAPE];
+            assert!(lies.contains(&d[7]), "{high}: {d:?}");
+        }
+        // One that ends above the knees is no tail at all.
+        let shorter = cape.replace("-5]", "-75]");
+        assert_eq!(does("", &format!("{shorter},{chair}")).draped().count(), 0);
+    }
+
+    /// Cloth over the legs falls straight down from the knees where the feet are
+    /// drawn back under them, and goes with shins that it kneels on.
+    #[test]
+    fn cloth_falls_from_the_knees_over_feet_that_are_drawn_back() {
+        let lap = r#"{"id":"lap","parent":"hips","pivot":[0,-105],"tip":[0,-30],"drape":1,"source":"a"}"#;
+        let back = |params: &str, act: &str| {
+            let r = does(params, &format!("{lap},{act}"));
+            let shin = spot(&r, "foot_n", [0.0, 0.0], 5.0)[0] - spot(&r, "shin_n", [0.0, -50.0], 5.0)[0];
+            (shin, r.at(5.0)[ROOT + PER_BONE * r.bones().count()..][6])
+        };
+        let sits = |x: f64| {
+            let places = format!(r#""do_to_s":[-48,-60],"do_to_s/foot_near":[{x},0],"do_to_s/foot_far":[{x},0]"#);
+            back(&places, r#"{"id":"s","do":"sit","to":"x.seat","at":1}"#)
+        };
+        let (shin, falls) = sits(-25.0);
+        assert!(shin < -15.0 && falls.abs() < 0.02, "{shin} {falls}");
+        let (shin, falls) = sits(20.0);
+        assert!(shin > 15.0 && falls > 0.2, "{shin} {falls}");
+        let (shin, falls) = back("", r#"{"do":"sit","how":"heels","at":1}"#);
+        assert!(shin < -15.0 && falls < -0.5, "{shin} {falls}");
     }
 }

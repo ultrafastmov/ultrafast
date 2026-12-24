@@ -3146,9 +3146,13 @@ impl Rig {
         let back = [most(&upper, -1.0), most(&lower, -1.0)];
         // (Below a knee that bends it hangs more than the shin does.)
         let back = [back[0], back[0] + 0.4 * (back[1] - back[0])];
+        // (And with shins that are behind it only as it kneels: under feet that
+        // are drawn back it falls straight down, not into itself.)
+        let falls_to = under(&lower);
+        let falls_to = falls_to + (falls_to.max(hang) - falls_to) * (1.0 - low.kneels);
         let back = [
             back[0] + (under(&upper) - back[0]) * sits,
-            back[1] + (under(&lower) - back[1]) * sits,
+            back[1] + (falls_to - back[1]) * sits,
         ];
         // A skirt that hangs (see `skirt`) is cloth over the legs only as
         // much as it sits or crouches; below the knees it falls, as far

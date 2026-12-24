@@ -773,13 +773,13 @@ impl Rig {
         let falls = 1.0 + (slope.abs() - 1.0) * lies;
         let on = here.low.ground;
         let under = |k: usize, of: usize| on + slope * legs[k].2[of];
-        let ground = [
-            of(&|k| under(k, 1)).max(of(&|k| under(k, 2)) * lies + on * (1.0 - lies)),
-            match faces {
-                true => on + slope * (of(&|k| legs[k].2[0]) + far).max(0.0),
-                false => of(&|k| under(k, 0)),
-            },
-        ];
+        let stands = of(&|k| under(k, 1)).max(of(&|k| under(k, 2)) * lies + on * (1.0 - lies));
+        let between = match faces {
+            true => on + slope * (of(&|k| legs[k].2[0]) + far).max(0.0),
+            // (From behind, what hangs down a seat ends where the rest does.)
+            false => of(&|k| under(k, 0)) * here.low.down + stands * (1.0 - here.low.down),
+        };
+        let ground = [stands, between];
         let half = 0.27 * thigh;
         let mut out = Vec::with_capacity(PER_DRAPE * cloths.len());
         // How long its trunk looks.
@@ -972,10 +972,12 @@ impl Rig {
         let [x, ahead, down] = on(sum / all);
         // (Its arm lies over a knee that is up, and it hangs from there.)
         let up = smooth((hip[1] - knee[1]) / (0.45 * length(sub(knee, hip))));
-        let hangs = [0.4 * to, knee[0] + 0.1 * long, knee[1] + 0.25 * long];
+        let middle = self.parts.hip[0] + body.whole[0];
+        let inward = middle + 0.4 * (to - middle);
+        let hangs = [inward, knee[0] + 0.1 * long, knee[1] + 0.25 * long];
         let [x, ahead, down] = std::array::from_fn(|k| [x, ahead, down][k] + (hangs[k] - [x, ahead, down][k]) * up);
         let flat = (knee[0] - hip[0]).hypot(to - from) / length(sub(knee, hip)).hypot(to - from).max(1e-9);
-        Some(([x, self.seen_at([ahead, down])], smooth((flat - 0.2) / 0.4)))
+        Some(([x, self.seen_at([ahead, down])], smooth((flat - 0.2) / 0.4).max(up)))
     }
 
     /// The place what it sits on has for a hand: that on its side.
@@ -1391,6 +1393,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn it_sits_on_a_low_seat_from_far_away() {
+        // It came from the side, to a bench, a cushion and a mat.
+        for (from, view) in [(1200, "front"), (-200, "front"), (500, "front"), (1200, "behind")] {
+            for high in [45, 30, 18, 10, 4, 0] {
+                let r = front(
+                    &format!(r#""view":"{view}","position":[{from},800]"#),
+                    &format!(r#"{{"do":"sit","to":[500,{}],"at":1}}"#, 800 - high),
+                );
+                let [hips, _, hand, other, _, knee, foot, _, far] = all(&r, 3.0);
+                let of = format!("from {from}, {view}, {high} high: {hips:?} {knee:?} {foot:?} {hand:?} {other:?}");
+                assert!((hips[0] - 500.0).abs() < 1e-6, "{of}");
+                // Its hands are together before it, off the ground.
+                for hand in [hand, other] {
+                    assert!((hand[0] - 500.0).abs() < 30.0 && hand[1] < 806.0, "{of}");
+                }
+                assert!((hand[0] + other[0] - 1000.0).abs() < 1e-6, "{of}");
+                if view == "behind" {
+                    continue;
+                }
+                // Its feet are before what it sits on, its knees over them, no
+                // higher than its belly.
+                assert!(
+                    (790.0..818.0).contains(&foot[1]) && (foot[1] - far[1]).abs() < 1e-6,
+                    "{of}"
+                );
+                assert!(foot[1] > hips[1] + 8.0 && foot[1] - knee[1] > 28.0, "{of}");
+                assert!(knee[1] > hips[1] - 45.0, "{of}");
+            }
+        }
+    }
+
+    #[test]
     fn it_stands_before_its_seat_when_no_place_is_said() {
         let of = |params: &str| {
             let mut n: Node = serde_json::from_str(r#"{"op":"rig","params":{},"items":[]}"#).unwrap();
@@ -1509,5 +1543,13 @@ pub(super) mod tests {
         assert!((v[2] + 48.0).abs() < 1e-6 && (left - right).abs() < 1e-6, "{v:?}");
         assert!(left > hip && left - hip < 0.7 * 48.0, "{v:?}");
         assert!(v[5] < -10.0 && v[7] > 10.0 && (v[10] - 1.0).abs() < 0.1, "{v:?}");
+        // From behind it ends all along at the ground its feet are on; what
+        // sits on the ground is nearer to us than those.
+        let behind = |sits: &str| {
+            let v = numbers(&front(r#""view":"behind""#, sits), 2.0);
+            v[12] - v[11]
+        };
+        assert!(behind(r#"{"do":"sit"}"#).abs() < 1e-6);
+        assert!(behind(r#"{"do":"sit","how":"floor"}"#) > 3.0);
     }
 }

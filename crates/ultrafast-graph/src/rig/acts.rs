@@ -1985,13 +1985,13 @@ pub(super) mod tests {
         ];
         for item in not {
             let r = does("", &format!(r#"{item},{{"do":"sit","to":[-48,-50]}}"#));
-            assert_eq!(r.draped().count(), 0, "{item}");
+            assert_eq!(r.skirts().count(), 0, "{item}");
         }
         // Nor are a coat's skirts: ones that end at the knees (here at -50),
         // or that leave the legs bare in front, as its art shows them.
         let coat = r#"{"id":"skirt","parent":"hips","pivot":[0,-105],"tip":[0,-48],"hang":0.85,"source":"a"}"#;
         let r = does("", &format!(r#"{coat},{{"do":"sit","to":[-48,-50]}}"#));
-        assert_eq!(r.draped().count(), 0);
+        assert_eq!(r.skirts().count(), 0);
         let mut r = does("", &format!(r#"{skirt},{{"do":"sit","to":[-48,-50]}}"#));
         r.open_in_front(k);
         assert!(!r.skirt(k) && r.tail(k));
