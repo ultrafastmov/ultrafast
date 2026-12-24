@@ -1026,7 +1026,7 @@ impl<'a> Laid<'a> {
     }
 
     /// The ways a node is seen, the one drawn on top first.
-    fn top_first(&self, id: &str) -> Vec<usize> {
+    pub fn top_first(&self, id: &str) -> Vec<usize> {
         let Some(&i) = self.index.get(id) else {
             return Vec::new();
         };

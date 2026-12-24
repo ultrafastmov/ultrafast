@@ -4,7 +4,7 @@
 //! film's beginning to its end would be laid out, planned and looked at in
 //! every frame for nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ultrafast_graph::{Component, Document, Node, NodeId, Param};
 
 /// Whether a component of `doc` has pieces that never show.
@@ -54,40 +54,64 @@ fn leave_out_of(c: &mut Component) {
         }
         unseen.extend(more);
     }
+    // A place is looked for where it is shown: what a point is on, and what a
+    // line or a formula names, stays in what shows it when nothing else does.
+    let mut from: Vec<NodeId> = c.rest.iter().chain([&c.output]).cloned().collect();
+    let kept = loop {
+        let kept = below(c, from.clone(), &unseen);
+        let mut lost = places(c, &kept);
+        lost.retain(|id| !kept.contains(id));
+        if lost.is_empty() {
+            break kept;
+        }
+        let shown_by = above(c, lost, &kept);
+        unseen.retain(|id| !shown_by.contains(id));
+        from.extend(shown_by);
+    };
     for n in c.nodes.values_mut() {
         if matches!(n.op.as_str(), "rig" | "scene2d") {
             for i in &mut n.items {
                 i.source.take_if(|s| unseen.contains(s));
             }
-        } else if let Some(lowest) = n.layers().map(|of| of[0].clone()) {
-            // (The lowest layer is laid down as it is, the others with the
-            // node's params: the next takes its place only where it has none.
-            // And an `over` that something else reads has a layer.)
-            let stays = !n.params.is_empty() || n.inputs.values().all(|s| unseen.contains(s));
-            n.inputs.retain(|_, s| !unseen.contains(s) || stays && *s == lowest);
+        } else if let Some(left) = layers_left(n, &unseen) {
+            let (left, had): (Vec<NodeId>, _) = (left.into_iter().cloned().collect(), n.inputs.len());
+            n.inputs.retain(|_, s| left.contains(s));
+            // (One that is left alone is all of it: laid over nothing it would
+            // be taken to be as large as the frame.)
+            let plain = n.params.is_empty() && n.timing.is_none() && n.timing_cues.is_none();
+            if n.inputs.len() == 1 && had > 1 && plain {
+                n.op = "opacity".into();
+                n.params.insert("opacity".into(), Param::Number(1.0));
+                n.inputs = n.inputs.values().map(|s| ("source".into(), s.clone())).collect();
+            }
         }
     }
-    // What nothing reads now goes with them, and all that only they read.
-    let of_them = below(c, unseen.into_iter().collect());
-    let others = |id: &&NodeId| !of_them.contains(*id);
-    let mut kept: Vec<NodeId> = c.nodes.keys().filter(others).cloned().collect();
-    let mut named = Vec::new();
-    for id in &kept {
-        names(&c.nodes[id], &of_them, &mut named);
-    }
-    let points = c.points.values().filter_map(|p| p.on.as_ref());
-    let on = points.map(|s| s.split(['#', '.']).next().unwrap_or(s).to_string());
-    kept.extend(named.into_iter().chain(on).chain(c.rest.clone()));
-    kept.push(c.output.clone());
-    let kept = below(c, kept);
     c.nodes.retain(|id, _| kept.contains(id));
 }
 
-/// Nodes and all that they read.
-fn below(c: &Component, from: Vec<NodeId>) -> BTreeSet<NodeId> {
+/// The layers of an `over` that are left without what is `unseen`. The lowest
+/// is laid down as it is, the others with the node's params: the next takes its
+/// place only where it has none. And an `over` that something else reads has a
+/// layer.
+fn layers_left<'a>(n: &'a Node, unseen: &BTreeSet<NodeId>) -> Option<Vec<&'a NodeId>> {
+    let of = n.layers()?;
+    let stays = !n.params.is_empty() || of.iter().all(|s| unseen.contains(*s));
+    let left = |(k, s): &(usize, &NodeId)| !unseen.contains(*s) || stays && *k == 0;
+    Some(of.into_iter().enumerate().filter(left).map(|(_, s)| s).collect())
+}
+
+/// Nodes and all that they read without what is `unseen`.
+fn below(c: &Component, from: Vec<NodeId>, unseen: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let (mut met, mut open): (BTreeSet<NodeId>, _) = (from.iter().cloned().collect(), from);
-    while let Some(id) = open.pop() {
-        for s in c.nodes.get(&id).into_iter().flat_map(reads) {
+    while let Some(n) = open.pop().map(|id| c.nodes.get(&id)) {
+        let Some(n) = n else { continue };
+        let goes = |port: &str| port == "source" && matches!(n.op.as_str(), "rig" | "scene2d");
+        let items = n.items.iter().flat_map(|i| i.sources());
+        let items = items
+            .filter(|(port, s)| !goes(port) || !unseen.contains(*s))
+            .map(|(_, s)| s);
+        let of = layers_left(n, unseen).unwrap_or_else(|| n.inputs.values().chain(items).collect());
+        for s in of {
             if met.insert(s.clone()) {
                 open.push(s.clone());
             }
@@ -96,20 +120,42 @@ fn below(c: &Component, from: Vec<NodeId>) -> BTreeSet<NodeId> {
     met
 }
 
-/// The nodes a node reads.
-fn reads(n: &Node) -> impl Iterator<Item = &NodeId> {
-    n.inputs
-        .values()
-        .chain(n.items.iter().flat_map(|i| i.sources().map(|(_, s)| s)))
+/// Nodes and all that read them, up to those of `kept`.
+fn above(c: &Component, from: Vec<NodeId>, kept: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+    let mut readers: BTreeMap<&NodeId, Vec<&NodeId>> = BTreeMap::new();
+    for (id, n) in c.nodes.iter().filter(|(id, _)| !kept.contains(*id)) {
+        n.sources().for_each(|s| readers.entry(s).or_default().push(id));
+    }
+    let (mut met, mut open): (BTreeSet<NodeId>, _) = (from.iter().cloned().collect(), from);
+    while let Some(id) = open.pop() {
+        for r in readers.get(&id).into_iter().flatten() {
+            if met.insert((*r).clone()) {
+                open.push((*r).clone());
+            }
+        }
+    }
+    met
+}
+
+/// The nodes that points are on, and those that a line or a formula of `kept`
+/// names.
+fn places(c: &Component, kept: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    let on = c.points.values().filter_map(|p| p.on.as_ref());
+    let first = |s: &String| s.split(['#', '.', '/']).next().unwrap_or(s).to_string();
+    let mut out: Vec<NodeId> = on.map(first).filter(|id| c.nodes.contains_key(id)).collect();
+    for id in kept {
+        c.nodes.get(id).into_iter().for_each(|n| names(n, &c.nodes, &mut out));
+    }
+    out
 }
 
 /// Those of `of` that a node names in a line or a formula.
-fn names(n: &Node, of: &BTreeSet<NodeId>, out: &mut Vec<NodeId>) {
+fn names(n: &Node, of: &BTreeMap<NodeId, Node>, out: &mut Vec<NodeId>) {
     // (Longer ones are outlines.)
     const LINE: usize = 200;
     let mut look = |s: &str| {
         let words = s.split(|c: char| !(c.is_alphanumeric() || "_-/".contains(c)));
-        out.extend(words.filter_map(|w| of.get(w)).cloned());
+        out.extend(words.filter_map(|w| Some(of.get_key_value(w)?.0.clone())));
     };
     for p in n.params.values().chain(n.items.iter().flat_map(|i| i.params.values())) {
         p.each(&mut |p| match p {
@@ -169,6 +215,46 @@ mod tests {
           "all":{"op":"over","inputs":["way","blur","dot","gone"]}}"##;
         let doc = left(nodes, "{}");
         assert_eq!(doc, ["all", "blur", "dot", "soft", "way"]);
+    }
+
+    #[test]
+    fn what_a_point_is_on_stays_in_what_shows_it() {
+        let part = |nodes: &str| -> Component {
+            serde_json::from_str(&format!(
+                r##"{{"output":"all","points":{{"seat":{{"on":"mark","at":[0,0]}}}},"nodes":{nodes}}}"##
+            ))
+            .unwrap()
+        };
+        let mut c = part(
+            r##"{
+          "stone":{"op":"path","params":{"kind":"circle","radius":9}},
+          "dot":{"op":"path","params":{"kind":"circle","radius":1,"opacity":0}},
+          "mark":{"op":"transform","params":{"position":[9,0]},"inputs":{"source":"dot"}},
+          "soot":{"op":"path","params":{"kind":"circle","radius":1,"opacity":0}},
+          "worn":{"op":"over","inputs":["mark","soot"]},
+          "aged":{"op":"opacity","params":{"opacity":0},"inputs":{"source":"worn"}},
+          "all":{"op":"over","inputs":["stone","aged","soot"]}}"##,
+        );
+        leave_out_of(&mut c);
+        let left: Vec<&str> = c.nodes.keys().map(String::as_str).collect();
+        assert_eq!(left, ["aged", "all", "dot", "mark", "stone", "worn"]);
+        assert_eq!(c.nodes["all"].layers().unwrap(), ["stone", "aged"]);
+        assert_eq!(c.nodes["worn"].inputs["source"], "mark");
+    }
+
+    #[test]
+    fn a_place_that_is_shown_needs_no_hidden_way() {
+        // (A yard by day, by night, and as a map of its places.)
+        let nodes = r##"{
+          "well":{"op":"path","params":{"kind":"circle","radius":9}},
+          "crew":{"op":"path","params":{"kind":"circle","radius":4,"label":"on well"}},
+          "yard":{"op":"over","inputs":["places","well","crew"]},
+          "places":{"op":"opacity","params":{"opacity":0},"inputs":{"source":"map"}},
+          "map":{"op":"over","inputs":["well","crew"]},
+          "dark":{"op":"blur","params":{"radius":2},"inputs":{"source":"yard"}},
+          "night":{"op":"opacity","params":{"opacity":0},"inputs":{"source":"dark"}},
+          "all":{"op":"over","inputs":["yard","night"]}}"##;
+        assert_eq!(left(nodes, "{}"), ["all", "crew", "well", "yard"]);
     }
 
     #[test]

@@ -183,6 +183,27 @@ fn a_hand_reaches_a_cup_on_another_layer() {
     }
 }
 
+/// Who is shown with a shadow, or an image in the water, goes by themselves,
+/// whichever is drawn first.
+#[test]
+fn a_figure_reaches_as_itself_and_not_as_its_shadow() {
+    let shadow = json!({"op": "transform", "inputs": {"source": "stood"}, "params": {
+        "anchor": [0, 900], "position": [40, 940], "scale": [1, -0.4], "skew": 30}});
+    for layers in [["shadow", "stood", "cup_at"], ["stood", "shadow", "cup_at"]] {
+        let held = snap(json!([{"what": "man.hand_near", "to": "cup_at", "to_at": [0, -8]}]));
+        let more = json!({"shadow": shadow, "out": over(&layers), "cup_at": {"op": "transform", "inputs": {"source": "cup"},
+            "params": {"anchor": [0, 0], "position": {"keys": [[0, [820, 620]], [6, [1130, 600]]]}}}});
+        let flat = laid(&film(scene(held, more), json!({})));
+        for t in [0.0, 2.5, 5.9] {
+            // (The first way up from him is his own.)
+            let palm = |way: &str| lands_by(&flat, "hand", way, [40.0, -190.0], t);
+            let miss = |way: &str| far(palm(way), lands(&flat, "cup", [0.0, -8.0], t));
+            assert!(miss("stood") < 1e-6, "{layers:?} at {t}: {}", miss("stood"));
+            assert!(miss("shadow") > 50.0, "{layers:?} at {t}");
+        }
+    }
+}
+
 /// Once picked up a thing keeps its size, and puts up with the figure that
 /// holds it being drawn larger.
 #[test]

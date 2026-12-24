@@ -913,6 +913,8 @@ fn filled(
                 }
             }
             "instances" => evaluate(id, n, fmt, lt, t).map_or(ops::EMPTY, |(p, _)| p.bounds),
+            // (An empty layer has no end, and nothing in it.)
+            "solid" if n.params == crate::looks::clear().params => ops::EMPTY,
             "blur" => {
                 let radius = n.params.get("radius").and_then(|p| p.eval(lt)).map_or(8.0, |v| v[0]);
                 // (A path's soft edge grows with the path's own scale.)
@@ -1086,6 +1088,20 @@ mod tests {
         assert!(s >= FINER);
         assert_eq!(scale("o/p4"), [-s, s]);
         f.doc.reachable_topo_order().unwrap();
+    }
+
+    #[test]
+    fn a_layer_alone_is_stamped_whole() {
+        // (Laid over nothing, which has no end.)
+        let dot = r##""dot":{"op":"path","params":{"kind":"circle","center":[0,0],"radius":10,"texture":"grain"}}"##;
+        let f = attached(&format!(
+            r##""all":{{"op":"over","inputs":["dot"]}},{dot},
+            "o":{{"op":"instances","params":{{"points":[100,90,300,90]}},"inputs":{{"source":"all"}}}}"##
+        ));
+        let Some(Param::Vector(b)) = f.doc.nodes["o"].params.get(BOX) else {
+            panic!("no box")
+        };
+        assert_eq!(*b, [-11.0, -11.0, 22.0, 22.0]);
     }
 
     #[test]

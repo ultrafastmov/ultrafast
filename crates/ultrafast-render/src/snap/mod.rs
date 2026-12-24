@@ -1122,7 +1122,9 @@ fn reader(laid: &Laid, m: &Mover) -> NodeId {
 /// How `me` is seen beside `others` (those it is stuck to, by lines of a list
 /// on the clock `list`; none: to a place, which is beside itself), by each of
 /// its ways that isn't like another: what must be open for each, and how each
-/// of `others` is seen by it.
+/// of `others` is seen by it. Those that are open at once go by the first: as
+/// it is itself, not its shadow or its image in a mirror, which are moved
+/// once more, and of two such the one on top.
 fn ways(
     laid: &Laid,
     me: &str,
@@ -1131,18 +1133,20 @@ fn ways(
 ) -> (Vec<Windows>, Vec<Vec<Beside>>) {
     let mut keys: Vec<Vec<Vec<String>>> = Vec::new();
     let (mut windows, mut seen): (Vec<Windows>, Vec<Vec<Beside>>) = Default::default();
-    for way in 0..laid.seen(me) {
-        let by: Vec<Beside> = others
-            .iter()
-            .map(|(o, hold)| match o {
-                Some(id) => {
-                    let when = || places::moments(hold, list, &laid.scene.doc.format);
-                    let beside = laid.beside(me, way, id, &when);
-                    beside.unwrap_or_else(|| solve::here(Vec::new()))
-                }
-                None => solve::here(laid.steps_over(me, way, 0)),
-            })
-            .collect();
+    let beside = |way: usize| -> (usize, Vec<Beside>) {
+        let by = others.iter().map(|(o, hold)| match o {
+            Some(id) => {
+                let when = || places::moments(hold, list, &laid.scene.doc.format);
+                let beside = laid.beside(me, way, id, &when);
+                beside.unwrap_or_else(|| solve::here(Vec::new()))
+            }
+            None => solve::here(laid.steps_over(me, way, 0)),
+        });
+        (way, by.collect())
+    };
+    let mut all: Vec<(usize, Vec<Beside>)> = laid.top_first(me).into_iter().map(beside).collect();
+    all.sort_by_key(|(_, by)| by.iter().map(|b| b.mine.len()).sum::<usize>());
+    for (way, by) in all {
         let key: Vec<Vec<String>> = by.iter().map(Beside::key).collect();
         let k = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
             keys.push(key);
