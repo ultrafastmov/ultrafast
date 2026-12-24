@@ -2234,6 +2234,8 @@ const ROUGH: &str = "rough";
 const MIX: &str = "mix";
 /// The hidden param that says how cloth hangs (see [`crate::drape`]).
 pub const DRAPE: &str = "drape";
+/// Such a path that isn't drawn (its color is clear): only the light sees it.
+pub const UNSEEN: &str = "drape_unseen";
 
 /// How often a rough edge has been drawn again by `t` (`boil` times a
 /// second).
@@ -2627,7 +2629,8 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
         .get(DRAPE)
         .and_then(|p| crate::drape::Drape::of(&p.eval(t)?))
     {
-        return Ok(d.over(&local));
+        let unseen = node.params.contains_key(UNSEEN);
+        return Ok(if unseen { d.unseen() } else { d }.over(&local));
     }
     Ok(local)
 }

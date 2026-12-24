@@ -74,6 +74,10 @@ fn cloth(
     let mut n = all[id].clone();
     if n.op == "path" {
         n.params.insert(crate::geom::DRAPE.into(), drape.clone());
+        let clear = |s: &str| ultrafast_geom::parse_hex(s).is_some_and(|c| c[3] <= 0.0);
+        if matches!(n.params.get("color"), Some(Param::Text(s)) if clear(s)) {
+            n.params.insert(crate::geom::UNSEEN.into(), Param::Bool(true));
+        }
         // (Of the same limbs as the art it is a copy of.)
         n.params
             .insert(crate::light::COPY_OF.into(), Param::Text(format!("{under}/")));

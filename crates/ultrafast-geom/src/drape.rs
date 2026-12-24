@@ -141,6 +141,14 @@ impl Drape {
         })
     }
 
+    /// The same for cloth that only the light sees (nothing of it is drawn):
+    /// where the drawn cloth lies on the ground, that goes on a little way
+    /// below, and what is drawn ends there in a thin shade.
+    pub fn unseen(mut self) -> Drape {
+        self.ground.1 += 0.42 * self.thick;
+        self
+    }
+
     /// How much sooner than the knees the back of a long skirt sat in leaves
     /// the thighs to fall: it hangs from the front of the seat, filling the
     /// space under them, as a skirt does (not round the legs, as trousers).
@@ -324,5 +332,21 @@ mod tests {
                 assert!((-25..=-12).contains(&y), "{wide}: the lap is at {y} over {x}");
             }
         }
+    }
+
+    /// Cloth that lies on the ground goes on below it for the light, by a part
+    /// of how thick a leg is, and hangs no other way.
+    #[test]
+    fn unseen_cloth_goes_a_little_into_the_ground() {
+        let mut n = [0.0; NUMBERS];
+        // (Hanging straight down, the ground 60 px under the hips.)
+        n[..3].copy_from_slice(&[0.0, 0.0, 70.0]);
+        n[8..14].copy_from_slice(&[20.0, 10.0, 0.0, 1.0, 60.0, 1.0]);
+        let d = Drape::of(&n).unwrap();
+        let skirt = BezPath::from_svg("M-20 -10L20 -10L24 100L-24 100Z").unwrap();
+        let (seen, unseen) = (d.over(&skirt).bounding_box(), d.unseen().over(&skirt).bounding_box());
+        assert!((seen.y1 - 60.0).abs() < 1e-6, "{seen:?}");
+        assert!((unseen.y1 - 64.2).abs() < 1e-6, "{unseen:?}");
+        assert!((seen.x0 - unseen.x0).abs() < 0.5 && (seen.y0 - unseen.y0).abs() < 1e-6);
     }
 }
