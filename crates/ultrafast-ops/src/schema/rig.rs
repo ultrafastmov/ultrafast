@@ -439,6 +439,12 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             ("arm", "number", "230", "mm of forearm drawn back from the wrist"),
             (
+                "young",
+                "number",
+                "0",
+                "0 a grown person's hand .. 1 a small child's: its fingers shorter and fuller (give it a child's `size` too)",
+            ),
+            (
                 "arrive",
                 "number",
                 "0.35",
