@@ -672,6 +672,38 @@ fn a_camera_finds_a_blurred_mark_far_outside_the_frame() {
     }
 }
 
+/// Soft-edged ground many frames wide seen small, by itself and in a group,
+/// is as wide as it is.
+#[test]
+fn a_soft_edge_far_wider_than_the_frame_is_whole_seen_small() {
+    let row = |scale: f64, half: f64, group: bool| {
+        let d = format!("M{} -400H{half}V400H{}Z", -half, -half);
+        let source = if group { "pair" } else { "ground" };
+        let nodes = json!({
+            "bg": {"op": "solid", "params": {"color": "#000000"}},
+            "ground": {"op": "path", "params": {"d": d, "color": "#ffffff", "feather": 8}},
+            "stone": {"op": "path", "params": {"d": "M-10 -10H10V10H-10Z", "color": "#ffffff"}},
+            "pair": over("ground", "stone"),
+            "small": put(source, [0.0, 0.0], json!([160, 90]), json!(scale), 0.0),
+            "out": over("small", "bg"),
+        });
+        let px = frame(nodes, "out", 0.0);
+        let on: Vec<usize> = (0..W).filter(|&x| px[(90 * W + x) * 4] > 188).collect();
+        (on.first().copied().unwrap_or(W), on.last().copied().unwrap_or(0))
+    };
+    for (scale, half) in [(0.1, 1200.0), (0.3, 480.0), (0.3, 5000.0)] {
+        let wide = f64::min(scale * half, 160.0);
+        let want = (160.0 - wide, 160.0 + wide - 1.0);
+        for group in [false, true] {
+            let (a, b) = row(scale, half, group);
+            assert!(
+                (a as f64 - want.0).abs() <= 2.0 && (b as f64 - want.1).abs() <= 2.0,
+                "{half} px each way at scale {scale} (in a group: {group}): from {a} to {b}, not {want:?}"
+            );
+        }
+    }
+}
+
 /// A soft-edged ground several frames wide under a camera that pans along
 /// it: the ground is in every frame of the pan.
 #[test]

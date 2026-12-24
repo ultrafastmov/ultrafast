@@ -65,7 +65,8 @@ fn distributes(op: &str) -> bool {
 }
 
 /// A blur this wide (px) hides that what it blurs was resampled, and is
-/// cheaper kept as it is while a camera moves over it.
+/// cheaper kept as it is while a camera moves over it. (Not the soft edge of a
+/// path larger than its picture: see [`crate::texture::VAST`].)
 const FINE_BLUR: f64 = 3.0;
 
 /// The hidden param of a `blur` that transforms were pushed through: their
@@ -81,7 +82,7 @@ fn passes(n: &Node) -> bool {
         "blur" => {
             let fine =
                 |p: &Param| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|r| *r < FINE_BLUR));
-            n.params.get("radius").is_some_and(fine)
+            n.params.contains_key(crate::texture::VAST) || n.params.get("radius").is_some_and(fine)
         }
         op => distributes(op),
     }

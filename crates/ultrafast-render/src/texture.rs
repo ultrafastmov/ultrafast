@@ -8,7 +8,7 @@ use crate::expand::Expansion;
 use crate::looks::{Nodes, node};
 use crate::{geom, ops};
 use std::hash::{Hash, Hasher};
-use ultrafast_graph::{Document, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Document, Format, Node, NodeId, Param, Timing};
 
 /// The names of textures, in the order `tx_value` numbers them from 1.
 pub const NAMES: &[&str] = &[
@@ -101,6 +101,30 @@ impl Texture {
 /// (see `Spread::of`).
 pub(crate) const OWN: [(&str, &str); 2] = [("scale", "_own_scale"), ("rotation", "_own_rotation")];
 
+/// The hidden param of a path's soft edge that is of a path larger than a
+/// picture of it can be: what moves it moves the path under it.
+pub(crate) const VAST: &str = "_vast";
+
+/// Whether a path reaches further than its picture, a frame past the frame
+/// each way: seen small, it would end there.
+fn vast(id: &str, n: &Node, fmt: &Format) -> bool {
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let moves = geom::outline_changes(n) || geom::placement_changes(n);
+    (0..=if moves { 8 } else { 0 }).any(|k| {
+        let t = fmt.duration * k as f64 / 8.0;
+        let t = n.timing.map_or(t, |own| own.local(t));
+        let Ok(path) = geom::local_path(id, n, fmt, t) else {
+            return false;
+        };
+        if path.elements().is_empty() {
+            return false;
+        }
+        let place = kurbo::Affine::new(geom::placement_affine(n, t).0);
+        let b = kurbo::Shape::bounding_box(&(place * path));
+        b.x0 < -w || b.y0 < -h || b.x1 > 2.0 * w || b.y1 > 2.0 * h
+    })
+}
+
 /// How the soft edge `n` (a `blur`) is scaled and turned with its path at
 /// its own time `t`, if it is a path's.
 pub(crate) fn own(n: &Node, t: f64) -> Option<ops::Affine> {
@@ -134,7 +158,7 @@ pub fn used_by(doc: &Document) -> bool {
 pub fn expand(doc: &Document) -> Expansion {
     let mut d = doc.clone();
     for (id, n) in doc.nodes.iter().filter(|(_, n)| stands_for_more(n)) {
-        d.nodes.extend(nodes(id, n));
+        d.nodes.extend(nodes(id, n, &doc.format));
     }
     (d, Vec::new())
 }
@@ -148,7 +172,7 @@ fn clock(n: &Node) -> Option<Timing> {
     })
 }
 
-fn nodes(id: &str, n: &Node) -> Nodes {
+fn nodes(id: &str, n: &Node, fmt: &Format) -> Nodes {
     let mut out = Nodes::new();
     let mut shape = n.clone();
     let fill = shape.inputs.remove("fill");
@@ -222,6 +246,9 @@ fn nodes(id: &str, n: &Node) -> Nodes {
                 blur.params.insert(own.into(), p.clone());
             }
         }
+        if vast(id, n, fmt) {
+            blur.params.insert(VAST.into(), Param::Bool(true));
+        }
         let soft = format!("{id}/soft");
         out.insert(soft.clone(), clocked(blur));
         top = soft;
@@ -280,6 +307,27 @@ mod tests {
         // Scaled [0.2, 0.3], then turned a quarter: no move.
         let want = [0.0, 0.2, -0.3, 0.0, 0.0, 0.0];
         assert!(m.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{m:?}");
+    }
+
+    #[test]
+    fn a_soft_edge_knows_a_path_larger_than_its_picture() {
+        let wide = |params: Value| {
+            let mut p = json!({"feather": 5});
+            p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+            expanded(json!({"p": {"op": "path", "params": p}}))["p"]
+                .params
+                .contains_key(VAST)
+        };
+        // (The frame is 100 px wide and high.)
+        assert!(!wide(json!({"d": "M-100 0H200V50H-100Z"})));
+        assert!(wide(json!({"d": "M-101 0H200V50H-101Z"})));
+        assert!(wide(json!({"d": "M0 0H50V201H0Z"})));
+        // As large as it is drawn itself, whenever it is.
+        assert!(!wide(json!({"d": "M-1000 0H1000V50H-1000Z", "scale": 0.05})));
+        assert!(wide(json!({"d": "M0 0H50V50H0Z", "position": [160, 0]})));
+        assert!(wide(json!({"d": "M0 0H50V50H0Z",
+            "position": {"keys": [{"t": 1, "v": [0, 0]}, {"t": 2, "v": [160, 0]}]}})));
+        assert!(!wide(json!({"d": "nothing"})));
     }
 
     #[test]
