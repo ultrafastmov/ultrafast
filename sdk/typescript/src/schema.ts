@@ -2982,6 +2982,8 @@ export interface RigParams {
   gait?: Param<"none" | "idle" | "walk" | "run" | "trot" | "gallop">;
   /** it steps, and `travel` does not move it. Default: false. */
   in_place?: Param<boolean>;
+  /** what of it is drawn: 0 all, 1 all but its near arm and what that has, 2 that arm alone. For an arm over a table or a counter that hides the rest: the same figure again with `layer` 2, drawn after the table. Default: 0. */
+  layer?: Param<number>;
   /** 0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm. Default: 1. */
   lean?: Param<number>;
   /** px feet lift. Default: by its steps. */

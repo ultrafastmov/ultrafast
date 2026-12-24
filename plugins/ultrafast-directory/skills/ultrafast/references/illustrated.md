@@ -131,11 +131,15 @@ One line each. `at` is the moment that counts; the body gets there by then
 - A pack person takes these lines as `items` of its node.
 - Seated, its hands rest on its legs unless its arms are posed or told to do
   something (`pose_arms_up`, crossed arms, an arm turned or bent). On a seat
-  higher than its legs reach (a tall stool, a chair for a child) its feet hang.
-
+  higher than its legs reach (a tall stool, a chair for a child) its feet hang;
+  `turn_shin_near` (`{"expr": "18 * sin(t * 3.4)"}`) swings a leg that does.
 - A pose with `yields: true` (a hand made ready for a broom) gives way to what
   else turns that arm; mark how it stands with `rest: true`, so that nothing
-  gives way to that.
+  gives way to that. One with `idle: true` is only of a figure that has nothing
+  to do (a baby drawn sitting): with a `do` line it stands up as others do.
+- An arm that lies on a table the figure sits behind: draw the figure with
+  `layer: 1` (all but its near arm), the table, then the same figure with
+  `layer: 2` (that arm and what it has).
 
 ### Things made to be held
 

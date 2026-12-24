@@ -1320,6 +1320,7 @@ class RigParams(TypedDict, total=False):
     flip: Union[bool, Animated, ComponentParam]  # it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false.
     gait: Union[Literal['none', 'idle', 'walk', 'run', 'trot', 'gallop'], Animated, ComponentParam]  # how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none.
     in_place: Union[bool, Animated, ComponentParam]  # it steps, and `travel` does not move it. Default: false.
+    layer: Union[float, Animated, ComponentParam]  # what of it is drawn: 0 all, 1 all but its near arm and what that has, 2 that arm alone. For an arm over a table or a counter that hides the rest: the same figure again with `layer` 2, drawn after the table. Default: 0.
     lean: Union[float, Animated, ComponentParam]  # 0..1, how much its body leans, and its knees bend, when a hand reaches further than its arm. Default: 1.
     lift: Union[float, Animated, ComponentParam]  # px feet lift. Default: by its steps.
     look: Union[float, Vec2, Animated, ComponentParam, PointName]  # the point of the scene its head and eyes turn to, px

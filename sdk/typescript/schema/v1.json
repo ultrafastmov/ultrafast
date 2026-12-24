@@ -16184,6 +16184,20 @@
                       ],
                       "description": "throw: over the shoulder, or tossed from below (under). sit: on a chair (or any seat `to` is), on the floor with its legs crossed, on its heels, or on the ground with its legs out. kneel: on both knees, or one. lie: on its back (its head to its left as it faces right), or its front. One after another it goes from one to the next: `{do: lie, to: bed}`, then `{do: sit, how: out, to: bed, at: 3}`: it sits up"
                     },
+                    "idle": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a pose: only of a figure that does nothing (no `do`, no `gait`): what sits by itself stands up to walk"
+                    },
                     "lag": {
                       "anyOf": [
                         {
@@ -16808,6 +16822,20 @@
                       }
                     ],
                     "description": "it steps, and `travel` does not move it. Default: false."
+                  },
+                  "layer": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "what of it is drawn: 0 all, 1 all but its near arm and what that has, 2 that arm alone. For an arm over a table or a counter that hides the rest: the same figure again with `layer` 2, drawn after the table. Default: 0."
                   },
                   "lean": {
                     "anyOf": [
