@@ -55,14 +55,15 @@ fn leave_out_of(c: &mut Component) {
         unseen.extend(more);
     }
     for n in c.nodes.values_mut() {
-        if n.op == "rig" {
+        if matches!(n.op.as_str(), "rig" | "scene2d") {
             for i in &mut n.items {
                 i.source.take_if(|s| unseen.contains(s));
             }
         } else if let Some(lowest) = n.layers().map(|of| of[0].clone()) {
             // (The lowest layer is laid down as it is, the others with the
-            // node's params: the next takes its place only where it has none.)
-            let stays = !n.params.is_empty();
+            // node's params: the next takes its place only where it has none.
+            // And an `over` that something else reads has a layer.)
+            let stays = !n.params.is_empty() || n.inputs.values().all(|s| unseen.contains(s));
             n.inputs.retain(|_, s| !unseen.contains(s) || stays && *s == lowest);
         }
     }
@@ -178,6 +179,22 @@ mod tests {
           "b":{"op":"path","params":{"kind":"circle","radius":9,"opacity":0}},
           "all":{"op":"over","params":{"opacity":0.5},"inputs":["under","a","b"]}}"##;
         assert_eq!(left(nodes, "{}"), ["a", "all", "under"]);
+    }
+
+    #[test]
+    fn of_layers_that_all_are_hidden_one_stays_for_what_reads_them() {
+        let nodes = r##"{
+          "yard":{"op":"path","params":{"kind":"circle","radius":9}},
+          "rain":{"op":"path","params":{"kind":"circle","radius":9,"opacity":0}},
+          "snow":{"op":"path","params":{"kind":"circle","radius":9,"opacity":0}},
+          "weather":{"op":"over","inputs":["rain","snow"]},
+          "soft":{"op":"blur","params":{"radius":2},"inputs":{"source":"weather"}},
+          "all":{"op":"over","inputs":["yard","soft"]}}"##;
+        assert_eq!(left(nodes, "{}"), ["all", "rain", "soft", "weather", "yard"]);
+        // (A plane of a scene goes with it.)
+        let (before, _) = nodes.split_once(r#""soft""#).unwrap();
+        let scene = r#""all":{"op":"scene2d","items":[{"source":"yard"},{"source":"weather","parallax":0.5}]}}"#;
+        assert_eq!(left(&format!("{before}{scene}"), "{}"), ["all", "yard"]);
     }
 
     #[test]
