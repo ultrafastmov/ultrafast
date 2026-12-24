@@ -1846,10 +1846,11 @@ impl Rig {
     }
 
     /// A bone's own turn at `t` (degrees), as its settings and poses have it.
-    fn own_turn(&self, b: usize, t: f64) -> f64 {
+    /// stands: with how it stands while nothing poses it.
+    fn own_turn(&self, b: usize, t: f64, stands: bool) -> f64 {
         let num = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
         let mut a = self.bones[b].turn.as_ref().map_or(0.0, num);
-        for p in &self.poses {
+        for p in self.poses.iter().filter(|p| stands || !p.rest) {
             let w = p.weight.as_ref().map_or(0.0, num);
             if w != 0.0 {
                 a += p
@@ -1864,10 +1865,10 @@ impl Rig {
     }
 
     /// 0..1, how much an arm is posed by its own turns at `t` to do
-    /// something.
-    fn arm_posed(&self, arm: usize, t: f64) -> f64 {
-        let fore = self.child[arm].map_or(0.0, |l| self.own_turn(l, t));
-        posed_arm(self.own_turn(arm, t), fore)
+    /// something. stands: how it stands counts too.
+    fn arm_posed(&self, arm: usize, t: f64, stands: bool) -> f64 {
+        let fore = self.child[arm].map_or(0.0, |l| self.own_turn(l, t, stands));
+        posed_arm(self.own_turn(arm, t, stands), fore)
     }
 
     /// How much an arm is kept from swinging, 0..1: it holds something or is

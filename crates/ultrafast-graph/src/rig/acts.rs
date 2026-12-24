@@ -714,8 +714,6 @@ impl Rig {
         };
         for (side, arm) in self.parts.arms.iter().enumerate() {
             let Some(arm) = *arm else { continue };
-            // (One it is posed to do something with keeps doing that.)
-            let free = (1.0 - body.aims[arm].map_or(0.0, |a| a.much)) * (1.0 - self.arm_posed(arm, t));
             let on = (sits > 0.0).then(|| self.rest(side, arm, body, stands)).flatten();
             let on = on.map(|on| {
                 let [x, y] = self.joint(arm, body, 0.0, [0.0; 2]).0;
@@ -726,10 +724,17 @@ impl Rig {
             let sat = on.map(|to| (self.armrest(side, arm, to, body, t), sits));
             let lies = self.lies_with(side, arm, body, &low, t);
             let pitch = lies.as_ref().and_then(|e| e.pitch);
-            let on = match (sat, lies.map(|e| (e.to, e.much))) {
-                (Some((a, x)), Some((b, y))) => Some((mid(a, b, y / (x + y)), (x + y).min(1.0))),
+            let lies = lies.map(|e| (e.to, e.much));
+            let down = lies.map_or(0.0, |(_, y)| y / (y + sat.map_or(0.0, |s| s.1)).max(1e-9));
+            let on = match (sat, lies) {
+                (Some((a, x)), Some((b, y))) => Some((mid(a, b, down), (x + y).min(1.0))),
                 (one, other) => one.or(other),
             };
+            // (One it is posed to do something with keeps doing that. How it
+            // stands is a pose too as it sits, not as it lies.)
+            let [stands, lying] = [true, false].map(|stands| self.arm_posed(arm, t, stands));
+            let posed = stands + (lying - stands) * down;
+            let free = (1.0 - body.aims[arm].map_or(0.0, |a| a.much)) * (1.0 - posed);
             let Some((to, much)) = self.off_the_ground(arm, on, body, &low, t) else {
                 continue;
             };
@@ -1873,6 +1878,19 @@ pub(super) mod tests {
             let free = far(&r, 0.5);
             assert!(free[1] > -80.0 && free[0] > 10.0, "{pose}: {free:?}");
         }
+        // How it stands (its forearms up) is such a pose as it sits; as it
+        // lies its arms lie too, and only another pose keeps one up.
+        let near = |ready: &str, does_: &str| {
+            let stands = r#"{"pose":"ready","rest":true,"fore":-80}"#;
+            let r = does(&format!(r#""pose_ready":{ready}"#), &format!("{stands},{does_}"));
+            near(&r, 0.5)
+        };
+        let sits = near("1", r#"{"do":"sit","to":[0,-60]}"#);
+        assert!(sits[1] < -85.0, "{sits:?}");
+        let [lies, plain] = ["1", "0"].map(|ready| near(ready, r#"{"do":"lie"}"#));
+        assert!(length(sub(lies, plain)) < 1.0, "{lies:?} {plain:?}");
+        let up = near(r#"1,"turn_arm":-90"#, r#"{"do":"lie"}"#);
+        assert!(up[1] < lies[1] - 10.0, "{up:?} {lies:?}");
     }
 
     #[test]
