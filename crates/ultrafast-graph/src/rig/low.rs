@@ -578,10 +578,11 @@ impl Rig {
                 let swings = of(low) + knee.map_or(0.0, |_| dangles);
                 let to = knee.map_or(to, |knee| add(knee, turned(sub(to, knee), swings)));
                 let to = mid(stand.to, to, moves);
-                // (If it gets there.)
+                // (If it gets there, or all but: a foot halfway to it is in the
+                // air.)
                 let rest = place.map(|p| [p[0], p[1] - ankle]);
                 let gets = rest.map_or(0.0, |p| {
-                    1.0 - smooth((length(sub(p, hip)) / (thigh + shin) - 0.97) / 0.1)
+                    1.0 - smooth((length(sub(p, hip)) / (thigh + shin) - 1.05) / 0.04)
                 });
                 // (Off the ground as far as its toes have room there.)
                 let toe = self.sole(b).map_or(0.0, |s| s.0).max(1e-9);
@@ -1007,6 +1008,17 @@ mod tests {
         }
         flows(&r, 0.6, 5.6, 2.8);
         assert_eq!(jumps(&r, 0.6, 5.6), Vec::new());
+        // One a little too far for its leg is as near as that gets.
+        let top = hip(&plain, 3.0);
+        for (far, gets) in [(0.99, true), (1.04, true), (1.12, false)] {
+            let at = add(top, [96.0 * far, 28.0 * far]);
+            let r = sits(&format!(r#","do_to_s/foot_near":[{},{}]"#, at[0], at[1]), "");
+            let foot = feet(&r, 3.0)[1];
+            match gets {
+                true => close(foot, at, 100.0 * (far - 0.985_f64).max(0.005)),
+                false => close(foot, feet(&plain, 3.0)[1], 1e-9),
+            }
+        }
         // A hand that has something to do does that.
         let more = r#",{"do":"put_down","to":[40,-70],"at":3}"#;
         let (busy, plain) = (sits(places, more), sits("", more));
