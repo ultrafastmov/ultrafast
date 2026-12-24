@@ -10,6 +10,9 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 /// Radians below level its thighs slope, at most, to put its feet on the
 /// ground from a seat: from one higher than that its feet hang.
 const PERCH: f64 = 0.6;
+/// Radians the toes of a foot that hangs are lower than its heel: the far
+/// one's more, so that they aren't one.
+const DROOPS: [f64; 2] = [0.46, 0.3];
 /// Of a thigh's length: how high a knee is that stands on the ground.
 const KNEE: f64 = 0.2;
 /// The same of an ankle whose foot lies on its top, or its side.
@@ -524,8 +527,16 @@ impl Rig {
 
     /// Where a leg is once it is low, by its place among them: 0 is the far
     /// one, its top at `hip`. `place`: where what it sits on has one for its
-    /// foot.
-    fn leg_low(&self, way: Way, b: usize, k: usize, low: &Low, stand: Stand, place: Option<P>) -> Folded {
+    /// foot. `turn`: how each joint is posed.
+    fn leg_low(
+        &self,
+        way: Way,
+        (b, k): (usize, usize),
+        low: &Low,
+        stand: Stand,
+        place: Option<P>,
+        turn: &[f64],
+    ) -> Folded {
         let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
         let top = turned(sub(self.bones[b].pivot, self.parts.hip), -low.lies);
         let hip = add(add(self.parts.hip, low.by), top);
@@ -556,17 +567,26 @@ impl Rig {
         let heel = (1.4 * ankle).max(0.1 * thigh);
         match way {
             Way::Seat => {
-                let (to, moves) = self.footing(b, hip, stand);
+                let (to, moves, knee) = self.footing(b, hip, stand);
+                // (One that hangs swings as its lower bones are turned.)
+                let low = self.child[b];
+                let of = |b: Option<usize>| b.filter(|_| knee.is_some()).map_or(0.0, |b| turn[b]);
+                let (swings, foot) = (of(low), of(low.and_then(|l| self.child[l])));
+                let to = knee.map_or(to, |knee| add(knee, turned(sub(to, knee), swings)));
                 let to = mid(stand.to, to, moves);
                 // (If it gets there.)
                 let rest = place.map(|p| [p[0], p[1] - ankle]);
                 let gets = rest.map_or(0.0, |p| {
                     1.0 - smooth((length(sub(p, hip)) / (thigh + shin) - 0.97) / 0.1)
                 });
+                // (Off the ground as far as its toes have room there.)
+                let toe = self.sole(b).map_or(0.0, |s| s.0).max(1e-9);
+                let room = ((stand.to[1] - to[1]) / toe).clamp(0.0, 1.0);
+                let droops = (0.9 * room).asin().min(DROOPS[k.min(1)]);
                 Folded {
                     to: mid(to, rest.unwrap_or(to), gets),
                     moves: moves.max(gets),
-                    pitch: 0.0,
+                    pitch: (droops + swings + foot) * (1.0 - gets),
                     short: [1.0; 2],
                 }
             }
@@ -640,8 +660,9 @@ impl Rig {
     }
 
     /// Where a leg's end is once it sits on a seat with the leg's top at
-    /// `hip`, and how far that is from where it stands.
-    fn footing(&self, b: usize, hip: P, stand: Stand) -> (P, f64) {
+    /// `hip`, how far that is from where it stands, and, where it hangs, its
+    /// knee.
+    fn footing(&self, b: usize, hip: P, stand: Stand) -> (P, f64, Option<P>) {
         let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
         // Under its knee; on a low seat, further out.
         let high = stand.to[1] - hip[1];
@@ -650,15 +671,15 @@ impl Rig {
         // hang under its knees: it doesn't stand in a tall stool.
         let (cos, sin) = (PERCH.cos(), PERCH.sin());
         if high > shin + thigh * sin {
-            let to = [hip[0] + thigh * cos + 0.04 * shin, hip[1] + shin + thigh * sin];
-            return (to, 1.0);
+            let knee = add(hip, [thigh * cos, thigh * sin]);
+            return (add(knee, [0.04 * shin, shin]), 1.0, Some(knee));
         }
         let out = (thigh * thigh - (high - shin) * (high - shin)).max(0.0).sqrt();
         let low = (1.0 - high / shin).clamp(0.0, 1.0);
         let to = [hip[0] + out + 0.04 * shin + 0.42 * shin * low, stand.to[1]];
         // Feet that are about there stay.
         let far = (to[0] - stand.to[0]).abs() / self.parts.leg.max(1.0);
-        (to, smooth((far - 0.1) / 0.12))
+        (to, smooth((far - 0.1) / 0.12), None)
     }
 
     /// Has the body as low at `t` as what it does until `a` has it, which is
@@ -735,7 +756,7 @@ impl Rig {
             };
             let place = a.feet[1 - k.min(1)].as_ref().or(squats);
             let place = place.and_then(|p| self.upright_at(p, t));
-            let leg = self.leg_low(way, b, k, &goal, stand, place);
+            let leg = self.leg_low(way, (b, k), &goal, stand, place, &body.turn);
             let [(goes, long), (comes, short)] = way.steps(k, first);
             // (Down already, its legs go as its hips do.)
             let (goes, long) = (
@@ -762,7 +783,7 @@ impl Rig {
             let of = |a: f64, b: f64, w: f64| a + (b - a) * w;
             let pitch = match way {
                 // (On its way to a seat a foot is flat.)
-                Way::Seat if last.is_none() => leg.pitch,
+                Way::Seat if last.is_none() => leg.pitch * out * (1.0 - home),
                 _ => of(of(from.pitch, leg.pitch, out), stand.pitch, home),
             };
             // (From the ground, only as it stands: its feet go in no floor.)

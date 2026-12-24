@@ -1820,6 +1820,20 @@ pub(super) mod tests {
         for foot in feet(&r, 0.5) {
             assert!(foot[1] < -20.0 && foot[0] > 30.0, "{foot:?}");
         }
+        // Its toes are lower than its heels, and it may swing its legs.
+        let toes = |more: &str, seat: f64| {
+            let r = does(more, &format!(r#"{{"do":"sit","to":[0,{seat}]}}"#));
+            sub(
+                spot(&r, "foot_n", [20.0, 0.0], 0.5),
+                spot(&r, "foot_n", [0.0, 0.0], 0.5),
+            )
+        };
+        let hangs = toes("", -90.0);
+        assert!(hangs[1] > 4.0 && hangs[0] > 15.0, "{hangs:?}");
+        assert!(toes("", -64.0)[1].abs() < 0.1);
+        let swings = toes(r#""turn_shin_n":-40"#, -90.0);
+        assert!(swings[1] < -4.0, "{swings:?}");
+        assert!(toes(r#""turn_shin_n":-40"#, -64.0)[1].abs() < 0.1);
         // (Its feet reach the ground from a seat a little lower, as before.)
         let r = does("", r#"{"do":"sit","to":[0,-64]}"#);
         for foot in feet(&r, 0.5) {
