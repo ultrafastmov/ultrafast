@@ -75,8 +75,10 @@ pub fn side(held: &str, far: bool) -> Option<f64> {
 /// point `by` somewhere, `faces` as it is drawn: a cup tips to a mouth, a jug
 /// over what it fills, a pen leans on what it writes on. `eats`: the way from
 /// where the hand has it to that point, when it goes to its holder's own
-/// mouth: a spoon points there.
-pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>) -> f64 {
+/// mouth: a spoon points there. `there`: how the place it goes to faces, when
+/// that is a point of the same name: it goes there as it would be stuck to it,
+/// an earpiece to an ear, a spade over a shoulder.
+pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>, there: Option<f64>) -> f64 {
     match (held, by) {
         ("cup", "mouth") => -40.0,
         (_, "lip") => 65.0,
@@ -86,7 +88,10 @@ pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>) -> f64 
             if off.abs() <= 60.0 { 0.0 } else { off }
         }
         (PEN, "tip") => WRITES - faces.unwrap_or(90.0),
-        _ => 0.0,
+        _ => match there.zip(faces) {
+            Some((to, by)) => (to - by + 180.0).rem_euclid(360.0) - 180.0,
+            None => 0.0,
+        },
     }
 }
 

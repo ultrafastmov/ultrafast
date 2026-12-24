@@ -19,6 +19,8 @@ const BACK: f64 = 0.45;
 /// How long the line that takes a hand somewhere lasts: none, but a line
 /// must begin before it ends.
 const JUST: f64 = 1e-3;
+/// Places that have a thing by its grip: how they face is how a hand has it.
+const HANDS: &[&str] = &["hand", "finger", "pen", "grip"];
 
 /// A point of a figure's arm: the graph and node of the figure, the top of
 /// the arm, and the bone and point (px as drawn at rest) it is.
@@ -534,6 +536,15 @@ impl Hands {
                 Param::Text(s) if point == Some("mouth") => scene.find(g, s).ok(),
                 _ => None,
             };
+            // (To a place worn or leant things go to, and how that faces.)
+            let meets = match &to {
+                To::Named(s) if !point.is_some_and(|p| HANDS.contains(&p)) => {
+                    let on = scene.find(g, s).ok();
+                    on.and_then(|(k, n)| faces(scene, k, &n.node, &n.part, 0))
+                }
+                _ => None,
+            };
+            let same = point.map(str::to_string);
             let eats =
                 mouth.is_some_and(|(k, n)| scene.graphs[g].of == Some((k, n.node.clone())) || (k, &n.node) == (g, id));
             let list = scene.graphs[g].chain.clone();
@@ -607,7 +618,8 @@ impl Hands {
                     .map(|(p, grip)| (p.at, grip.at));
                 let eats = ends.map(|(p, grip)| (p[1] - grip[1]).atan2(p[0] - grip[0]).to_degrees());
                 let faces = part.and_then(|c| c.points.get(point)?.angle);
-                let own = Param::Number(used::tips(word, point, faces, eats));
+                let there = same.as_deref().filter(|p| *p == point).and(meets);
+                let own = Param::Number(used::tips(word, point, faces, eats, there));
                 b.turn.clone().unwrap_or(own)
             };
             let turns = r.turn.as_ref().map(|kept| brought(tips(&kept.word), kept));

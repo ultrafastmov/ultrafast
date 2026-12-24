@@ -642,6 +642,46 @@ fn a_tool_points_where_it_is_told() {
     }
 }
 
+/// What is brought to a place of the name of its own point, both of which say
+/// how they face, turns as if it were stuck there: an earpiece to an ear.
+#[test]
+fn what_is_worn_there_turns_as_a_hand_brings_it() {
+    let mut parts = parts();
+    parts["person"]["points"]["ear"] = json!({"on": "figure#head", "at": [4, -275], "angle": 10});
+    let phone = |ear: Json| {
+        json!({"output": "c", "nodes": {"c": art()}, "held": "tool",
+            "points": {"grip": {"at": [0, -20], "angle": 90}, "ear": ear, "foot": [0, 0]}})
+    };
+    parts["phone"] = phone(json!({"at": [0, 0], "angle": -145}));
+    parts["plain"] = phone(json!([0, 0]));
+    for (what, side, turned) in [("phone", 1.0, 155.0), ("phone", -1.0, 155.0), ("plain", 1.0, 0.0)] {
+        let doc = film(
+            json!({
+                "phone1": {"op": what},
+                "man": {"op": "person", "inputs": {"holds": "phone1"},
+                    "params": {"position": [900, 900], "flip": side < 0.0},
+                    "items": [{"do": "bring", "to": "ear", "at": 1, "until": 3}]},
+                "out": {"op": "over", "inputs": ["man"]},
+            }),
+            parts.clone(),
+        );
+        assert!(
+            misses(&doc, Path::new(".")).is_empty(),
+            "{:?}",
+            misses(&doc, Path::new("."))
+        );
+        let flat = laid(&doc);
+        for t in [1.5, 2.0, 2.4] {
+            let at = |p: P| lands(&flat, "phone1/c", p, t);
+            let ear = lands(&flat, "man/skull", [4.0, -275.0], t);
+            assert!(far(at([0.0, 0.0]), ear) < 0.5, "{what} at {t}");
+            let (a, b) = (at([0.0, 0.0]), at([10.0, 0.0]));
+            let way = ((b[1] - a[1]).atan2(side * (b[0] - a[0]))).to_degrees();
+            assert!((way - turned).abs() < 1e-6, "{what} {way} at {t}");
+        }
+    }
+}
+
 /// A line that goes to nothing counts for nothing, and that is known: asked for
 /// as if it weren't, what it would have given was worked out again by each of
 /// the many that need it, which never ended.
