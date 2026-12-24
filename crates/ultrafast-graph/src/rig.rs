@@ -1063,7 +1063,7 @@ impl Rig {
                 .poses
                 .iter()
                 .any(|p| animated(&p.weight) || animated(&p.shift) || p.angles.iter().any(|(_, a)| a.is_animated()))
-            || ["breathe", "blink", "talk"]
+            || ["breathe", "blink", "talk", "dangle"]
                 .iter()
                 .any(|k| self.num(k, 0.0, 0.0) != 0.0)
     }

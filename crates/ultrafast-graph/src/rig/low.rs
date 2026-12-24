@@ -13,6 +13,9 @@ const PERCH: f64 = 0.6;
 /// Radians the toes of a foot that hangs are lower than its heel: the far
 /// one's more, so that they aren't one.
 const DROOPS: [f64; 2] = [0.46, 0.3];
+/// How far such a leg swings (`dangle`), radians, how fast, and how much
+/// later the near one does.
+const DANGLES: [f64; 3] = [0.35, 3.6, 2.9];
 /// Of a thigh's length: how high a knee is that stands on the ground.
 const KNEE: f64 = 0.2;
 /// The same of an ankle whose foot lies on its top, or its side.
@@ -535,7 +538,7 @@ impl Rig {
         low: &Low,
         stand: Stand,
         place: Option<P>,
-        turn: &[f64],
+        (turn, dangles): (&[f64], f64),
     ) -> Folded {
         let (thigh, shin) = self.leg_bones(b).unwrap_or((1.0, 1.0));
         let top = turned(sub(self.bones[b].pivot, self.parts.hip), -low.lies);
@@ -571,7 +574,8 @@ impl Rig {
                 // (One that hangs swings as its lower bones are turned.)
                 let low = self.child[b];
                 let of = |b: Option<usize>| b.filter(|_| knee.is_some()).map_or(0.0, |b| turn[b]);
-                let (swings, foot) = (of(low), of(low.and_then(|l| self.child[l])));
+                let foot = of(low.and_then(|l| self.child[l]));
+                let swings = of(low) + knee.map_or(0.0, |_| dangles);
                 let to = knee.map_or(to, |knee| add(knee, turned(sub(to, knee), swings)));
                 let to = mid(stand.to, to, moves);
                 // (If it gets there.)
@@ -756,7 +760,9 @@ impl Rig {
             };
             let place = a.feet[1 - k.min(1)].as_ref().or(squats);
             let place = place.and_then(|p| self.upright_at(p, t));
-            let leg = self.leg_low(way, (b, k), &goal, stand, place, &body.turn);
+            let [much, fast, later] = DANGLES;
+            let dangles = self.num("dangle", t, 0.0) * much * (fast * t + later * k as f64).sin();
+            let leg = self.leg_low(way, (b, k), &goal, stand, place, (&body.turn, dangles));
             let [(goes, long), (comes, short)] = way.steps(k, first);
             // (Down already, its legs go as its hips do.)
             let (goes, long) = (

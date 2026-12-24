@@ -147,6 +147,12 @@ pub(super) const OPS: &[OpSchema] = &[
             ("blink", "number", "0", "1: it blinks now and then"),
             ("talk", "number", "0", "0..1, how much its mouth chatters"),
             (
+                "dangle",
+                "number",
+                "0",
+                "0..1: its legs swing where they hang from a seat that is high for it (nowhere else)",
+            ),
+            (
                 "mouth",
                 "number",
                 "0",

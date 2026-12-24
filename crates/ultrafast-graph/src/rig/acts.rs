@@ -1834,6 +1834,12 @@ pub(super) mod tests {
         let swings = toes(r#""turn_shin_n":-40"#, -90.0);
         assert!(swings[1] < -4.0, "{swings:?}");
         assert!(toes(r#""turn_shin_n":-40"#, -64.0)[1].abs() < 0.1);
+        // (By themselves too, one after the other.)
+        let r = does(r#""dangle":1"#, r#"{"do":"sit","to":[0,-90]}"#);
+        let ahead = |t: f64| feet(&r, t).map(|f| f[0]);
+        let (a, b) = (ahead(0.0), ahead(0.45));
+        assert!((a[0] - b[0]).abs() > 8.0 && (a[1] - b[1]).abs() > 8.0, "{a:?} {b:?}");
+        assert!((a[0] - b[0]) * (a[1] - b[1]) < 0.0, "{a:?} {b:?}");
         // (Its feet reach the ground from a seat a little lower, as before.)
         let r = does("", r#"{"do":"sit","to":[0,-64]}"#);
         for foot in feet(&r, 0.5) {
