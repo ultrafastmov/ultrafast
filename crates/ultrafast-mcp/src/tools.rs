@@ -237,7 +237,7 @@ fn ops_tool() -> Value {
         "Op reference",
         OPS,
         object(
-            json!({ "ops": { "type": "array", "items": { "type": "string" }, "description": "Op names to return with all their params, e.g. [\"text\", \"captions\"]" }, "pack": { "type": "string", "description": "List a pack instead of the main list: illustrated, or one the main list names" } }),
+            json!({ "ops": { "type": "array", "items": { "type": "string" }, "description": "Op names to return with all their params, e.g. [\"text\", \"captions\"]" }, "pack": { "type": "string", "description": "List a pack instead of the main list: illustrated, or one the main list names; `NAME/brass lamp`: its parts that have those words, `NAME/GROUP`: a group of them with pictures" } }),
             &[],
         ),
         READ,

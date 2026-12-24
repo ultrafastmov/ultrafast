@@ -465,6 +465,27 @@ impl Pack {
         out
     }
 
+    /// The names of a part's settings, and of its presets, told without
+    /// reading its drawing: for who looks for a word in every part.
+    pub fn says(&self, name: &str) -> (Vec<String>, Vec<String>) {
+        #[derive(Default, Deserialize)]
+        struct Says {
+            #[serde(default)]
+            params: BTreeMap<String, serde::de::IgnoredAny>,
+            #[serde(default)]
+            presets: BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        if !is_name(name) {
+            return Default::default();
+        }
+        let file = self.dir.join(PARTS).join(format!("{name}.json"));
+        let says: Says = read_plain(&file, PART_BYTES)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        (says.params.into_keys().collect(), says.presets.into_keys().collect())
+    }
+
     /// A part by its name, or one it had before, if it holds nothing that
     /// packs may not ([`rules`]).
     pub fn part(&self, name: &str) -> Result<Arc<Part>, String> {
