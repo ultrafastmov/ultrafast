@@ -29,18 +29,29 @@ impl Param {
     /// The param with its settings' values in. An error says which has none
     /// (`$name`), or can't be read where it is.
     pub fn with_settings(&self, values: &BTreeMap<String, Param>) -> Result<Param, String> {
+        self.with(values, true)
+    }
+
+    /// The same with those of its settings that have a value: the others stay
+    /// as they are, to have theirs later.
+    pub fn with_some(&self, values: &BTreeMap<String, Param>) -> Result<Param, String> {
+        self.with(values, false)
+    }
+
+    fn with(&self, values: &BTreeMap<String, Param>, all: bool) -> Result<Param, String> {
         let based = |base: &Option<Box<Param>>| -> Result<Option<Box<Param>>, String> {
-            base.as_ref().map(|b| b.with_settings(values).map(Box::new)).transpose()
+            base.as_ref().map(|b| b.with(values, all).map(Box::new)).transpose()
         };
         Ok(match self {
             Param::Text(s) => match named(s) {
-                Some(name) => values
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| format!("param `{s}` is not defined"))?,
+                Some(name) => match values.get(name) {
+                    Some(v) => v.clone(),
+                    None if all => return Err(format!("param `{s}` is not defined")),
+                    None => self.clone(),
+                },
                 None => self.clone(),
             },
-            Param::Expr { expr } if !expr.settings().is_empty() => expr.with_settings(values)?,
+            Param::Expr { expr } if !expr.settings().is_empty() => expr.with(values, all)?,
             Param::Wiggle { wiggle } if !self.settings().is_empty() => {
                 let mut w = wiggle.clone();
                 w.base = based(&w.base)?;

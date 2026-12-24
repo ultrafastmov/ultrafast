@@ -227,6 +227,11 @@ impl Expr {
     /// nothing in it changes with time, else an expression. An error names
     /// the setting that has no value, or one that is no number.
     pub fn with_settings(&self, values: &BTreeMap<String, Param>) -> Result<Param, String> {
+        self.with(values, true)
+    }
+
+    /// The same, `all` of them (else those without a value stay as they are).
+    pub(crate) fn with(&self, values: &BTreeMap<String, Param>, all: bool) -> Result<Param, String> {
         let mut e = self.clone();
         let mut wrong = None;
         let mut given: BTreeMap<String, &Param> = BTreeMap::new();
@@ -234,7 +239,9 @@ impl Expr {
             a.each_mut(&mut |a| {
                 let Ast::Setting(name, k) = a else { return };
                 let Some(v) = values.get(name) else {
-                    wrong = Some(format!("`${name}` is not defined"));
+                    if all {
+                        wrong = Some(format!("`${name}` is not defined"));
+                    }
                     return;
                 };
                 given.insert(name.clone(), v);
@@ -890,5 +897,14 @@ mod tests {
         assert!(x(r#""$ + 1""#).errors()[0].contains("takes the name of a setting"));
         // A number stands for every place of a vector.
         assert_eq!(x(r#""$open.y""#).with_settings(&values).unwrap(), Param::Number(0.5));
+        // Some of them: what has no value yet has one later.
+        let some = |s: &str| Param::Expr { expr: x(s) }.with_some(&values).unwrap();
+        let p = some(r#""$open * 80 + $later.y""#);
+        assert_eq!(p.settings(), ["later"]);
+        let later = [("later".to_string(), Param::Vector(vec![1.0, 2.0]))].into();
+        assert_eq!(p.with_settings(&later).unwrap(), Param::Number(42.0));
+        assert_eq!(some(r#""$open""#), Param::Number(0.5));
+        let alone = Param::Text("$later".into());
+        assert_eq!(alone.with_some(&values).unwrap(), alone);
     }
 }

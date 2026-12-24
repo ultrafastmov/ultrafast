@@ -942,6 +942,50 @@ fn a_thing_knows_how_far_it_is_turned() {
     assert!(most.values().all(|m| *m > 60.0), "they turn: {most:?}");
 }
 
+/// The name of a place in a setting of a thing is where that is in the thing,
+/// moment by moment, in a hand too, and in a formula that reads how far it is
+/// turned as well: a receiver's cord ends at its telephone.
+#[test]
+fn a_place_a_thing_is_told_goes_along_in_a_hand() {
+    let mut parts = parts();
+    parts["receiver"] = json!({
+        "output": "both", "held": "tool", "params": {"turned_by": 0, "to": [0, 0]},
+        "points": {"grip": {"at": [0, -8], "angle": -90}, "foot": [0, 0]},
+        "nodes": {"c": art(), "end": art(),
+            "cord": {"op": "transform", "inputs": {"source": "end"}, "params": {
+                "anchor": [0, 0], "position": {"expr": ["$to.x", "$to.y + 0 * $turned_by"]}}},
+            "both": {"op": "over", "inputs": {"bg": "c", "fg": "cord"}}},
+    });
+    let doc = film(
+        json!({
+            "stone1": {"op": "stone"}, "one": {"op": "receiver", "params": {"to": "there.grip"}},
+            "there": {"op": "transform", "inputs": {"source": "stone1"}, "params": {
+                "anchor": [0, 0], "position": {"keys": [[0, [500, 700]], [4, [800, 650]]]}}},
+            "two1": {"op": "receiver", "params": {"to": "there.grip"}},
+            "two": {"op": "transform", "inputs": {"source": "two1"}, "params": {
+                "anchor": [0, 0], "position": [1330, 890]}},
+            "man": {"op": "person", "inputs": {"holds": "one"}, "params": {"position": [700, 900], "scale": 1.5,
+                "flip": true, "turn_arm_near": {"keys": [[0, 0], [4, -100]]}}},
+            "other": {"op": "person", "params": {"position": [1300, 900]}, "items": [
+                {"do": "pick_up", "what": "two", "at": 1.5}]},
+            "out": {"op": "over", "inputs": ["there", "two", "man", "other"]},
+        }),
+        parts,
+    );
+    let flat = laid(&doc);
+    for k in 0..=80 {
+        let t = k as f64 / 20.0;
+        let stone = lands(&flat, "stone1/c", [0.0, -8.0], t);
+        for (end, by) in [
+            ("one/end", ""),
+            ("two1/end", if t < 1.5 { "two/__held" } else { "other/" }),
+        ] {
+            let cord = lands_by(&flat, end, by, [0.0, 0.0], t);
+            assert!(far(cord, stone) < 0.01, "{end} at {t}: {cord:?} {stone:?}");
+        }
+    }
+}
+
 /// A page is turned to who reads it for as long as a hand has it, unless the
 /// film says how it is turned; a shield as the arm is that has it; and what
 /// stands around with a setting of that name is left alone.

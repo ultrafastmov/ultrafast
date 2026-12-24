@@ -146,18 +146,20 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
             c.params.insert(name, value);
         }
     }
-    // Now they are known.
+    // Now they are known. (A formula that reads one that isn't yet has its
+    // others already: one may be the name of a place.)
     for (name, c) in &mut d.components {
         let mut values = c.params.clone();
-        if let Some(told) = moved.get(name) {
+        let told = moved.get(name).filter(|told| !told.is_empty());
+        if let Some(told) = told {
             values.retain(|k, _| !told.contains(&k.as_str()));
         }
-        if !later.iter().any(|k| values.contains_key(k)) {
+        if told.is_none() && !later.iter().any(|k| values.contains_key(k)) {
             continue;
         }
         let own = |v: &mut Param| {
             if v.settings().iter().any(|s| later.contains(*s))
-                && let Ok(with) = v.with_settings(&values)
+                && let Ok(with) = v.with_some(&values)
             {
                 *v = with;
             }
