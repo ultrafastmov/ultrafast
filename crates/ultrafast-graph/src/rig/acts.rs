@@ -720,7 +720,7 @@ impl Rig {
             let on = (sits > 0.0).then(|| self.rest(side, arm, body, stands)).flatten();
             let on = on.map(|on| {
                 let [x, y] = self.joint(arm, body, 0.0, [0.0; 2]).0;
-                let (long, ground) = (self.parts.arm, if low.down > 0.0 { low.ground } else { 0.0 });
+                let (long, ground) = (self.parts.arm, low.ground);
                 let hangs = [x + 0.12 * long, (y + 0.94 * long).min(ground - 0.1 * long).max(y)];
                 mid(on, hangs, folded.max(takes(side)))
             });
@@ -1859,6 +1859,34 @@ pub(super) mod tests {
             4.5,
             2.0,
         );
+    }
+
+    /// Who sits on something without being told where they stand (their own
+    /// ground is above the seat), or on something a floor higher, has their
+    /// feet on what that stands on.
+    #[test]
+    fn its_feet_go_to_the_ground_of_a_seat_when_its_own_is_out_of_reach() {
+        let sits = |more: &str, to: &str| does(more, &format!(r#"{{"id":"s","do":"sit","to":{to}}}"#));
+        let ground = r#""do_to_s/ground":[300,900]"#;
+        let usual = feet(&sits(r#""position":[300,900]"#, "[300,840]"), 0.5);
+        for own in ["", r#""position":[300,1300],"#] {
+            let r = sits(&format!("{own}{ground}"), "[300,840]");
+            for (foot, was) in feet(&r, 0.5).into_iter().zip(usual) {
+                close(foot, was, 0.5);
+            }
+        }
+        // (Its own ground is in reach, though a little lower.)
+        let r = sits(&format!(r#""position":[300,905],{ground}"#), "[300,840]");
+        assert!(feet(&r, 0.5).iter().all(|f| (f[1] - 905.0).abs() < 0.1));
+        // (A seat that says nothing of that is as high as its shins.)
+        for foot in feet(&sits("", "[300,840]"), 0.5) {
+            assert!((foot[1] - 890.0).abs() < 0.1 && foot[0] > 335.0, "{foot:?}");
+        }
+        // Lifted off the ground in it, its feet hang.
+        let up = r#""position":[300,900],"do_to_s/ground":{"expr":["300","900 - 300*t"]}"#;
+        let r = sits(up, r#"{"expr":["300","840 - 300*t"]}"#);
+        let toes = |t: f64| spot(&r, "foot_n", [20.0, 0.0], t)[1] - spot(&r, "foot_n", [0.0, 0.0], t)[1];
+        assert!(toes(0.0).abs() < 0.1 && toes(1.0) > 4.0, "{} {}", toes(0.0), toes(1.0));
     }
 
     /// An arm posed to do something (raised, or its elbow bent) keeps its

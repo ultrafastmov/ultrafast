@@ -406,7 +406,30 @@ impl Rig {
                 Way::Front => turn.to_radians() - FRAC_PI_2,
                 _ => 0.0,
             },
-            ground: if way == Way::Seat { 0.0 } else { on },
+            ground: if way == Way::Seat { self.under_a_seat(a, t) } else { on },
+        }
+    }
+
+    /// The height its feet go to as it sits on a seat, own px: the ground it
+    /// stands on. When that was out of its legs' reach as it sat down (nobody
+    /// said where it stands, or the seat is on another floor) it is what the
+    /// seat stands on, or, below a seat that says nothing of that, as far down
+    /// as its shins go.
+    fn under_a_seat(&self, a: &Act, t: f64) -> f64 {
+        let sat = if a.at.is_finite() { a.at } else { 0.0 };
+        let high = |p: &Option<Param>, t: f64| self.upright_at(p.as_ref()?, t).map(|p| p[1]);
+        let Some(seat) = high(&a.to, sat) else { return 0.0 };
+        let leg = self.parts.legs.first().and_then(|b| self.leg_bones(*b));
+        let (thigh, shin) = leg.unwrap_or((1.0, 1.0));
+        let ankle = self.parts.ankle;
+        if (-(thigh + shin + ankle)..=0.0).contains(&seat) {
+            return 0.0;
+        }
+        let stands = high(&a.going.ground, sat).filter(|y| *y > seat);
+        match stands.and_then(|_| high(&a.going.ground, t)) {
+            Some(y) => y,
+            None if seat > 0.0 => high(&a.to, t).map_or(0.0, |y| y + shin + ankle),
+            None => 0.0,
         }
     }
 
@@ -557,7 +580,7 @@ impl Rig {
         let was = body.rests[arm];
         let hand = add(joint, turned(sub(palm, self.bones[fore].pivot), turn));
         let hand = was.map_or(hand, |e| mid(hand, e.to, e.much));
-        let ground = if low.down > 0.0 { low.ground } else { 0.0 };
+        let ground = low.ground;
         let (up, own) = (ground - hand[1] - long, self.parts.arm.max(1e-9));
         let much = free * (1.0 - smooth(up / (0.1 * own)));
         if much <= 0.0 {
@@ -626,6 +649,10 @@ impl Rig {
         let heel = (1.4 * ankle).max(0.1 * thigh);
         match way {
             Way::Seat => {
+                let stand = Stand {
+                    to: [stand.to[0], stand.to[1] + on],
+                    ..stand
+                };
                 let (to, moves, knee) = self.footing(b, hip, stand);
                 // (One that hangs swings as its lower bones are turned.)
                 let low = self.child[b];

@@ -372,14 +372,15 @@ impl<'a> Seat<'a> {
         names.into_iter().find(|p| self.of.points.contains_key(p))
     }
 
-    /// The way who leans on its back faces, degrees.
+    /// The way who leans on its back faces, degrees: a line's, whichever way
+    /// along it was told (185 is 5).
     fn leans(&self, doc: &Document) -> Option<f64> {
         let (mut c, mut name) = (self.of, self.point(BACK)?);
         // (One that is a point of what is in it is turned as that says.)
         for _ in 0..16 {
             let p = c.points.get(&name)?;
-            if p.angle.is_some() {
-                return p.angle;
+            if let Some(angle) = p.angle {
+                return Some((angle + 90.0).rem_euclid(180.0) - 90.0);
             }
             let on = Name::of(p.on.as_deref()?, &c.nodes)?;
             let crate::snap::Part::Point(point) = on.part else {
@@ -562,8 +563,10 @@ impl<'a> Rigs<'a> {
                 if let Some(to) = a.named.as_ref().or(taken) {
                     tell.params.insert(format!("{GOES}{}", a.name), Param::Text(to.clone()));
                 }
-                // (Before it goes anywhere it gets up from there.)
-                if let Some(name) = a.named.as_ref().filter(|_| a.way.is_some() && rig.goes()) {
+                // (Before it goes anywhere it gets up from there; and its feet
+                // go there from a seat, when its own ground is out of reach.)
+                let there = a.way.is_some() && rig.goes() || a.does == Does::Sit;
+                if let Some(name) = a.named.as_ref().filter(|_| there) {
                     let mut goal = Goal::of(doc, graph, all, name, Some(name));
                     goal.more.retain(|m| m.0 == "ground");
                     goal.also(&a.name, &mut tell.params);
@@ -1070,8 +1073,8 @@ mod tests {
     fn a_seat_says_how_it_is_sat_on() {
         let part = |text: &str| -> Component { serde_json::from_str(text).unwrap() };
         let nodes = r#""output":"a","nodes":{"a":{"op":"solid"},"b":{"op":"bench"}}"#;
-        let bench = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"points":{"seat":[0,-90],"seat_2":[60,-90],
-            "back":{"at":[-40,-150],"angle":-12},"hand_near":[30,-130],"hand_near_2":[90,-130],"foot_near":[40,-10]}}"#;
+        let bench = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"points":{"foot":[0,0],"seat":[0,-90],"seat_2":[60,-90],
+            "back":{"at":[-40,-150],"angle":168},"hand_near":[30,-130],"hand_near_2":[90,-130],"foot_near":[40,-10]}}"#;
         let yard = format!(
             r#"{{{nodes},"points":{{"bench_seat":{{"on":"b.seat"}},"bench_back":{{"on":"b.back"}},"foot_far":[1,1],
             "bench_foot_far":{{"on":"b.foot_near"}}}}}}"#
@@ -1103,6 +1106,7 @@ mod tests {
                 "back bench1.back",
                 "foot_near bench1.foot_near",
                 "front bench1",
+                "ground bench1",
                 "hand_near bench1.hand_near",
                 "-12"
             ]
@@ -1113,6 +1117,7 @@ mod tests {
                 "back bench1.back",
                 "foot_near bench1.foot_near",
                 "front bench1",
+                "ground bench1",
                 "hand_near bench1.hand_near_2",
                 "3"
             ]
@@ -1122,7 +1127,7 @@ mod tests {
             said(r#""to":"yard.bench_seat""#),
             ["back yard.bench_back", "foot_far yard.bench_foot_far", "-12"]
         );
-        assert_eq!(said(r#""to":"bench1""#), Vec::<String>::new());
+        assert_eq!(said(r#""to":"bench1""#), ["ground bench1"]);
     }
 
     /// Who goes to a thing named alone goes to its door, before it when it is
