@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The format of packs this reads.
 pub const FORMAT: u32 = 1;
@@ -165,6 +166,10 @@ pub struct Manifest {
     /// Its parts, as they say about themselves (written when it is built).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parts: BTreeMap<String, Entry>,
+    /// Names its parts had before, and what those are called now (written
+    /// when it is built, from what the parts say: [`About::was`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub was: BTreeMap<String, String>,
     /// The SHA-256 of each file in it (written when it is built). A pack
     /// without them is still being drawn: what it holds may change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -206,6 +211,10 @@ pub struct About {
     /// Only for other parts of the pack: it is not listed.
     #[serde(default)]
     pub hidden: bool,
+    /// Names it had before. Who uses it by one of them gets it, as long as
+    /// no part has that name.
+    #[serde(default)]
+    pub was: Vec<String>,
 }
 
 /// How a picture shows a part.
@@ -264,6 +273,9 @@ pub struct Pack {
     digest: String,
     /// The parts read so far.
     parts: Mutex<Read>,
+    /// Of a pack that is still being drawn: the names its parts had before,
+    /// and when that was looked up.
+    was: Mutex<Option<(Instant, BTreeMap<String, String>)>>,
 }
 
 /// The parts of a pack that were read.
@@ -327,6 +339,7 @@ impl Pack {
             digest: sha256(&bytes),
             manifest,
             parts: Mutex::default(),
+            was: Mutex::default(),
         };
         if let Some(stage) = rules::stage_of(&pack.manifest)
             && let Some((at, why)) = pack.refusals(&stage).first()
@@ -395,8 +408,65 @@ impl Pack {
         out
     }
 
-    /// A part by its name, if it holds nothing that packs may not
-    /// ([`rules`]).
+    /// Whether it has a part of this name.
+    fn has(&self, name: &str) -> bool {
+        match self.is_built() {
+            true => self.manifest.files.contains_key(&format!("{PARTS}/{name}.json")),
+            false => is_name(name) && self.dir.join(PARTS).join(format!("{name}.json")).is_file(),
+        }
+    }
+
+    /// What the part is called now that was called `name` before (it says so:
+    /// [`About::was`]). None when a part has that name, or none had it.
+    pub fn renamed(&self, name: &str) -> Option<String> {
+        if !is_name(name) || self.has(name) {
+            return None;
+        }
+        if self.is_built() {
+            return self.manifest.was.get(name).filter(|now| self.has(now)).cloned();
+        }
+        // Still being drawn: each part's file says so itself, and may have
+        // been written since.
+        const FRESH: Duration = Duration::from_secs(2);
+        let known = (self.was.lock().unwrap().as_ref()).map(|(at, was)| (at.elapsed() < FRESH, was.get(name).cloned()));
+        let says_so = |now: &str| self.has(now) && self.read(now).is_ok_and(|p| p.about.was.iter().any(|w| w == name));
+        match known {
+            Some((_, Some(now))) if says_so(&now) => return Some(now),
+            Some((true, None)) => return None,
+            _ => {}
+        }
+        let was = self.once_called();
+        let now = was.get(name).cloned();
+        *self.was.lock().unwrap() = Some((Instant::now(), was));
+        now
+    }
+
+    /// The names its parts had before, from their files: the first one, by
+    /// its name, that says so has it.
+    pub fn once_called(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for part in self.files() {
+            let Ok(bytes) = read_plain(&self.dir.join(PARTS).join(format!("{part}.json")), PART_BYTES) else {
+                continue;
+            };
+            // (Few files say it: the others are not read in full.)
+            let Some(text) = std::str::from_utf8(&bytes).ok().filter(|t| t.contains("\"was\"")) else {
+                continue;
+            };
+            let Ok(about) = serde_json::from_str::<About>(text) else {
+                continue;
+            };
+            for w in about.was {
+                if is_name(&w) && !self.has(&w) {
+                    out.entry(w).or_insert_with(|| part.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// A part by its name, or one it had before, if it holds nothing that
+    /// packs may not ([`rules`]).
     pub fn part(&self, name: &str) -> Result<Arc<Part>, String> {
         let fine = |kept: &Read| kept.parts.get(name).is_some_and(|k| k.fine == Some(kept.turn));
         let known = |kept: &Read| kept.parts.get(name).filter(|_| fine(kept)).map(|k| k.part.clone());
@@ -404,6 +474,9 @@ impl Pack {
             && let Some(p) = known(&self.parts.lock().unwrap())
         {
             return Ok(p);
+        }
+        if let Some(now) = self.renamed(name) {
+            return self.part(&now);
         }
         let part = self.read(name)?;
         // (Read, in a pack being drawn, says whether it is still the same.)
@@ -468,7 +541,7 @@ impl Pack {
         slots
     }
 
-    /// A part by its name, as it is.
+    /// A part by its name (or one it had before), as it is.
     pub fn read(&self, name: &str) -> Result<Arc<Part>, String> {
         let path = self.dir.join(PARTS).join(format!("{name}.json"));
         // (Looked at before it is read: written again meanwhile, it is read
@@ -482,6 +555,9 @@ impl Pack {
         let here = || format!("pack `{}` {}", self.name(), self.manifest.version);
         if !is_name(name) {
             return Err(format!("{}: `{name}` can't name a part", here()));
+        }
+        if let Some(now) = self.renamed(name) {
+            return self.read(&now);
         }
         let file = format!("{PARTS}/{name}.json");
         let want = self.manifest.files.get(&file);
@@ -1124,6 +1200,17 @@ impl Document {
             });
             match found {
                 Ok(p) => {
+                    // (What the film says: how parts of a pack name others
+                    // is the pack's affair.)
+                    let own = user.split_once('/').is_none_or(|(c, _)| !self.borrowed.contains(c));
+                    let now = packs.get(name).and_then(|p| p.as_ref().ok()?.renamed(part));
+                    if let Some(now) = now.filter(|_| own) {
+                        self.troubles.push(Trouble {
+                            node: user.clone(),
+                            error: false,
+                            message: format!("`{op}` is called `{name}:{now}` now"),
+                        });
+                    }
                     todo.extend(
                         p.component
                             .nodes
@@ -1313,6 +1400,70 @@ mod tests {
         assert_eq!((t.now(), told()), (None, vec![]));
         t.change(more);
         assert!(t.now().is_some() && told() == [true]);
+    }
+
+    /// A film goes on working when its pack calls a part something else.
+    #[test]
+    fn a_part_is_found_by_a_name_it_had_before() {
+        let f = Folder::new("renamed");
+        let ball = |was: &str| {
+            format!(r##"{{"about": "a ball", "was": {was}, "nodes": {{"s": {{"op": "solid"}}}}, "output": "s"}}"##)
+        };
+        let pair = r##"{"about": "two", "nodes": {"a": {"op": ":orb"}}, "output": "a"}"##;
+        let manifest = |more: &str| format!(r#"{{"pack": 1, "name": "toys", "version": "2.0.0"{more}}}"#);
+        f.write("toys/2.0.0/parts/ball.json", &ball(r#"["orb", "pair", "Not a name"]"#));
+        f.write("toys/2.0.0/parts/pair.json", pair);
+        f.write("toys/2.0.0/pack.json", &manifest(""));
+        let read = |op: &str| {
+            let mut d = doc(r#"{"toys": "2.0.0"}"#, op);
+            d.load_packs(f.store());
+            d
+        };
+        let says = |d: &Document| {
+            let own = d
+                .pack_troubles()
+                .iter()
+                .filter(|t| !t.message.contains("still being drawn") && !t.message.contains("fingerprint"));
+            own.map(|t| (t.node.clone(), t.error, t.message.clone()))
+                .collect::<Vec<_>>()
+        };
+        let checks = |what: &str| {
+            // By its old name it is what it is now, and the film is told.
+            let d = read("toys:orb");
+            assert_eq!(
+                d.components["toys:orb"],
+                read("toys:ball").components["toys:ball"],
+                "{what}"
+            );
+            let now = "`toys:orb` is called `toys:ball` now".to_string();
+            assert_eq!(says(&d), [("a".to_string(), false, now)], "{what}");
+            // A part of that name is that part, and what parts call each
+            // other is not the film's affair.
+            let d = read("toys:pair");
+            assert_eq!(d.components["toys:pair"].nodes["a"].op, "toys:orb", "{what}");
+            assert!(d.components.contains_key("toys:orb"), "{what}");
+            assert_eq!(says(&d), [], "{what}");
+            assert!(says(&read("toys:cube"))[0].1, "{what}");
+        };
+        checks("being drawn");
+        // Written anew while it is open, it is known by what it says now.
+        let store = f.store();
+        let pack = store.find("toys", None).unwrap();
+        assert_eq!(pack.renamed("orb").as_deref(), Some("ball"));
+        f.write("toys/2.0.0/parts/ball.json", &ball(r#"["globe"]"#));
+        assert_eq!(pack.renamed("orb"), None);
+        assert_eq!(pack.renamed("globe").as_deref(), Some("ball"));
+        // Built, its list says so.
+        f.write("toys/2.0.0/parts/ball.json", &ball(r#"["orb", "pair"]"#));
+        let text = |n: &str| std::fs::read(f.0.join(format!("toys/2.0.0/parts/{n}.json"))).unwrap();
+        let files = ["ball", "pair"].map(|n| format!(r#""parts/{n}.json": "{}""#, sha256(&text(n))));
+        let was = serde_json::to_string(&pack.once_called()).unwrap();
+        assert_eq!(was, r#"{"orb":"ball"}"#);
+        f.write(
+            "toys/2.0.0/pack.json",
+            &manifest(&format!(r#", "was": {was}, "files": {{{}}}"#, files.join(", "))),
+        );
+        checks("built");
     }
 
     #[test]

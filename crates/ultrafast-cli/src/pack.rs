@@ -344,6 +344,7 @@ fn build(dir: &Path) -> Result<()> {
     let path = dir.join(MANIFEST);
     let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path)?).with_context(|| path.display().to_string())?;
     m.parts.clear();
+    m.was.clear();
     m.files.clear();
     std::fs::write(&path, serde_json::to_string_pretty(&m)?)?;
     let p = Pack::open(dir).map_err(anyhow::Error::msg)?;
@@ -356,6 +357,7 @@ fn build(dir: &Path) -> Result<()> {
         m.files
             .insert(file.clone(), pack::sha256(&std::fs::read(dir.join(&file))?));
     }
+    m.was = p.once_called();
     for f in std::fs::read_dir(dir)? {
         let name = f?.file_name().to_string_lossy().into_owned();
         if name != MANIFEST && packs::holds(&name) {
@@ -835,7 +837,7 @@ mod tests {
             std::fs::write(
                 d.join(PARTS).join("ball.json"),
                 format!(
-                    r##"{{"about": "a ball", "bounds": [-10, -20, 10, 0],
+                    r##"{{"about": "a ball", "was": ["orb"], "bounds": [-10, -20, 10, 0],
                     "nodes": {{"x": {{"op": "solid", "params": {{"color": "{color}"}}}}}}, "output": "x"}}"##
                 ),
             )
@@ -892,6 +894,9 @@ mod tests {
         assert!(!Pack::open(&src).unwrap().is_built(), "the drawing is as it was");
         let p = add_to(&home, &file.to_string_lossy(), false).unwrap();
         assert_eq!(p.reference(), built.reference());
+        // It knows its parts by what they were called before.
+        assert_eq!(p.renamed("orb").as_deref(), Some("ball"));
+        assert_eq!(p.part("orb").unwrap(), p.part("ball").unwrap());
         assert_eq!(
             d.files("home"),
             [

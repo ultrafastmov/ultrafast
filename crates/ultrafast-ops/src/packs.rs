@@ -59,6 +59,7 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
     // Every part, as components of one document, for the checks a document
     // gets.
     let mut all = document();
+    let mut once: BTreeMap<String, String> = BTreeMap::new();
     for name in &names {
         let part = match pack.read(name) {
             Ok(p) => p,
@@ -81,6 +82,23 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
         }
         if a.bounds.is_none() && !a.hidden {
             say(name, "warning", "no `bounds`: pictures can't frame it".into());
+        }
+        for was in &a.was {
+            if !is_name(was) {
+                say(name, "error", format!("`was`: `{was}` was never the name of a part"));
+            } else if names.contains(was) {
+                say(
+                    name,
+                    "warning",
+                    format!("`was` says `{was}`, which is a part of its own: who asks for it gets that"),
+                );
+            } else if let Some(other) = once.insert(was.clone(), name.clone()) {
+                say(
+                    name,
+                    "error",
+                    format!("`was` says `{was}`, and so does `{other}`: only one of them can have been that"),
+                );
+            }
         }
         for k in part.component.params.keys() {
             if !a.docs.contains_key(k) && !PLACING.contains(&k.as_str()) && !a.hidden && !is_own(k) {
@@ -381,6 +399,10 @@ pub fn detail(pack: &Pack, name: &str) -> Result<String, String> {
             b - t
         );
     }
+    if !a.was.is_empty() {
+        let was: Vec<String> = a.was.iter().map(|w| format!("`{}`", line_of(w))).collect();
+        md += &format!("Before, it was called {}.\n", was.join(", "));
+    }
     for (k, d) in c.inputs.iter().filter_map(|k| a.docs.get_key_value(k)) {
         md += &format!("- input `{k}`: {}\n", line_of(d));
     }
@@ -658,6 +680,34 @@ mod tests {
             "{d}"
         );
         assert!(detail(&pack, "bal").unwrap_err().contains("did you mean `ball`?"));
+    }
+
+    #[test]
+    fn a_name_a_part_had_before_is_said_once() {
+        let f = Folder::new("was");
+        let part = |was: &str| BALL.replacen('{', &format!("{{\"was\": {was}, "), 1);
+        f.part("ball", &part(r#"["orb", "cube"]"#));
+        f.part("cube", BALL);
+        let issues = |severity: &str| {
+            let all = f.issues().into_iter().filter(|i| i.severity == severity);
+            let all = all.filter(|i| i.message.contains("`was`"));
+            all.map(|i| (i.node, i.message)).collect::<Vec<_>>()
+        };
+        assert_eq!(issues("error"), []);
+        let own = "`was` says `cube`, which is a part of its own: who asks for it gets that";
+        assert_eq!(issues("warning"), [("ball".to_string(), own.to_string())]);
+        let p = Pack::open(&f.0).unwrap();
+        let before = "Before, it was called `orb`, `cube`.";
+        assert!(detail(&p, "orb").unwrap().contains(before));
+        assert!(!detail(&p, "cube").unwrap().contains("Before"));
+        f.part("globe", &part(r#"["orb", "An Orb"]"#));
+        let both = "`was` says `orb`, and so does `ball`: only one of them can have been that";
+        let never = "`was`: `An Orb` was never the name of a part";
+        let errors = [
+            ("globe".to_string(), both.to_string()),
+            ("globe".to_string(), never.to_string()),
+        ];
+        assert_eq!(issues("error"), errors);
     }
 
     #[test]
