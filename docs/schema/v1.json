@@ -282,7 +282,7 @@
           "type": "array"
         },
         "held": {
-          "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long",
+          "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long, and has it at its point `cup_near` when there is one, else in its hand",
           "type": "string"
         },
         "inputs": {
@@ -16327,6 +16327,20 @@
                       ],
                       "description": "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`)"
                     },
+                    "rest": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a pose: how it is while nothing poses it (it stands): those that yield don't yield to it"
+                    },
                     "rungs": {
                       "anyOf": [
                         {
@@ -16362,7 +16376,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "a pose: px the whole figure moves"
+                      "description": "a pose: px the whole figure moves. bring: px it stays off the place, so a formula keeps it moving there (`[\"26 * cos(t * 6)\", \"6 * sin(t * 6)\"]` stirs)"
                     },
                     "size": {
                       "anyOf": [
@@ -17035,6 +17049,34 @@
                     ],
                     "description": "metres it stands (four legs: at the shoulder), for how quickly it steps: a child about 1.2. Default: 1.7 (four legs: 1.2)."
                   },
+                  "tilt_far": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the same of its far hand. Default: 0."
+                  },
+                  "tilt_near": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "degrees clockwise that its near hand leans what it keeps upright (a broom, a cup, a tray). Default: 0."
+                  },
                   "travel": {
                     "anyOf": [
                       {
@@ -17705,6 +17747,7 @@
                           "wrist",
                           "palm",
                           "grip",
+                          "pen",
                           "thumb",
                           "index",
                           "middle",
@@ -17719,7 +17762,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, or a fingertip. Default: wrist."
+                    "description": "the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, where it holds a pen (between the tips of its thumb and index), or a fingertip. Default: wrist."
                   },
                   "pose": {
                     "anyOf": [
@@ -17733,6 +17776,7 @@
                           "grip",
                           "fist",
                           "pinch",
+                          "write",
                           "hold",
                           "open"
                         ]

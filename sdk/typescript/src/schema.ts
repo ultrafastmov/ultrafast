@@ -99,7 +99,7 @@ export type Color = HexColor | [number, number, number] | [number, number, numbe
 export interface Component {
   /** where it draws, around its own (0, 0): left, top, right, bottom px; a figure that walks to it stops beside that */
   bounds?: [number, number, number, number];
-  /** how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long */
+  /** how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long, and has it at its point `cup_near` when there is one, else in its hand */
   held?: string;
   /** image input port names */
   inputs?: string[];
@@ -3012,6 +3012,10 @@ export interface RigParams {
   talk?: Param<number>;
   /** metres it stands (four legs: at the shoulder), for how quickly it steps: a child about 1.2. Default: 1.7 (four legs: 1.2). */
   tall?: Param<number>;
+  /** the same of its far hand. Default: 0. */
+  tilt_far?: Param<number>;
+  /** degrees clockwise that its near hand leans what it keeps upright (a broom, a cup, a tray). Default: 0. */
+  tilt_near?: Param<number>;
   /** px it has gone the way it faces; animate it and it steps as fast as it goes, feet staying where they land (a walk: about 0.75 of its height a second; ease where it sets off and stops; stopped anywhere it finishes its step; under way at 0, it is shown walking). Default: 0. */
   travel?: Param<number>;
   /** Keys matching `^grip_.+$`: grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself. */
@@ -3067,10 +3071,10 @@ export interface HandParams {
   nail?: Param<Color>;
   /** degrees the fingers tip away from the camera, into the picture. Default: 0. */
   pitch?: Param<number>;
-  /** the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, or a fingertip. Default: wrist. */
-  point?: Param<"wrist" | "palm" | "grip" | "thumb" | "index" | "middle" | "ring" | "little">;
+  /** the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, where it holds a pen (between the tips of its thumb and index), or a fingertip. Default: wrist. */
+  point?: Param<"wrist" | "palm" | "grip" | "pen" | "thumb" | "index" | "middle" | "ring" | "little">;
   /** its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest. */
-  pose?: Param<"rest" | "type" | "point" | "press" | "flat" | "grip" | "fist" | "pinch" | "hold" | "open">;
+  pose?: Param<"rest" | "type" | "point" | "press" | "flat" | "grip" | "fist" | "pinch" | "write" | "hold" | "open">;
   /** where its `point` is px (with `touch` items and none: where they put it). Default: [0,0]. */
   position?: Param<number | [number, number] | PointName>;
   /** as `index` */
