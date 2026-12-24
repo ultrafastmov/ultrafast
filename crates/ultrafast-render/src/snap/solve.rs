@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use ultrafast_graph::computed::{Motion, Shared, guessed, settled};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
-use ultrafast_graph::{Computed, Format, Param, Timing, used};
+use ultrafast_graph::{Computed, Format, NodeId, Param, Timing, used};
 
 /// Seconds an arm or leg takes to get to what it is told to hold, and to let
 /// go, when its hold doesn't say.
@@ -598,6 +598,52 @@ impl Solved {
         self.at_spot(i, when, own, Affine::scale(s, s))
     }
 
+    /// How far below the hand of `arm` (its figure's graph and node, and its
+    /// top bone) what that has by its grip ends, in the px the figure is drawn
+    /// in, by the hold nearest to the moment `film`; and how far off that is,
+    /// seconds.
+    fn hangs(&self, arm: &(usize, NodeId, usize), film: f64) -> Option<(f64, f64)> {
+        let t = local(&self.list, film);
+        let off = |s: &Span| (s.from - t).max(t - s.until).max(0.0);
+        let mine = |i: &usize| {
+            let h = &self.holds[*i];
+            let on = h.to.bone.as_ref().filter(|b| (b.graph, &b.rig_id) == (arm.0, &arm.1));
+            let Some(Step::Bone { rig, .. }) = h.to.steps.last() else {
+                return false;
+            };
+            h.eases && on.is_some_and(|b| rig.limb(b.bone) == Some(arm.2))
+        };
+        let i = (0..self.holds.len())
+            .filter(mine)
+            .min_by(|a, b| off(&self.spans[*a]).total_cmp(&off(&self.spans[*b])))?;
+        let (h, span) = (&self.holds[i], &self.spans[i]);
+        let when = match off(span) > 0.0 {
+            true if t < span.from => When::at(film_time(&self.list, span.from)),
+            true => self.end(i),
+            false => When::at(film),
+        };
+        let at = |p: &Point| apply(product(&p.steps, &self.fmt, when), p.at.at(when));
+        let (by, foot) = (at(&h.by), at(h.foot.as_ref()?));
+        // As it stands there. (What is made to fit is as large as that says:
+        // its hand's size waits for where the arm is.)
+        let figure = self.figure(i, when)?;
+        let own = turns(product(&h.by.steps, &self.fmt, when));
+        let turn = match h.by.angle.zip(h.tips.as_ref()) {
+            Some((by, tips)) => {
+                let [x, y] = apply(own, [by.to_radians().cos(), by.to_radians().sin()]);
+                (by + tips.at(when.t)).to_radians() - y.atan2(x)
+            }
+            None => 0.0,
+        };
+        let s = match (h.hold.size, h.fit()) {
+            (true, fit) => fit.unwrap_or(1.0),
+            (false, Some(fit)) => fit,
+            (false, None) => self.size(i, when) / figure.det().abs().sqrt().max(1e-9),
+        };
+        let down = apply(Affine::rotate(turn), [foot[0] - by[0], foot[1] - by[1]])[1];
+        Some((off(span), s * down))
+    }
+
     /// A drawing turned (and stretched) by `turn`, with its stuck point where
     /// hold `i` puts it. `own`: how it moves by itself.
     fn at_spot(&self, i: usize, when: When, own: Affine, turn: Affine) -> Affine {
@@ -1076,6 +1122,29 @@ impl Motion for Turned {
 
     fn rest(&self, _: f64) -> Vec<f64> {
         vec![0.0; 3]
+    }
+}
+
+/// How far below the hand of an arm what hangs from it ends: the one it has,
+/// has next or had last.
+pub(crate) struct Hangs {
+    pub things: Vec<Arc<Cell>>,
+    /// The arm: its figure's graph and node, and its top bone.
+    pub arm: (usize, NodeId, usize),
+    /// The figure's clock.
+    pub chain: Vec<Timing>,
+}
+
+impl Motion for Hangs {
+    fn at(&self, t: f64) -> Vec<f64> {
+        let film = film_time(&self.chain, t);
+        let all = self.things.iter().filter_map(|c| c.known()?.hangs(&self.arm, film));
+        let near = all.min_by(|a, b| a.0.total_cmp(&b.0));
+        vec![near.map_or(0.0, |n| n.1.max(0.0))]
+    }
+
+    fn rest(&self, _: f64) -> Vec<f64> {
+        vec![0.0]
     }
 }
 

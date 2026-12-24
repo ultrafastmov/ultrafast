@@ -161,6 +161,8 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
   over what it fills, a pen leans on the page, a spoon goes to its holder's
   mouth from the front.
 - A staff stands on the ground beside its holder, walking or sitting down.
+- A bag that hangs lower than its hand is high has the elbow bend: its `foot`
+  is on the ground, not in it.
 - `"to": "man.hand_near"` in `snap` gives it to a hand. A figure that is a
   component takes it better as an input, drawn in its own place under the
   fingers: a bone `{ "id": "in_near", "slot": "hand_near", "source": "$holds" }`

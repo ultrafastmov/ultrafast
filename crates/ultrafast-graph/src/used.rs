@@ -36,6 +36,12 @@ pub fn stands(held: &str) -> bool {
     held == "staff"
 }
 
+/// Whether what is held so hangs below its hand: one longer than that is high
+/// has its elbow bend, for the foot of it to be on the ground and not in it.
+pub fn hangs(held: &str) -> bool {
+    held == "bag"
+}
+
 /// How far a staff goes down through the hand that has it, `long` from its
 /// foot, when that is `gap` off the ground (< 0: in it, and it goes up): on to
 /// the ground, when that is near. One lifted off it is had as it is held, and

@@ -304,6 +304,59 @@ fn a_staff_comes_down_to_the_ground() {
     assert!((lands(&flat, "mop1/c", [0.0, 0.0], 1.0)[1] - palm[1] - 80.0).abs() < 0.01);
 }
 
+/// What hangs further below a hand than that is high has its elbow bend, just
+/// so far that its foot is on the ground. A short one changes nothing, one too
+/// long for that trails.
+#[test]
+fn a_long_bag_bends_the_elbow() {
+    let given = |long: f64, port: &str, params: Json| {
+        let mut parts = parts();
+        parts["case"] = json!({"output": "c", "nodes": {"c": art()}, "held": "bag",
+            "points": {"grip": {"at": [5, 7.0 - long], "angle": -90}, "foot": [0, 7]}});
+        let doc = film(
+            json!({
+                "case1": {"op": "case"},
+                "man": {"op": "person", "inputs": {port: "case1"}, "params": params},
+                "out": {"op": "over", "inputs": ["man"]},
+            }),
+            parts,
+        );
+        let bad = misses(&doc, Path::new("."));
+        assert!(bad.is_empty(), "{bad:?}");
+        laid(&doc)
+    };
+    let foot = |flat: &Flat, t: f64| lands(flat, "case1/c", [0.0, 7.0], t);
+    for side in [1.0, -1.0] {
+        for (port, x) in [("holds", 40.0), ("holds_far", 20.0)] {
+            // (A palm that hangs, turned for what it has, is 198.5 px up.)
+            for (long, up) in [
+                (150.0, 198.5),
+                (180.0, 198.5),
+                (230.0, 230.0),
+                (300.0, 300.0),
+                (340.0, 320.0),
+            ] {
+                let flat = given(
+                    long,
+                    port,
+                    json!({"position": [900, 900], "scale": 0.8, "flip": side < 0.0}),
+                );
+                let [at, y] = foot(&flat, 1.0);
+                assert!((y - 900.0 - 0.8 * (long - up)).abs() < 1.0, "{port} {long}: {y}");
+                let ahead = side * (at - 900.0) / 0.8 + 5.0 - x;
+                assert!((ahead > 25.0) == (up > 200.0) && ahead > -1.0, "{port} {long}: {ahead}");
+            }
+        }
+    }
+    // Nothing jumps as it swings by there.
+    let swings = json!({"position": [900, 900], "turn_arm_near": {"keys": [[0, 40], [2, -80]]}});
+    let flat = given(200.0, "holds", swings);
+    let all: Vec<P> = (0..=120).map(|k| foot(&flat, k as f64 / 60.0)).collect();
+    assert!(all.iter().all(|p| p[1] < 901.0), "{all:?}");
+    assert!(all.iter().any(|p| p[1] > 899.0) && all[120][1] < 880.0, "{all:?}");
+    assert!(all.windows(2).all(|w| far(w[0], w[1]) < 8.0), "{all:?}");
+}
+
 /// The second hand on a staff stays by the first, however low that has it.
 #[test]
 fn both_hands_have_a_staff_at_the_same_height() {

@@ -45,6 +45,10 @@ pub const HOLDS: &str = "holds_";
 /// that is to be (`level_arm_near`): the hand's turn (degrees, however its arm
 /// is turned), and how much it keeps to it, 0..1.
 pub const LEVEL: &str = "level_";
+/// Begins a param the engine gives a figure while something hangs from one of
+/// its hands (`hangs_arm_near`): how far below that it ends, in the px the
+/// figure is drawn in.
+pub const HANGS: &str = "hangs_";
 /// How far a wrist bends easily, and how much further at most (radians).
 const WRIST: (f64, f64) = (1.05, 0.45);
 
@@ -380,6 +384,8 @@ pub struct Rig {
     held: [Option<Param>; 2],
     /// And how that hand is kept turned ([`LEVEL`]).
     level: [Option<Param>; 2],
+    /// How far below it that ends ([`HANGS`]).
+    hangs: [Option<Param>; 2],
     /// How its arms give.
     supple: arms::Supple,
     /// Every step it takes as it travels, once it is asked.
@@ -793,6 +799,7 @@ impl Rig {
             seed: number(&n.params, "seed").unwrap_or(1.0),
             held: [None, None],
             level: [None, None],
+            hangs: [None, None],
             supple: arms::Supple::of(&n.params),
             steps: Default::default(),
             ways: None,
@@ -805,6 +812,7 @@ impl Rig {
             let arm = rig.parts.arms[side].map(|b| rig.bones[b].id.clone());
             let told = |k: &str| n.params.get(&format!("{k}{}", arm.as_ref()?)).cloned();
             (rig.held[side], rig.level[side]) = (told(HOLDS), told(LEVEL));
+            rig.hangs[side] = told(HANGS);
         }
         for a in &rig.acts {
             if let Some(why) = rig.lacks(a) {
@@ -2066,6 +2074,7 @@ impl Rig {
         if !stands.is_empty() {
             self.hands(t, &mut body, &stands, bent);
         }
+        self.lifts(t, &mut body);
         body
     }
 

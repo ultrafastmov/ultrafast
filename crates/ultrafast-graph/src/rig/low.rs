@@ -530,6 +530,60 @@ impl Rig {
         Some((mid(to, at, down), much + (1.0 - much) * down))
     }
 
+    /// A hand with something long hanging from it (a garland; a grown-up's bag,
+    /// a child's hand) is as high as that is: its elbow bends just so far that
+    /// the end of that is on the ground, not in it. It goes no higher than its
+    /// shoulder: what is longer still trails.
+    pub(super) fn lifts(&self, t: f64, body: &mut Body) {
+        for (side, arm) in self.parts.arms.iter().enumerate() {
+            let long = self.hangs[side].as_ref().and_then(|p| p.eval(t)?.first().copied());
+            if let Some((arm, long)) = arm.zip(long.filter(|l| *l > 0.0)) {
+                self.lifted(side, arm, long, t, body);
+            }
+        }
+    }
+
+    fn lifted(&self, side: usize, arm: usize, long: f64, t: f64, body: &mut Body) {
+        let low = self.low(t);
+        let had = self.held[side].as_ref().and_then(|p| p.eval(t)?.first().copied());
+        let free = had.unwrap_or(1.0).clamp(0.0, 1.0)
+            * (1.0 - body.aims[arm].map_or(0.0, |a| a.much))
+            * (1.0 - smooth(low.lies.abs() / 0.5));
+        let Some((fore, palm)) = self.grasps(arm, &body.turn, t).filter(|_| free > 0.0) else {
+            return;
+        };
+        // Where it is without that.
+        let (joint, turn) = self.joint(fore, body, 0.0, [0.0; 2]);
+        let was = body.rests[arm];
+        let hand = add(joint, turned(sub(palm, self.bones[fore].pivot), turn));
+        let hand = was.map_or(hand, |e| mid(hand, e.to, e.much));
+        let ground = if low.down > 0.0 { low.ground } else { 0.0 };
+        let (up, own) = (ground - hand[1] - long, self.parts.arm.max(1e-9));
+        let much = free * (1.0 - smooth(up / (0.1 * own)));
+        if much <= 0.0 {
+            return;
+        }
+        // (Its forearm goes ahead as it comes up, more slowly at first, as far
+        // as one held out at the height of its shoulder.)
+        let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
+        let high = (hand[1] - shoulder[1]).max(0.0);
+        let by = (-up).clamp(0.0, high);
+        let s = by / high.max(1e-9);
+        let most = 0.72 * own;
+        let ahead = most * s / (s + 0.08) * (s * (2.0 - s)).sqrt();
+        let there = smooth((hand[0] - shoulder[0]) / most);
+        let to = [hand[0] + ahead * (1.0 - there), hand[1] - by];
+        // (As much as it is there, from where it rests.)
+        let rests = was.map_or(0.0, |e| e.much);
+        let all = much + (1.0 - much) * rests;
+        let from = was.map_or(to, |e| e.to);
+        body.rests[arm] = Some(End {
+            to: mid(from, to, much / all),
+            much: all,
+            pitch: was.and_then(|e| e.pitch),
+        });
+    }
+
     /// Where a leg is once it is low, by its place among them: 0 is the far
     /// one, its top at `hip`. `place`: where what it sits on has one for its
     /// foot. `turn`: how each joint is posed.

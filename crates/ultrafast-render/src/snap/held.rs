@@ -8,13 +8,14 @@
 
 use super::hands;
 use super::places::{Scene, film_time, local};
-use super::solve::Turned;
+use super::solve::{Hangs, Turned};
 use super::{Kind, Mover, nodes_mut};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
-use ultrafast_graph::rig::{is_slot, slot_names};
+use ultrafast_graph::rig::{HANGS, is_slot, slot_names};
 use ultrafast_graph::snap::{Hold, Name, Part, To};
-use ultrafast_graph::used::{self, GRIP, GRIP_FAR, part_of, placed, sided};
+use ultrafast_graph::used::{self, FOOT, GRIP, GRIP_FAR, part_of, placed, sided};
 use ultrafast_graph::{Component, Document, Ease, Item, Key, Node, NodeId, Param, Timing};
 
 /// Ends the id of a list that sticks what an instance is given to it.
@@ -220,6 +221,46 @@ pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
             for (key, v) in by(chain) {
                 n.params.entry(key).or_insert(v);
             }
+        }
+    }
+}
+
+/// Tells figures how far below their hands what hangs from those ends.
+pub(super) fn hang(d: &mut Document, scene: &Scene, movers: &[Mover]) {
+    let mut all: Vec<Hangs> = Vec::new();
+    for m in movers.iter().filter(|m| m.kind == Kind::Drawing) {
+        let part = part_of(&scene.doc, scene.nodes(m.graph), &m.id);
+        let hangs = |c: &&Component| c.held.as_deref().is_some_and(used::hangs) && c.points.contains_key(FOOT);
+        if part.filter(hangs).is_none() {
+            continue;
+        }
+        for l in &m.lines {
+            let grip = matches!(&l.part, Part::Point(p) if sided(p).0 == GRIP);
+            let To::Named(to) = &l.hold.to else { continue };
+            let on = scene.find(l.graph, to).ok().filter(|_| grip);
+            let Some(arm) = on.and_then(|(g, on)| hands::arm(scene, g, &on.node, &on.part, 0)) else {
+                continue;
+            };
+            let cell = &m.numbers.cell;
+            let arm = (arm.graph, arm.rig, arm.top);
+            match all.iter_mut().find(|h| h.arm == arm) {
+                Some(h) if h.things.iter().any(|c| Arc::ptr_eq(c, cell)) => {}
+                Some(h) => h.things.push(cell.clone()),
+                None => all.push(Hangs {
+                    things: vec![cell.clone()],
+                    chain: scene.clock(arm.0, &arm.1),
+                    arm,
+                }),
+            }
+        }
+    }
+    for h in all {
+        let (g, id, top) = h.arm.clone();
+        let Some(rig) = scene.rig(g, &id) else { continue };
+        if let Some(n) = nodes_mut(d, scene.graphs[g].component.as_deref()).get_mut(&id) {
+            let of = Shared::new(h);
+            let long = Param::Computed(Computed { of, from: 0, len: 1 });
+            n.params.insert(format!("{HANGS}{}", rig.name(top)), long);
         }
     }
 }

@@ -634,6 +634,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         edit(&mut d, &scene, m);
     }
     held::turned(&mut d, &scene, &movers);
+    held::hang(&mut d, &scene, &movers);
     open_slots(&mut d, &scene, &mut movers);
     let of = |g: usize| scene.graphs[g].component.clone();
     let components: HashSet<Option<String>> = (0..scene.graphs.len()).map(of).collect();
