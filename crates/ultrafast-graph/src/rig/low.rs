@@ -447,13 +447,15 @@ impl Rig {
         let long = self.parts.arm;
         let to = match (low.lies > 0.0, side) {
             (true, 0) => [hips[0] + 0.85 * self.depth(), hips[1] - 0.24 * self.parts.leg],
-            // (All but straight: an elbow that bends goes into the ground.)
+            // (All but straight: an elbow that bends goes into the ground. Its
+            // wrist a little up from that: a wide sleeve does.)
             (true, _) => {
                 let hand = self.grasps(arm, &body.turn, t).map_or(0.0, |(fore, palm)| {
                     let elbow = self.bones[fore].pivot;
                     length(sub(elbow, self.bones[arm].pivot)) + length(sub(palm, elbow))
                 });
-                [shoulder[0], shoulder[1] + 0.995 * hand.max(long)]
+                let (hand, up) = (0.995 * hand.max(long), 0.16 * long);
+                [shoulder[0] + up, shoulder[1] + (hand * hand - up * up).sqrt()]
             }
             // Its elbow and forearm on the ground before it.
             (false, _) => {
@@ -937,7 +939,8 @@ mod tests {
     }
 
     /// On its back the far arm lies along it, all but straight however long
-    /// its hand is, and the near hand turns to be flat on the belly.
+    /// its hand is, its wrist a little up from the ground, and the near hand
+    /// turns to be flat on the belly.
     #[test]
     fn on_its_back_no_elbow_is_in_the_ground_and_a_hand_is_flat_on_the_belly() {
         for long in [6.0, 18.0] {
@@ -951,8 +954,12 @@ mod tests {
             let elbow = spot(&r, "fore_f", [0.0, -120.0], 1.0);
             let palm = spot(&r, "hand_f", [0.0, tip], 1.0);
             let level = (shoulder[1] + palm[1]) / 2.0;
-            assert!((elbow[1] - level).abs() < 4.5, "{shoulder:?} {elbow:?} {palm:?}");
-            assert!(palm[0] - shoulder[0] > 0.98 * (60.0 + long), "{palm:?}");
+            assert!((elbow[1] - level).abs() < 5.0, "{shoulder:?} {elbow:?} {palm:?}");
+            assert!(
+                elbow[1] < shoulder[1] && palm[1] < elbow[1],
+                "{shoulder:?} {elbow:?} {palm:?}"
+            );
+            assert!(palm[0] - shoulder[0] > 0.97 * (60.0 + long), "{palm:?}");
             // (As flat as a wrist lets it: along the body, toward its feet.)
             let way = sub(
                 spot(&r, "hand_n", [0.0, -80.0], 1.0),
@@ -1045,6 +1052,18 @@ mod tests {
             if !more.is_empty() && !chair {
                 assert!(f[1] > -0.6 && (f[0] - held[0]).abs() < 0.5, "{f:?} {held:?}");
             }
+        }
+    }
+
+    /// As it sits, its far arm is the straighter one: the elbow of that doesn't
+    /// stand out behind its back.
+    #[test]
+    fn its_far_elbow_stays_by_it_as_it_sits() {
+        for how in ["floor", "heels"] {
+            let r = does("", &format!(r#"{{"do":"sit","how":"{how}"}}"#));
+            let elbow = |id: &str| spot(&r, id, [0.0, -120.0], 1.0)[0] - spot(&r, "arm", [0.0, -150.0], 1.0)[0];
+            let (near, far) = (elbow("fore"), elbow("fore_f"));
+            assert!(far > 0.0 && far > near, "{how}: {near} {far}");
         }
     }
 

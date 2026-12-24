@@ -672,7 +672,10 @@ impl Rig {
             [p[0] + a.sin() * over, p[1] - a.cos() * over]
         };
         let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
-        let easy = |s: f64| length(sub(on(s), shoulder)) - 0.76 * self.parts.arm;
+        // (The far one is straighter: its elbow would stand out behind its
+        // back.)
+        let bent = if side == 0 { 0.76 } else { 0.88 };
+        let easy = |s: f64| length(sub(on(s), shoulder)) - bent * self.parts.arm;
         let (from, to) = (0.5, 1.55);
         const STEPS: usize = 21;
         let at = |k: usize| from + (to - from) * k as f64 / STEPS as f64;
