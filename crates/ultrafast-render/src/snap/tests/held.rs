@@ -357,6 +357,39 @@ fn a_long_bag_bends_the_elbow() {
     assert!(all.windows(2).all(|w| far(w[0], w[1]) < 8.0), "{all:?}");
 }
 
+/// A thing with a soft shadow of its own (an effect that is a graph itself) is
+/// taken and put down as any other.
+#[test]
+fn a_thing_with_a_shadow_of_its_own_is_put_down() {
+    let mut parts = parts();
+    parts["lamp"] = json!({
+        "output": "placed", "held": "tool", "params": {"position": [0, 0], "scale": 1},
+        "points": {"grip": {"at": [0, -8], "angle": -90}, "foot": [0, 0]},
+        "nodes": {"c": art(),
+            "shade": {"op": "drop_shadow", "inputs": {"source": "c"}, "params": {"offset": [30, 20]}},
+            "placed": {"op": "transform", "inputs": {"source": "shade"}, "params": {
+                "anchor": [0, 0], "position": "$position", "scale": "$scale"}}},
+    });
+    let doc = film(
+        json!({
+            "one": {"op": "lamp", "params": {"position": [780, 760]}},
+            "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
+                {"do": "pick_up", "what": "one", "at": 1}, {"do": "put_down", "to": [800, 700], "at": 3}]},
+            "out": {"op": "over", "inputs": ["one", "man"]},
+        }),
+        parts,
+    );
+    let bad = misses(&doc, Path::new("."));
+    assert!(bad.is_empty(), "{bad:?}");
+    let flat = laid(&doc);
+    let foot = |t: f64| lands_by(&flat, "one/c", "one/__held", [0.0, 0.0], t);
+    assert!(far(foot(0.0), [780.0, 760.0]) < 0.01, "{:?}", foot(0.0));
+    let palm = lands(&flat, "man/hand", [40.0, -190.0], 2.0);
+    let grip = lands_by(&flat, "one/c", "man/", [0.0, -8.0], 2.0);
+    assert!(far(grip, palm) < 0.01, "{grip:?} {palm:?}");
+    assert!(far(foot(3.5), [800.0, 700.0]) < 0.01, "{:?}", foot(3.5));
+}
+
 /// The second hand on a staff stays by the first, however low that has it.
 #[test]
 fn both_hands_have_a_staff_at_the_same_height() {

@@ -99,6 +99,16 @@ pub(crate) struct Scene {
     rigs: Mutex<HashMap<(usize, NodeId), Option<Arc<Rig>>>>,
 }
 
+/// Where in it the picture of an effect that is a graph of its own is made
+/// (`drop_shadow`), `None` for a plain op.
+fn effect(op: &str) -> Option<String> {
+    let c = crate::builtins::components().iter().find(|(name, _)| name == op);
+    c.map(|(_, c)| match effect(&c.nodes[&c.output].op) {
+        Some(end) => format!("{}/{end}", c.output),
+        None => c.output.clone(),
+    })
+}
+
 /// Components deeper than this are left to flattening (which rejects rings).
 const DEPTH: usize = 32;
 
@@ -179,12 +189,19 @@ impl Scene {
 
     /// The id of the node that makes `id`'s picture, laid out.
     pub fn laid(&self, g: usize, id: &str) -> NodeId {
-        let prefix = &self.graphs[g].prefix;
-        match (self.node(g, id), self.inside(g, id)) {
+        let me = format!("{}{id}", self.graphs[g].prefix);
+        let (node, inside) = (self.node(g, id), self.inside(g, id));
+        let effect = node.and_then(|n| effect(&n.op)).filter(|_| inside.is_none());
+        match (node, inside) {
             // (A timed instance shows through its gate.)
-            (Some(n), Some(_)) if n.timing.is_some_and(|t| t.has_window()) => format!("{prefix}{id}/__gate"),
+            (Some(n), _) if (inside.is_some() || effect.is_some()) && n.timing.is_some_and(|t| t.has_window()) => {
+                format!("{me}/__gate")
+            }
             (_, Some(k)) => self.laid(k, self.output(k)),
-            _ => format!("{prefix}{id}"),
+            _ => match effect {
+                Some(end) => format!("{me}/{end}"),
+                None => me,
+            },
         }
     }
 
