@@ -1085,6 +1085,18 @@ impl Rig {
         Some(self.name(self.last(arm?)?))
     }
 
+    /// The bone a thing is stuck to that it has in its near (0) or far hand,
+    /// held as that says: the arm's own for such things (`pen_near`), else the
+    /// hand.
+    pub fn has_at(&self, side: usize, held: Option<&str>) -> Option<&str> {
+        let arm = (*self.parts.arms.get(side)?)?;
+        let own = held.and_then(|w| self.bone(&crate::used::place(w, ["near", "far"][side])));
+        match own.filter(|b| self.limb(*b) == Some(arm)) {
+            Some(b) => Some(self.name(b)),
+            None => self.hand(side),
+        }
+    }
+
     /// Where on a line (a table's top, a bench) it does by itself what `act` is
     /// called, in what it stands in: where its hands get to most easily, before
     /// it, or right behind it to sit down there. None: in the middle.
@@ -1121,6 +1133,11 @@ impl Rig {
     /// Whether `b` is the top of its far arm.
     pub fn is_far(&self, b: usize) -> bool {
         self.parts.arms[1] == Some(b)
+    }
+
+    /// The end of bone `b` as drawn: the middle of a hand.
+    pub fn tip(&self, b: usize) -> Option<P> {
+        self.bones[b].tip
     }
 
     /// The last bone of the arm or leg whose top is `b`: its hand or foot, or
@@ -2884,6 +2901,27 @@ impl Rig {
     }
 }
 
+/// Where a figure stands, by itself: the first [`ROOT`] of its numbers. What
+/// lies in a place of its own (a slot) is in the picture there, and an arm of
+/// it may reach for that: asked for all of its numbers, it would wait for
+/// itself.
+pub struct Stands(pub Rig);
+
+impl Motion for Stands {
+    fn at(&self, t: f64) -> Vec<f64> {
+        let (at, s, turn) = self.0.stood(t);
+        vec![at[0] + self.0.aside(t), at[1], s[0], s[1], turn.to_degrees()]
+    }
+
+    fn rest(&self, t: f64) -> Vec<f64> {
+        self.at(t)
+    }
+
+    fn ahead(&self, of: &str, by: f64) -> Option<Arc<crate::computed::Shared>> {
+        Some(crate::computed::Shared::new(Stands(self.0.sooner(of, by)?)))
+    }
+}
+
 impl Motion for Rig {
     fn at(&self, t: f64) -> Vec<f64> {
         let reach = true;
@@ -2906,13 +2944,20 @@ impl Motion for Rig {
     }
 
     fn ahead(&self, of: &str, by: f64) -> Option<Arc<crate::computed::Shared>> {
+        Some(crate::computed::Shared::new(self.sooner(of, by)?))
+    }
+}
+
+impl Rig {
+    /// The same figure as [`Motion::ahead`] has it.
+    fn sooner(&self, of: &str, by: f64) -> Option<Rig> {
         let mut n = Node::clone(self.given.as_deref()?);
         crate::outside::Ahead::new(of).read(&mut n, by);
         let mut rig = Rig::of(&n).0?;
         for (b, was) in rig.bones.iter_mut().zip(&self.bones) {
             b.open = was.open;
         }
-        Some(crate::computed::Shared::new(rig))
+        Some(rig)
     }
 }
 

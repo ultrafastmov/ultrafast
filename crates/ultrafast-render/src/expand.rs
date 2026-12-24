@@ -384,7 +384,7 @@ impl Expander<'_> {
             PER_INSTANCE.contains(&n.op.as_str())
                 || effects::is(&n.op)
                 || snap::used_by_node(n)
-                || snap::held::reads_turn(n)
+                || snap::held::reads_turn(n, &later)
         });
         // Cues are read before nodes that expand from their times.
         if doc.uses_cues() {

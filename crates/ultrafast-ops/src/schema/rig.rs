@@ -118,6 +118,13 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             ("elbow_far", "number", "by `elbows`", "the same of the far arm"),
             (
+                "tilt_near",
+                "number",
+                "0",
+                "degrees clockwise that its near hand leans what it keeps upright (a broom, a cup, a tray)",
+            ),
+            ("tilt_far", "number", "0", "the same of its far hand"),
+            (
                 "grip_*",
                 "number",
                 "by itself",
@@ -240,7 +247,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "0",
                 "a bone: 0..1, how much it hangs straight down however what holds it leans (a cape, a braid, a sword); a long skirt that hangs from the hips (under 1), past the knees and over the front of the legs as drawn, lies over the thighs as the figure sits or crouches; a coat's skirts (to the knees, or open in front) hang as drawn",
             ),
-            ("shift", "vec2", "[0,0]", "a pose: px the whole figure moves"),
+            (
+                "shift",
+                "vec2",
+                "[0,0]",
+                "a pose: px the whole figure moves. bring: px it stays off the place, so a formula keeps it moving there (`[\"26 * cos(t * 6)\", \"6 * sin(t * 6)\"]` stirs)",
+            ),
             (
                 "yields",
                 "bool",

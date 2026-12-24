@@ -8,7 +8,7 @@ use kurbo::{BezPath, PathEl, Point};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, PER_RAISED, ROOT, Rig};
+use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, PER_RAISED, ROOT, Rig, Stands};
 use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing, names_apart};
 
 pub fn used_by(doc: &Document) -> bool {
@@ -189,6 +189,8 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
     let raised: Vec<usize> = rig.raised().collect();
     let turns = n.params.contains_key("rotation") || rig.lies();
+    // (With places for things, where it stands is known without the rest.)
+    let apart = (rig.moves() && slots.contains(&true)).then(|| Shared::new(Stands(rig.clone())));
     // (from, len) of the numbers a param is.
     let of: Box<dyn Fn(usize, usize) -> Param> = if rig.moves() {
         let shared: Arc<Shared> = Shared::new(rig);
@@ -263,6 +265,16 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
             shown.push(name);
         }
     }
+    let of: Box<dyn Fn(usize, usize) -> Param> = match apart {
+        Some(of) => Box::new(move |from, len| {
+            Param::Computed(Computed {
+                of: of.clone(),
+                from,
+                len,
+            })
+        }),
+        None => of,
+    };
     let all = format!("{id}/__figure");
     let mut over = node("over", [], []);
     match shown.len() {

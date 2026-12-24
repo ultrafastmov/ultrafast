@@ -8,7 +8,7 @@ use super::places::{Scene, film_time, local};
 use ultrafast_graph::computed::{Computed, Motion, Shared};
 use ultrafast_graph::rig::{Bringing, HOLDS, LEVEL, THINGS, bringings};
 use ultrafast_graph::snap::{Hold, Part, Span, Then, To, scoped, unscoped};
-use ultrafast_graph::used::{self, part_of, sided};
+use ultrafast_graph::used::{self, GRIP, part_of, sided};
 use ultrafast_graph::{Document, Ease, Key, NodeId, Param, Timing};
 
 /// Seconds a hand takes to get to what it takes, to bring it to where it
@@ -83,6 +83,10 @@ fn faces(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option
     faces(scene, g, n.inputs.get("source")?, part, depth + 1)
 }
 
+/// The params of a figure that are how far its near and far hand lean what they
+/// keep upright.
+const TILT: [&str; 2] = ["tilt_near", "tilt_far"];
+
 /// A line of a list, read: the graph of the list, the thing it moves (none:
 /// it moves an arm, or nothing that is there), and the arm it is stuck to.
 struct Read {
@@ -92,15 +96,24 @@ struct Read {
     hand: Option<Arm>,
     /// What a figure does says it (and moves its arm itself).
     done: bool,
-    /// How a hand that has the thing is turned for that to be upright
-    /// (degrees), and the word for how it has it.
-    turn: Option<(f64, String)>,
+    turn: Option<Kept>,
+}
+
+/// How a hand keeps a thing upright that it has.
+#[derive(Clone)]
+struct Kept {
+    /// How it is turned for that, degrees.
+    turn: f64,
+    /// The way its thumb goes then.
+    thumb: f64,
+    /// The word for how it has it.
+    word: String,
 }
 
 impl Read {
     /// How a hand with `what` in it, by its point `by`, is turned for that to
     /// be upright, when it says how it is held and both know how they face.
-    fn turn(scene: &Scene, g: usize, hold: &Hold) -> Option<(f64, String)> {
+    fn turn(scene: &Scene, g: usize, hold: &Hold) -> Option<Kept> {
         let To::Named(to) = &hold.to else { return None };
         let (at, thing) = scene.moved(g, &hold.what).ok()?;
         let c = part_of(&scene.doc, scene.nodes(at), &thing.node)?;
@@ -108,7 +121,12 @@ impl Read {
         let (k, on) = scene.find(g, to).ok()?;
         let held = c.held.as_ref().filter(|_| hold.turn.is_none())?;
         let to = faces(scene, k, &on.node, &on.part, 0)?;
-        Some((c.points.get(by)?.angle? - to - used::aside(held), held.clone()))
+        let thumb = c.points.get(by)?.angle? - used::aside(held);
+        Some(Kept {
+            turn: thumb - to,
+            thumb,
+            word: held.clone(),
+        })
     }
 }
 
@@ -121,6 +139,8 @@ struct Has {
     turn: f64,
     /// It keeps it upright all the time, not only as it takes and leaves it.
     always: bool,
+    /// It turns for it as it takes and leaves it.
+    turns: bool,
     /// It puts it down: that is upright again then.
     puts: bool,
 }
@@ -134,6 +154,13 @@ struct Brought {
     after: f64,
     /// How far that is turned there from upright, degrees.
     tips: Param,
+    /// The hand has it the other way round there.
+    over: bool,
+    /// It is upright until it gets there: a cup. What isn't is turned on its
+    /// way, as the hand has it ([`Brought::there`]).
+    upright: bool,
+    /// Px it stays off the place.
+    shift: Option<Param>,
 }
 
 impl Brought {
@@ -147,6 +174,9 @@ impl Brought {
     /// there.
     fn tips(&self, t: f64) -> f64 {
         let most = self.tips.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
+        if !self.upright {
+            return most;
+        }
         let on = ease((t - self.at + 0.12) / 0.45) * (1.0 - ease((t - self.until + 0.33) / 0.45));
         most * on
     }
@@ -157,11 +187,19 @@ fn ease(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// How far a figure leans what a hand of it keeps upright (`tilt_near`), at a
+/// moment of its clock: degrees.
+fn leans(tilt: &Option<Param>, t: f64) -> f64 {
+    let v = tilt.as_ref().and_then(|p| p.eval(t));
+    v.and_then(|v| v.first().copied()).unwrap_or(0.0)
+}
+
 /// How a hand is turned for what it has, at each moment of its figure's clock:
 /// the turn in degrees, and how much it keeps to it.
 struct Upright {
     has: Vec<Has>,
     brings: Vec<Brought>,
+    tilt: Option<Param>,
 }
 
 impl Upright {
@@ -182,6 +220,9 @@ impl Upright {
         if h.always {
             return come * go;
         }
+        if !h.turns {
+            return 0.0;
+        }
         let near = |d: f64| 1.0 - ease((d - 0.04) / 0.36);
         let takes = if h.from.is_finite() {
             near((t - h.from).max(0.0))
@@ -196,13 +237,14 @@ impl Upright {
     }
 }
 
-/// How far things a hand has are turned from upright, by where it brings them:
-/// for those it keeps so.
+/// How far things a hand has are turned from upright: by where it brings them,
+/// and those it keeps upright by how the figure leans them.
 #[derive(Clone)]
 pub(super) struct Tips {
     /// The arm: its figure's graph and node, and its top bone.
     arm: (usize, NodeId, usize),
     brings: Vec<Brought>,
+    tilt: Option<Param>,
     own: Vec<Timing>,
 }
 
@@ -214,17 +256,25 @@ impl Tips {
             own: scene.clock(arm.graph, &arm.rig),
             arm: key,
             brings: Vec::new(),
+            tilt: None,
         })
     }
 
     /// Degrees, at a time of the film.
     pub fn at(&self, film: f64) -> f64 {
         let t = local(&self.own, film);
-        self.brings.iter().map(|b| b.tips(t)).sum()
+        let brought: f64 = self.brings.iter().map(|b| b.tips(t)).sum();
+        brought + leans(&self.tilt, t) * (1.0 - self.there(film))
+    }
+
+    /// How much (0..1) what it has is where it brings it, or on its way.
+    pub fn there(&self, film: f64) -> f64 {
+        let t = local(&self.own, film);
+        self.brings.iter().map(|b| b.there(t)).fold(0.0, f64::max)
     }
 
     pub fn moves(&self) -> bool {
-        !self.brings.is_empty()
+        !self.brings.is_empty() || self.tilt.as_ref().is_some_and(Param::is_animated)
     }
 }
 
@@ -232,9 +282,10 @@ impl Motion for Upright {
     fn at(&self, t: f64) -> Vec<f64> {
         // (One it still has counts before one it is on its way to.)
         let (mut turn, mut all, mut much) = (0.0, 0.0, 0.0);
+        let tilt = leans(&self.tilt, t);
         for h in &self.has {
             let w = Upright::much(h, t);
-            turn += w * h.turn;
+            turn += w * (h.turn + if h.always { tilt } else { 0.0 });
             all += w;
             much = f64::max(much, w);
         }
@@ -244,7 +295,8 @@ impl Motion for Upright {
             let Some(h) = has.filter(|_| w > 0.0) else { continue };
             let own = if all > 0.0 { turn / all } else { h.turn };
             // (What was there already is as it was.)
-            let to = own + (h.turn - own) * w + b.tips(t);
+            let over = if b.over { 180.0 } else { 0.0 };
+            let to = own + (h.turn - own) * w + b.tips(t) - over;
             much = f64::max(much, w);
             (turn, all) = (to * much, much);
         }
@@ -270,7 +322,31 @@ impl Motion for Beside {
         let turn = side * self.brings.tips(local(&self.own, film_time(&self.list, t)));
         let (s, c) = turn.to_radians().sin_cos();
         let [x, y] = self.from;
-        vec![c * x - s * y, s * x + c * y]
+        let [dx, dy] = aside(&self.brings.shift, &self.list, &self.own, t);
+        vec![c * x - s * y + dx, s * x + c * y + dy]
+    }
+}
+
+/// How far a hand stays off the place it goes to with nothing in it.
+struct Aside {
+    shift: Option<Param>,
+    list: Vec<Timing>,
+    own: Vec<Timing>,
+}
+
+impl Motion for Aside {
+    fn at(&self, t: f64) -> Vec<f64> {
+        aside(&self.shift, &self.list, &self.own, t).to_vec()
+    }
+}
+
+/// `shift` of a line that brings something somewhere, on its figure's `own`
+/// clock, at `t` of the clock `list`.
+fn aside(shift: &Option<Param>, list: &[Timing], own: &[Timing], t: f64) -> [f64; 2] {
+    let v = shift.as_ref().and_then(|p| p.eval(local(own, film_time(list, t))));
+    match v.as_deref() {
+        Some([x, y, ..]) => [*x, *y],
+        _ => [0.0, 0.0],
     }
 }
 
@@ -420,7 +496,7 @@ impl Hands {
             false => t,
         };
         let has = |r: &&Read| {
-            let (turn, word) = r.turn.clone()?;
+            let Kept { turn, word, .. } = r.turn.clone()?;
             // (Something at rest has it next, at once.)
             let next = read.iter().filter(|o| o.thing == r.thing && !std::ptr::eq(*o, *r));
             let mut next = next.filter(|o| {
@@ -432,6 +508,7 @@ impl Hands {
                 until: there(r, r.hold.when.until),
                 turn,
                 always: used::upright(&word),
+                turns: used::turned_for(&word),
                 puts: next.next().is_some(),
             })
         };
@@ -452,6 +529,13 @@ impl Hands {
                 To::Place(_) => None,
             };
             let by = holds.and_then(|r| Some((r, by(scene, r, b.by.as_deref(), point)?)));
+            // (To its holder's own mouth.)
+            let mouth = match &b.to {
+                Param::Text(s) if point == Some("mouth") => scene.find(g, s).ok(),
+                _ => None,
+            };
+            let eats =
+                mouth.is_some_and(|(k, n)| scene.graphs[g].of == Some((k, n.node.clone())) || (k, &n.node) == (g, id));
             let list = scene.graphs[g].chain.clone();
             let on = |t: f64| {
                 if t.is_finite() {
@@ -460,8 +544,10 @@ impl Hands {
                     t
                 }
             };
+            // (With what it has it in: its own place for that.)
+            let has = by.as_ref().and_then(|(r, _)| r.hand.as_ref()).map(|h| rig.name(h.bone));
             let mut line = Hold {
-                what: format!("{id}#{hand}"),
+                what: format!("{id}#{}", has.unwrap_or(hand)),
                 to,
                 along: b.along.clone(),
                 ..line(
@@ -473,12 +559,19 @@ impl Hands {
             line.when.from = on(b.at);
             line.when.until = on(b.until).max(line.when.from + JUST);
             line.when.after = Some(b.after);
-            let brought = |tips: Param| Brought {
-                at: b.at,
-                until: b.until,
-                before: b.before,
-                after: b.after,
-                tips,
+            let brought = |tips: Param, kept: &Kept| {
+                let there = tips.eval(if b.at.is_finite() { b.at } else { 0.0 });
+                let there = there.and_then(|v| v.first().copied()).unwrap_or(0.0);
+                Brought {
+                    at: b.at,
+                    until: b.until,
+                    before: b.before,
+                    after: b.after,
+                    over: used::turns_over(&kept.word, kept.thumb + there),
+                    upright: used::upright(&kept.word),
+                    tips,
+                    shift: b.shift.clone(),
+                }
             };
             let Some((r, by)) = by else {
                 // (Its hand goes there itself, by its palm or the point said.)
@@ -486,14 +579,38 @@ impl Hands {
                     line.what = format!("{id}#{bone}");
                     line.at = Some(Param::Vector(at.to_vec()));
                 }
+                if b.shift.is_some() {
+                    let of = Aside {
+                        shift: b.shift.clone(),
+                        list,
+                        own: own.clone(),
+                    };
+                    line.offset = Some(Param::Computed(Computed {
+                        of: Shared::new(of),
+                        from: 0,
+                        len: 2,
+                    }));
+                }
                 self.lines.push((g, line, None));
                 continue;
             };
             let tips = |word: &str| {
-                let own = Param::Number(used::tips(word, by.rsplit('.').next().unwrap_or_default()));
+                let point = by.rsplit('.').next().unwrap_or_default();
+                let part = (r.thing.as_ref()).and_then(|(k, thing)| part_of(&scene.doc, scene.nodes(*k), thing));
+                let at = |name: &str| part?.points.get(name);
+                let ends = at(point)
+                    .zip(at(GRIP))
+                    .filter(|_| eats && matches!(point, "mouth" | "tip"));
+                // (Of one piece, where the way from the one to the other is known.)
+                let ends = ends
+                    .filter(|(p, grip)| p.on == grip.on)
+                    .map(|(p, grip)| (p.at, grip.at));
+                let eats = ends.map(|(p, grip)| (p[1] - grip[1]).atan2(p[0] - grip[0]).to_degrees());
+                let faces = part.and_then(|c| c.points.get(point)?.angle);
+                let own = Param::Number(used::tips(word, point, faces, eats));
                 b.turn.clone().unwrap_or(own)
             };
-            let turns = r.turn.as_ref().map(|(_, word)| brought(tips(word)));
+            let turns = r.turn.as_ref().map(|kept| brought(tips(&kept.word), kept));
             let held = scene.moved(r.graph, &r.hold.what).ok();
             let held = held.map(|(k, _)| match unscoped(&r.hold.what) {
                 Some(_) => r.hold.what.clone(),
@@ -520,14 +637,16 @@ impl Hands {
         let Some(top) = rig.bone(hand).and_then(|b| rig.limb(b)) else {
             return;
         };
+        let tilt = scene.node(g, id).and_then(|n| n.params.get(TILT[side])).cloned();
         self.tips.push(Tips {
             arm: (g, id.clone(), top),
             brings: all.clone(),
+            tilt: tilt.clone(),
             own,
         });
         let top = rig.name(top).to_string();
         let level = Param::Computed(Computed {
-            of: Shared::new(Upright { has, brings: all }),
+            of: Shared::new(Upright { has, brings: all, tilt }),
             from: 0,
             len: 2,
         });

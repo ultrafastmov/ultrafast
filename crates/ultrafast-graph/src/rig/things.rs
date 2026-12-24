@@ -86,6 +86,8 @@ pub struct Bringing {
     pub by: Option<String>,
     /// How far that is turned from upright, degrees.
     pub turn: Option<Param>,
+    /// Px it stays off the place, on the figure's own clock: it stirs, it saws.
+    pub shift: Option<Param>,
 }
 
 /// The places a figure's hands bring things to.
@@ -105,6 +107,7 @@ pub fn bringings(n: &Node) -> Vec<Bringing> {
             what: a.what,
             by: a.by,
             turn: a.turn,
+            shift: i.params.get("shift").cloned(),
         })
     })
     .collect()
@@ -657,6 +660,7 @@ impl<'a> Rigs<'a> {
                     }
                 });
                 let hand = |side: usize| rig.hand(side).map(|b| format!("{id}#{b}"));
+                let held = part.and_then(|c| c.held.as_deref());
                 let long = (a.lands.unwrap_or(a.at + 0.6) - a.at).max(0.05);
                 let at = outside(&n.timing, a.at);
                 events.push(Event {
@@ -667,7 +671,7 @@ impl<'a> Rigs<'a> {
                     thing,
                     part,
                     left,
-                    hand: hand(side),
+                    hand: rig.has_at(side, held).map(|b| format!("{id}#{b}")),
                     other: hand(1).filter(|_| a.arms == [true, true]),
                     at,
                     film: graph.film(at),

@@ -26,6 +26,5 @@ pub fn stop(so: bool) {
 /// Whether work on a film is to end. Asked by whatever makes a lot out of
 /// little, again and again while it does.
 pub fn stopped() -> bool {
-    STOPPED.load(Ordering::Relaxed)
-        || HERE.with(|h| h.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+    STOPPED.load(Ordering::Relaxed) || HERE.with(|h| h.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
 }

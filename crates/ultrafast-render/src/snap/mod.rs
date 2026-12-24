@@ -1354,16 +1354,31 @@ fn solve(
         {
             held.aside = used::aside(word);
             held.eases = true;
-            let kept = used::upright(word) && held.hold.turn.is_none();
-            held.upright = kept.then(|| hands::Tips::of(tips, scene, &arm));
+            let far = scene.rig(arm.graph, &arm.rig).is_some_and(|rig| rig.is_far(arm.top));
+            held.side = used::side(word, far).unwrap_or(0.0);
+            held.stands = used::stands(word);
+            let foot = Part::Point(used::FOOT.into());
+            held.foot = laid.own_point(m.graph, &m.id, &foot, None, 0).ok();
+            // (Told how it is turned there, it is so.)
+            if held.hold.turn.is_none() {
+                held.tips = Some(hands::Tips::of(tips, scene, &arm));
+                held.upright = used::upright(word);
+            }
         }
         // (A second hand has it where it gets to, as near to its own place as
         // it can.)
         if let (Kind::Limb(_), Some((g, on))) = (&m.kind, &on)
             && matches!(&on.part, Part::Point(p) if p == GRIP_FAR)
         {
-            let grip = Part::Point(GRIP.into());
-            held.slides = laid.point(*g, &on.node, &grip, None).ok();
+            let point = |name: &str| laid.point(*g, &on.node, &Part::Point(name.into()), None).ok();
+            held.slides = point(GRIP);
+            let part = part_of(&scene.doc, scene.nodes(*g), &on.node);
+            if let (Kind::Limb(top), true) = (&m.kind, part.and_then(|c| c.held.as_deref()).is_some_and(used::stands)) {
+                let rig = scene.rig(m.graph, &m.id)?;
+                let other = usize::from(!rig.is_far(*top));
+                held.first = rig.hand(other).and_then(|hand| rig.bone(hand));
+                held.foot = point(used::FOOT);
+            }
         }
         if let Some((id, op)) = held.lost() {
             problems.push(Problem {

@@ -2,7 +2,9 @@
 //! shows is stuck to the slot's point ([`given`]), who has a thing in a hand
 //! has the setting for how that is held (`cup_near`) at 1 for as long, and who
 //! wears one has the setting for where (`wears_head`) ([`styles`]). What is
-//! held has the setting for how far that turns it (`turned_by`) ([`turned`]).
+//! held has settings for how far that turns it (`turned_by`), whether it is
+//! seen mirrored (`mirrored`), and when it is flat how it is turned to who has
+//! it (`side`) ([`turned`]).
 
 use super::hands;
 use super::places::{Scene, film_time, local};
@@ -12,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ultrafast_graph::computed::{Computed, Shared};
 use ultrafast_graph::rig::{is_slot, slot_names};
 use ultrafast_graph::snap::{Hold, Name, Part, To};
-use ultrafast_graph::used::{GRIP, part_of, sided};
+use ultrafast_graph::used::{self, GRIP, GRIP_FAR, part_of, placed, sided};
 use ultrafast_graph::{Component, Document, Ease, Item, Key, Node, NodeId, Param, Timing};
 
 /// Ends the id of a list that sticks what an instance is given to it.
@@ -28,6 +30,33 @@ const WEARS: &str = "wears_";
 /// clockwise in the picture, as it is drawn before it is mirrored. A jug's
 /// stream still falls straight down.
 const TURNED: &str = "turned_by";
+/// The setting of a part that is 1 while what has it shows it mirrored, as a
+/// figure does that faces the other way: letters on it are turned back.
+const MIRRORED: &str = "mirrored";
+/// The setting of a page or a shield that is how it is turned: 0 it is drawn
+/// flat, 1 as one sees it who stands beside its reader.
+const SIDE: &str = "side";
+/// These, as [`Turned`] has them.
+const TOLD: [&str; 3] = [TURNED, MIRRORED, SIDE];
+
+/// The settings a part is told by what has it, but for those its instance `n`
+/// gives itself.
+fn told_of(c: &Component, n: Option<&Node>) -> Vec<&'static str> {
+    let flat = || c.held.as_deref().is_some_and(|h| used::side(h, false).is_some());
+    let own = |k: &&str| c.params.contains_key(*k) && !n.is_some_and(|n| n.params.contains_key(*k));
+    TOLD.into_iter().filter(|k| own(k) && (*k != SIDE || flat())).collect()
+}
+
+/// Whether a value reads one of the settings `told`.
+fn reads(p: &Param, told: &[&str]) -> bool {
+    p.settings().iter().any(|s| told.contains(s))
+}
+
+/// Whether a node does.
+fn reads_told(n: &Node, told: &[&str]) -> bool {
+    let mut all = n.params.values().chain(n.items.iter().flat_map(|i| i.params.values()));
+    all.any(|p| reads(p, told))
+}
 
 /// Whether any part of `doc` says how it is used, or any figure has a place
 /// for it.
@@ -37,15 +66,27 @@ pub(crate) fn used_by(doc: &Document) -> bool {
         || doc
             .components
             .values()
-            .any(|c| c.tells() || c.params.contains_key(TURNED) || slots(&c.nodes))
+            .any(|c| c.tells() || !told_of(c, None).is_empty() || slots(&c.nodes))
         || wearing(doc).next().is_some()
 }
 
-/// Whether a node reads how far what has it turns it: each instance of a part
-/// is turned on its own.
-pub(crate) fn reads_turn(n: &Node) -> bool {
-    let mut all = n.params.values().chain(n.items.iter().flat_map(|i| i.params.values()));
-    all.any(|p| p.settings().contains(&TURNED))
+/// Whether a node of `doc` gives a figure something for one of its places.
+pub(super) fn gives(doc: &Document, n: &Node) -> bool {
+    let Some(c) = doc.components.get(&n.op) else {
+        return false;
+    };
+    let slots = c.nodes.values().filter(|r| r.op == "rig").flat_map(|r| &r.items);
+    let mut ports = slots
+        .filter(|i| is_slot(i))
+        .filter_map(|i| i.source.as_ref()?.strip_prefix('$'));
+    ports.any(|p| n.inputs.contains_key(p))
+}
+
+/// Whether a node reads how what has it turns or mirrors it, of the settings
+/// `later` that are told: each instance of a part is turned on its own.
+pub(crate) fn reads_turn(n: &Node, later: &BTreeSet<String>) -> bool {
+    let told: Vec<&str> = TOLD.into_iter().filter(|k| later.contains(*k)).collect();
+    !told.is_empty() && reads_told(n, &told)
 }
 
 /// The settings figures have for things on them.
@@ -61,9 +102,9 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     let all = words
         .into_iter()
         .flat_map(|w| ["near", "far"].map(|side| format!("{w}_{side}")));
-    let turned = std::iter::once(TURNED.to_string());
-    all.chain(turned)
-        .filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
+    let told = doc.components.values().flat_map(|c| told_of(c, None));
+    all.filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
+        .chain(told.map(String::from))
         .chain(wearing(doc).cloned())
         .collect()
 }
@@ -73,9 +114,15 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
 /// the components that have them until now.
 pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
     let mut scene = Scene::of(doc);
-    let lists = given(&scene);
-    if !lists.is_empty() {
+    let (lists, spare) = given(&scene);
+    if !lists.is_empty() || !spare.is_empty() {
         let mut d = scene.doc.clone();
+        for (g, rig, k) in spare {
+            let nodes = super::nodes_mut(&mut d, scene.graphs[g].component.as_deref());
+            if let Some(i) = nodes.get_mut(&rig).and_then(|n| n.items.get_mut(k)) {
+                i.source = None;
+            }
+        }
         for (g, id, items) in lists {
             let nodes = super::nodes_mut(&mut d, scene.graphs[g].component.as_deref());
             let list = Node {
@@ -102,8 +149,8 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
     // Now they are known.
     for (name, c) in &mut d.components {
         let mut values = c.params.clone();
-        if moved.contains(name) {
-            values.remove(TURNED);
+        if let Some(told) = moved.get(name) {
+            values.retain(|k, _| !told.contains(&k.as_str()));
         }
         if !later.iter().any(|k| values.contains_key(k)) {
             continue;
@@ -123,10 +170,11 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
     d
 }
 
-/// Tells the parts lines move how far those turn them.
+/// Tells the parts lines move how far those turn them, and whether they are
+/// mirrored there.
 pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
     for m in movers.iter().filter(|m| m.kind == Kind::Drawing) {
-        let Some(k) = scene.inside(m.graph, &m.id) else {
+        let Some((id, k)) = instance(scene, m.graph, &m.id) else {
             continue;
         };
         let graph = &scene.graphs[k];
@@ -134,25 +182,31 @@ pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
             continue;
         };
         // (Its own copy, when anything in it reads that.)
-        if !c.params.contains_key(TURNED) || !c.nodes.values().any(reads_turn) {
+        let own = told_of(c, scene.node(m.graph, id));
+        if own.is_empty() || !c.nodes.values().any(|n| reads_told(n, &own)) {
             continue;
         }
         let by = |chain: Vec<Timing>| {
             let of = Shared::new(Turned {
-                numbers: m.numbers.shared.clone(),
+                cell: m.numbers.cell.clone(),
                 chain,
             });
-            Param::Computed(Computed { of, from: 0, len: 1 })
+            let told = (0..).zip(TOLD).filter(|(_, k)| own.contains(k));
+            let told = told.map(|(from, k)| {
+                let of = of.clone();
+                (k.to_string(), Param::Computed(Computed { of, from, len: 1 }))
+            });
+            told.collect::<Vec<_>>()
         };
         let mut values = c.params.clone();
-        for (id, n) in &mut c.nodes {
-            if !reads_turn(n) {
+        for (inner, n) in &mut c.nodes {
+            if !reads_told(n, &own) {
                 continue;
             }
-            values.insert(TURNED.into(), by(scene.clock(k, id)));
+            values.extend(by(scene.clock(k, inner)));
             let params = n.params.values_mut();
             for v in params.chain(n.items.iter_mut().flat_map(|i| i.params.values_mut())) {
-                if v.settings().contains(&TURNED)
+                if reads(v, &own)
                     && let Ok(with) = v.with_settings(&values)
                 {
                     *v = with;
@@ -160,60 +214,115 @@ pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
             }
         }
         let chain = graph.chain.clone();
-        if let Some(n) = nodes_mut(d, scene.graphs[m.graph].component.as_deref()).get_mut(&m.id) {
-            n.params.entry(TURNED.into()).or_insert_with(|| by(chain));
+        if let Some(n) = nodes_mut(d, scene.graphs[m.graph].component.as_deref()).get_mut(id) {
+            for (key, v) in by(chain) {
+                n.params.entry(key).or_insert(v);
+            }
         }
     }
 }
 
+/// The instance whose picture a node of graph `g` is, however it is placed,
+/// and the graph in it.
+fn instance<'a>(scene: &'a Scene, g: usize, id: &'a NodeId) -> Option<(&'a NodeId, usize)> {
+    let mut at = id;
+    for _ in 0..=scene.nodes(g).len() {
+        if let Some(k) = scene.inside(g, at) {
+            return Some((at, k));
+        }
+        at = placed(scene.node(g, at)?)?;
+    }
+    None
+}
+
+/// A list for a graph, by its id there.
+type List = (usize, NodeId, Vec<Item>);
+/// A slot of a rig: the graph, the rig, and the item.
+type SlotOf = (usize, NodeId, usize);
+
 /// Lists that stick what instances are given to the points of the slots that
-/// show it: each with the graph it goes in, and its id there.
-fn given(scene: &Scene) -> Vec<(usize, NodeId, Vec<Item>)> {
-    let mut out = Vec::new();
+/// show it, and the other slots that would show the same.
+fn given(scene: &Scene) -> (Vec<List>, Vec<SlotOf>) {
+    let (mut out, mut spare) = (Vec::new(), Vec::new());
     for (g, graph) in scene.graphs.iter().enumerate() {
         let (Some((up, at)), Some(own)) = (&graph.of, &graph.component) else {
             continue;
         };
-        let mut items = Vec::new();
-        for n in scene.nodes(g).values().filter(|n| n.op == "rig") {
+        let points = &scene.doc.components[own].points;
+        let there = |port: &str| scene.node(*up, at).and_then(|n| n.inputs.get(port));
+        let mut items: Vec<Item> = Vec::new();
+        for (rig, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "rig") {
+            // What each input's things may be stuck to, in the order drawn.
+            let mut ports: Vec<(&str, Vec<&str>)> = Vec::new();
             for i in n.items.iter().filter(|i| is_slot(i)) {
                 let Some(port) = i.source.as_ref().and_then(|s| s.strip_prefix('$')) else {
                     continue;
                 };
-                let Some(thing) = scene.node(*up, at).and_then(|n| n.inputs.get(port)) else {
-                    continue;
-                };
+                match ports.iter_mut().find(|(p, _)| *p == port) {
+                    Some((_, names)) => names.extend(slot_names(i)),
+                    None => ports.push((port, slot_names(i).collect())),
+                }
+            }
+            for (port, names) in ports {
+                let Some(thing) = there(port) else { continue };
+                let part = part_given(scene, *up, thing);
+                let has = |n: &&&str| points.contains_key(**n);
+                // (Its own place there, when there is one for how it is held.)
+                let held = part.and_then(|c| c.held.as_deref());
+                let kept = names.iter().filter(|n| held == Some(sided(n).0)).find(has);
+                let on = kept.or_else(|| names.iter().find(has)).or(names.first());
+                let Some(on) = on else { continue };
                 // (Said by the film where it goes, it goes there.)
-                if is_moved(scene, *up, thing) {
+                let moved = is_moved(scene, *up, thing);
+                let told = |n: &&&str| moved && sticks(scene, *up, thing, &format!("{at}.{n}"));
+                let on = names.iter().find(told).unwrap_or(on);
+                // It is drawn once, among what is drawn where it is.
+                let shows = |i: &Item| is_slot(i) && i.source.as_ref().and_then(|s| s.strip_prefix('$')) == Some(port);
+                let slots: Vec<usize> = (0..n.items.len()).filter(|k| shows(&n.items[*k])).collect();
+                let its = (slots.iter()).find(|k| slot_names(&n.items[**k]).any(|s| s == *on));
+                let others = slots.iter().filter(|k| Some(*k) != its.or(slots.first()));
+                spare.extend(others.map(|k| (g, rig.clone(), *k)));
+                if moved {
                     continue;
                 }
-                let part = part_given(scene, *up, thing);
-                let points = &scene.doc.components[own].points;
-                let names: Vec<&str> = slot_names(i).collect();
-                let on = names.iter().find(|n| points.contains_key(**n)).or(names.first());
-                let Some(on) = on else { continue };
                 let by = part.and_then(|c| names.iter().find_map(|n| c.goes_to(n)));
                 let what = match by {
                     Some(by) => format!("{thing}.{by}"),
                     None => thing.clone(),
                 };
-                let params = [
-                    ("what", Param::Text(what)),
-                    ("to", Param::Text(format!("{at}.{on}"))),
-                    ("size", Param::Bool(true)),
-                ];
-                items.push(Item {
-                    id: Some(port.to_string()),
-                    params: params.map(|(k, v)| (k.to_string(), v)).into(),
+                let line = |id: String, what: String, to: String, size: bool| Item {
+                    id: Some(id),
+                    params: [("what", what), ("to", to)]
+                        .map(|(k, v)| (k.to_string(), Param::Text(v)))
+                        .into_iter()
+                        .chain(size.then(|| ("size".to_string(), Param::Bool(true))))
+                        .collect(),
                     ..Default::default()
-                });
+                };
+                items.push(line(port.to_string(), what, format!("{at}.{on}"), true));
+                // What takes two hands is in both, when the other has nothing.
+                let both = held.is_some() && part.is_some_and(|c| c.points.contains_key(GRIP_FAR));
+                let near = sided(on).1 == Some("near");
+                let other = points
+                    .keys()
+                    .find(|p| p.as_str() == "hand_far" || p.as_str() == "grip_far");
+                let busy = |far: &str| {
+                    let slots = n.items.iter().filter(|i| is_slot(i) && slot_names(i).any(|n| n == far));
+                    let ports = slots.filter_map(|i| i.source.as_ref()?.strip_prefix('$'));
+                    let mut ports = ports.filter(|p| there(p).is_some());
+                    ports.next().is_some() || is_moved(scene, *up, &format!("{at}.{far}"))
+                };
+                if let Some(far) = other.filter(|far| both && near && !busy(far)) {
+                    let to = format!("{thing}.{GRIP_FAR}");
+                    items.push(line(format!("{port}, far"), format!("{at}.{far}"), to, false));
+                }
             }
         }
         if !items.is_empty() {
             out.push((*up, format!("{at}{GIVEN}"), items));
         }
     }
-    out
+    (out, spare)
 }
 
 /// Whether a list is one of [`given`].
@@ -221,19 +330,30 @@ pub(super) fn is_given(id: &str) -> bool {
     id.ends_with(GIVEN)
 }
 
-/// Whether a line of the film moves a thing of graph `g`.
-fn is_moved(scene: &Scene, g: usize, thing: &str) -> bool {
-    scene.nodes(g).values().filter(|n| n.op == "snap").any(|n| {
-        n.items.iter().any(|i| match i.params.get("what") {
+/// The lines of the film that move a thing of graph `g`.
+fn moving<'a>(scene: &'a Scene, g: usize, thing: &'a str) -> impl Iterator<Item = &'a Item> {
+    let lists = scene.nodes(g).values().filter(|n| n.op == "snap");
+    lists
+        .flat_map(|n| &n.items)
+        .filter(move |i| match i.params.get("what") {
             Some(Param::Text(s)) => s == thing || Name::of(s, scene.nodes(g)).is_some_and(|n| n.node == thing),
             _ => false,
         })
-    })
 }
 
-/// The components of the parts that lines move, whoever's lines they are: the
-/// film's, or a figure's that holds one.
-fn moved(scene: &Scene) -> BTreeSet<String> {
+/// Whether a line of the film moves a thing of graph `g`.
+fn is_moved(scene: &Scene, g: usize, thing: &str) -> bool {
+    moving(scene, g, thing).next().is_some()
+}
+
+/// Whether one sticks it to a point, by the name of that.
+fn sticks(scene: &Scene, g: usize, thing: &str, to: &str) -> bool {
+    moving(scene, g, thing).any(|i| matches!(i.params.get("to"), Some(Param::Text(s)) if s.replace('#', ".") == to))
+}
+
+/// The components of the parts that lines move, whoever's lines they are (the
+/// film's, or a figure's that holds one), and what each is told.
+fn moved(scene: &Scene) -> BTreeMap<String, Vec<&'static str>> {
     let lines = (0..scene.graphs.len()).flat_map(|g| {
         let lists = scene.nodes(g).values().filter(|n| n.op == "snap");
         lists.flat_map(move |n| n.items.iter().map(move |i| (g, i)))
@@ -243,7 +363,10 @@ fn moved(scene: &Scene) -> BTreeSet<String> {
             return None;
         };
         let (at, thing) = scene.moved(g, what).ok()?;
-        scene.graphs[scene.inside(at, &thing.node)?].component.clone()
+        let (id, k) = instance(scene, at, &thing.node)?;
+        let name = scene.graphs[k].component.clone()?;
+        let told = told_of(&scene.doc.components[&name], scene.node(at, id));
+        Some((name, told))
     };
     lines.filter_map(of).collect()
 }
@@ -267,8 +390,8 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
     for g in 0..scene.graphs.len() {
         for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "snap") {
             for hold in Hold::all(id, n).0 {
-                let both = [style(scene, g, &hold), worn(scene, g, &hold)];
-                for (component, name, span) in both.into_iter().flatten() {
+                let told = [style(scene, g, &hold), second(scene, g, &hold), worn(scene, g, &hold)];
+                for (component, name, span) in told.into_iter().flatten() {
                     if later.contains(&name) && scene.doc.components[&component].params.contains_key(&name) {
                         all.entry((component, name)).or_default().push(span);
                     }
@@ -297,6 +420,26 @@ fn style(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, 
     let arm = hands::arm(scene, k, &on.node, &on.part, 0)?;
     let rig = scene.rig(arm.graph, &arm.rig)?;
     let side = if rig.is_far(arm.top) { "far" } else { "near" };
+    let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
+    Some((component, format!("{word}_{side}"), span))
+}
+
+/// The setting it gives who has a thing in both hands: that for the second,
+/// held there as in the first.
+fn second(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f64))> {
+    let To::Named(to) = &hold.to else { return None };
+    let (at, on) = scene.find(g, to).ok()?;
+    if !matches!(&on.part, Part::Point(p) if p == GRIP_FAR) {
+        return None;
+    }
+    let word = part_of(&scene.doc, scene.nodes(at), &on.node)?.held.as_ref()?;
+    let (k, hand) = scene.moved(g, &hold.what).ok()?;
+    let arm = hands::arm(scene, k, &hand.node, &hand.part, 0)?;
+    let side = if scene.rig(arm.graph, &arm.rig)?.is_far(arm.top) {
+        "far"
+    } else {
+        "near"
+    };
     let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
     Some((component, format!("{word}_{side}"), span))
 }

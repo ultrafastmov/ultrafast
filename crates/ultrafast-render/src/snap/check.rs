@@ -7,7 +7,8 @@ use super::{Holds, Kind, Line, Mover, Problem};
 use crate::ops::Affine;
 use std::collections::BTreeSet;
 use ultrafast_graph::rig::{GOES, goes};
-use ultrafast_graph::snap::{Hold, Name, Stand, To};
+use ultrafast_graph::snap::{Hold, Name, Part, Stand, To, unscoped};
+use ultrafast_graph::used::{self, GRIP, part_of, sided};
 use ultrafast_graph::{Flat, Format, Param, Timing};
 
 /// Stretches a message lists one by one.
@@ -29,6 +30,12 @@ struct Pair<'a> {
     /// Where the other hand has what a second one takes: it may have it
     /// anywhere between that and its own place.
     slides: Option<&'a Point>,
+    /// The foot of a staff: a hand may have that anywhere between its own
+    /// place and there.
+    foot: Option<Point>,
+    /// A hand that brings what it has there by another point of that: it is
+    /// where the solver puts it, not on the place itself.
+    brings: Option<(&'a Solved, usize)>,
     /// The nodes that show the thing and what it is stuck to.
     me: String,
     other: Option<String>,
@@ -61,6 +68,16 @@ impl<'a> Pair<'a> {
             Ok((laid.point(g, &n.node, &n.part, spot(at))?, top))
         };
         let what = scene.moved(l.graph, &l.hold.what);
+        let grip = |n: &Name| matches!(&n.part, Part::Point(p) if sided(p).0 == GRIP);
+        let staff = what.as_ref().ok().filter(|(_, n)| grip(n));
+        let staff = staff.filter(|(g, n)| {
+            let part = part_of(&scene.doc, scene.nodes(*g), &n.node);
+            part.and_then(|c| c.held.as_deref()).is_some_and(used::stands)
+        });
+        let foot = staff.and_then(|(g, n)| {
+            let part = Part::Point(used::FOOT.into());
+            laid.point(*g, &n.node, &part, None).ok()
+        });
         let (by, me) = what
             .and_then(|found| point(found, &l.hold.at))
             .map_err(|why| format!("`what`: {why}"))?;
@@ -107,6 +124,8 @@ impl<'a> Pair<'a> {
             by,
             to,
             slides: None,
+            foot,
+            brings: None,
             me,
             other,
         })
@@ -140,6 +159,13 @@ impl<'a> Pair<'a> {
         let mine = shared.mul(of(&w.beside.mine)).mul(of(&self.by.steps));
         let theirs = shared.mul(of(&w.beside.theirs)).mul(of(&self.to.steps));
         let a = apply(mine, self.by.at.at(when));
+        let foot = self.foot.as_ref().map(|foot| {
+            let mine = shared.mul(of(&w.beside.mine)).mul(of(&foot.steps));
+            apply(mine, foot.at.at(when))
+        });
+        if let Some((solved, i)) = self.brings {
+            return (a, apply(shared.mul(of(&w.beside.mine)), solved.taken(i, when).0));
+        }
         let t = local(&self.list, when.t);
         let eval = |p: &Option<Param>| p.as_ref().and_then(|p| p.eval(t));
         let at = match &self.to.line {
@@ -162,7 +188,8 @@ impl<'a> Pair<'a> {
             let d = apply(m, [*x, *y]);
             b = [b[0] + d[0], b[1] + d[1]];
         }
-        (a, b)
+        // (A staff on the ground is had higher or lower.)
+        (foot.map_or(a, |foot| places::nearest(&[a, foot], b)), b)
     }
 
     /// How far apart they are, when either is on screen.
@@ -554,7 +581,10 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     let Some(i) = solved.holds.iter().position(|h| h.hold.id == l.hold.id) else {
         return Vec::new();
     };
-    pair.slides = solved.holds[i].slides.as_ref();
+    // (On a staff that is anywhere down to its foot.)
+    let h = &solved.holds[i];
+    pair.slides = h.first.and(h.foot.as_ref()).or(h.slides.as_ref());
+    pair.brings = l.brings.is_some().then_some((solved, i));
     let mut out: Vec<Problem> = twice(&pair).into_iter().collect();
     let (fmt, fps) = (pair.fmt, pair.fmt.fps);
     let frames = pair.frames();
@@ -573,6 +603,10 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
         out.push(warning(
             &l.hold.id,
             match m.kind {
+                Kind::Limb(_) if let Some(b) = &l.brings => {
+                    let by = unscoped(&b.left.0).map_or(b.left.0.as_str(), |(_, name)| name);
+                    format!("`{what}` can't bring `{by}` to {to}: {px:.0} px short {when}")
+                }
                 Kind::Limb(_) => format!("`{what}` can't reach {to}: {px:.0} px short {when}"),
                 _ => format!("`{what}` is up to {px:.0} px off {to} {when}"),
             },
@@ -816,7 +850,7 @@ pub(super) fn wanted(doc: &ultrafast_graph::Document) -> bool {
     let any = |nodes: &std::collections::BTreeMap<String, ultrafast_graph::Node>| {
         nodes
             .values()
-            .any(|n| super::used_by_node(n) || reaches(n) || does(n) || steps(n))
+            .any(|n| super::used_by_node(n) || reaches(n) || does(n) || steps(n) || super::held::gives(doc, n))
     };
     any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
 }
