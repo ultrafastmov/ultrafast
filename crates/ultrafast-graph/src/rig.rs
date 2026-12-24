@@ -338,6 +338,8 @@ struct Pose {
     weight: Option<Param>,
     /// An arm keeps it as far as no other pose has that arm.
     yields: bool,
+    /// How it is while nothing poses it: others don't yield to it.
+    rest: bool,
     angles: Vec<(usize, Param)>,
     shift: Option<Param>,
 }
@@ -451,7 +453,7 @@ const BONE_KEYS: &[&str] = &[
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
 pub const SLOT: &str = "slot";
-const POSE_KEYS: &[&str] = &["pose", "shift", "yields"];
+const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
 const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_"];
 const OF_POSES: &str = "pose_";
@@ -696,6 +698,7 @@ impl Rig {
             poses.push(Pose {
                 weight: n.params.get(&format!("{OF_POSES}{name}")).cloned(),
                 yields: matches!(item.params.get("yields"), Some(Param::Bool(true))),
+                rest: matches!(item.params.get("rest"), Some(Param::Bool(true))),
                 angles,
                 shift: item.params.get("shift").cloned(),
             });
@@ -1647,17 +1650,29 @@ impl Rig {
             Some([a, b, ..]) => [*a, *b],
             _ => [0.0; 2],
         };
-        for yields in [false, true] {
-            // (How much each arm is posed by those that don't yield.)
-            let posed = |a: usize| posed_arm(turn[a], self.child[a].map_or(0.0, |l| turn[l]));
-            let busy = self.parts.arms.map(|a| a.filter(|_| yields).map_or(0.0, posed));
-            for p in self.poses.iter().filter(|p| p.yields == yields) {
+        // How much each arm is posed by those that don't yield: by where it is
+        // then, and by the poses that turn anything of it far.
+        let (mut taken, mut busy) = ([0.0; 2], [0.0; 2]);
+        for (yields, rest) in [(false, false), (false, true), (true, false)] {
+            if rest {
+                let posed = |a: usize| posed_arm(turn[a], self.child[a].map_or(0.0, |l| turn[l]));
+                busy = self.parts.arms.map(|a| a.map_or(0.0, posed));
+                for (b, taken) in busy.iter_mut().zip(&taken) {
+                    *b = b.max(f64::min(*taken, 1.0));
+                }
+            }
+            for p in (self.poses.iter()).filter(|p| p.yields == yields && (yields || p.rest == rest)) {
                 let w = p.weight.as_ref().map_or(0.0, num);
                 if w == 0.0 {
                     continue;
                 }
+                for (arm, taken) in taken.iter_mut().enumerate().filter(|_| !yields) {
+                    let its = p.angles.iter().filter(|(b, _)| self.arm_with(*b) == Some(arm));
+                    let far = its.map(|(_, a)| num(a).abs()).fold(0.0, f64::max);
+                    *taken += w * smooth((far - 20.0) / 15.0);
+                }
                 for (b, a) in &p.angles {
-                    let free = 1.0 - self.arm_with(*b).map_or(0.0, |arm| busy[arm]);
+                    let free = 1.0 - self.arm_with(*b).filter(|_| yields).map_or(0.0, |arm| busy[arm]);
                     turn[*b] += w * free * num(a);
                 }
                 if let Some(s) = &p.shift {
@@ -2964,6 +2979,8 @@ mod tests {
             let mut n = person(more);
             let holds = r#"{"pose":"holds","yields":true,"torso":4,"arm":-20,"fore":-90}"#;
             n.items.push(serde_json::from_str(holds).unwrap());
+            let low = r#"{"pose":"low","torso":-4,"arm":4,"fore":-36}"#;
+            n.items.push(serde_json::from_str(low).unwrap());
             let (r, bad) = Rig::of(&n);
             assert!(bad.is_empty(), "{bad:?}");
             let r = r.unwrap();
@@ -2981,6 +2998,22 @@ mod tests {
         // the arm by itself is on top.
         assert_eq!(of(r#""pose_holds":1,"pose_sit":1"#), [4.0, -16.0, -106.0]);
         assert_eq!(of(r#""pose_holds":1,"turn_fore":10"#), [4.0, -16.0, -96.0]);
+        // How it stands has nothing: that is where it is posed from.
+        let stands = r#"{"pose":"bent","rest":true,"arm":-10,"fore":-60}"#;
+        let bent = {
+            let mut n = person(r#""pose_holds":1,"pose_bent":1"#);
+            for i in [r#"{"pose":"holds","yields":true,"arm":-20,"fore":-90}"#, stands] {
+                n.items.push(serde_json::from_str(i).unwrap());
+            }
+            let (r, bad) = Rig::of(&n);
+            assert!(bad.is_empty(), "{bad:?}");
+            let r = r.unwrap();
+            let b = r.bones().position(|b| b.0 == "fore").unwrap();
+            r.at(1.0)[ROOT + PER_BONE * b + 2].round()
+        };
+        assert_eq!(bent, -180.0);
+        // So does one that has it nearly hang.
+        assert_eq!(of(r#""pose_holds":1,"pose_low":1"#), [0.0, 4.0, -32.0]);
         // Half way to the other pose, half way there.
         let [_, arm, fore] = of(r#""pose_holds":1,"pose_strike":0.44"#);
         assert!(

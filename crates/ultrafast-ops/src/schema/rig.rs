@@ -248,6 +248,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a pose: an arm keeps it only as far as no other pose has that arm (how it holds a cup while it does nothing else)",
             ),
             (
+                "rest",
+                "bool",
+                "false",
+                "a pose: how it is while nothing poses it (it stands): those that yield don't yield to it",
+            ),
+            (
                 "do",
                 "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
                 "",
