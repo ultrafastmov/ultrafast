@@ -451,10 +451,10 @@ fn given_presets(doc: &Document, prefix: &str, node: &Node) -> Vec<std::collecti
 /// it is: they are things a figure does, and poses, and say what a figure's
 /// own do.
 fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, String, &'static str)> {
-    if node.items.is_empty() {
+    let to = rest_node(doc, c).and_then(|to| Some((to, find(&to.op).filter(|s| !s.items.is_empty())?)));
+    if node.items.is_empty() && !to.is_some_and(|(to, _)| to.op == "rig") {
         return Vec::new();
     }
-    let to = rest_node(doc, c).and_then(|to| Some((to, find(&to.op).filter(|s| !s.items.is_empty())?)));
     let Some((to, schema)) = to else {
         let why = format!("`{}` takes no `items`; they are ignored", node.op);
         return vec![(String::new(), why, "warning")];
@@ -478,9 +478,18 @@ fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, Strin
     }
     let mut with = to.clone();
     with.items.extend(node.items.iter().cloned());
+    // (What it is told as a whole: in a setting of the component's that is
+    // the figure's own, or in one that the component doesn't know.)
+    for (k, v) in &node.params {
+        let its = |p: &Param| matches!(p, Param::Text(s) if s.strip_prefix('$') == Some(k));
+        if to.params.get(k).map_or(!c.params.contains_key(k), its) {
+            with.params.insert(k.clone(), v.clone());
+        }
+    }
     for (place, item) in node.items.iter().enumerate() {
         for (k, why, severity) in item_problems(schema, item) {
-            if !may_say(&with, item, &k, severity) {
+            // (What it can do, and its poses, are said below.)
+            if !may_say(&with, item, &k, severity) && !(k == "do" && to.op == "rig") {
                 out.push((format!("#{}", item.name(place)), format!("`{k}`: {why}"), severity));
             }
         }
@@ -490,13 +499,11 @@ fn given_items(doc: &Document, c: &Component, node: &Node) -> Vec<(String, Strin
         let before: Vec<String> = ultrafast_graph::rig::Rig::of(to).1.into_iter().map(|w| w.why).collect();
         for w in ultrafast_graph::rig::Rig::of(&with).1 {
             if !before.contains(&w.why) {
-                let at = node
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| item.name(i))
-                    .find(|n| *n == w.at);
-                let at = at.map(|n| format!("#{n}")).unwrap_or_default();
+                // (They come after its own, and one without a name goes by its
+                // place.)
+                let mut given = node.items.iter().enumerate();
+                let at = given.find(|(i, item)| item.name(to.items.len() + i) == w.at);
+                let at = at.map(|(i, item)| format!("#{}", item.name(i))).unwrap_or_default();
                 out.push((at, w.why, if w.error { "error" } else { "warning" }));
             }
         }
@@ -756,7 +763,10 @@ pub fn check(doc: &Document) -> Vec<Issue> {
                     // (A pose's other keys are bones, and one may be named as
                     // another key is.)
                     let takes = node.op == "rig" && ultrafast_graph::rig::Rig::takes(node, item, &k);
-                    if takes && (severity == "warning" || ultrafast_graph::rig::Rig::is_angle(node, item, &k)) {
+                    // (And what it can do is said below, with its poses.)
+                    let said =
+                        severity == "warning" || k == "do" || ultrafast_graph::rig::Rig::is_angle(node, item, &k);
+                    if takes && said {
                         continue;
                     }
                     issue(&path, severity, format!("`{k}`: {why}"));
@@ -1405,6 +1415,38 @@ mod tests {
             assert_eq!(inside, here, "{item}");
             assert_eq!(here.is_empty(), fine, "{item}: {here:?}");
         }
+    }
+
+    /// What a film gives a figure is told as if the figure were its own.
+    #[test]
+    fn what_a_figure_is_told_is_checked_where_it_is_told() {
+        let said = |params: &str, items: &str| {
+            let doc = Document::from_json(&format!(
+                r#"{{"version":1,"format":{{"width":64,"height":64,"fps":30,"duration":4}},"output":"who",
+                "components":{{"person":{{"rest":"fig","output":"fig","params":{{"gait":"none","pose_nod":0}},"nodes":{{
+                  "leg":{{"op":"shape"}},"fig":{{"op":"rig","params":{{"gait":"$gait","pose_nod":"$pose_nod"}},"items":[
+                    {{"id":"head","pivot":[0,-90],"source":"leg"}},{{"pose":"nod","head":20}}]}}}}}}}},
+                "nodes":{{"who":{{"op":"person","params":{{{params}}},"items":[{items}]}}}}}}"#
+            ))
+            .unwrap();
+            let found = check(&doc).into_iter().filter(|i| i.severity == "error");
+            found.map(|i| format!("{}: {}", i.node, i.message)).collect::<Vec<_>>()
+        };
+        let none: [String; 0] = [];
+        assert_eq!(said("", r#"{"do":"nod","at":1,"until":2}"#), none);
+        assert_eq!(said(r#""gait":"idle","turn_head":10"#, ""), none);
+        let one = |found: Vec<String>, is: &str| {
+            assert!(found.len() == 1 && found[0].starts_with(is), "{found:?}");
+        };
+        one(said(r#""gait":"strut""#, ""), "who: unknown gait `strut`");
+        one(said("", r#"{"do":"nood","at":1}"#), "who#0: unknown `do` `nood`");
+        one(
+            said(
+                r#""pose_nod":{"keys":[[0,0],[1,1]]}"#,
+                r#"{"id":"x","do":"nod","at":1}"#,
+            ),
+            "who#x: `pose_nod` has keys",
+        );
     }
 
     #[test]

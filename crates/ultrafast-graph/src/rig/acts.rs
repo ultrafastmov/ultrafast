@@ -2239,20 +2239,26 @@ pub(super) mod tests {
         assert!(bad.is_empty(), "{} of {n}: {bad:#?}", bad.len());
     }
 
+    /// What it can't do is said, and it is there as if nobody had asked it to.
     #[test]
     fn what_it_cannot_do_is_said() {
-        let of = |items: &str| {
+        let bone = r#"{"id":"body","pivot":[0,0]},{"pose":"nod","body":10}"#;
+        let made = |items: &str| {
             let n: Node = serde_json::from_str(&format!(r#"{{"op":"rig","items":[{items}]}}"#)).unwrap();
-            let (rig, bad) = Rig::of(&n);
-            assert!(rig.is_none(), "{items}");
+            Rig::of(&n)
+        };
+        let of = |items: &str| {
+            let (rig, bad) = made(items);
+            assert_eq!(rig.expect(items).at(3.0), made(bone).0.unwrap().at(3.0), "{items}");
+            assert!(bad.iter().all(|w| w.error), "{items}");
             bad.iter()
                 .map(|w| format!("{}: {}", w.at, w.why))
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        let bone = r#"{"id":"body","pivot":[0,0]}"#;
         for (act, why) in [
             (r#"{"id":"x","do":"dance","at":1}"#, "x: unknown `do` `dance`"),
+            (r#"{"id":"x","do":"dance","at":1}"#, "climb; its poses: nod)"),
             (r#"{"do":"throw"}"#, "`at`: say when"),
             (r#"{"do":"pick_up","at":1}"#, "`what` it picks up"),
             (r#"{"do":"put_down","at":1}"#, "`to`: say where"),

@@ -20,11 +20,12 @@ pub fn expand(doc: &Document) -> Expansion {
     let mut d = doc.clone();
     let mut problems = Vec::new();
     for (id, n) in doc.nodes.iter().filter(|(_, n)| n.op == "rig") {
-        match Rig::of(n) {
-            (Some(rig), _) => d.nodes.extend(nodes(id, n, rig, &doc.nodes)),
-            (None, bad) => {
-                let why = bad.into_iter().filter(|w| w.error);
-                problems.extend(why.map(|w| (named(id, &w.at), w.why)));
+        let (rig, bad) = Rig::of(n);
+        let why = bad.into_iter().filter(|w| w.error);
+        problems.extend(why.map(|w| (named(id, &w.at), w.why)));
+        match rig {
+            Some(rig) => d.nodes.extend(nodes(id, n, rig, &doc.nodes)),
+            None => {
                 d.nodes.insert(id.clone(), clear());
             }
         }

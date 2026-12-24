@@ -18,9 +18,7 @@ pub const END: &str = "top";
 /// Words for things a hand keeps upright as it has them, whatever its arm does:
 /// the wrist turns for it. (Others are upright as they are taken and left, and
 /// in between turn with the hand.)
-const UPRIGHT: &[&str] = &[
-    "cup", "bag", "staff", "page", "tray", "load", "head", "shield", "above",
-];
+const UPRIGHT: &[&str] = &["cup", "bag", "staff", "page", "tray", "load", "head", "shield", "above"];
 /// One that goes along the fingers, not where the thumb points.
 const PEN: &str = "pen";
 /// How far down a thumb points along a tool (degrees) before the hand has it
@@ -239,6 +237,12 @@ pub fn named(doc: &Document) -> Option<Document> {
     any.then_some(out)
 }
 
+/// Whether a hand does it, so that it may go to its owner's own mouth: who sits
+/// or walks goes to what is not themselves.
+fn by_hand(does: &str) -> bool {
+    matches!(does, "pick_up" | "hold" | "bring" | "put_down" | "throw")
+}
+
 /// A point of the figure `id` itself that what it does goes to: `mouth`, when
 /// nothing around it is called so; of two, that of the arm that does it.
 fn own(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: &Item, to: &str) -> Option<String> {
@@ -274,10 +278,8 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: 
     };
     let (what, to) = (text("what"), text("to"));
     let mut out = Vec::new();
-    // (Which way it turns is no place.)
-    let way = |to: &&str| text("do") == Some("turn") && matches!(*to, "left" | "right" | "around");
     if let Some(own) = to
-        .filter(|to| i.params.contains_key("do") && !way(to))
+        .filter(|_| text("do").is_some_and(by_hand))
         .and_then(|to| own(doc, nodes, id, n, i, to))
     {
         out.push(("to", own));
@@ -386,6 +388,18 @@ mod tests {
         items
             .map(|i| format!("{} {} {}", text(i, "what"), text(i, "to"), text(i, "arm")))
             .collect()
+    }
+
+    /// A hand goes to its owner's own points; who sits or walks goes to what
+    /// is not themselves.
+    #[test]
+    fn only_a_hand_goes_to_its_own_figure() {
+        let said = lines(
+            "",
+            r#"{"do": "bring", "to": "head", "at": 1}, {"do": "sit", "to": "head", "at": 2},
+               {"do": "walk", "to": "head", "at": 3}, {"do": "turn", "to": "left", "at": 4}"#,
+        );
+        assert_eq!(said, ["- man.head -", "- head -", "- head -", "- left -"]);
     }
 
     #[test]

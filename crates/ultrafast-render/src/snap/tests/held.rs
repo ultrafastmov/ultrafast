@@ -408,7 +408,9 @@ fn a_stick_stays_in_the_hand_that_has_its_end() {
             assert!((at(0.0, t)[1] - 900.0).abs() < 0.5, "{:?} at {t}", at(0.0, t));
         }
         // (It has its very end then, and its grip once it is off the ground.)
-        let off: Vec<f64> = (0..=80).map(|k| far(palm(k as f64 / 20.0), at(-200.0, k as f64 / 20.0))).collect();
+        let off: Vec<f64> = (0..=80)
+            .map(|k| far(palm(k as f64 / 20.0), at(-200.0, k as f64 / 20.0)))
+            .collect();
         assert!(off.iter().all(|d| *d < 0.8 * 5.0 + 0.5), "{off:?}");
         assert!(off[20] > 3.5 && off[80] < 0.01, "{off:?}");
         let up: Vec<f64> = (0..=60).map(|k| at(0.0, 2.0 + k as f64 / 30.0)[1]).collect();

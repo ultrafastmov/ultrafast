@@ -2036,7 +2036,10 @@ fn a_shot_without_the_thing_is_wrong_only_where_the_figure_goes_to_it() {
 fn a_figure_in_a_group_is_told_that_the_thing_is_outside_it() {
     let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
     for (act, at) in [
-        (json!({"do": "pick_up", "what": "log", "at": 2}), "man#pick_up@2: `what`"),
+        (
+            json!({"do": "pick_up", "what": "log", "at": 2}),
+            "man#pick_up@2: `what`",
+        ),
         (json!({"do": "sit", "to": "log", "at": 2}), "man#sit@2: `to`"),
     ] {
         let nodes = json!({"dot": dot, "man": person(json!([500, 800]), json!([act])),
@@ -2679,6 +2682,49 @@ fn person_and_cup() -> Json {
     figure["params"].as_object_mut().unwrap().remove("position");
     json!({"person": {"output": "figure", "rest": "figure", "nodes": {"dot": dot, "figure": figure}},
         "cup": {"output": "c", "points": {"grip": [0, -2]}, "nodes": {"c": {"op": "shape", "params": {"size": [6, 6]}}}}})
+}
+
+/// Who is to go where there is nothing is told so, and is there as if nobody
+/// had asked: not at the frame's corner.
+#[test]
+fn a_figure_that_is_sent_nowhere_stays_where_it_is() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let shot = |acts: Json| {
+        film(
+            json!({"dot": dot, "man": person(json!([500, 800]), acts), "log": dot,
+                "seat": {"op": "transform", "inputs": {"source": "dot"}, "params": {"position": [900, 700]}},
+                "out": {"op": "over", "inputs": ["man", "log"]}}),
+            json!({}),
+        )
+    };
+    let hand = |flat: &Flat, t: f64| lands(flat, "man/hand_near", [0.0, -176.0], t);
+    let alone = laid(&shot(json!([{"do": "bring", "to": [560, 520], "at": 3}])));
+    for (act, said) in [
+        (
+            json!({"do": "walk", "to": "nowhere", "at": 1}),
+            "`to`: there is no `nowhere`",
+        ),
+        (json!({"do": "sit", "to": "nowhere"}), "`to`: there is no `nowhere`"),
+        (
+            json!({"do": "pick_up", "what": "nothing", "at": 1}),
+            "`what`: there is no `nothing`",
+        ),
+        // (There is one that nothing shows.)
+        (
+            json!({"do": "sit", "to": "seat", "at": 1}),
+            "`seat` is not in the picture",
+        ),
+    ] {
+        let doc = shot(json!([act, {"do": "bring", "to": [560, 520], "at": 3}]));
+        let (flat, bad) = lay(&doc);
+        assert!(bad.len() == 1 && bad[0].contains(said), "{bad:?}");
+        for t in [0.0, 0.8, 1.5, 3.0, 4.0] {
+            let (is, was) = (hand(&flat, t), hand(&alone, t));
+            assert!(far(is, was) < 1e-6, "{act} at {t}: {is:?}, not {was:?}");
+        }
+        let found = misses(&doc, Path::new("."));
+        assert!(found.len() == 1 && found[0].message.contains(said), "{found:?}");
+    }
 }
 
 /// What a figure does goes as well in a shot of a film's sequence, and in a

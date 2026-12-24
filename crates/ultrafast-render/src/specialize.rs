@@ -6,7 +6,7 @@
 
 use crate::snap::Given;
 use std::collections::{BTreeMap, BTreeSet};
-use ultrafast_graph::rig::{is_slot, mark_things, names_things};
+use ultrafast_graph::rig::{is_slot, mark_things, names_things, posing};
 use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param, outside};
 
 /// Nesting deeper than this is left to flattening (which rejects cycles).
@@ -123,6 +123,9 @@ impl Copied<'_> {
         let Some(c) = self.doc.components.get(name) else {
             return name.to_string();
         };
+        // (A pose it has a figure get into goes by the setting of that pose.)
+        let own = posing(|pose| c.params.contains_key(&format!("pose_{pose}")), params, items);
+        let (params, items) = own.as_ref().map_or((params, items), |(p, i)| (p, i.as_slice()));
         if depth > DEPTH {
             return name.to_string();
         }

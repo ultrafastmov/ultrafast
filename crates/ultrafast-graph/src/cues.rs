@@ -115,6 +115,20 @@ pub fn is_cue(s: &str) -> bool {
 /// starting with `@`) is read as one.
 pub const TIME_PARAMS: &[&str] = &["at", "start", "end", "from", "until"];
 
+/// The cue `by` seconds later.
+pub(crate) fn moved(s: &str, by: f64) -> String {
+    let Ok(cue) = parse(s) else { return s.to_string() };
+    let base = match (cue.plus != 0.0).then(|| s.rfind(['+', '-'])).flatten() {
+        Some(i) => s[..i].trim_end(),
+        None => s.trim_end(),
+    };
+    let plus = ((cue.plus + by) * 1e6).round() / 1e6;
+    match plus == 0.0 {
+        true => base.to_string(),
+        false => format!("{base}{plus:+}"),
+    }
+}
+
 /// A cue taken apart.
 #[derive(Debug, PartialEq)]
 struct Cue<'a> {
@@ -647,6 +661,20 @@ mod tests {
             ..Default::default()
         };
         assert!(ring.resolve("@a").unwrap_err().contains("ring"));
+    }
+
+    #[test]
+    fn a_cue_is_moved_by_seconds() {
+        for (cue, by, is) in [
+            ("@open", 0.5, "@open+0.5"),
+            ("@open/fire#2+0.5", -0.5, "@open/fire#2"),
+            ("@s16.end-0.2", -0.5, "@s16.end-0.7"),
+            ("@open/red fire.end", -0.25, "@open/red fire.end-0.25"),
+            ("@open", 0.0, "@open"),
+            ("no cue", 1.0, "no cue"),
+        ] {
+            assert_eq!(moved(cue, by), is);
+        }
     }
 
     #[test]

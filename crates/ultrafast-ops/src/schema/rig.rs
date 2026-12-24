@@ -318,7 +318,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "do",
                 "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|put_down|throw|startle|climb)",
                 "",
-                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks)",
+                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks). Or the name of one of its poses: it is in that by `at`, as far as `size` says, until `until` (`{do: bow, at: 1, until: 2}`)",
             ),
             (
                 "at",

@@ -17,14 +17,18 @@ mod body;
 mod gait;
 mod low;
 mod nears;
+mod posing;
 mod things;
 mod trip;
 mod view;
 
-pub use things::{Bringing, GOES, HELD_BY, LEFT_BY, ON, THINGS, bringings, done_at, goes_by, handled, with_holds};
+pub use things::{
+    Bringing, GOES, HELD_BY, LEFT_BY, ON, THINGS, bringings, done_at, goes_by, handled, leave_out, with_holds,
+};
 
 use acts::{Act, Stand};
 use body::{Bend, Body, End, Parts};
+pub use posing::posing;
 use view::View;
 
 /// Numbers [`Rig::at`] gives the whole figure, then each bone: the figure's
@@ -238,6 +242,18 @@ impl Leg {
         ("near_hind", Leg::NearHind),
         ("far_hind", Leg::FarHind),
     ];
+}
+
+/// What is said of a `do` that is neither something a figure can do nor one of
+/// its `poses`.
+fn unknown<'a>(does: &str, poses: impl Iterator<Item = &'a &'a str>) -> String {
+    let all: Vec<&str> = acts().collect();
+    let poses: Vec<&str> = poses.copied().filter(|p| !p.starts_with('_')).collect();
+    let poses = match poses.is_empty() {
+        true => String::new(),
+        false => format!("; its poses: {}", poses.join(" | ")),
+    };
+    format!("unknown `do` `{does}` ({}{poses})", all.join(" | "))
 }
 
 fn named<T: Copy>(names: &[(&str, T)], what: &str, s: &str) -> Result<T, String> {
@@ -573,7 +589,19 @@ impl Rig {
     /// The same. `slope`: of one from the side that another is seen by from the
     /// front, or from behind (see `view`), how it is; else 0.
     fn made(n: &Node, slope: f64) -> (Option<Rig>, Vec<Wrong>) {
+        let poses = || n.items.iter().filter_map(|i| text(&i.params, "pose"));
+        if let Some((params, items)) = posing(|name| poses().any(|p| p == name), &n.params, &n.items) {
+            let n = Node {
+                params,
+                items,
+                ..n.clone()
+            };
+            return Rig::made(&n, slope);
+        }
+        // What stops it; and what is wrong with what a film gives it, which it
+        // does without.
         let mut bad: Vec<Wrong> = Vec::new();
+        let mut said: Vec<Wrong> = Vec::new();
         // (Slots are drawn among the bones, and are none.)
         let drawn = |i: &Item| is_bone(i) || is_slot(i);
         let bones: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, i)| drawn(i)).collect();
@@ -790,7 +818,7 @@ impl Rig {
             None => Gait::None,
             Some(s) if s.starts_with('$') => Gait::None,
             Some(s) => named(Gait::NAMES, "gait", s).unwrap_or_else(|why| {
-                bad.push(wrong("", why, true));
+                said.push(wrong("", why, true));
                 Gait::None
             }),
         };
@@ -798,7 +826,7 @@ impl Rig {
             // (In a component: what an instance gives it isn't known here.)
             None | Some(Param::Text(_)) => 0.0,
             Some(p) if p.is_animated() => {
-                bad.push(wrong(
+                said.push(wrong(
                     "",
                     "`layer` says what of it is drawn at all: it can't change",
                     true,
@@ -809,7 +837,7 @@ impl Rig {
         };
         let view = match text(&n.params, "view") {
             Some(s) if !s.starts_with('$') => named(View::NAMES, "view", s).unwrap_or_else(|why| {
-                bad.push(wrong("", why, true));
+                said.push(wrong("", why, true));
                 View::Side
             }),
             _ => View::Side,
@@ -826,17 +854,30 @@ impl Rig {
             }
         }
         let mut acts = Vec::new();
+        // The items it can't do, by their names.
+        let mut cannot: Vec<String> = Vec::new();
         for (place, item) in n.items.iter().enumerate().filter(|(_, i)| is_act(i)) {
             let name = item.name(place);
             match Act::of(&name, &item.params, &n.params) {
                 Ok(a) => acts.push(a),
-                Err(why) => bad.push(wrong(name, why, true)),
+                Err(why) => {
+                    let why = match text(&item.params, "do").filter(|d| acts::Does::named(d).is_none()) {
+                        None => why,
+                        Some(d) if names.contains(&d) => format!(
+                            "`{OF_POSES}{d}` has keys, and they say when it is in that pose: leave them out, or this"
+                        ),
+                        Some(d) => unknown(d, names.iter()),
+                    };
+                    said.push(wrong(&name, why, true));
+                    cannot.push(name);
+                }
             }
         }
         acts::in_order(&mut acts);
         acts.sort_by(|a, b| a.at.total_cmp(&b.at));
         acts::in_turn(&mut acts);
         if bad.iter().any(|w| w.error) {
+            bad.extend(said);
             return (None, bad);
         }
         let mut rig = Rig {
@@ -872,7 +913,8 @@ impl Rig {
         }
         for a in &rig.acts {
             if let Some(why) = rig.lacks(a) {
-                bad.push(wrong(&a.name, why, true));
+                said.push(wrong(&a.name, why, true));
+                cannot.push(a.name.clone());
             }
             if a.going.scale.is_some() && rig.slope == 0.0 {
                 let why = "`scale`: how big it is where it goes to is said of one seen from the front, or from behind (`view`)";
@@ -881,19 +923,30 @@ impl Rig {
         }
         if rig.goes() {
             // (Two things can't both say where it is.)
+            let mut both = Vec::new();
             if rig.params.get("travel").is_some_and(Param::is_animated) {
-                let why = "it moves by its `travel` and walks to a place by what it does: leave one of them out";
-                bad.push(wrong("", why, true));
+                both.push("it moves by its `travel` and walks to a place by what it does: leave one of them out");
             }
             if on(&rig.params, "in_place").unwrap_or(false) {
-                let why =
-                    "`in_place` keeps it where it is, and it walks to a place by what it does: leave one of them out";
-                bad.push(wrong("", why, true));
+                both.push(
+                    "`in_place` keeps it where it is, and it walks to a place by what it does: leave one of them out",
+                );
+            }
+            if !both.is_empty() {
+                said.extend(both.into_iter().map(|why| wrong("", why, true)));
+                let goes = (rig.acts.iter()).filter(|a| matches!(a.does, acts::Does::Go(_)));
+                cannot.extend(goes.map(|a| a.name.clone()));
             }
         }
-        if bad.iter().any(|w| w.error) {
-            return (None, bad);
+        // It stands there without what it can't do.
+        if !cannot.is_empty() {
+            let mut n = n.clone();
+            leave_out(&mut n, |name| cannot.iter().any(|c| c == name));
+            let (rig, more) = Rig::made(&n, slope);
+            said.extend(more);
+            return (rig, said);
         }
+        bad.extend(said);
         if view != View::Side {
             // (Where it goes is in its place and its size.)
             let near = rig.goes().then(|| nears::told(&rig, n));

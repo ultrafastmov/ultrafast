@@ -38,6 +38,20 @@ pub(super) const FRONT: &str = "front";
 const RESTS: [&str; 4] = ["hand_near", "hand_far", "foot_near", "foot_far"];
 const BACK: &str = "back";
 
+/// Takes what a figure does, by those names, out of a rig, with where that is.
+/// The rest of its items keep their names.
+pub fn leave_out(n: &mut Node, gone: impl Fn(&str) -> bool) {
+    for (k, i) in n.items.iter_mut().enumerate() {
+        i.id = Some(i.name(k));
+    }
+    n.items.retain(|i| !is_act(i) || !i.id.as_deref().is_some_and(&gone));
+    n.params.retain(|k, _| {
+        let mut of = [GOES, HELD_BY, LEFT_BY, POSED, STANDS, ON].iter();
+        let act = of.find_map(|p| k.strip_prefix(p));
+        !act.is_some_and(|act| gone(act.split_once('/').map_or(act, |a| a.0)))
+    });
+}
+
 /// What such a param of a figure is for: what messages call what it does, and
 /// which of that's keys names the place.
 pub fn goes_by(n: &Node, param: &str) -> Option<(String, &'static str)> {

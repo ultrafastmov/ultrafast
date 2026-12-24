@@ -1354,8 +1354,9 @@ pub(super) mod tests {
         }
         // From the side it is any figure.
         assert!(front(r#""view":"side""#, "").deep.is_none());
-        let (none, bad) = facing(r#""view":"above""#, "");
-        assert!(none.is_none() && bad[0].why.contains("front"), "{:?}", bad[0].why);
+        let (side, bad) = facing(r#""view":"above""#, "");
+        assert!(bad[0].error && bad[0].why.contains("front"), "{:?}", bad[0].why);
+        assert!(side.unwrap().deep.is_none());
     }
 
     #[test]
@@ -1482,8 +1483,8 @@ pub(super) mod tests {
     #[test]
     fn it_doesnt_turn_round_or_lie_down() {
         for does in [r#"{"do":"turn","to":"left"}"#, r#"{"do":"lie"}"#] {
-            let (none, bad) = facing("", does);
-            assert!(none.is_none(), "{does}");
+            let (stands, bad) = facing("", does);
+            assert_eq!(all(&stands.unwrap(), 2.0), all(&front("", ""), 2.0), "{does}");
             assert!(
                 bad[0].error && bad[0].why.contains("drawn from the side"),
                 "{:?}",

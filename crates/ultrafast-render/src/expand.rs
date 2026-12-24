@@ -414,9 +414,38 @@ impl Expander<'_> {
             unseen::leave_out(&mut d);
             own = Some(d);
         }
+        let doc = own.as_ref().unwrap_or(doc);
+        let (mut f, mut holds) = self.placed(doc, written)?;
+        // Who was to go where there is nothing does without.
+        if let Some(d) = holds.as_ref().and_then(|h| h.without_lost(doc)) {
+            let said = holds.map(|h| h.problems).unwrap_or_default();
+            (f, holds) = self.placed(&d, written)?;
+            if let Some(h) = &mut holds {
+                h.problems.splice(0..0, said);
+            }
+        }
+        if instances::used_by(&f.doc) {
+            let problems = instances::attach(&mut f, self.fonts, self.base_dir);
+            self.report(problems);
+        }
+        if flat3d::fronts(&f.doc) {
+            flat3d::attach(&mut f, self.fonts, self.base_dir);
+        }
+        ultrafast_gpu::may_go_on()?;
+        Ok((f, holds))
+    }
+
+    /// A document whose things are named, with all in it laid out and where
+    /// what is stuck to other things is.
+    fn placed(
+        &mut self,
+        doc: &Document,
+        written: &Document,
+    ) -> Result<(ultrafast_graph::Flat, Option<snap::Holds>), RenderError> {
+        let mut own = None;
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
-        if let Some((next, h)) = snap::prepare(own.as_ref().unwrap_or(doc), written, self.inspect) {
+        if let Some((next, h)) = snap::prepare(doc, written, self.inspect) {
             own = Some(next);
             holds = Some(h);
         }
@@ -446,14 +475,6 @@ impl Expander<'_> {
             let bad = bad.map(|p| p.clone().plain()).map(|p| (p.node, p.message));
             self.report(bad.collect());
         }
-        if instances::used_by(&f.doc) {
-            let problems = instances::attach(&mut f, self.fonts, self.base_dir);
-            self.report(problems);
-        }
-        if flat3d::fronts(&f.doc) {
-            flat3d::attach(&mut f, self.fonts, self.base_dir);
-        }
-        ultrafast_gpu::may_go_on()?;
         Ok((f, holds))
     }
 

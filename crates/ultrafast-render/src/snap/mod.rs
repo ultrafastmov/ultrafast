@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
-use ultrafast_graph::rig::{GOES, HELD_BY, LEFT_BY, ON, Rig, done_at, is_slot, slot_names};
+use ultrafast_graph::rig::{self, GOES, HELD_BY, LEFT_BY, ON, Rig, done_at, is_slot, slot_names};
 use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To, unscoped};
 use ultrafast_graph::used::{self, GRIP, GRIP_FAR, part_of, sided};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
@@ -407,7 +407,43 @@ pub(crate) struct Holds {
     inspect: bool,
     /// How hands turn what they keep upright.
     tips: Vec<hands::Tips>,
+    /// Which movers are in the picture and have nothing to go by.
+    lost: Vec<usize>,
     pub problems: Vec<Problem>,
+}
+
+impl Holds {
+    /// `d`, as it was before those numbers, without what figures were to do at
+    /// places there are none of; none when there is no such thing. They stand
+    /// there as if nobody had said it: what is wrong is told already.
+    pub(crate) fn without_lost(&self, d: &Document) -> Option<Document> {
+        // (A figure may be shown in several places, and find it in some.)
+        let mut found = HashSet::new();
+        let mut lost = HashSet::new();
+        for (at, m) in self.movers.iter().enumerate() {
+            let Kind::Param(k) = &m.kind else { continue };
+            let Some(act) = k.strip_prefix(GOES).filter(|k| !k.contains('/')) else {
+                continue;
+            };
+            let what = (self.scene.graphs[m.graph].component.as_deref(), &m.id, act);
+            match m.numbers.cell.solved.get() {
+                Some(s) if !s.holds.is_empty() => found.insert(what),
+                None if self.lost.contains(&at) => lost.insert(what),
+                _ => false,
+            };
+        }
+        lost.retain(|what| !found.contains(what));
+        if lost.is_empty() {
+            return None;
+        }
+        let mut d = d.clone();
+        for (component, id, act) in lost {
+            if let Some(n) = nodes_mut(&mut d, component).get_mut(id) {
+                rig::leave_out(n, |name| name == act);
+            }
+        }
+        Some(d)
+    }
 }
 
 /// Where a param's numbers start, and how many, in a mover's.
@@ -663,6 +699,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         touches,
         inspect,
         tips: hands.2,
+        lost: Vec::new(),
         problems,
     };
     Some((d, holds))
@@ -991,16 +1028,18 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     let mut problems = std::mem::take(&mut holds.problems);
     let mut still: Vec<(NodeId, Vec<f64>)> = Vec::new();
     let mut films: Vec<NodeId> = Vec::new();
+    let mut lost: Vec<usize> = Vec::new();
     {
         let held = held_things(holds);
         let laid = Laid::of(&holds.scene, flat, held);
         let handy: BTreeMap<&str, Arc<Shared>> = holds.movers.iter().flat_map(|m| handy(&holds.scene, m)).collect();
-        for m in &holds.movers {
+        for (at, m) in holds.movers.iter().enumerate() {
             let me = reader(&laid, m);
             if m.kind == Kind::Drawing {
                 films.push(me.clone());
             }
             let Some(solved) = solve(&laid, m, &me, (&handy, &holds.tips), &mut problems) else {
+                lost.extend((laid.seen(&me) > 0).then_some(at));
                 continue;
             };
             if m.kind == Kind::Drawing && !solved.changes() {
@@ -1036,6 +1075,7 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
         }
     }
     holds.problems = problems;
+    holds.lost = lost;
 }
 
 /// Shows things in the slots of the figures they are stuck to, and not in
