@@ -1307,6 +1307,49 @@ fn a_page_is_turned_to_its_reader() {
     assert_eq!(taken, [0.0, 0.0, 0.5, 1.0, 1.0, 0.5, 0.0, 0.0]);
 }
 
+#[test]
+fn a_part_of_a_thing_knows_when_that_is_mirrored() {
+    // A sign with an arrow, a part of its own, that points the way `flip` says
+    // however the sign is held.
+    let mut parts = parts();
+    parts["arrow"] = json!({
+        "output": "a", "params": {"mirrored": 0, "flip": 0.25},
+        "nodes": {"c": art(), "a": {"op": "transform", "inputs": {"source": "c"}, "params": {
+            "anchor": [0, 0], "position": [0, 0], "scale": {"expr": ["1 - 2 * $mirrored", "1"]}}}},
+    });
+    parts["sign"] = json!({
+        "output": "a", "held": "page", "params": {"mirrored": 0, "flip": 0},
+        "points": {"grip": {"at": [-20, 0], "angle": -90}, "foot": [0, 0]},
+        "nodes": {"a": {"op": "arrow", "params": {"mirrored": {"expr": "abs($flip - $mirrored)"}}}},
+    });
+    let film = film(
+        json!({
+            "one": {"op": "sign"}, "other": {"op": "sign", "params": {"flip": 1}},
+            "sign1": {"op": "sign"}, "sign2": {"op": "sign", "params": {"flip": 1}},
+            "sign3": {"op": "sign"}, "sign4": {"op": "sign", "params": {"flip": 1}},
+            "man": {"op": "person", "inputs": {"holds": "sign1"}, "params": {"position": [700, 900]}},
+            "ed": {"op": "person", "inputs": {"holds": "sign2"}, "params": {"position": [900, 900]}},
+            "jo": {"op": "person", "inputs": {"holds": "sign3"}, "params": {"position": [1100, 900], "flip": true}},
+            "al": {"op": "person", "inputs": {"holds": "sign4"}, "params": {"position": [1300, 900], "flip": true}},
+            "out": {"op": "over", "inputs": ["one", "other", "man", "ed", "jo", "al"]},
+        }),
+        parts,
+    );
+    let flat = laid(&film);
+    let signs = [
+        ("one", false),
+        ("other", true),
+        ("sign1", false),
+        ("sign2", true),
+        ("sign3", false),
+        ("sign4", true),
+    ];
+    for (sign, flips) in signs {
+        let at = |x: f64| lands(&flat, &format!("{sign}/a/c"), [x, 0.0], 1.0)[0];
+        assert_eq!(at(10.0) < at(0.0), flips, "{sign}");
+    }
+}
+
 /// Letters on what a figure has are read whichever way that faces. What one
 /// takes that faces the other way lies as it will have it, and doesn't turn
 /// round then; passed on to one that faces it, it does.

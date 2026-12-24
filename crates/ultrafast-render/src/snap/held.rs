@@ -10,6 +10,7 @@ use super::hands;
 use super::places::{Scene, film_time, local};
 use super::solve::{Hangs, Turned};
 use super::{Kind, Mover, nodes_mut};
+use crate::specialize::{of_one, waiting};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
@@ -143,33 +144,59 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
     let held = styles(&scene, later);
     // (How far what lines move is turned isn't known yet: see [`turned`].)
     let moved = moved(&scene);
+    // The copies, by what each is in and its instance there, what is around one
+    // before it, and what of that waits for what is known only now.
+    let copies = scene.graphs.iter().filter_map(|g| {
+        let (up, at) = g.of.as_ref()?;
+        let own = g.component.clone().filter(|c| of_one(c))?;
+        let waits = scene.node(*up, at).map(|n| waiting(&n.params).cloned().collect());
+        Some((
+            own,
+            scene.graphs[*up].component.clone(),
+            at.clone(),
+            waits.unwrap_or_default(),
+        ))
+    });
+    let copies: Vec<(String, Option<String>, NodeId, Vec<String>)> = copies.collect();
     let mut d = scene.doc;
     for (component, name, value) in held {
         if let Some(c) = d.components.get_mut(&component) {
             c.params.insert(name, value);
         }
     }
-    // Now they are known. (A formula that reads one that isn't yet has its
-    // others already: one may be the name of a place.)
-    for (name, c) in &mut d.components {
+    // Now they are known: in the copy each instance has, those around a part
+    // before the part. (A formula that reads one that isn't yet has its others
+    // already: one may be the name of a place.)
+    for (own, up, at, waits) in copies {
+        let given = nodes_mut(&mut d, up.as_deref()).get(&at).map(|n| n.params.clone());
+        let Some((c, given)) = d.components.get_mut(&own).zip(given) else {
+            continue;
+        };
         let mut values = c.params.clone();
-        let told = moved.get(name).filter(|told| !told.is_empty());
+        for k in &waits {
+            match given.get(k).filter(|v| v.settings().is_empty()) {
+                Some(v) => values.insert(k.clone(), v.clone()),
+                None => values.remove(k),
+            };
+        }
+        let told = moved.get(&own).filter(|told| !told.is_empty());
         if let Some(told) = told {
             values.retain(|k, _| !told.contains(&k.as_str()));
         }
-        if told.is_none() && !later.iter().any(|k| values.contains_key(k)) {
+        if told.is_none() && waits.is_empty() && !later.iter().any(|k| values.contains_key(k)) {
             continue;
         }
-        let own = |v: &mut Param| {
-            if v.settings().iter().any(|s| later.contains(*s))
+        let with = |v: &mut Param| {
+            let reads = |s: &&str| later.contains(*s) || waits.iter().any(|w| w == s);
+            if v.settings().iter().any(reads)
                 && let Ok(with) = v.with_some(&values)
             {
                 *v = with;
             }
         };
         for n in c.nodes.values_mut() {
-            n.params.values_mut().for_each(own);
-            n.items.iter_mut().flat_map(|i| i.params.values_mut()).for_each(own);
+            n.params.values_mut().for_each(with);
+            n.items.iter_mut().flat_map(|i| i.params.values_mut()).for_each(with);
         }
     }
     d
@@ -204,6 +231,9 @@ pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
             told.collect::<Vec<_>>()
         };
         let mut values = c.params.clone();
+        if let Some(n) = scene.node(m.graph, id) {
+            waiting(&n.params).for_each(|k| drop(values.remove(k)));
+        }
         for (inner, n) in &mut c.nodes {
             if !reads_told(n, &own) {
                 continue;
@@ -212,7 +242,7 @@ pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
             let params = n.params.values_mut();
             for v in params.chain(n.items.iter_mut().flat_map(|i| i.params.values_mut())) {
                 if reads(v, &own)
-                    && let Ok(with) = v.with_settings(&values)
+                    && let Ok(with) = v.with_some(&values)
                 {
                     *v = with;
                 }

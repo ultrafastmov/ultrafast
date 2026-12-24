@@ -13,6 +13,15 @@ use ultrafast_graph::{Component, Document, Item, Node, NodeId, Param, Timing, ou
 /// Nesting deeper than this is left to flattening (which rejects cycles).
 const DEPTH: usize = 32;
 
+/// What a copy's name has between that of what it is a copy of and where the
+/// one instance of it is.
+const OF_ONE: char = '@';
+
+/// Whether a component is a copy for one instance of it, by its name.
+pub(crate) fn of_one(component: &str) -> bool {
+    component.contains(OF_ONE)
+}
+
 /// The document with every instance of a component that holds a node `takes`
 /// says (itself, or through the components it instances) given a copy of its
 /// own, named `component@instance/path`; None when there is none. Names of
@@ -75,6 +84,12 @@ pub fn per_instance(
     }
     out.components.extend(made);
     Some(out)
+}
+
+/// What an instance gives that still reads settings of what it is in.
+pub(crate) fn waiting(params: &BTreeMap<String, Param>) -> impl Iterator<Item = &String> {
+    let waits = params.iter().filter(|(_, v)| !v.settings().is_empty());
+    waits.map(|(k, _)| k)
 }
 
 /// The components that what an instance of `op` has a figure do goes through
@@ -155,6 +170,15 @@ impl Copied<'_> {
             copy.params = values.clone();
             values.retain(|k, _| !self.later.contains(k) || params.contains_key(k));
         }
+        // (What reads a setting of what the instance is in that is known later
+        // is known later itself.)
+        for k in waiting(params) {
+            values.remove(k);
+            match c.params.get(k) {
+                Some(own) => copy.params.insert(k.clone(), own.clone()),
+                None => copy.params.remove(k),
+            };
+        }
         copy.give_rest(&given.rest, items);
         // (Given once: the node may have become something else by the time the
         // document is flattened.)
@@ -209,7 +233,7 @@ impl Copied<'_> {
                 cues.node(n, &format!("{path}/{id}"), clock);
             }
         }
-        let named = format!("{name}@{path}");
+        let named = format!("{name}{OF_ONE}{path}");
         made.insert(named.clone(), copy);
         named
     }
