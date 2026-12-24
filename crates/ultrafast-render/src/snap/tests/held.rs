@@ -377,6 +377,45 @@ fn a_staff_comes_down_to_the_ground() {
     assert!((lands(&flat, "mop1/c", [0.0, 0.0], 1.0)[1] - palm[1] - 80.0).abs() < 0.01);
 }
 
+/// One that ends just above its grip (a spade) doesn't slip out of the hand:
+/// that goes down with it.
+#[test]
+fn a_stick_stays_in_the_hand_that_has_its_end() {
+    for (side, port, hand, x) in [(1.0, "holds", "man/hand", 40.0), (-1.0, "holds_far", "man/far", 20.0)] {
+        let mut parts = parts();
+        parts["spade"] = json!({"output": "c", "nodes": {"c": art()}, "held": "staff",
+            "points": {"grip": {"at": [0, -200], "angle": -90}, "top": [0, -205], "foot": [0, 0]}});
+        let (arm, fore) = match side > 0.0 {
+            true => ("turn_arm_near", "turn_fore_near"),
+            false => ("turn_arm_far", "turn_fore_far"),
+        };
+        let doc = film(
+            json!({
+                "spade1": {"op": "spade"},
+                "man": {"op": "person", "inputs": {port: "spade1"}, "params": {
+                    "position": [900, 900], "scale": 0.8, "flip": side < 0.0,
+                    arm: {"keys": [[0, 20], [2, 20], [4, -160]]}, fore: -70}},
+                "out": {"op": "over", "inputs": ["man"]},
+            }),
+            parts,
+        );
+        let bad = misses(&doc, Path::new("."));
+        assert!(bad.is_empty(), "{bad:?}");
+        let flat = laid(&doc);
+        let palm = |t: f64| lands_by(&flat, hand, if side > 0.0 { "" } else { "hand_far" }, [x, -190.0], t);
+        let at = |y: f64, t: f64| lands(&flat, "spade1/c", [0.0, y], t);
+        for t in [0.0, 1.0, 2.0] {
+            assert!((at(0.0, t)[1] - 900.0).abs() < 0.5, "{:?} at {t}", at(0.0, t));
+        }
+        // (It has its very end then, and its grip once it is off the ground.)
+        let off: Vec<f64> = (0..=80).map(|k| far(palm(k as f64 / 20.0), at(-200.0, k as f64 / 20.0))).collect();
+        assert!(off.iter().all(|d| *d < 0.8 * 5.0 + 0.5), "{off:?}");
+        assert!(off[20] > 3.5 && off[80] < 0.01, "{off:?}");
+        let up: Vec<f64> = (0..=60).map(|k| at(0.0, 2.0 + k as f64 / 30.0)[1]).collect();
+        assert!(up.windows(2).all(|w| w[1] < w[0] + 1.5 && w[0] - w[1] < 25.0), "{up:?}");
+    }
+}
+
 /// What hangs further below a hand than that is high has its elbow bend, just
 /// so far that its foot is on the ground. A short one changes nothing, one too
 /// long for that trails.

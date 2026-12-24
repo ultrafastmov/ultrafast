@@ -12,11 +12,15 @@ pub const GRIP: &str = "grip";
 pub const GRIP_FAR: &str = "grip_far";
 /// The point of a thing that stands on what it is put on.
 pub const FOOT: &str = "foot";
+/// And its other end: a stick slips no further through a hand than that.
+pub const END: &str = "top";
 
 /// Words for things a hand keeps upright as it has them, whatever its arm does:
 /// the wrist turns for it. (Others are upright as they are taken and left, and
 /// in between turn with the hand.)
-const UPRIGHT: &[&str] = &["cup", "bag", "staff", "page", "tray", "load", "head", "shield"];
+const UPRIGHT: &[&str] = &[
+    "cup", "bag", "staff", "page", "tray", "load", "head", "shield", "above",
+];
 /// One that goes along the fingers, not where the thumb points.
 const PEN: &str = "pen";
 /// How far down a thumb points along a tool (degrees) before the hand has it
@@ -53,6 +57,17 @@ pub fn slides(gap: f64, long: f64) -> f64 {
     }
     let off = ((gap - near) / (0.45 * long).max(1e-9)).min(1.0);
     near * (1.0 - off * off * (3.0 - 2.0 * off))
+}
+
+/// The same of one whose foot is `down` below the hand: one that leans far
+/// stays where it is above the ground.
+pub fn slips(gap: f64, down: f64, long: f64) -> f64 {
+    let by = slides(gap, long);
+    if by <= 0.0 {
+        return by;
+    }
+    let leans = ((down / long.max(1e-9) - 0.5) / 0.4).clamp(0.0, 1.0);
+    by * leans * leans * (3.0 - 2.0 * leans)
 }
 
 /// How far from where the thumb points a hand has a thing held so, degrees.
@@ -329,6 +344,14 @@ fn meant(doc: &Document, nodes: &BTreeMap<NodeId, Node>, id: &str, n: &Node, i: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_staff_slips_to_the_ground_but_not_one_that_leans_far() {
+        assert_eq!((slips(20.0, 100.0, 100.0), slips(-20.0, 20.0, 100.0)), (20.0, -20.0));
+        assert_eq!((slips(20.0, 50.0, 100.0), slips(90.0, 100.0, 100.0)), (0.0, 0.0));
+        // (What is over a head is as upright as a cup.)
+        assert!(upright("above") && upright("cup") && !upright("over") && !upright("tool"));
+    }
 
     /// The lines of the list `l`, and of what `man` does, once their names
     /// say all they mean.

@@ -1364,6 +1364,8 @@ fn solve(
             held.stands = used::stands(word);
             let foot = Part::Point(used::FOOT.into());
             held.foot = laid.own_point(m.graph, &m.id, &foot, None, 0).ok();
+            let end = Part::Point(used::END.into());
+            held.end = (held.stands.then(|| laid.own_point(m.graph, &m.id, &end, None, 0))).and_then(Result::ok);
             // (Told how it is turned there, it is so.)
             if held.hold.turn.is_none() {
                 held.tips = Some(hands::Tips::of(tips, scene, &arm));

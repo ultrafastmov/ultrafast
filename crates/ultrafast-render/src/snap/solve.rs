@@ -89,6 +89,8 @@ pub(crate) struct Held {
     pub first: Option<usize>,
     /// The foot of a thing a hand has by its grip.
     pub foot: Option<Point>,
+    /// The other end of a stick.
+    pub end: Option<Point>,
     /// It stands on the ground, or is above it: a staff.
     pub stands: bool,
     /// How a flat thing is turned to who has it so: its setting `side`.
@@ -125,6 +127,7 @@ impl Held {
             slides: None,
             first: None,
             foot: None,
+            end: None,
             stands: false,
             side: 0.0,
             mirrored: OnceLock::new(),
@@ -519,17 +522,22 @@ impl Solved {
         if fy <= y || long < 1e-9 {
             return m;
         }
-        let deep = -used::slides(-fy, long) * (1.0 - brought);
-        // (One that leans far stays where it is above the ground.)
-        let leans = (((fy - y) / long - 0.5) / 0.4).clamp(0.0, 1.0);
-        let w = if deep > 0.0 {
-            1.0
-        } else {
-            leans * leans * (3.0 - 2.0 * leans)
-        };
-        let up = w * deep / (fy - y).max(0.35 * long);
+        let up = -used::slips(-fy, fy - y, long) * (1.0 - brought) / (fy - y).max(0.35 * long);
+        // (Not out of the hand: that goes down with its end.)
+        let up = self.beyond(i, when).map_or(up, |far| up.max(-far));
         let ([a, b], [ox, oy]) = (apply(figure, [-(fx - x) * up, -(fy - y) * up]), apply(figure, [0.0; 2]));
         Affine::translate(a - ox, b - oy).mul(m)
+    }
+
+    /// How far a stick goes on beyond the hand that has it, over how far it is
+    /// from there to its foot: when it says where it ends.
+    fn beyond(&self, i: usize, when: When) -> Option<f64> {
+        let h = &self.holds[i];
+        let at = |p: &Point| apply(product(&p.steps, &self.fmt, when), p.at.at(when));
+        let (by, foot, end) = (at(&h.by), at(h.foot.as_ref()?), at(h.end.as_ref()?));
+        let down = [foot[0] - by[0], foot[1] - by[1]];
+        let on = (by[0] - end[0]) * down[0] + (by[1] - end[1]) * down[1];
+        Some((on / (down[0] * down[0] + down[1] * down[1]).max(1e-9)).max(0.0))
     }
 
     /// Where the hand or place of hold `i` has it.
@@ -600,9 +608,10 @@ impl Solved {
 
     /// How far below the hand of `arm` (its figure's graph and node, and its
     /// top bone) what that has by its grip ends, in the px the figure is drawn
-    /// in, by the hold nearest to the moment `film`; and how far off that is,
-    /// seconds.
-    fn hangs(&self, arm: &(usize, NodeId, usize), film: f64) -> Option<(f64, f64)> {
+    /// in, by the hold nearest to the moment `film`; of a stick that ends just
+    /// above the hand, how long it is below it, too, and above it. And how far
+    /// off that hold is, seconds.
+    fn hangs(&self, arm: &(usize, NodeId, usize), film: f64) -> Option<(f64, [f64; 3])> {
         let t = local(&self.list, film);
         let off = |s: &Span| (s.from - t).max(t - s.until).max(0.0);
         let mine = |i: &usize| {
@@ -640,8 +649,16 @@ impl Solved {
             (false, Some(fit)) => fit,
             (false, None) => self.size(i, when) / figure.det().abs().sqrt().max(1e-9),
         };
-        let down = apply(Affine::rotate(turn), [foot[0] - by[0], foot[1] - by[1]])[1];
-        Some((off(span), s * down))
+        let below = [foot[0] - by[0], foot[1] - by[1]];
+        let down = s * apply(Affine::rotate(turn), below)[1];
+        let all = match h.stands {
+            true => {
+                let long = s * below[0].hypot(below[1]);
+                [down, long, self.beyond(i, when)? * long]
+            }
+            false => [down.max(0.0), 0.0, 0.0],
+        };
+        Some((off(span), all))
     }
 
     /// A drawing turned (and stretched) by `turn`, with its stuck point where
@@ -1125,8 +1142,8 @@ impl Motion for Turned {
     }
 }
 
-/// How far below the hand of an arm what hangs from it ends: the one it has,
-/// has next or had last.
+/// How far below the hand of an arm what hangs from it ends ([`Solved::hangs`]):
+/// the one it has, has next or had last.
 pub(crate) struct Hangs {
     pub things: Vec<Arc<Cell>>,
     /// The arm: its figure's graph and node, and its top bone.
@@ -1140,11 +1157,11 @@ impl Motion for Hangs {
         let film = film_time(&self.chain, t);
         let all = self.things.iter().filter_map(|c| c.known()?.hangs(&self.arm, film));
         let near = all.min_by(|a, b| a.0.total_cmp(&b.0));
-        vec![near.map_or(0.0, |n| n.1.max(0.0))]
+        near.map_or([0.0; 3], |n| n.1).to_vec()
     }
 
     fn rest(&self, _: f64) -> Vec<f64> {
-        vec![0.0]
+        vec![0.0; 3]
     }
 }
 

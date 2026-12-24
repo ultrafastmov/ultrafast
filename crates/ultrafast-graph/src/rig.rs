@@ -397,7 +397,8 @@ pub struct Rig {
     held: [Option<Param>; 2],
     /// And how that hand is kept turned ([`LEVEL`]).
     level: [Option<Param>; 2],
-    /// How far below it that ends ([`HANGS`]).
+    /// How far below it that ends ([`HANGS`]); of a stick, also how long it is
+    /// from there to its foot, and how far it goes on above the hand.
     hangs: [Option<Param>; 2],
     /// How its arms give.
     supple: arms::Supple,

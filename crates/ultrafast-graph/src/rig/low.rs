@@ -597,25 +597,62 @@ impl Rig {
     /// shoulder: what is longer still trails.
     pub(super) fn lifts(&self, t: f64, body: &mut Body) {
         for (side, arm) in self.parts.arms.iter().enumerate() {
-            let long = self.hangs[side].as_ref().and_then(|p| p.eval(t)?.first().copied());
-            if let Some((arm, long)) = arm.zip(long.filter(|l| *l > 0.0)) {
-                self.lifted(side, arm, long, t, body);
+            let has = self.hangs[side].as_ref().and_then(|p| p.eval(t));
+            match (arm, has.as_deref()) {
+                (Some(arm), Some([down, long, beyond])) if *long > 0.0 => {
+                    self.lowered(side, *arm, [*down, *long, *beyond], t, body);
+                }
+                (Some(arm), Some([long, ..])) if *long > 0.0 => self.lifted(side, *arm, *long, t, body),
+                _ => {}
             }
+        }
+    }
+
+    /// Where the hand of an arm is with nothing else to do, and how much that
+    /// counts: none when that brings what it has somewhere, or lies.
+    fn at_rest(&self, side: usize, arm: usize, low: &Low, t: f64, body: &Body) -> Option<(P, f64)> {
+        let had = self.held[side].as_ref().and_then(|p| p.eval(t)?.first().copied());
+        let free = had.unwrap_or(1.0).clamp(0.0, 1.0)
+            * (1.0 - body.aims[arm].map_or(0.0, |a| a.much))
+            * (1.0 - smooth(low.lies.abs() / 0.5));
+        let hand = self.hangs_at(arm, body, t).filter(|_| free > 0.0)?;
+        Some((body.rests[arm].map_or(hand, |e| mid(hand, e.to, e.much)), free))
+    }
+
+    /// Brings that hand to `to`, `much` of the way from where it rests.
+    fn rests_at(&self, arm: usize, to: P, much: f64, body: &mut Body) {
+        let was = body.rests[arm];
+        let rests = was.map_or(0.0, |e| e.much);
+        let all = much + (1.0 - much) * rests;
+        let from = was.map_or(to, |e| e.to);
+        body.rests[arm] = Some(End {
+            to: mid(from, to, much / all),
+            much: all,
+            pitch: was.and_then(|e| e.pitch),
+        });
+    }
+
+    /// A stick slips through the hand that has it to stand on the ground, but
+    /// not out of it: the hand goes down with the end of one it has by that (a
+    /// spade), however its arm is posed.
+    fn lowered(&self, side: usize, arm: usize, [down, long, beyond]: [f64; 3], t: f64, body: &mut Body) {
+        let low = self.low(t);
+        let Some((hand, free)) = self.at_rest(side, arm, &low, t, body) else {
+            return;
+        };
+        let gap = self.under_its_hands(&low) - hand[1] - down;
+        let by = used::slips(gap, down, long) - beyond * (down / long).max(0.0);
+        if by > 0.0 {
+            self.rests_at(arm, [hand[0], hand[1] + by], free, body);
         }
     }
 
     fn lifted(&self, side: usize, arm: usize, long: f64, t: f64, body: &mut Body) {
         let low = self.low(t);
-        let had = self.held[side].as_ref().and_then(|p| p.eval(t)?.first().copied());
-        let free = had.unwrap_or(1.0).clamp(0.0, 1.0)
-            * (1.0 - body.aims[arm].map_or(0.0, |a| a.much))
-            * (1.0 - smooth(low.lies.abs() / 0.5));
         // Where it is without that.
-        let Some(hand) = self.hangs_at(arm, body, t).filter(|_| free > 0.0) else {
+        let Some((hand, free)) = self.at_rest(side, arm, &low, t, body) else {
             return;
         };
-        let was = body.rests[arm];
-        let hand = was.map_or(hand, |e| mid(hand, e.to, e.much));
         let ground = self.under_its_hands(&low);
         let (up, own) = (ground - hand[1] - long, self.parts.arm.max(1e-9));
         let much = free * (1.0 - smooth(up / (0.1 * own)));
@@ -635,14 +672,7 @@ impl Rig {
         let there = smooth((hand[0] - shoulder[0]) / most);
         let to = [hand[0] + ahead * (1.0 - there), hand[1] - by];
         // (As much as it is there, from where it rests.)
-        let rests = was.map_or(0.0, |e| e.much);
-        let all = much + (1.0 - much) * rests;
-        let from = was.map_or(to, |e| e.to);
-        body.rests[arm] = Some(End {
-            to: mid(from, to, much / all),
-            much: all,
-            pitch: was.and_then(|e| e.pitch),
-        });
+        self.rests_at(arm, to, much, body);
     }
 
     /// Where a leg is once it is low, by its place among them: 0 is the far
