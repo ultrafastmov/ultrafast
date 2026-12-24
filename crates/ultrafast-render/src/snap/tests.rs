@@ -2030,6 +2030,24 @@ fn a_shot_without_the_thing_is_wrong_only_where_the_figure_goes_to_it() {
     }
 }
 
+/// Beside the group a figure is in, a thing is in the picture and still out of
+/// its reach.
+#[test]
+fn a_figure_in_a_group_is_told_that_the_thing_is_outside_it() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    for (act, at) in [
+        (json!({"do": "pick_up", "what": "log", "at": 2}), "man#pick_up@2: `what`"),
+        (json!({"do": "sit", "to": "log", "at": 2}), "man#sit@2: `to`"),
+    ] {
+        let nodes = json!({"dot": dot, "man": person(json!([500, 800]), json!([act])),
+            "log": {"op": "transform", "inputs": {"source": "dot"}, "params": {"anchor": [0, 0], "position": [590, 790]}},
+            "g": {"op": "group", "inputs": {"source": "man"}},
+            "out": {"op": "over", "inputs": ["log", "g"]}});
+        let outside = "`log` is outside the group `g`, and the other end of the line is in it: put both in one group";
+        one(&said(nodes, json!({})), &[at, outside]);
+    }
+}
+
 /// The same of everything else that goes somewhere.
 #[test]
 fn what_is_done_with_a_thing_in_another_shot_counts_where_it_is_seen() {

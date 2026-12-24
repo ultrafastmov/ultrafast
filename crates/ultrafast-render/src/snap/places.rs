@@ -352,6 +352,14 @@ impl Scene {
         }
     }
 
+    /// Whether a name means nothing in graph `g` because that is a group, and
+    /// what it means is beside that.
+    pub fn grouped(&self, g: usize, s: &str) -> bool {
+        self.parted(g, s).is_some_and(|(up, id, there)| {
+            self.called(up, id).shot.is_none() && there.iter().any(|(k, n)| *k == up && self.reads(up, &n.node))
+        })
+    }
+
     /// Why a name means nothing in graph `g`: there is no such thing, or it is
     /// around the shot or group this is.
     fn missing(&self, g: usize, s: &str) -> String {

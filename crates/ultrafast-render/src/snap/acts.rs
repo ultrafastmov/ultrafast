@@ -37,7 +37,8 @@ pub(super) fn missing(
     let Some((_, key)) = n.and_then(|n| goes_by(n, param)) else {
         return Some((None, why));
     };
-    if !elsewhere(scene, l.graph, name) {
+    // (Beside the group it is in, it is in the picture, and still out of reach.)
+    if !elsewhere(scene, l.graph, name) || scene.grouped(l.graph, name) {
         return Some((Some(key), why));
     }
     let fmt = &scene.doc.format;
