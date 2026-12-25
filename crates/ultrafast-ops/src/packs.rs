@@ -371,7 +371,12 @@ pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec
         let part = group.and_then(|(_, parts)| parts.first());
         part.map(|(part, _)| part.clone()).unwrap_or_else(|| "part".into())
     };
-    if let Some(groups) = groups {
+    // (`NAME/`, or commas alone, names nothing of it: all of it is meant.)
+    let names_some = |g: &&str| {
+        let (groups, words) = chosen(&all, name, g);
+        !groups.is_empty() || !words.is_empty()
+    };
+    if let Some(groups) = groups.filter(names_some) {
         return listed(pack, &all, groups, &names, ask);
     }
     if short::is_short(pack) {
@@ -1792,6 +1797,11 @@ three flames on a rail, 40 cm: `lit_1` lights the first
         assert!(md.contains("Groups they are in: `Forge and yard`, `Halls`."), "{md}");
         assert_eq!(f.found("forge and yard"), ["horseshoe"]);
         assert_eq!(f.found("Forge and"), ["horseshoe"]);
+        // Nothing named is the whole pack, no error without a reason.
+        for nothing in ["", " , ", "toys/"] {
+            let md = f.list(nothing).unwrap();
+            assert!(md.starts_with("# The toys pack, 1.0.0"), "{nothing}: {md}");
+        }
     }
 
     /// An eggcup is a cup, a larch one of the trees, and what is jewelled has
