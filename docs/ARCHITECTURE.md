@@ -156,7 +156,9 @@ result's structure changes):
    with their params filled in; timings chain from the outermost instance to
    each node.
 3. Params driven by the soundtrack become keyframes, 60 a second.
-4. A `transform` over a composite is copied down onto the composite's layers
+4. In films with motion blur and many vector layers, whole scenes of them
+   become one node each (see Canvases).
+5. A `transform` over a composite is copied down onto the composite's layers
    (T(over(a, b)) = over(T(a), T(b)), and likewise for blends, masks and
    color ops), so a camera zooming over a scene keeps its type and vectors
    sharp. It goes through `crop` (the moved layers, masked by the moved crop),
@@ -283,15 +285,17 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
 
 - Text (`ultrafast-geom`): fonts by family from the system, from the faces
   bundled into ultrafast (Geist, Geist Mono, Instrument Serif, Fraunces,
-  Unbounded), from CSS's generic families mapped to faces the machine has,
-  or from Google Fonts, fetched once into a per-user cache
-  (`ULTRAFAST_OFFLINE=1` turns fetching off); or a font file by path.
-  rustybuzz shaping (kerning, ligatures, features, variable axes), stand-in
-  faces for scripts a font lacks, right-to-left text, color emoji, Unicode
-  line breaking, alignment, inline markup (`*emphasis*`,
-  `[words]{color=… weight=…}`), per-glyph reveal with offset (typewriter /
-  fade-up). Per-glyph opacity works because the accumulator is linear in
-  each contour's weight.
+  Unbounded), from CSS's generic families mapped to faces the machine has, or
+  from Google Fonts, fetched once into a per-user cache (`ULTRAFAST_OFFLINE=1`
+  turns fetching off); or a font file by path. All the fonts a document names
+  are looked up before any text is set, its files first, so every worker of an
+  export finds the same ones; a family that isn't installed is taken from a
+  file the document names for other text, where that has the weight. rustybuzz
+  shaping (kerning, ligatures, features, variable axes), stand-in faces for
+  scripts a font lacks, right-to-left text, color emoji, Unicode line breaking,
+  alignment, inline markup (`*emphasis*`, `[words]{color=… weight=…}`),
+  per-glyph reveal with offset (typewriter / fade-up). Per-glyph opacity works
+  because the accumulator is linear in each contour's weight.
 - Caches: shaped lines (by font, text, features), glyph outlines (by face,
   glyph and variation instance) and color glyph bitmaps are LRU caches
   bounded by entry count. Built geometry is kept per node, keyed by a hash
@@ -313,6 +317,65 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
 - A layer that more than 8 transforms show at once is drawn once for all of
   them, as finely as the one that shows it biggest needs (in steps of a fifth,
   at most four frames of texels), and sampled by each.
+
+### Canvases
+
+Drawn one by one, every vector layer takes commands and a texture of its own,
+and one that moves takes them again at every sample of the motion blur. In an
+illustrated shot of thousands of paths the GPU then waits for the thread that
+writes them. So a film with motion blur and 128 paths and texts or more has
+whole scenes drawn as one node each, a **canvas** (`canvas/`), by kernels that
+paint the picture tile by tile, all of a frame's samples at once. Films with
+fewer, and films without motion blur, are as fast drawn one by one, and are.
+
+- **What is on one** (`canvas::take`): trees of paths, texts, solids,
+  gradients, shapes, noise and checkers, blurs of a single path, and what joins
+  them: transforms, `over`, `composite`, `blend`, `mask`, `mix`, `opacity`,
+  color ops, `crop`, `corner_pin` (always on, of one part of its source),
+  timings, flat light and textures. Anything else (footage, images, 3D,
+  particles, shaders, warps, a blur of several layers) stays a node of its own,
+  and a canvas shows its picture where the transforms over it put that. So do a
+  film's finishing looks and what lies under its lowest path, which are drawn
+  once a frame anyway.
+- **On the CPU, each frame** (`canvas/eval.rs`): where every layer is at the
+  shutter's start, middle and end, and from those at each sample; which of them
+  show; their outlines as lines, kept for as long as they don't change; their
+  paints and light. What moves less than half a texel is drawn at the frame's
+  time only, and samples in which a layer is all but in the same place share
+  it. Layers that a camera takes along as one are painted once and put where
+  they are at each sample, where that is less work (`canvas/eval/plates.rs`);
+  so is a picture on a canvas (`carry.rs`). Those are read by a curve through
+  their texels, which keeps them sharp.
+- **On the GPU** (`shaders/canvas*.slang`, `canvas/painter.rs`): `canvas_lines`
+  puts each line of an outline where it is at a sample, cuts it at the edges of
+  tiles of 16 x 16 texels and hangs the pieces on those tiles. `canvas_rows`
+  adds up how often the outline winds around each tile and marks where each
+  layer may show. `canvas_tiles` goes through a tile's layers from the top
+  down, for each sample, until something opaque fills it, and writes down the
+  steps to paint it in; `canvas_masks` works out how much of each texel the
+  shapes in them cover, exactly, as the path rasterizer does; `canvas_draw`
+  goes through the steps and writes the average of the samples. What it keeps
+  for each texel decides how many tiles it works on at once, so there are nine
+  of it, and each tile goes to the smallest that will do. A tile that needs
+  more than any of them keeps is painted by `canvas_paint`, which has no limit
+  and goes through the layers for every texel. What is added up on several
+  threads is added up in whole numbers, so a frame comes out the same whoever
+  draws it, and whatever they drew before.
+- **When it can't be.** A scene the GPU has no room for in one go, or with more
+  in it than the kernels count, is drawn layer by layer, by the same renderer.
+  So is a film with a limb (see Flat light) that is lit on several canvases.
+  Canvases take kernels with 256 threads in a group and 32 KB between them, and
+  a GPU of its own: one that is part of a processor never draws them, Apple's
+  aside. Before the first one on a GPU, a process of its own draws a small
+  scene with a bit of everything both ways (a driver may crash over large
+  kernels), and what comes of it is kept in the cache directory (`canvases/`)
+  until the driver or the kernels change. If it comes out wrong, or the GPU
+  gives up on a canvas later (the command then starts again by itself), films
+  are drawn layer by layer on that GPU, and a line on stderr says so.
+- `ULTRAFAST_CANVAS=0` draws everything layer by layer, and `1` all that can be
+  on canvases, few layers or many, blurred or not (`draw_all_on_canvases` for a
+  program of your own). `ULTRAFAST_DEBUG_CANVAS=1` prints what each canvas of a
+  frame holds.
 
 ### Flat light
 
@@ -701,12 +764,26 @@ and zero uploads beyond uniforms**.
   picks, as libx264 weighs them. Frames come out in decode order, each naming the frame it
   holds; a small MPEG-TS writer (`ts.rs`) gives each its presentation and
   decoding times, and `ffmpeg` only muxes that stream (MP4, MOV or
-  Matroska, with composition offsets) and the AAC soundtrack. Runs of a
-  parallel export have no B-frames, so ffmpeg's concat demuxer joins them
-  as they are. Bindings come from FFmpeg's MIT
+  Matroska, with composition offsets) and the AAC soundtrack. Bindings come from FFmpeg's MIT
   nv-codec-headers; libcuda and libnvidia-encode load at runtime and the
   readback path remains as a fallback (`ULTRAFAST_NVENC=0`). The Docker image
   (packaging/docker) carries the Vulkan manifest NVIDIA containers need.
+- **An export's workers**: H.264 and HEVC at constant quality on Linux and
+  Windows with NVIDIA are drawn by several threads side by side, up to eight,
+  each with a GPU queue and an encoder of its own (one alone leaves the GPU and
+  its encoders waiting). As many begin as should fit in what memory is free,
+  and more once it shows what each takes. They take the film's parts in turn
+  (`parts.rs`: about 500 frames, ended at cuts); who has nothing left takes
+  half of what another is furthest from finishing, and in the end helps to draw
+  the frames the last ones encode (`together.rs`). A part is encoded in pieces
+  that start at cuts and every 250 frames, wherever a worker takes over
+  (`pieces.rs`), and a frame looks the same whoever draws it, so the film is the
+  same, byte for byte, however many there were. (One that runs out of memory
+  leaves the piece it was in to be made again, unless that took it more than a
+  minute: then the film has a key frame more.) A film is laid out in windows of
+  20 seconds, once for all workers and ahead of them (`layouts.rs`). When all
+  parts are there they are joined without encoding anything again, and a large
+  MP4 has room left at its start for its index, so that it is written once.
 - **Other formats** (`ultrafast-live`: `output` resolves the settings,
   `ffmpeg` builds the command lines, `export` routes): H.264 and HEVC
   without alpha take the zero-readback paths above, NVENC at constant
@@ -768,10 +845,8 @@ and zero uploads beyond uniforms**.
    motion blur that samples only moving layers, adaptive to their speed
    (see Motion blur).
 10. ✅ Vulkan backend on NVIDIA: renders on a Cloud Run L4 with
-    zero-readback NVENC export and NVDEC decode; `export --workers N` runs
-    render threads with a GPU queue each, taking turns at the film's parts
-    (about 500 frames, ended at cuts) and halving what another has left when
-    they run out; parts are joined without re-encoding (flagship: 23 fps on the
+    zero-readback NVENC export and NVDEC decode; an export's workers are
+    render threads with a GPU queue each (see Media; flagship: 23 fps on the
     L4, 20 on an M3 Max; a 12 s talking-head short in about 1 s warm). The same
     backend runs on Windows (NVENC, ffmpeg decode).
 11. ✅ Reconstruction loop: `probe` (format, shots, contact sheet),

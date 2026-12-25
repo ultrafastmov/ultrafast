@@ -126,6 +126,15 @@ impl Renderer {
     /// Renders frame `t` and measures every visible text in it. Returns the
     /// frame (sRGB RGBA8, opaque) and the probes.
     pub fn probe_texts(&mut self, doc: &Document, t: f64) -> Result<(Vec<u8>, Vec<TextProbe>), RenderError> {
+        // (Each text is a layer of its own.)
+        let before = self.whole;
+        self.set_whole(true);
+        let found = self.probe_layers(doc, t);
+        self.set_whole(before);
+        found
+    }
+
+    fn probe_layers(&mut self, doc: &Document, t: f64) -> Result<(Vec<u8>, Vec<TextProbe>), RenderError> {
         // Text rasters drawn whole, not stopped at the frame: what runs off
         // it is what the probe measures. The frame is the one viewers get,
         // flattened over black where the document draws nothing: straight
@@ -144,7 +153,7 @@ impl Renderer {
         let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);
         let (fw, fh) = (doc.format.width as i64, doc.format.height as i64);
         let active = self.active.take().expect("plan");
-        let live = crate::live_groups(&active.plan, t);
+        let live = crate::live_groups(&active.plan, t, &mut |_| None);
         let mut found: Vec<(String, Placed, f32, Option<Hom>, f64)> = Vec::new();
         let plan = &active.plan;
         let consumers = consumers(plan);

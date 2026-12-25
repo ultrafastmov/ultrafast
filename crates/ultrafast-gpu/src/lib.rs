@@ -69,6 +69,42 @@ pub fn cpu_device_warning(device: &str) -> String {
     )
 }
 
+/// What kind of GPU a device is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// One with memory of its own, or Apple's.
+    Large,
+    /// Part of a processor, or a virtual machine's.
+    Small,
+    /// A driver that does the work on the CPU.
+    Cpu,
+}
+
+/// What large kernels can count on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Traits {
+    pub class: Class,
+    /// How many threads there can be in a group, and the bytes they can share.
+    pub group_threads: u32,
+    pub shared_bytes: u32,
+    /// Another one for another GPU, and for another version of its driver.
+    pub id: String,
+}
+
+/// Whether the GPU gave up on something this program had it do: what is asked
+/// of that device from then on fails, too.
+static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether that happened.
+pub fn gave_up() -> bool {
+    GAVE_UP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// It has. (Or a test says so.)
+pub fn has_given_up() {
+    GAVE_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Where a device's notes go (the warning above): stderr, or what
 /// [`notes_to`] names.
 static NOTES: std::sync::Mutex<Option<fn(&str)>> = std::sync::Mutex::new(None);

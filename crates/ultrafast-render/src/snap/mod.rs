@@ -675,6 +675,23 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
     let of = |g: usize| scene.graphs[g].component.clone();
     let components: HashSet<Option<String>> = (0..scene.graphs.len()).map(of).collect();
     for c in components {
+        // (Most have neither lists nor names from outside: those stay as they
+        // are.)
+        let nodes = match &c {
+            None => &d.nodes,
+            Some(c) => &d.components[c].nodes,
+        };
+        let marked = |p: &Param| matches!(p, Param::Text(s) if unscoped(s).is_some());
+        let has = |n: &Node| {
+            snap::is_list(n)
+                || n.params
+                    .values()
+                    .chain(n.items.iter().flat_map(|i| i.params.values()))
+                    .any(marked)
+        };
+        if !nodes.values().any(has) {
+            continue;
+        }
         let nodes = nodes_mut(&mut d, c.as_deref());
         nodes.retain(|_, n| !snap::is_list(n));
         for n in nodes.values_mut() {

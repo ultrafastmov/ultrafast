@@ -1,9 +1,9 @@
 //! The parts a long export is rendered in: contiguous runs of frames that
 //! several workers take one after another. A worker with nothing left takes
 //! the second half of the part another is furthest from finishing (a film's
-//! one heavy shot). A worker that runs out of GPU memory hands its part back
-//! and stops, and the others go on; only the last one, alone with the GPU,
-//! fails the export.
+//! one heavy shot). A worker that runs out of GPU memory hands back what it
+//! has left of its part and stops, and the others go on; only the last one,
+//! alone with the GPU and no frame further, fails the export.
 
 use std::ops::Range;
 use std::sync::Mutex;
@@ -64,6 +64,8 @@ pub fn split_at(span: &Range<u64>, workers: u64, cuts: &[u64]) -> Vec<Range<u64>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Waiting,
+    /// It waits for a worker that is on another part now.
+    Kept,
     Taken,
     Done,
 }
@@ -74,9 +76,28 @@ struct Part {
     state: State,
     /// The frame its worker is on.
     at: u64,
+    /// Where the part starts that is kept for its worker.
+    then: Option<u64>,
 }
 
 impl Part {
+    fn new(frames: Range<u64>, state: State) -> Part {
+        Part {
+            at: frames.start,
+            frames,
+            state,
+            then: None,
+        }
+    }
+
+    fn waiting(frames: Range<u64>) -> Part {
+        Part::new(frames, State::Waiting)
+    }
+
+    fn is_there(&self) -> bool {
+        matches!(self.state, State::Waiting | State::Kept)
+    }
+
     /// Where to split it so each half is long enough (None: too short).
     fn middle(&self, splits: &Splits) -> Option<u64> {
         let left = self.at.max(self.frames.start)..self.frames.end;
@@ -104,6 +125,14 @@ struct Inner {
     failed: Option<String>,
 }
 
+/// What a worker takes next.
+enum Choice {
+    /// This part.
+    Whole(usize),
+    /// What another has left of this one, from a frame on.
+    Half(usize, u64),
+}
+
 /// Which parts are waiting, being rendered and done; shared by the workers.
 pub struct Board {
     inner: Mutex<Inner>,
@@ -129,9 +158,10 @@ pub enum Short {
     /// Others are still rendering: stop, and leave them the GPU. Holds how
     /// many are left.
     Stop(usize),
-    /// The others stopped meanwhile: try again with the GPU to itself.
+    /// The others stopped meanwhile, or it got further than it was: try again
+    /// with the GPU to itself.
     Again,
-    /// Alone already: the frame doesn't fit.
+    /// Alone already, and no further: the frame doesn't fit.
     Fail,
 }
 
@@ -139,13 +169,8 @@ impl Board {
     /// `done`: runs of frames that need no rendering, in order; `parts` the
     /// rest.
     pub fn new(parts: &[Range<u64>], done: &[Range<u64>], splits: Splits) -> Board {
-        let part = |frames: &Range<u64>, state| Part {
-            frames: frames.clone(),
-            state,
-            at: frames.start,
-        };
-        let mut all: Vec<Part> = parts.iter().map(|f| part(f, State::Waiting)).collect();
-        all.extend(done.iter().map(|f| part(f, State::Done)));
+        let mut all: Vec<Part> = parts.iter().cloned().map(Part::waiting).collect();
+        all.extend(done.iter().map(|f| Part::new(f.clone(), State::Done)));
         all.sort_by_key(|p| p.frames.start);
         Board {
             inner: Mutex::new(Inner {
@@ -177,18 +202,28 @@ impl Board {
         self.lock().active
     }
 
+    /// How many workers have stopped for lack of memory until now.
+    pub fn stopped(&self) -> usize {
+        self.lock().retired
+    }
+
     /// Whether another worker would find something to render.
     pub fn has_work(&self) -> bool {
         let b = self.lock();
-        b.parts
-            .iter()
-            .any(|p| p.state == State::Waiting || p.middle(&self.splits).is_some())
+        b.parts.iter().any(|p| p.is_there() || p.middle(&self.splits).is_some())
+    }
+
+    /// Whether every part is done.
+    pub fn is_done(&self) -> bool {
+        self.lock().parts.iter().all(|p| p.state == State::Done)
     }
 
     /// The next part for a worker that last did the one ending at `after`:
-    /// the one that follows, so its caches and simulations carry on; else
-    /// from the longest run waiting, its middle where the worker before it
-    /// will reach its start; else half of what another worker has left.
+    /// the one kept for it (see [`Board::keep_next`]); else the one that
+    /// follows, so its caches and simulations carry on; else from the longest
+    /// run waiting, its middle where the worker before it will reach its
+    /// start; else what is most of one kept for another worker and half of
+    /// what one has left.
     ///
     /// None: there is nothing for it, and it is no longer active. (Counted in
     /// one go: one that runs short just then keeps its part, as the last.)
@@ -201,13 +236,29 @@ impl Board {
         taken
     }
 
-    fn next(&self, b: &mut Inner, after: Option<u64>) -> Option<Taken> {
-        if self.stop.load(Ordering::Relaxed) {
-            return None;
+    /// Keeps the part for the worker on the one starting at `start` that it
+    /// takes next as things are now, unless others have nothing else to do.
+    /// Where it will go on.
+    pub fn keep_next(&self, start: u64) -> Option<u64> {
+        let mut b = self.lock();
+        let on = Board::index(&b, start);
+        match self.choose(&b, Some(b.parts[on].frames.end))? {
+            Choice::Whole(i) if b.parts[i].state == State::Waiting => {
+                let next = &mut b.parts[i];
+                next.state = State::Kept;
+                let at = next.frames.start;
+                b.parts[on].then = Some(at);
+                Some(at)
+            }
+            Choice::Whole(i) => Some(b.parts[i].frames.start),
+            Choice::Half(_, mid) => Some(mid),
         }
+    }
+
+    fn choose(&self, b: &Inner, after: Option<u64>) -> Option<Choice> {
         let waits = |p: &Part| p.state == State::Waiting;
         let follows = b.parts.iter().position(|p| waits(p) && Some(p.frames.start) == after);
-        let part = follows.or_else(|| {
+        let waiting = follows.or_else(|| {
             let (mut at, mut best) = (0, 0..0);
             while at < b.parts.len() {
                 let end = (at..b.parts.len())
@@ -218,32 +269,40 @@ impl Board {
                 }
                 at = end + 1;
             }
-            let owned = best.start > 0 && !best.is_empty() && b.parts[best.start - 1].state == State::Taken;
+            let reached = |p: &Part| matches!(p.state, State::Taken | State::Kept);
+            let owned = best.start > 0 && !best.is_empty() && reached(&b.parts[best.start - 1]);
             match best.len() {
                 0 => None,
                 n if owned => Some(best.start + n / 2),
                 _ => Some(best.start),
             }
         });
-        let part = match part {
-            Some(i) => i,
-            None => {
-                // The one with most left.
-                let (i, mid) = b
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| Some((i, p.middle(&self.splits)?)))
-                    .max_by_key(|&(i, mid)| b.parts[i].frames.end - mid)?;
+        waiting.map(Choice::Whole).or_else(|| {
+            let most = b.parts.iter().enumerate().filter_map(|(i, p)| match p.state {
+                State::Kept => Some((p.frames.end - p.frames.start, Choice::Whole(i))),
+                _ => p
+                    .middle(&self.splits)
+                    .map(|mid| (p.frames.end - mid, Choice::Half(i, mid))),
+            });
+            most.max_by_key(|(frames, _)| *frames).map(|(_, choice)| choice)
+        })
+    }
+
+    fn next(&self, b: &mut Inner, after: Option<u64>) -> Option<Taken> {
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let last = b.parts.iter().find(|p| Some(p.frames.end) == after);
+        let kept = last.and_then(|p| p.then);
+        let kept = kept.and_then(|at| {
+            let still = |p: &Part| p.frames.start == at && p.state == State::Kept;
+            b.parts.iter().position(still)
+        });
+        let part = match kept.map(Choice::Whole).or_else(|| self.choose(b, after))? {
+            Choice::Whole(i) => i,
+            Choice::Half(i, mid) => {
                 let end = std::mem::replace(&mut b.parts[i].frames.end, mid);
-                b.parts.insert(
-                    i + 1,
-                    Part {
-                        frames: mid..end,
-                        state: State::Waiting,
-                        at: mid,
-                    },
-                );
+                b.parts.insert(i + 1, Part::waiting(mid..end));
                 i + 1
             }
         };
@@ -258,11 +317,14 @@ impl Board {
         })
     }
 
-    fn part(b: &mut Inner, start: u64) -> &mut Part {
-        let i = b
-            .parts
+    fn index(b: &Inner, start: u64) -> usize {
+        b.parts
             .binary_search_by_key(&start, |p| p.frames.start)
-            .expect("a part of this export");
+            .expect("a part of this export")
+    }
+
+    fn part(b: &mut Inner, start: u64) -> &mut Part {
+        let i = Board::index(b, start);
         &mut b.parts[i]
     }
 
@@ -278,6 +340,11 @@ impl Board {
         true
     }
 
+    /// Where the part starting at `start` ends now.
+    pub fn end_of(&self, start: u64) -> u64 {
+        Board::part(&mut self.lock(), start).frames.end
+    }
+
     /// The part starting at `start` is rendered; its frames, as it ended up.
     pub fn done(&self, start: u64) -> Range<u64> {
         let mut b = self.lock();
@@ -286,18 +353,36 @@ impl Board {
         p.frames.clone()
     }
 
-    /// The worker rendering `taken` ran out of GPU memory. Its part waits
-    /// again; unless it is told [`Short::Again`], the worker is no longer
-    /// active.
-    pub fn short_of_memory(&self, taken: &Taken) -> Short {
+    /// The worker rendering `taken` ran out of GPU memory. Its frames before
+    /// `until` are there, and the rest of its part waits again; unless it is
+    /// told [`Short::Again`], the worker is no longer active.
+    pub fn short_of_memory(&self, taken: &Taken, until: u64) -> Short {
         let mut b = self.lock();
-        Board::part(&mut b, taken.frames.start).state = State::Waiting;
+        let i = Board::index(&b, taken.frames.start);
+        // (What was kept for it is for all.)
+        if let Some(at) = b.parts[i].then.take() {
+            let kept = Board::part(&mut b, at);
+            if kept.state == State::Kept {
+                kept.state = State::Waiting;
+            }
+        }
+        let p = &mut b.parts[i];
+        let until = until.clamp(p.frames.start, p.frames.end);
+        let (got_on, rest) = (until > p.frames.start, until..p.frames.end);
+        if got_on {
+            (p.frames.end, p.state) = (until, State::Done);
+        }
+        match got_on {
+            false => p.state = State::Waiting,
+            true if rest.is_empty() => {}
+            true => b.parts.insert(i + 1, Part::waiting(rest)),
+        }
         if b.active > 1 {
             b.active -= 1;
             b.retired += 1;
             return Short::Stop(b.active);
         }
-        if taken.alone && taken.retired == b.retired {
+        if taken.alone && taken.retired == b.retired && !got_on {
             b.active -= 1;
             return Short::Fail;
         }
@@ -390,6 +475,42 @@ mod tests {
         assert_eq!(b.take(Some(400)).unwrap().frames, 700..800);
     }
 
+    /// A worker knows where it goes on while it is still on another part, and
+    /// finds it there unless others had nothing else to do.
+    #[test]
+    fn the_next_part_is_kept_for_a_worker() {
+        let b = Board::new(&hundreds(7), &[], Splits::Anywhere);
+        (0..3).for_each(|_| b.join());
+        let next = |after| b.take(after).unwrap().frames;
+        assert_eq!([next(None), next(None)], [0..100, 400..500]);
+        assert_eq!([b.keep_next(0), b.keep_next(400)], [Some(100), Some(500)]);
+        // Of 200, 300 and 600, which are left, the first will reach 200.
+        assert_eq!(next(None), 300..400);
+        assert_eq!(b.keep_next(300), Some(200));
+        b.done(0);
+        assert_eq!(next(Some(100)), 100..200);
+        assert_eq!(b.keep_next(100), Some(600));
+        b.done(300);
+        assert_eq!(next(Some(400)), 200..300);
+        // Now there is only what is kept for others.
+        assert_eq!(b.keep_next(200), Some(600));
+        b.done(200);
+        assert!(b.has_work());
+        assert_eq!(next(Some(300)), 600..700);
+        b.done(100);
+        assert_eq!(next(Some(200)), 500..600, "its own is gone");
+        // And then half of what one has.
+        b.done(400);
+        assert_eq!(next(Some(500)), 650..700);
+        // One that runs short of memory leaves it to all.
+        let b = Board::new(&hundreds(3), &[], Splits::Never);
+        (0..2).for_each(|_| b.join());
+        let short = b.take(None).unwrap();
+        assert_eq!(b.keep_next(0), Some(100));
+        assert_eq!(b.short_of_memory(&short, 100), Short::Stop(1));
+        assert_eq!(b.take(None).unwrap().frames, 100..200);
+    }
+
     #[test]
     fn a_free_worker_takes_half_of_what_another_has_left() {
         let b = Board::new(&hundreds(2), &[], Splits::Anywhere);
@@ -450,12 +571,37 @@ mod tests {
             b.join();
         }
         let t: Vec<Taken> = (0..3).map(|_| b.take(None).unwrap()).collect();
-        assert_eq!(b.short_of_memory(&t[0]), Short::Stop(2));
-        assert_eq!(b.short_of_memory(&t[1]), Short::Stop(1));
+        assert_eq!(b.short_of_memory(&t[0], 0), Short::Stop(2));
+        assert_eq!(b.short_of_memory(&t[1], 0), Short::Stop(1));
         // The last one failed while the others still held memory.
-        assert_eq!(b.short_of_memory(&t[2]), Short::Again);
+        assert_eq!(b.short_of_memory(&t[2], 200), Short::Again);
         let again = b.take(None).unwrap();
-        assert_eq!(b.short_of_memory(&again), Short::Fail);
+        assert_eq!(b.short_of_memory(&again, again.frames.start), Short::Fail);
+        assert_eq!(b.active(), 0);
+    }
+
+    #[test]
+    fn what_a_worker_has_when_it_runs_short_stays_done() {
+        let b = Board::new(&hundreds(2), &[], Splits::Anywhere);
+        b.join();
+        b.join();
+        let t: Vec<Taken> = (0..2).map(|_| b.take(None).unwrap()).collect();
+        assert_eq!(b.short_of_memory(&t[0], 40), Short::Stop(1));
+        assert_eq!(b.finished(), [0..40]);
+        // The last one goes on from where it was as long as it gets further,
+        // and fails where it doesn't.
+        assert_eq!(b.short_of_memory(&t[1], 170), Short::Again);
+        let rest = b.take(None).unwrap();
+        assert_eq!(rest.frames, 40..100);
+        assert_eq!(b.short_of_memory(&rest, 41), Short::Again);
+        let rest = b.take(None).unwrap();
+        assert_eq!(rest.frames, 41..100);
+        // (All of it is there, or more than it has.)
+        assert_eq!(b.short_of_memory(&rest, 200), Short::Again);
+        let last = b.take(None).unwrap();
+        assert_eq!(last.frames, 170..200);
+        assert_eq!(b.finished(), [0..40, 40..41, 41..100, 100..170]);
+        assert_eq!(b.short_of_memory(&last, 170), Short::Fail);
         assert_eq!(b.active(), 0);
     }
 
@@ -468,7 +614,7 @@ mod tests {
         // The other finds nothing, and is gone before the first runs short.
         assert!(b.take(None).is_none());
         assert_eq!(b.active(), 1);
-        assert_eq!(b.short_of_memory(&t), Short::Again);
+        assert_eq!(b.short_of_memory(&t, 0), Short::Again);
         assert_eq!(b.take(None).unwrap().frames, 0..100);
     }
 

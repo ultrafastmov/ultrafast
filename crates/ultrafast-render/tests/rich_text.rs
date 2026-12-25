@@ -74,3 +74,75 @@ fn emphasis_takes_em_params_and_draw_sweeps() {
     let ratio = half as f64 / full as f64;
     assert!((0.35..0.65).contains(&ratio), "half drawn {half}/{full}");
 }
+
+/// A family that nobody has installed is set from the file the film brings for
+/// it, though another shot names that file, minutes away: whichever of them is
+/// drawn first.
+#[test]
+fn a_font_is_the_same_whichever_shot_is_drawn_first() {
+    // (One of the examples' fonts under a name nobody has.)
+    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/assets/fonts");
+    let mut bytes = std::fs::read(format!("{assets}/Unbounded-VF.ttf")).unwrap();
+    let wide = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let (was, now) = (wide("Unbounded"), wide("Zrbounded"));
+    let at: Vec<usize> = (0..bytes.len() - was.len())
+        .filter(|&i| bytes[i..].starts_with(&was))
+        .collect();
+    at.iter().for_each(|&i| bytes[i..i + now.len()].copy_from_slice(&now));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(dir.join("zrbounded.ttf"), bytes).unwrap();
+    // No downloads in tests: an unknown family is not fetched.
+    unsafe { std::env::set_var("ULTRAFAST_OFFLINE", "1") };
+
+    let film = |second: &str| {
+        let text = |font: &str| {
+            format!(
+                r##"{{"op":"text","params":{{"text":"Ag","font":"{font}","size":90,"color":"#fff","position":[20,40]}}}}"##
+            )
+        };
+        Document::from_json(&format!(
+            r##"{{"version":1,"format":{{"width":300,"height":200,"fps":30,"duration":120}},"output":"film","nodes":{{
+              "one":{},"two":{},
+              "film":{{"op":"sequence","items":[{{"source":"one","duration":60}},{{"source":"two","duration":60}}]}}}}}}"##,
+            text("zrbounded.ttf"),
+            text(second)
+        ))
+        .unwrap()
+    };
+    let draw = |d: &Document, times: &[f64]| {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        r.set_base_dir(dir);
+        let last = times.iter().map(|t| r.render_rgba8(d, *t).unwrap().0).last().unwrap();
+        assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
+        last
+    };
+    let (by_name, by_file, other) = (film("Zrbounded"), film("zrbounded.ttf"), film("sans-serif"));
+    let alone = draw(&by_name, &[90.0]);
+    assert!(alone == draw(&by_file, &[90.0]), "not the film's own file");
+    assert!(alone != draw(&other, &[90.0]), "nothing to see");
+    assert!(
+        alone == draw(&by_name, &[1.0, 90.0]),
+        "it hangs on the shot drawn before"
+    );
+
+    // A renderer that goes on to another document sets that one's text as if
+    // it had drawn nothing before.
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.set_base_dir(dir);
+    let lone = |font: &str| {
+        Document::from_json(&format!(
+            r##"{{"version":1,"format":{{"width":300,"height":200,"fps":30,"duration":1}},"output":"t","nodes":{{
+              "t":{{"op":"text","params":{{"text":"Ag","font":"{font}","size":90,"color":"#fff","position":[20,40]}}}}}}}}"##
+        ))
+        .unwrap()
+    };
+    let unknown = r.render_rgba8(&lone("Zrbounded"), 0.0).unwrap().0;
+    assert!(
+        r.render_rgba8(&by_name, 90.0).unwrap().0 == alone,
+        "after a document without the file"
+    );
+    assert!(
+        r.render_rgba8(&lone("Zrbounded"), 0.0).unwrap().0 == unknown,
+        "another document's file"
+    );
+}

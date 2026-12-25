@@ -12,8 +12,10 @@
 mod spirv;
 
 use libloading::{Library, Symbol};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Shader stage of an entry point.
@@ -142,7 +144,10 @@ pub struct Compiler {
 fn write_whole(path: &Path, data: &[u8]) {
     let Some(dir) = path.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    // (A name of its own: another thread may be writing the same.)
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{nth}", std::process::id()));
     if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -459,6 +464,13 @@ impl Compiler {
             .cache_dir
             .as_ref()
             .map(|d| d.join(format!("{key}.{}", target.ext())));
+        // (Another thread that compiles the same leaves it there.)
+        static BEING_MADE: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+        let being_made = cache_path.as_ref().map(|_| {
+            let mut all = BEING_MADE.lock().unwrap_or_else(|e| e.into_inner());
+            all.entry(key.clone()).or_default().clone()
+        });
+        let _made = being_made.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(p) = &cache_path
             && let Ok(code) = std::fs::read(p)
         {

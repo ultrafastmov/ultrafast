@@ -1031,6 +1031,34 @@ pub struct Trouble {
     pub message: String,
 }
 
+/// Adds what `nodes` say to `out`.
+fn words_of(nodes: &BTreeMap<NodeId, Node>, out: &mut Vec<String>) {
+    for n in nodes.values() {
+        let items = n.items.iter().flat_map(|i| i.params.values());
+        n.params.values().chain(items).for_each(|v| add_words(v, out));
+    }
+}
+
+fn add_words(v: &Param, out: &mut Vec<String>) {
+    v.each(&mut |v| {
+        // (Longer ones are paths: no name is that long.)
+        if let Param::Text(s) = v
+            && s.len() <= 20_000
+        {
+            out.push(s.clone());
+        }
+    });
+}
+
+impl Component {
+    /// Adds what it says to `out`.
+    pub(crate) fn words(&self, out: &mut Vec<String>) {
+        words_of(&self.nodes, out);
+        let presets = self.presets.values().flatten().map(|(_, v)| v);
+        self.params.values().chain(presets).for_each(|v| add_words(v, out));
+    }
+}
+
 impl Document {
     /// Reads the parts it uses from `store` and puts them with its
     /// components (its own of the same name win). What can't be read is
@@ -1112,31 +1140,10 @@ impl Document {
         if self.borrowed.is_empty() {
             return None;
         }
-        fn add(out: &mut Vec<String>, v: &Param) {
-            v.each(&mut |v| {
-                // (Longer ones are paths: no name is that long.)
-                if let Param::Text(s) = v
-                    && s.len() <= 20_000
-                {
-                    out.push(s.clone());
-                }
-            });
-        }
-        let mut out = Vec::new();
-        let own: Vec<&Component> = self.own_components().map(|(_, c)| c).collect();
-        let nodes = self.nodes.values().chain(own.iter().flat_map(|c| c.nodes.values()));
-        for n in nodes {
-            n.params.values().for_each(|v| add(&mut out, v));
-            n.items
-                .iter()
-                .flat_map(|i| i.params.values())
-                .for_each(|v| add(&mut out, v));
-        }
-        for c in own {
-            c.params
-                .values()
-                .chain(c.presets.values().flatten().map(|(_, v)| v))
-                .for_each(|v| add(&mut out, v));
+        let mut out = self.left_words.clone();
+        words_of(&self.nodes, &mut out);
+        for (_, c) in self.own_components() {
+            c.words(&mut out);
         }
         Some(out)
     }

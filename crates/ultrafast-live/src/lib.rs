@@ -54,6 +54,8 @@ pub mod resume;
 pub mod scenes;
 pub mod server;
 pub mod store;
+#[cfg(any(target_os = "linux", windows))]
+mod together;
 pub mod ts;
 pub mod turns;
 #[cfg(all(feature = "window", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
@@ -154,6 +156,8 @@ impl Session {
         let device = ultrafast_gpu::Device::new().map_err(|e| e.to_string())?;
         let mut renderer = Renderer::new(device).map_err(|e| e.to_string())?;
         renderer.set_mode(Mode::Live);
+        // (What is under the pointer is asked of the layers.)
+        renderer.set_whole(true);
         if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
             renderer.set_base_dir(dir);
         }

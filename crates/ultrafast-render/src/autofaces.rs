@@ -49,10 +49,7 @@ pub fn track(device: &Device, path: &Path, from: f64, to: f64) -> Result<Value, 
     let v = track_uncached(device, path, from, to)?;
     if let Some(c) = &cache {
         let _ = std::fs::create_dir_all(c.parent().unwrap());
-        let tmp = c.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(&tmp, v.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, c);
-        }
+        let _ = crate::fontfetch::write_whole(c, v.to_string().as_bytes());
     }
     Ok(v)
 }

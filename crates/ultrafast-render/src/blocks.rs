@@ -515,7 +515,7 @@ pub fn build(node: &Node, fmt: &Format, fonts: &mut Fonts, base: &Path) -> Resul
         },
     );
     Ok(Component {
-        nodes,
+        nodes: nodes.into(),
         output: "block_out".into(),
         params: [("opacity".to_string(), Param::Number(1.0))].into(),
         ..Default::default()

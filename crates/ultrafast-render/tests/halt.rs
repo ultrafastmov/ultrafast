@@ -239,6 +239,7 @@ fn what_is_told_to_stop_gets_nothing_more() {
     let film = boiling(128, 10_000);
     let stacked = || {
         let mut r = renderer().unwrap();
+        r.set_whole(true);
         r.set_stacks(true);
         r
     };

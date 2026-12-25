@@ -23,7 +23,9 @@
 pub mod autofaces;
 pub mod blocks;
 mod camera2d;
+mod canvas;
 pub mod captions;
+mod carry;
 mod charts;
 pub mod code;
 pub mod codegen;
@@ -40,6 +42,7 @@ pub mod images;
 mod instances;
 pub mod kernels;
 pub mod layout;
+mod layouts;
 pub mod light;
 mod looks;
 pub mod lottie;
@@ -71,11 +74,14 @@ pub use ultrafast_framing::follow;
 pub use ultrafast_geom::{fontfetch, geom, lru, markup};
 pub use ultrafast_ops::{builtins, ops, schema};
 
+pub use canvas::{draw_all_on_canvases, gpu_gave_up_on_canvases, try_canvases, try_canvases_with};
 use draw3d::scene_key;
 pub use expand::laid_out_nodes;
 pub(crate) use expand::needs_flat;
 use images::ImageCache;
 use kernels::{KernelState, Kernels};
+pub use layouts::Layouts;
+use layouts::{Laid, Shots};
 use ops::ResourceInfo;
 use plan::{GroupKind, Plan, TexSource};
 use std::collections::{BTreeMap, HashMap};
@@ -126,6 +132,9 @@ pub enum RenderError {
          with fewer lines"
     )]
     TooMuchAtOnce(NodeId, u64, u64),
+    /// This GPU draws no scene in one go: it is drawn layer by layer.
+    #[error("scenes are drawn layer by layer on this GPU")]
+    NoCanvases,
     /// A frame that doesn't fit in GPU memory, with everything kept from
     /// earlier frames already let go.
     #[error("out of GPU memory at t={t:.3} drawing {what}: {shortage}. {}", advice(.shortage))]
@@ -239,6 +248,9 @@ pub struct FrameReport {
     /// kept from earlier frames was let go (or other programs had freed
     /// some; see [`Renderer::set_memory_wait`]).
     pub retried: bool,
+    /// The frame was drawn layer by layer: drawn in one go, its scene needs
+    /// more than the GPU has.
+    pub by_layer: bool,
     pub cpu_encode_ms: f64,
     pub plan_ms: f64,
     /// Of `cpu_encode_ms`, handing the GPU pieces of a long frame while it
@@ -594,6 +606,8 @@ struct Active {
     slot_desc: TextureDesc,
     /// The view the slots are sized for.
     view: View,
+    /// The fonts its text is set in (see [`geom::Fonts::changes`]).
+    fonts: u64,
     /// Frame each group was last live in (cold raster textures are given
     /// back under the same budget).
     group_used: Vec<u64>,
@@ -615,19 +629,34 @@ struct Active {
     /// Where each group's output can be non-transparent (frame px), as the
     /// last pass that ran it found.
     bounds: Vec<ops::Rect>,
-    /// Per blur group, and per vector group that several nodes read: the
-    /// fused groups reading it, when every reader can sample it at whatever
-    /// resolution it is drawn at (fused groups outside their loops, and
-    /// blurs); None when it must have the view's.
+    /// Per blur group and per vector group: the fused groups reading it, when
+    /// every reader can sample it at whatever resolution it is drawn at (fused
+    /// groups outside their loops, and blurs); None when it must have the
+    /// view's.
     low_readers: Vec<Option<Vec<usize>>>,
     /// How finely each vector group was drawn last, and in which frame (its
     /// motion-blur samples share that).
     fine: Vec<(u64, f64)>,
+    /// Where each group drew anything when it was drawn last (frame px): it is
+    /// taken to be as large whether it was kept or not, so what reads it comes
+    /// out the same.
+    filled: Vec<ops::Rect>,
 }
 
-/// Groups that always draw into a texture of their own size, never a slot.
+/// Groups that always draw into a texture of their own size, never a slot
+/// (unless they are what the frame shows).
 fn draws_apart(g: &plan::Group) -> bool {
-    matches!(g.kind, GroupKind::Raster | GroupKind::Blur | GroupKind::Particles)
+    matches!(
+        g.kind,
+        GroupKind::Raster | GroupKind::Blur | GroupKind::Particles | GroupKind::Canvas
+    )
+}
+
+/// Groups that draw into a texture of their own size when that is much less
+/// than the frame's, and into their slot when not: it is known only as they
+/// are drawn.
+fn may_draw_apart(g: &plan::Group) -> bool {
+    g.kind == GroupKind::Fused && g.coarse.is_none()
 }
 
 /// When the textures of a pass's vector layers and blurs are given back:
@@ -652,6 +681,8 @@ struct Early {
     changes: Vec<bool>,
     /// Per group: the group whose texture it holds, showing it as it is.
     shows: Vec<Option<usize>>,
+    /// Per group: its texture was given back in this pass.
+    gone: Vec<bool>,
 }
 
 /// The bytes of a group's texture of its own (none when it shows
@@ -707,14 +738,15 @@ impl Early {
             drawing: None,
             changes: vec![false; ng],
             shows: vec![None; ng],
+            gone: vec![false; ng],
         }
     }
 
     /// Group `gi` shows `src` as it is (`borrows`: by holding its texture):
     /// what reads `gi` reads the texture `src`, or what `src` shows, holds.
-    /// `later`: a later phase of a motion-blurred frame reads `gi`, so that
-    /// texture lasts until the frame is done (that phase asks for `gi`: that
-    /// it is `src`'s texture shows nowhere else).
+    /// `later`: a later phase of a motion-blurred frame reads `gi`, or what
+    /// draws all samples at once does, so that texture lasts until the pass is
+    /// done (they ask for `gi`: that it is `src`'s texture shows nowhere else).
     fn reads_through(&mut self, src: usize, gi: usize, borrows: bool, later: bool, alias: &[Option<usize>]) {
         if borrows {
             self.shows[gi] = Some(src);
@@ -741,11 +773,25 @@ struct MbFrame {
     /// Per group: read by a group of a later phase, so what it makes must
     /// last until then (no showing a slot another group may write first).
     crosses: Vec<bool>,
+    /// Per group: runs once and crosses, and other groups write its slot while
+    /// it is still read: it draws into a texture of its own.
+    pinned: Vec<bool>,
     /// The shutter's span (seconds): particles drawn once blur themselves
     /// along their paths over it.
     span: f64,
     /// Per node, whether it moves ([`Renderer::moving_nodes`]).
     moving: Arc<Vec<bool>>,
+    /// Per group: when it is drawn: in which phase ([`mb_phases`]), and how many
+    /// times if not at every sample ([`carry::Carry`]).
+    turn: Vec<(u32, usize)>,
+}
+
+/// What some groups of a wave showed at each of its samples.
+#[derive(Default)]
+struct Kept {
+    samples: HashMap<usize, Vec<Placed>>,
+    /// Textures that are the pool's again once that is read.
+    back: Vec<Texture>,
 }
 
 /// One sampled group's average across a frame's samples.
@@ -865,9 +911,19 @@ struct Pass<'a> {
     keep_bounds: bool,
 }
 
+/// What is planned and kept of a document laid out one way, while it is drawn
+/// the other way (see [`Renderer::set_whole`]).
+#[derive(Default)]
+struct Other {
+    active: Option<Active>,
+    seen_revision: Option<(u64, u64)>,
+    laid: Option<((u64, u64), Arc<Laid>)>,
+    facts: Arc<Facts>,
+}
+
 pub struct Renderer {
     device: Device,
-    /// Shared with the renderers made beside this one.
+    /// Shared with the other renderers made with them, or beside this one.
     kernels: Arc<Kernels>,
     active: Option<Active>,
     seen_revision: Option<(u64, u64)>,
@@ -906,6 +962,8 @@ pub struct Renderer {
     /// (see [`Renderer::set_op_by_op`]).
     op_by_op: bool,
     fonts: geom::Fonts,
+    /// The document text is set for, if it needs no laying out.
+    plain: Option<layouts::Which>,
     base_dir: PathBuf,
     /// The geometry of each node as last placed, with its key.
     geometry: HashMap<NodeId, (u64, Arc<geom::Geometry>)>,
@@ -921,9 +979,12 @@ pub struct Renderer {
     bounds: HashMap<NodeId, [f32; 4]>,
     acc: Option<Buffer>,
     videos: HashMap<NodeId, VideoState>,
-    flat: Option<((u64, u64), Arc<ultrafast_graph::Flat>)>,
-    /// The film's own words, with `flat` (see [`geom::Fonts::set_own`]).
-    flat_own: Option<Arc<Vec<String>>>,
+    /// The document laid out.
+    laid: Option<((u64, u64), Arc<Laid>)>,
+    /// What others who draw the film laid out, too.
+    layouts: Option<Arc<Layouts>>,
+    /// The fonts the document names (see [`Renderer::set_doc_fonts`]).
+    doc_fonts: geom::DocFonts,
     /// Where swarm particles settle, by the shape they form.
     swarm_homes: HashMap<u64, Arc<Vec<[f32; 2]>>>,
     three: Option<Three>,
@@ -955,6 +1016,17 @@ pub struct Renderer {
     kept: expand::Kept,
     /// What is kept for stacks of shapes.
     stacks: stack_draw::Stacks,
+    /// The scenes that are drawn in one go.
+    canvases: canvas::Canvases,
+    /// Every layer stays a node of its own (see [`Renderer::set_whole`]).
+    whole: bool,
+    /// What is planned for the other way.
+    other: Other,
+    /// Frames are drawn that way until other shots are: whole scenes in one
+    /// go don't fit into the GPU's memory.
+    layered: bool,
+    /// Nobody else draws the film (see [`Renderer::set_alone`]).
+    alone: bool,
     facts: Arc<Facts>,
     /// The frame being rendered (motion-blur samples share it).
     frame_t: f64,
@@ -970,6 +1042,13 @@ pub struct Renderer {
     mb_frame: Option<MbFrame>,
     mb_acc: Vec<Option<MbAccum>>,
     mb_release: Vec<Texture>,
+    /// What groups showed that are drawn a few times in that frame, and while
+    /// they are the instants of that ([`carry::Carry`]).
+    mb_pieces: HashMap<usize, Vec<Placed>>,
+    mb_times: Option<Arc<[f64]>>,
+    /// Where the groups that are drawn at several of its instants may show
+    /// anything at any of them (frame px); of no others.
+    mb_spots: Vec<Option<ops::Rect>>,
     /// The group being encoded (what an allocation that fails was for).
     encoding: Option<usize>,
     /// How long a frame waits for other programs to free GPU memory.
@@ -986,7 +1065,7 @@ pub struct Renderer {
     frame_took: u64,
     /// The shots of a long film that frames are drawn from now (see
     /// [`Renderer::window_at`]), for the document and revision they are of.
-    window: Option<((u64, u64), Shots)>,
+    window: Option<((u64, u64), Arc<Shots>)>,
     /// The frame being drawn begins other shots of a long film: what frames
     /// still in flight hold of the ones before goes as soon as they are done.
     next_shots: bool,
@@ -1043,8 +1122,9 @@ const MB_SAMPLE_COMPOSITE: usize = 8;
 /// Most textures a motion-blurred frame holds until it is done (see
 /// [`Renderer::set_motion_blur_hold`]).
 const MB_HOLD: usize = 16;
-/// Largest raster region side, in pixels.
-const MAX_RASTER: i64 = 8192;
+/// How many frames of texels a canvas's pictures may have, all samples of
+/// them together, for it to read them at once.
+const MB_KEPT: f64 = 16.0;
 /// A vector layer that several readers share is drawn finer than the view, for
 /// the one that shows it biggest, in no more than this many frames' texels.
 const SHARED_TEXELS: f64 = 4.0;
@@ -1079,14 +1159,6 @@ fn give_back() {
         // SAFETY: it gives back only what nobody uses.
         unsafe { malloc_trim(0) };
     }
-}
-
-/// Shots of a long film (see [`Renderer::window_at`]): the film they make
-/// (None: the whole film), and the times it draws as the whole film does.
-struct Shots {
-    doc: Option<Arc<Document>>,
-    from: f64,
-    to: f64,
 }
 
 /// Where a document's media reference points: URLs (`https://...`, decoded
@@ -1137,13 +1209,16 @@ impl Renderer {
         Self::with_kernels(device, self.kernels.clone())
     }
 
-    fn with_kernels(device: Device, kernels: Arc<Kernels>) -> Result<Self, RenderError> {
+    /// A renderer with the `kernels` of others on the same GPU: renderers side
+    /// by side need mostly the same ones, and each is compiled once.
+    pub fn with_kernels(device: Device, kernels: Arc<Kernels>) -> Result<Self, RenderError> {
         let placeholder = device.create_texture(TextureDesc {
             width: 1,
             height: 1,
             format: PixelFormat::Rgba16Float,
             cpu_readable: false,
         })?;
+        let mb_full = std::env::var("ULTRAFAST_MB_FULL").is_ok();
         let r = Self {
             device,
             kernels,
@@ -1176,6 +1251,7 @@ impl Renderer {
             wait_fused: true,
             op_by_op: false,
             fonts: geom::Fonts::new(),
+            plain: None,
             base_dir: PathBuf::from("."),
             geometry: HashMap::new(),
             built: HashMap::new(),
@@ -1185,8 +1261,9 @@ impl Renderer {
             bounds: HashMap::new(),
             acc: None,
             videos: HashMap::new(),
-            flat: None,
-            flat_own: None,
+            laid: None,
+            layouts: None,
+            doc_fonts: Default::default(),
             swarm_homes: HashMap::new(),
             three: None,
             accum: None,
@@ -1201,16 +1278,24 @@ impl Renderer {
             sims: HashMap::new(),
             kept: Default::default(),
             stacks: stack_draw::Stacks::new(),
+            canvases: Default::default(),
+            whole: mb_full,
+            other: Other::default(),
+            layered: false,
+            alone: true,
             facts: Default::default(),
             frame_t: 0.0,
             mb_sample: None,
-            mb_full: std::env::var("ULTRAFAST_MB_FULL").is_ok(),
+            mb_full,
             mb_hold: std::env::var("ULTRAFAST_MB_HOLD")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(MB_HOLD),
             mb_frame: None,
             mb_acc: Vec::new(),
+            mb_pieces: HashMap::new(),
+            mb_spots: Vec::new(),
+            mb_times: None,
             mb_release: Vec::new(),
             encoding: None,
             memory_wait: std::time::Duration::ZERO,
@@ -1274,6 +1359,13 @@ impl Renderer {
         self.slot_budget
     }
 
+    /// Draws from what `with` holds laid out, and lays out for it what isn't
+    /// there yet: for several renderers of one film (its base directory is the
+    /// same for all of them).
+    pub fn share_layouts(&mut self, with: Arc<Layouts>) {
+        self.layouts = Some(with);
+    }
+
     /// Declares that frames will be rendered once each, in order (an
     /// export), so state kept only for seeking back can be skipped.
     pub fn set_sequential(&mut self, on: bool) {
@@ -1293,6 +1385,10 @@ impl Renderer {
     /// files sets its text with them here.
     pub fn pin_fonts(&mut self, pins: &[geom::FontPin]) -> Result<(), String> {
         self.release_document();
+        self.doc_fonts = geom::DocFonts {
+            pins: pins.to_vec(),
+            ..Default::default()
+        };
         self.fonts.pin(pins)
     }
 
@@ -1301,12 +1397,26 @@ impl Renderer {
     /// [`geom::Fonts::set_script_fonts`]).
     pub fn set_script_fonts(&mut self, rows: Vec<geom::ScriptFont>) {
         self.release_document();
+        self.doc_fonts.scripts.clone_from(&rows);
         self.fonts.set_script_fonts(rows);
+    }
+
+    /// Both, for what renders next: those a document names.
+    pub fn set_doc_fonts(&mut self, fonts: &geom::DocFonts) -> Result<(), String> {
+        self.pin_fonts(&fonts.pins)?;
+        self.set_script_fonts(fonts.scripts.clone());
+        Ok(())
+    }
+
+    /// Those it has: another renderer of the same document needs them too.
+    pub fn doc_fonts(&self) -> &geom::DocFonts {
+        &self.doc_fonts
     }
 
     /// Drops the pins of [`Renderer::pin_fonts`].
     pub fn unpin_fonts(&mut self) {
         self.release_document();
+        self.doc_fonts = Default::default();
         self.fonts.unpin();
     }
 
@@ -1340,6 +1450,8 @@ impl Renderer {
     pub fn release_document(&mut self) {
         self.active = None;
         self.seen_revision = None;
+        self.other = Other::default();
+        self.layered = false;
         self.pool.clear();
         let base = self.base_dir.clone();
         self.images = ImageCache::new();
@@ -1351,7 +1463,7 @@ impl Renderer {
         self.bounds.clear();
         self.acc = None;
         self.videos.clear();
-        self.flat = None;
+        self.laid = None;
         self.window = None;
         self.swarm_homes.clear();
         if let Some(three) = self.three.as_mut() {
@@ -1367,6 +1479,7 @@ impl Renderer {
         self.kept = Default::default();
         self.stacks.release();
         self.stacks.forget();
+        self.canvases.release();
         self.facts = Default::default();
         self.diagnostics.clear();
     }
@@ -1502,9 +1615,11 @@ impl Renderer {
     }
 
     /// Motion blur samples every group on every frame instead of only what
-    /// moves (reference renders).
+    /// moves, and every layer stays one of its own ([`Renderer::set_whole`]):
+    /// reference renders.
     pub fn set_full_motion_blur(&mut self, full: bool) {
         self.mb_full = full;
+        self.set_whole(full);
     }
 
     /// How many textures a motion-blurred frame may hold until it is done
@@ -1589,6 +1704,8 @@ impl Renderer {
     pub fn set_base_dir(&mut self, dir: &Path) {
         self.base_dir = dir.to_path_buf();
         self.images.set_base_dir(dir);
+        // (Fonts are looked for in it too.)
+        self.plain = None;
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -1697,7 +1814,7 @@ impl Renderer {
         };
         let plan = &active.plan;
         let (fw, fh) = (doc.format.width as f64, doc.format.height as f64);
-        let flat = self.flat.as_ref().map(|(_, f)| f.clone());
+        let flat = self.laid.as_ref().map(|(_, l)| l.flat.clone());
         let node_of = |id: &str| {
             flat.as_ref()
                 .and_then(|f| f.doc.nodes.get(id).cloned())
@@ -1919,11 +2036,13 @@ impl Renderer {
     fn ensure_plan(&mut self, doc: &Document, chains: Option<&plan::Chains>) -> Result<bool, RenderError> {
         self.view = View::sized(doc, self.out_size);
         let view = self.view;
-        let same_view = self.active.as_ref().is_some_and(|a| a.view == view);
+        let fonts = self.fonts.changes();
+        let same_view = self.active.as_ref().is_some_and(|a| a.view == view && a.fonts == fonts);
         if !same_view {
             // Geometry built for another density is not mapped to this one
             // (outlines are flattened and glyphs drawn for their size): a
-            // size renders the same however the renderer got to it.
+            // size renders the same however the renderer got to it. (Nor is
+            // text that was set in the fonts of another document.)
             self.geometry.clear();
             self.built.clear();
         }
@@ -1968,6 +2087,14 @@ impl Renderer {
                     .iter()
                     .any(|g| g.kind == GroupKind::Stack)
                     .then(stack_draw::kernels)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                plan.groups
+                    .iter()
+                    .any(|g| g.kind == GroupKind::Canvas)
+                    .then(canvas::kernels)
                     .into_iter()
                     .flatten(),
             )
@@ -2018,6 +2145,7 @@ impl Renderer {
             slot_groups,
             slot_desc: desc,
             view,
+            fonts,
             group_used: vec![0; n],
             plan,
             cache: vec![None; n],
@@ -2028,6 +2156,7 @@ impl Renderer {
             bounds: vec![ops::UNBOUNDED; n],
             low_readers: low,
             fine: vec![(0, 1.0); n],
+            filled: vec![ops::EMPTY; n],
         });
         Ok(true)
     }
@@ -2108,7 +2237,7 @@ impl Renderer {
     ) -> Result<(Submitted, FrameReport), RenderError> {
         let start = Instant::now();
         let mut report = FrameReport::default();
-        let (mut list, output) = match self.encode_frame(doc, t, &mut report) {
+        let (mut list, output) = match self.encode_as_fits(doc, t, &mut report) {
             // Everything kept from earlier frames goes, and the frame is
             // drawn again with the GPU to itself.
             Err(e) if e.is_out_of_memory() => {
@@ -2121,15 +2250,24 @@ impl Renderer {
                     ..Default::default()
                 };
                 let deadline = Instant::now() + self.memory_wait;
+                let mut layered = false;
                 loop {
-                    let e = match self.encode_frame(doc, t, &mut report) {
+                    let e = match self.encode_as_fits(doc, t, &mut report) {
                         Ok(o) => break o,
                         Err(e) => self.shortage_at(e, t),
                     };
+                    let scenes = !self.canvases.list.is_empty();
                     let export = self.export.take();
                     self.release_gpu();
                     self.export = export;
-                    if !e.is_out_of_memory() || !self.wait_for_room(deadline, &e) {
+                    if !e.is_out_of_memory() {
+                        return Err(e);
+                    }
+                    // Layer by layer it needs less at once. (With others who
+                    // draw the film, it is left to them: rounding differs.)
+                    layered = scenes && self.alone && !layered;
+                    self.layered = layered;
+                    if !layered && !self.wait_for_room(deadline, &e) {
                         return Err(e);
                     }
                 }
@@ -2154,12 +2292,40 @@ impl Renderer {
         Ok((submitted, report))
     }
 
+    /// Records frame `t`: layer by layer when a scene drawn in one go needs
+    /// more than the GPU reads at once. (That goes by the frame alone, so a
+    /// film is the same whoever draws which of its frames.)
+    fn encode_as_fits(
+        &mut self,
+        doc: &Document,
+        t: f64,
+        report: &mut FrameReport,
+    ) -> Result<(CommandList, Placed), RenderError> {
+        if !self.layered {
+            match self.encode_frame(doc, t, report) {
+                Err(RenderError::TooMuchAtOnce(..) | RenderError::NoCanvases) if !self.whole => {}
+                drawn => return drawn,
+            }
+        }
+        *report = FrameReport {
+            retried: report.retried,
+            by_layer: true,
+            ..Default::default()
+        };
+        let before = self.whole;
+        self.set_whole(true);
+        let drawn = self.encode_frame(doc, t, report);
+        let drawn = drawn.map_err(|e| self.shortage_at(e, t));
+        self.set_whole(before);
+        drawn
+    }
+
     /// Plans `doc` (see [`Renderer::plan`]) without drawing a frame of it.
     pub fn prepare(&mut self, doc: &Document) -> Result<(), RenderError> {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
-            self.fonts.set_own(None);
+            self.set_plain_text(doc);
             None
         };
         let chains = flat.as_ref().map(|f| &f.chains);
@@ -2215,18 +2381,10 @@ impl Renderer {
         {
             return w.doc.clone();
         }
-        let from = (t / WINDOW).floor() * WINDOW;
-        let w = match doc.window(from, WINDOW) {
-            Some(w) => Shots {
-                doc: w.doc.map(Arc::new),
-                from,
-                to: from + WINDOW,
-            },
-            None => Shots {
-                doc: None,
-                from: f64::NEG_INFINITY,
-                to: f64::INFINITY,
-            },
+        let from = layouts::window_of(t);
+        let w = match &self.layouts {
+            Some(all) => all.shots(doc, from),
+            None => Arc::new(Shots::of(doc, from)),
         };
         let shown = w.doc.clone();
         if self.window.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -2266,11 +2424,16 @@ impl Renderer {
         let flat = if needs_flat(doc) {
             Some(self.flattened(doc)?)
         } else {
-            self.fonts.set_own(None);
+            self.set_plain_text(doc);
             None
         };
         let doc: &Document = flat.as_ref().map(|f| &f.doc).unwrap_or(doc);
         let chains = flat.as_ref().map(|f| &f.chains);
+        // (What is planned for them is planned for nothing where they can't be
+        // drawn; the documents after this one are laid out without.)
+        if !self.canvases.list.is_empty() && !canvas::works(&self.device, &self.kernels)? {
+            return Err(RenderError::NoCanvases);
+        }
         report.replanned = self.ensure_plan(doc, chains)?;
         report.plan_ms = start.elapsed().as_secs_f64() * 1000.0;
         // The frames in flight hold what the last shots kept (up to a third
@@ -2345,23 +2508,31 @@ impl Renderer {
 
         let mut active = self.active.take().expect("plan");
         self.trim_slots(&mut active);
+        let blur = doc.format.motion_blur.filter(|m| m.samples > 1 && !self.mb_off);
+        let span = blur.map_or(0.0, |m| m.shutter / doc.format.fps);
+        self.canvases.begin(doc, self.view, t, span);
         // A cut to other shots leaves much of what was kept unseen: it goes
         // (and what the frames in flight hold of it, once they are done)
         // before this frame takes its own, so the shots on either side of
         // the cut are not held at once. (A 4K cut of the Dexter film held
         // 9 GiB of one shot and 16 of the next.)
         let least = (self.slot_budget / 8).max(UNSEEN_LEAST);
-        if self.let_go_of_unseen(&mut active, doc, t, least) > 0 {
-            self.device.reclaim();
+        match self.let_go_of_unseen(&mut active, doc, t, least) {
+            Ok(0) => {}
+            Ok(_) => self.device.reclaim(),
+            Err(e) => {
+                self.active = Some(active);
+                return Err(e);
+            }
         }
         self.frame_t = t;
         self.needs.clear();
-        let result = self.sim_catch_up(&mut active, doc, t, list, report).and_then(|_| {
-            match doc.format.motion_blur.filter(|m| m.samples > 1 && !self.mb_off) {
+        let result = self
+            .sim_catch_up(&mut active, doc, t, list, report)
+            .and_then(|_| match blur {
                 None => self.encode_groups(&mut active, doc, t, list, report),
                 Some(mb) => self.encode_motion_blur(&mut active, doc, t, mb, list, report),
-            }
-        });
+            });
         self.active = Some(active);
         // Consumers get the frame in device texels: the texture at the
         // view's density, its origin and the header's size in texels.
@@ -2421,6 +2592,7 @@ impl Renderer {
     pub fn drop_kept(&mut self) {
         self.device.reclaim();
         self.mb_release.clear();
+        self.other = Other::default();
         if let Some(a) = self.active.as_mut() {
             a.slots.fill(self.placeholder.clone());
             a.resident.fill(false);
@@ -2433,6 +2605,7 @@ impl Renderer {
         self.accum = None;
         self.acc = None;
         self.stacks.release();
+        self.canvases.release();
         self.pool.clear();
     }
 
@@ -2566,9 +2739,11 @@ impl Renderer {
             return;
         }
         let Some(mut active) = self.active.take() else { return };
+        self.canvases.begin(doc, self.view, t, 0.0);
         let gone = self.let_go_of_unseen(&mut active, doc, t, 0);
         self.active = Some(active);
-        if gone > 0 {
+        // (What went wrong does so again as the frame is drawn.)
+        if gone.is_ok_and(|n| n > 0) {
             self.pool.clear();
             self.device.reclaim();
             self.held_at = ultrafast_gpu::held_memory();
@@ -2579,14 +2754,25 @@ impl Renderer {
     /// at `t` uses, as [`Renderer::trim_slots`] gives back cold ones (not
     /// simulations': they go on unseen), if they come to `least` bytes or
     /// more. The bytes given back.
-    fn let_go_of_unseen(&mut self, active: &mut Active, doc: &Document, t: f64, least: u64) -> u64 {
+    fn let_go_of_unseen(
+        &mut self,
+        active: &mut Active,
+        doc: &Document,
+        t: f64,
+        least: u64,
+    ) -> Result<u64, RenderError> {
         let live = match self.no_skip {
-            true => live_groups(&active.plan, At { t, frame: t }),
+            true => live_groups(&active.plan, At { t, frame: t }, &mut |i| {
+                self.canvases.shows(&active.plan, doc, i)
+            }),
             false => {
                 self.learn(&active.plan, doc);
-                live_shown(&active.plan, &self.facts, t, &[t])
+                live_shown(&active.plan, &self.facts, t, &[t], &mut |i| {
+                    self.canvases.shows(&active.plan, doc, i)
+                })
             }
         };
+        self.canvases.failure()?;
         let kept = |g: usize| live[g] || active.plan.groups[g].kind == GroupKind::Sim;
         let slot_bytes = tex_bytes(active.slot_desc);
         let unseen_slot = |s: usize| active.resident[s] && !active.slot_groups[s].iter().any(|&g| kept(g));
@@ -2598,7 +2784,7 @@ impl Renderer {
                 .map(|p| tex_bytes(p.tex.desc()))
                 .sum::<u64>();
         if unseen == 0 || unseen < least {
-            return 0;
+            return Ok(0);
         }
         let mut gone = 0;
         for s in 0..active.slots.len() {
@@ -2621,7 +2807,7 @@ impl Renderer {
                 active.cache[g] = None;
             }
         }
-        gone
+        Ok(gone)
     }
 
     /// What the layers drawn now hold of GPU memory: (node or nodes,
@@ -2675,7 +2861,7 @@ impl Renderer {
         let held: u64 = layers.iter().map(|l| l.1).sum();
         let m = self.device.memory_state();
         eprintln!(
-            "mem: frame {} t={t:.3}: peak {} MiB, slots+rasters {} MiB in {} (budget {} MiB), pool {} MiB, stacks {} MiB, acc {} MiB, sims {}, images {} MiB, allocated {}/{} MiB, device {} MiB, free {} MiB, rss {} MiB",
+            "mem: frame {} t={t:.3}: peak {} MiB, slots+rasters {} MiB in {} (budget {} MiB), pool {} MiB, stacks {} MiB, canvases {} MiB, acc {} MiB, sims {}, images {} MiB, allocated {}/{} MiB, device {} MiB, free {} MiB, rss {} MiB",
             self.frame_no,
             peak >> 20,
             held >> 20,
@@ -2683,6 +2869,7 @@ impl Renderer {
             self.slot_budget >> 20,
             self.pool.free_bytes >> 20,
             self.stacks.bytes() >> 20,
+            self.canvases.painter.bytes() >> 20,
             self.acc.as_ref().map_or(0, |b| b.len()) >> 20,
             self.sims.len(),
             self.images.bytes() >> 20,
@@ -2912,11 +3099,17 @@ impl Renderer {
         // What shows, nodes and groups.
         let (nodes, shown, hidden) = match self.no_skip {
             true => {
-                let (nodes, shown) = live_unless(&active.plan, t.into(), &output_nodes(&active.plan), |_| false);
+                let roots = output_nodes(&active.plan);
+                let (nodes, shown) = live_unless(&active.plan, t.into(), &roots, |_| false, &mut |i| {
+                    self.canvases.shows(&active.plan, doc, i)
+                });
                 (nodes, shown, Vec::new())
             }
-            false => live_shown_nodes(&active.plan, &facts, t, &[t0, t1]),
+            false => live_shown_nodes(&active.plan, &facts, t, &[t0, t1], &mut |i| {
+                self.canvases.shows(&active.plan, doc, i)
+            }),
         };
+        self.canvases.failure()?;
         let moving = match self.mb_full {
             true => vec![true; active.plan.nodes.len()],
             false => {
@@ -2924,7 +3117,14 @@ impl Renderer {
                 // (Whatever fades, as it did before: it may still move.)
                 let now = match self.no_skip {
                     true => None,
-                    false => Some(live_unless(&active.plan, t.into(), &output_nodes(&active.plan), |_| false).0),
+                    false => {
+                        let roots = output_nodes(&active.plan);
+                        let all = live_unless(&active.plan, t.into(), &roots, |_| false, &mut |i| {
+                            self.canvases.shows(&active.plan, doc, i)
+                        });
+                        self.canvases.failure()?;
+                        Some(all.0)
+                    }
                 };
                 self.moving_nodes(&active.plan, doc, &nodes, now.as_deref().unwrap_or(&nodes), t0, t1)
             }
@@ -2935,8 +3135,9 @@ impl Renderer {
                 // Motion measured in device texels: a larger view takes more
                 // samples for the same move, so it blurs as smoothly.
                 let stacks = self.stacks_motion(&active.plan, doc, &moving, &shown, [t0, t, t1])?;
+                let canvases = self.canvases.travel(&active.plan, &shown);
                 let rest = self.motion_extent_px(&active.plan, doc, &moving, &shown, t0, t1);
-                mb.samples_for(stacks.max(rest / self.view.px as f64))
+                mb.samples_for(stacks.max(canvases).max(rest / self.view.px as f64))
             }
             _ => mb.samples_for(0.0),
         };
@@ -2948,13 +3149,16 @@ impl Renderer {
             .map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64)
             .collect();
         let live = match self.no_skip {
-            true => live_groups(plan, t),
+            true => live_groups(plan, t, &mut |i| self.canvases.shows(plan, doc, i)),
             // (The same as before, unless one that hides itself now does not
             // at all of them, or does at these only.)
             false if hidden.iter().all(|&(i, all)| facts.hides(plan, i, t, &at) == Some(all)) => shown,
-            false => live_shown(plan, &facts, t, &at),
+            false => live_shown(plan, &facts, t, &at, &mut |i| self.canvases.shows(plan, doc, i)),
         };
+        self.canvases.failure()?;
         let mut here: Vec<bool> = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| moving[m])).collect();
+        // What goes as one is drawn once.
+        let carried = self.carry(plan, doc, &moving, &live, &mut here, [t0, t, t1], n as usize)?;
         // A composite of several moving layers (a camera move pushed down
         // onto every vector layer) is sampled with them: an average of
         // each layer on its own would hold a texture per layer through the
@@ -2970,6 +3174,9 @@ impl Renderer {
                 here[g] = moving_in >= MB_SAMPLE_COMPOSITE;
             }
         }
+        if !self.mb_full {
+            self.sample_what_meets(plan, &live, &mut here);
+        }
         let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); ng];
         for (c, gr) in plan.groups.iter().enumerate() {
             for ts in &gr.textures {
@@ -2982,10 +3189,12 @@ impl Renderer {
         // what it made from them).
         let mut writers: Vec<Vec<usize>> = vec![Vec::new(); active.slots.len().max(plan.slot_count)];
         for (k, gr) in plan.groups.iter().enumerate() {
-            let writes = matches!(
-                gr.kind,
-                GroupKind::Fused | GroupKind::Stack | GroupKind::Render3D | GroupKind::Sim
-            );
+            let writes = match gr.kind {
+                GroupKind::Fused | GroupKind::Stack | GroupKind::Render3D | GroupKind::Sim => true,
+                // (Any other draws into a texture of its own.)
+                GroupKind::Canvas => k + 1 == ng,
+                _ => false,
+            };
             if writes && gr.output < writers.len() {
                 writers[gr.output].push(k);
             }
@@ -3005,13 +3214,14 @@ impl Renderer {
         let (phase, crosses, pinned) = loop {
             let phase = mb_phases(plan, &here, &live);
             let sampled = |g: usize| phase[g] % 2 == 1;
+            let turn = |g: usize| (phase[g], carried.pieces(g));
             // Read by a later phase: what it makes must last until then.
             let crosses: Vec<bool> = (0..ng)
-                .map(|g| consumers[g].iter().any(|&c| phase[c] > phase[g]))
+                .map(|g| consumers[g].iter().any(|&c| turn(c) > turn(g)))
                 .collect();
             // A group that runs once and crosses, with a slot that another
-            // group writes while it is still needed, renders into a texture of
-            // its own this frame.
+            // group writes while it is still needed (or itself, when it runs a
+            // few times), renders into a texture of its own this frame.
             let pinned: Vec<usize> = (0..ng)
                 .filter(|&g| {
                     let gr = &plan.groups[g];
@@ -3020,10 +3230,9 @@ impl Renderer {
                         && live[g]
                         && matches!(gr.kind, GroupKind::Fused | GroupKind::Stack)
                         && !gr.is_static
-                        && writers.get(gr.output).is_some_and(|ws| {
-                            ws.iter()
-                                .any(|&k| k != g && (phase[k] > phase[g] || (phase[k] == phase[g] && k > g)))
-                        })
+                        && writers
+                            .get(gr.output)
+                            .is_some_and(|ws| carried.pieces(g) > 1 || ws.iter().any(|&k| (turn(k), k) > (turn(g), g)))
                 })
                 .collect();
             let averaged = (0..ng).filter(|&g| live[g] && sampled(g) && crosses[g]).count();
@@ -3036,11 +3245,12 @@ impl Renderer {
             // run on the blurred image.)
             let can = |c: usize| {
                 !here[c]
+                    && carried.get(c).is_none()
                     && live[c]
                     && !plan.post[c]
                     && matches!(
                         plan.groups[c].kind,
-                        GroupKind::Fused | GroupKind::Stack | GroupKind::Blur
+                        GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas | GroupKind::Blur
                     )
             };
             let readers: Vec<usize> = (0..ng)
@@ -3071,8 +3281,10 @@ impl Renderer {
             if (0..ng).any(drawn) {
                 self.mb_frame = Some(MbFrame {
                     crosses: vec![false; ng],
+                    pinned: vec![false; ng],
                     span,
                     moving: Arc::new(moving),
+                    turn: vec![(0, 1); ng],
                 });
             }
             let done = self.encode_groups(active, doc, t, list, report);
@@ -3084,7 +3296,7 @@ impl Renderer {
         let times: Vec<f64> = std::iter::once(t)
             .chain((0..n).map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64))
             .collect();
-        self.needs = reach::needs(plan, doc, &times, self.frame_t, self.view.px as f64);
+        self.needs = reach::needs(plan, doc, &times, self.frame_t, self.view.px as f64, &carried);
         report.mb_samples = n;
         report.mb_split = (0..ng).rev().find(|&g| sampled[g] && live[g]).unwrap_or(0);
         report.mb_once = (0..ng).filter(|&g| !sampled[g] && live[g]).count();
@@ -3109,23 +3321,23 @@ impl Renderer {
                 names.join(" ")
             );
         }
+        let mut pins = vec![false; ng];
         for &g in &pinned {
-            let tex = self.pool.lease(&self.device, active.slot_desc)?;
-            active.raster[g] = Some(Placed {
-                tex,
-                origin: [0.0, 0.0],
-                scale: active.view.px,
-            });
+            pins[g] = true;
         }
         self.mb_frame = Some(MbFrame {
             crosses,
+            pinned: pins,
             span,
             moving: Arc::new(moving),
+            turn: (0..ng).map(|g| (phase[g], carried.pieces(g))).collect(),
         });
         let mut installed = Vec::new();
-        let out = self.motion_blur_phases(active, doc, t, n, span, &phase, &live, &mut installed, list, report);
+        let out = self.motion_blur_phases(active, doc, t, n, span, &carried, &live, &mut installed, list, report);
         self.mb_frame = None;
         self.mb_sample = None;
+        self.mb_times = None;
+        self.mb_pieces.clear();
         self.mb_acc.clear();
         // Pinned textures and averages are this frame's only; they go back
         // to the pool once the next frame is under way.
@@ -3137,6 +3349,66 @@ impl Renderer {
         out
     }
 
+    /// Adds to the groups `here` that are sampled for what they hold those
+    /// that show some of it and meet something else that moves, in a group
+    /// that reads both or on a canvas: averages laid over one another are not
+    /// what is seen where both go. (What reads the last of them runs once, on
+    /// its average: so do a picture's glow and all else that is made of one
+    /// thing that moves, whichever way it is put together again.) A few layers
+    /// that meet are averaged each on its own, as they are in films drawn layer
+    /// by layer ([`MB_SAMPLE_COMPOSITE`]), unless a canvas moves one of them.
+    fn sample_what_meets(&self, plan: &Plan, live: &[bool], here: &mut [bool]) {
+        let ng = plan.groups.len();
+        let drawn = |g: usize| live[g] && !plan.post[g];
+        if !(0..ng).any(|g| drawn(g) && plan.groups[g].kind == GroupKind::Canvas) {
+            return;
+        }
+        let phase = mb_phases(plan, here, live);
+        // (Which of what it reads, and which group that is.)
+        let moving = |g: usize| {
+            plan.groups[g]
+                .textures
+                .iter()
+                .enumerate()
+                .filter_map(|(k, ts)| match *ts {
+                    TexSource::Group(i) if live[i] && phase[i] > 0 => Some((k, i)),
+                    _ => None,
+                })
+        };
+        // The group that all of what moves in each comes from, how many layers
+        // that is, and those groups where too many meet.
+        let mut from = vec![usize::MAX; ng];
+        let mut layers = vec![0usize; ng];
+        let mut meets = vec![false; ng];
+        for g in (0..ng).filter(|&g| drawn(g) && phase[g] > 0) {
+            let mut of: Vec<usize> = moving(g).map(|(_, i)| from[i]).collect();
+            of.sort_unstable();
+            of.dedup();
+            let own = match plan.groups[g].kind {
+                GroupKind::Canvas => self.canvases.movers(plan, g),
+                _ => here[g] as usize,
+            };
+            layers[g] = of.iter().fold(own, |n, &i| n.saturating_add(layers[i]));
+            meets[g] = of.len() + here[g] as usize > 1
+                && (layers[g] >= MB_SAMPLE_COMPOSITE
+                    || moving(g).any(|(k, _)| self.canvases.moves_picture(plan, g, k)));
+            from[g] = match of[..] {
+                [one] if !here[g] => one,
+                _ => g,
+            };
+        }
+        for g in (0..ng).rev().filter(|&g| drawn(g) && phase[g] > 0) {
+            if meets[g] {
+                moving(g).for_each(|(_, i)| meets[i] = true);
+            }
+            let can = matches!(
+                plan.groups[g].kind,
+                GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas | GroupKind::Blur
+            );
+            here[g] |= meets[g] && can;
+        }
+    }
+
     /// The phases of a motion-blurred frame, in order. Returns the output.
     #[allow(clippy::too_many_arguments)]
     fn motion_blur_phases(
@@ -3146,18 +3418,22 @@ impl Renderer {
         t: f64,
         n: u32,
         span: f64,
-        phase: &[u32],
+        carried: &carry::Carried,
         live: &[bool],
         installed: &mut Vec<usize>,
         list: &mut CommandList,
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
         let ng = active.plan.groups.len();
-        let crosses = self.mb_frame.as_ref().map(|f| f.crosses.clone()).unwrap_or_default();
+        let (crosses, turn) = match &self.mb_frame {
+            Some(f) => (f.crosses.clone(), f.turn.clone()),
+            None => Default::default(),
+        };
+        let phase: Vec<u32> = turn.iter().map(|t| t.0).collect();
         let last = phase.iter().copied().max().unwrap_or(0);
         for p in 0..=last {
             if p % 2 == 0 {
-                let only: Vec<bool> = (0..ng).map(|g| phase[g] == p && live[g]).collect();
+                let only: Vec<bool> = (0..ng).map(|g| turn[g] == (p, 1) && live[g]).collect();
                 if only.iter().any(|&o| o) {
                     let pass = Pass {
                         only: Some(&only),
@@ -3165,6 +3441,14 @@ impl Renderer {
                         ..Default::default()
                     };
                     self.encode_groups_masked(active, doc, t, list, report, pass)?;
+                }
+                if p == 0 {
+                    // (Those that are drawn the fewest times first: the others
+                    // may show them.)
+                    for k in carried.counts().into_iter().rev() {
+                        let only: Vec<bool> = (0..ng).map(|g| turn[g] == (0, k) && live[g]).collect();
+                        self.pieces(active, doc, (t, span), carried.times(k).into(), &only, list, report)?;
+                    }
                 }
                 continue;
             }
@@ -3178,20 +3462,30 @@ impl Renderer {
                 }
             }
             let mut only: Vec<bool> = (0..ng).map(|g| phase[g] == p && live[g]).collect();
-            // A stack that nothing else in the wave reads, or is read by,
-            // draws all its samples at once.
+            // A stack or a canvas that nothing else in the wave reads, or is
+            // read by, draws all its samples at once; so does a canvas that
+            // reads some, when all their samples are there.
             let times = sample_times(t, span, n);
+            let mut after = Vec::new();
             for g in (0..ng).rev() {
-                if !only[g] || active.plan.groups[g].kind != GroupKind::Stack {
+                let kind = active.plan.groups[g].kind;
+                if !only[g] || !matches!(kind, GroupKind::Stack | GroupKind::Canvas) {
                     continue;
                 }
                 let reads = |a: usize, b: usize| active.plan.groups[a].textures.contains(&TexSource::Group(b));
-                if (0..ng).any(|k| only[k] && (reads(g, k) || reads(k, g))) {
+                if (0..ng).any(|k| (only[k] || after.contains(&k)) && reads(k, g)) {
+                    continue;
+                }
+                if (0..ng).any(|k| only[k] && reads(g, k)) {
+                    if kind == GroupKind::Canvas && !self.mb_full {
+                        only[g] = false;
+                        after.push(g);
+                    }
                     continue;
                 }
                 only[g] = false;
                 let acc = self.mb_acc[g].take();
-                match self.blur_stack(active, g, doc, &times, list, report, installed) {
+                match self.blur_stack(active, g, doc, &times, &HashMap::new(), list, report, installed) {
                     // (More than the GPU reads at once with all its samples:
                     // it is drawn a sample at a time, with the rest.)
                     Err(RenderError::TooMuchAtOnce(..)) => {
@@ -3204,30 +3498,189 @@ impl Renderer {
             if !only.iter().any(|o| *o) {
                 continue;
             }
-            for s in 0..n {
-                let ts = times[s as usize];
-                self.mb_sample = Some((s, n, t, span));
-                let pass = Pass {
-                    only: Some(&only),
-                    keep_bounds: true,
-                    ..Default::default()
-                };
-                let r = self.encode_groups_masked(active, doc, ts, list, report, pass);
-                self.mb_sample = None;
-                r?;
-            }
-            for g in 0..ng {
-                if let Some(acc) = self.mb_acc[g].take() {
-                    self.encoding = Some(g);
-                    self.mb_install(active, g, acc, n, t, list, installed)?;
-                }
-            }
+            self.wave(active, doc, (t, span), &times, only, after, list, report, installed)?;
         }
         Ok(placed_output(active, ng - 1))
     }
 
-    /// Draws stack `gi` averaged over `times`, in a texture that is the
-    /// frame's only.
+    /// Draws the groups `only` at each of `times`, and keeps what others read
+    /// of that until the frame is done.
+    #[allow(clippy::too_many_arguments)]
+    fn pieces(
+        &mut self,
+        active: &mut Active,
+        doc: &Document,
+        (t, span): (f64, f64),
+        times: Arc<[f64]>,
+        only: &[bool],
+        list: &mut CommandList,
+        report: &mut FrameReport,
+    ) -> Result<(), RenderError> {
+        let crosses = |g: usize| self.mb_frame.as_ref().is_some_and(|f| f.crosses[g]);
+        let from: Vec<usize> = (0..only.len()).filter(|&g| only[g] && crosses(g)).collect();
+        let mut kept = Kept::default();
+        self.mb_spots = self.spots(&active.plan, doc, only, &active.bounds, shutter(t, span))?;
+        for (s, &at) in times.iter().enumerate() {
+            self.mb_sample = Some((s as u32, times.len() as u32, t, span));
+            self.mb_times = Some(times.clone());
+            let pass = Pass {
+                only: Some(only),
+                keep_bounds: true,
+                ..Default::default()
+            };
+            let drawn = self.encode_groups_masked(active, doc, at, list, report, pass);
+            (self.mb_sample, self.mb_times) = (None, None);
+            drawn?;
+            self.keep_sample(active, &from, only, s + 1 == times.len(), t, &mut kept, list)?;
+        }
+        self.mb_release.append(&mut kept.back);
+        self.mb_pieces.extend(kept.samples);
+        Ok(())
+    }
+
+    /// Runs the groups `only` of a wave at every sample, and averages those
+    /// that are read later. `after`: canvases that read them, and draw all
+    /// their samples at once when those are there.
+    #[allow(clippy::too_many_arguments)]
+    fn wave(
+        &mut self,
+        active: &mut Active,
+        doc: &Document,
+        (t, span): (f64, f64),
+        times: &[f64],
+        mut only: Vec<bool>,
+        mut after: Vec<usize>,
+        list: &mut CommandList,
+        report: &mut FrameReport,
+        installed: &mut Vec<usize>,
+    ) -> Result<(), RenderError> {
+        let ng = only.len();
+        let n = times.len() as u32;
+        // What those read of the wave: it lasts until they are drawn.
+        let mut from: Vec<usize> = (0..ng)
+            .filter(|&k| {
+                let reads = |g: &usize| active.plan.groups[*g].textures.contains(&TexSource::Group(k));
+                only[k] && after.iter().any(reads)
+            })
+            .collect();
+        if let Some(f) = &mut self.mb_frame {
+            from.iter().for_each(|&k| f.crosses[k] = true);
+        }
+        let mut kept = Kept::default();
+        self.mb_spots = self.spots(&active.plan, doc, &only, &active.bounds, shutter(t, span))?;
+        let mut s = 0;
+        while s < n {
+            let run = |this: &mut Self, active: &mut Active, only: &[bool], list: &mut CommandList, report: &mut _| {
+                this.mb_sample = Some((s, n, t, span));
+                let pass = Pass {
+                    only: Some(only),
+                    keep_bounds: true,
+                    ..Default::default()
+                };
+                let r = this.encode_groups_masked(active, doc, times[s as usize], list, report, pass);
+                this.mb_sample = None;
+                r.map(drop)
+            };
+            run(self, active, &only, list, report)?;
+            // (Those that show too much of the frame, or too many: a sample
+            // at a time after all, with the rest.)
+            if s == 0 && self.area_of(active, &from) * n as f64 > MB_KEPT {
+                let these: Vec<bool> = (0..ng).map(|g| after.contains(&g)).collect();
+                run(self, active, &these, list, report)?;
+                after.drain(..).for_each(|g| only[g] = true);
+                from.clear();
+            }
+            self.keep_sample(active, &from, &only, s + 1 == n, t, &mut kept, list)?;
+            s += 1;
+        }
+        for g in after {
+            let own: HashMap<usize, Vec<Placed>> = active.plan.groups[g]
+                .textures
+                .iter()
+                .enumerate()
+                .filter_map(|(k, ts)| match ts {
+                    TexSource::Group(s) => Some((k, kept.samples.get(s)?.clone())),
+                    _ => None,
+                })
+                // (One that is the same at all of them is one picture.)
+                .filter(|(_, all)| all.iter().any(|p| p.tex.id() != all[0].tex.id()))
+                .collect();
+            self.mb_acc[g] = None;
+            self.blur_stack(active, g, doc, times, &own, list, report, installed)?;
+        }
+        for tex in kept.back {
+            self.pool.give_back(tex);
+        }
+        for g in 0..ng {
+            if let Some(acc) = self.mb_acc[g].take() {
+                self.encoding = Some(g);
+                self.mb_install(active, g, acc, n, t, list, installed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many frames the outputs of the groups `from` are large, together.
+    fn area_of(&self, active: &Active, from: &[usize]) -> f64 {
+        let area = |g: &usize| {
+            let d = placed_output(active, *g).tex.desc();
+            d.width as f64 * d.height as f64
+        };
+        from.iter().map(area).sum::<f64>() / (self.view.w as f64 * self.view.h as f64)
+    }
+
+    /// Keeps what the groups `from` show now, at a sample, for what reads all
+    /// samples at once. `only`: the groups that are drawn at each.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_sample(
+        &mut self,
+        active: &mut Active,
+        from: &[usize],
+        only: &[bool],
+        last: bool,
+        t: f64,
+        kept: &mut Kept,
+        list: &mut CommandList,
+    ) -> Result<(), RenderError> {
+        let mut here: HashMap<usize, Placed> = HashMap::new();
+        for &g in from {
+            let mut f = g;
+            while let Some(src) = active.alias[f] {
+                f = src;
+            }
+            if !here.contains_key(&f) {
+                let now = placed_output(active, f);
+                let own = active.raster[f].is_some() && !active.borrowed[f];
+                let p = match own {
+                    // (Drawn afresh at the next sample, into another.)
+                    true if only[f] && !last => {
+                        active.raster[f] = None;
+                        active.drawn[f] = 0;
+                        active.cache[f] = None;
+                        kept.back.push(now.tex.clone());
+                        now
+                    }
+                    true => now,
+                    // (Another group draws there before long.)
+                    false => {
+                        let d = now.tex.desc();
+                        let tex = self.pool.lease(&self.device, d)?;
+                        let p = [t as f32, 1.0, d.width as f32, d.height as f32];
+                        list.dispatch(&self.kernels.utility("k_copy"), &tex, &[&now.tex], &p);
+                        kept.back.push(tex.clone());
+                        Placed { tex, ..now }
+                    }
+                };
+                here.insert(f, p);
+            }
+            kept.samples.entry(g).or_default().push(here[&f].clone());
+        }
+        Ok(())
+    }
+
+    /// Draws stack (or canvas) `gi` averaged over `times`, in a texture that
+    /// is the frame's only. `own`: a canvas's inputs that are another picture
+    /// at each of them.
     #[allow(clippy::too_many_arguments)]
     fn blur_stack(
         &mut self,
@@ -3235,6 +3688,7 @@ impl Renderer {
         gi: usize,
         doc: &Document,
         times: &[f64],
+        own: &HashMap<usize, Vec<Placed>>,
         list: &mut CommandList,
         report: &mut FrameReport,
         installed: &mut Vec<usize>,
@@ -3254,30 +3708,73 @@ impl Renderer {
                 },
             })
             .collect();
+        let mut own = own.clone();
+        own.extend(self.pieces_of(&active.plan, gi));
         let last = gi + 1 == active.plan.groups.len();
         let region = self.needs.region(gi).filter(|_| !last).map(|r| Region::on_grid(r, px));
-        let tex = self
-            .pool
-            .lease(&self.device, region.map_or(active.slot_desc, |r| r.desc()))?;
-        let bounds = self.encode_stack(
-            &active.plan,
-            gi,
-            &inputs,
-            &active.bounds,
-            region,
-            doc,
-            stack_draw::Run::All(times),
-            &tex,
-            list,
-        )?;
-        report.kernels_run += 1;
-        let placed = Placed {
-            tex,
-            origin: region.map_or([0.0, 0.0], |r| r.origin(px)),
-            scale: px,
+        let run = stack_draw::Run::All(times);
+        let (plan, bounds) = (&active.plan, &active.bounds);
+        let (placed, bounds) = match plan.groups[gi].kind {
+            GroupKind::Canvas => {
+                let onto = match last {
+                    true => canvas::Onto::Frame(self.pool.lease(&self.device, active.slot_desc)?),
+                    false => canvas::Onto::Own(None),
+                };
+                self.encode_canvas(plan, gi, &inputs, &own, bounds, region, doc, run, onto, list)?
+            }
+            _ => {
+                let tex = self
+                    .pool
+                    .lease(&self.device, region.map_or(active.slot_desc, |r| r.desc()))?;
+                let b = self.encode_stack(plan, gi, &inputs, bounds, region, doc, run, &tex, list)?;
+                let origin = region.map_or([0.0, 0.0], |r| r.origin(px));
+                (Placed { tex, origin, scale: px }, b)
+            }
         };
+        let bounds = match self.needs.cut(gi) {
+            Some(r) => {
+                self.cut_off(&placed, r, times[0], list);
+                intersect(bounds, r)
+            }
+            None => bounds,
+        };
+        report.kernels_run += 1;
         self.install(active, gi, placed, bounds, installed);
         self.time_group(&active.plan, gi, list)
+    }
+
+    /// Clears what `p` holds right of or below `r` (frame px): its texture has
+    /// more room.
+    fn cut_off(&self, p: &Placed, r: ops::Rect, t: f64, list: &mut CommandList) {
+        let k = self.kernels.utility("k_clear_part");
+        let d = p.tex.desc();
+        let end = |k: usize, size: u32| {
+            let at = ((r[k + 2] - p.origin[k] as f64) / p.scale as f64).ceil();
+            at.clamp(0.0, size as f64) as u32
+        };
+        let (x, y) = (end(0, d.width), end(1, d.height));
+        for (from, size) in [((x, 0), (d.width - x, d.height)), ((0, y), (x, d.height - y))] {
+            if size.0 == 0 || size.1 == 0 {
+                continue;
+            }
+            let mut params = whole(&p.tex, t).to_vec();
+            params.extend([from.0 as f32, from.1 as f32]);
+            let b = Bindings {
+                grid: Some(size),
+                threadgroup: Some((16, 16)),
+                ..Default::default()
+            };
+            list.dispatch_ex(&k, &p.tex, &[], &params, b);
+        }
+    }
+
+    /// The inputs of group `gi` that were drawn a few times in this frame.
+    fn pieces_of(&self, plan: &Plan, gi: usize) -> HashMap<usize, Vec<Placed>> {
+        let of = |(k, ts): (usize, &TexSource)| match ts {
+            TexSource::Group(s) => Some((k, self.mb_pieces.get(s)?.clone())),
+            _ => None,
+        };
+        plan.groups[gi].textures.iter().enumerate().filter_map(of).collect()
     }
 
     /// Adds the output of sampled group `gi` (as its readers see it now) to
@@ -3288,6 +3785,7 @@ impl Renderer {
         gi: usize,
         out: Placed,
         bounds: ops::Rect,
+        kind: GroupKind,
         doc: &Document,
         list: &mut CommandList,
     ) -> Result<(), RenderError> {
@@ -3313,11 +3811,12 @@ impl Renderer {
         // running sum over the frame and wherever else they are read; small
         // ones (a word) are copied and summed over their union at the end.
         let d = out.tex.desc();
+        // Drawn elsewhere than the frame, or only where a canvas draws
+        // anything (each sample in the same place): a sum on its own grid.
+        let canvas = kind == GroupKind::Canvas;
+        let apart = (canvas || self.needs.region(gi).is_some()) && (d.width, d.height) != (frame.width, frame.height);
         let large = out.scale == self.view.px
-            && d.width as u64 * d.height as u64 * 4 >= frame.width as u64 * frame.height as u64;
-        // Drawn elsewhere than the frame (each sample in the same place): a
-        // sum on its own grid.
-        let apart = self.needs.region(gi).is_some() && (d.width, d.height) != (frame.width, frame.height);
+            && (canvas || d.width as u64 * d.height as u64 * 4 >= frame.width as u64 * frame.height as u64);
         if acc.sum.is_some() || (large && acc.stash.is_empty()) {
             // The texels (of the view's grid) the sample covers, and those
             // of them anything reads: a part drawn around (0, 0) for a blur
@@ -3344,32 +3843,38 @@ impl Renderer {
                 (false, None) => meet(mine, in_frame),
             };
             let first = acc.sum.is_none();
+            let bucket = |v: i64| (v.max(1) as u32).div_ceil(RASTER_BUCKET) as i64 * RASTER_BUCKET as i64;
+            let stepped = |r: [i64; 4]| [r[0], r[1], r[0] + bucket(r[2] - r[0]), r[1] + bucket(r[3] - r[1])];
+            let nothing = |r: [i64; 4]| r[0] >= r[2] || r[1] >= r[3];
             let cover = match (&acc.sum, apart) {
                 (Some(_), _) => acc.cover,
                 (None, true) => mine,
+                // (Not the frame, too, for what a camera shows from far
+                // outside.)
+                (None, false) if !nothing(want) && nothing(meet(want, in_frame)) => {
+                    let most = reach::nine_frames([in_frame[2], in_frame[3]]);
+                    stepped(reach::held(want, in_frame, most))
+                }
                 (None, false) => in_frame,
             };
-            // (No wider than a raster: a sum is a texture too.)
-            let most = MAX_RASTER;
-            let want = [
-                want[0].max(cover[2] - most),
-                want[1].max(cover[3] - most),
-                want[2].min(cover[0] + most),
-                want[3].min(cover[1] + most),
+            // (No more than a raster: a sum is a texture too.)
+            let all = [
+                cover[0].min(want[0]),
+                cover[1].min(want[1]),
+                cover[2].max(want[2]),
+                cover[3].max(want[3]),
             ];
-            let wider = want[0] < want[2] && want[1] < want[3] && meet(cover, want) != want;
+            let most = reach::nine_frames([in_frame[2], in_frame[3]]);
+            let want = meet(want, reach::held(all, cover, most));
+            let wider = !nothing(want) && meet(cover, want) != want;
             let cover = match wider {
                 false => cover,
-                true => {
-                    let u = [
-                        cover[0].min(want[0]),
-                        cover[1].min(want[1]),
-                        cover[2].max(want[2]),
-                        cover[3].max(want[3]),
-                    ];
-                    let bucket = |v: i64| (v.max(1) as u32).div_ceil(RASTER_BUCKET) as i64 * RASTER_BUCKET as i64;
-                    [u[0], u[1], u[0] + bucket(u[2] - u[0]), u[1] + bucket(u[3] - u[1])]
-                }
+                true => stepped([
+                    cover[0].min(want[0]),
+                    cover[1].min(want[1]),
+                    cover[2].max(want[2]),
+                    cover[3].max(want[3]),
+                ]),
             };
             let desc = TextureDesc {
                 width: (cover[2] - cover[0]) as u32,
@@ -3564,6 +4069,29 @@ impl Renderer {
         Ok(())
     }
 
+    /// Where each node's output lands in the frame: the transforms after it
+    /// (along its last consumer), at the frame's time.
+    fn down(&self, plan: &Plan, doc: &Document, t: f64) -> Vec<Option<ops::Affine>> {
+        let mut down: Vec<Option<ops::Affine>> = vec![None; plan.nodes.len()];
+        if let Some(last) = down.last_mut() {
+            *last = Some(ops::Affine::IDENTITY);
+        }
+        for (i, pn) in plan.nodes.iter().enumerate().rev() {
+            let Some(d) = down[i] else { continue };
+            let d = match (
+                pn.def.name == "transform" && !plan.stacked[i],
+                local_time(pn, self.at(t)),
+            ) {
+                (true, (t, true)) => d.mul(ops::transform_affine(&doc.nodes[&pn.id], &doc.format, t)),
+                _ => d,
+            };
+            for &c in &pn.inputs {
+                down[c].get_or_insert(d);
+            }
+        }
+        down
+    }
+
     /// How far (px) the fastest moving layer travels over the shutter
     /// [t0, t1], which sets how many samples an adaptive motion blur takes.
     /// A vector layer (of a group `shown` now) is measured on its bounds at
@@ -3596,24 +4124,7 @@ impl Renderer {
         if !plan.groups.iter().any(drawn) && !(0..n).any(measured) {
             return 0.0;
         }
-        // Where each node's output lands in the frame: the transforms after
-        // it (along its last consumer), at the frame's time.
-        let mut down: Vec<Option<ops::Affine>> = vec![None; n];
-        if n > 0 {
-            down[n - 1] = Some(ops::Affine::IDENTITY);
-        }
-        for i in (0..n).rev() {
-            let Some(d) = down[i] else { continue };
-            let pn = &plan.nodes[i];
-            let d = if pn.def.name == "transform" && !plan.stacked[i] && local_time(pn, tm).1 {
-                d.mul(affine_of(i, tm))
-            } else {
-                d
-            };
-            for &c in &pn.inputs {
-                down[c].get_or_insert(d);
-            }
-        }
+        let down = self.down(plan, doc, tm);
         let down = |i: usize| down[i].unwrap_or(ops::Affine::IDENTITY);
         let corners = |b: ops::Rect| [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])];
         let bbox = |pts: [(f64, f64); 4]| {
@@ -3634,6 +4145,14 @@ impl Renderer {
             .then_some(r)
         };
         let mut chained = vec![false; n];
+        // (A canvas measures what it shows, with what moves it.)
+        for &ti in plan
+            .groups
+            .iter()
+            .flat_map(|g| g.canvas.iter().flat_map(|c| &c.transforms))
+        {
+            chained[ti] = true;
+        }
         let mut most = 0.0f64;
         for (gi, g) in plan.groups.iter().enumerate() {
             let Some(rc) = g.raster.as_ref() else { continue };
@@ -3758,6 +4277,11 @@ impl Renderer {
                 false if !now[i] => continue,
                 _ => {}
             }
+            // (Looked at already, with what moves it.)
+            if pn.def.form == ops::Form::Canvas {
+                moving[i] = self.canvases.moves(i);
+                continue;
+            }
             // Simulations step on the first sample (as seeks replay them),
             // so they stay with the sampled groups.
             if pn.def.form == ops::Form::Sim {
@@ -3870,12 +4394,81 @@ impl Renderer {
         self.facts = Arc::new(Facts::of(plan, doc, seen));
     }
 
+    /// Whether every layer stays a node of its own in the plan, instead of
+    /// whole scenes being drawn in one go (default: no). What asks about
+    /// single layers once a frame is drawn needs that: where one is, what is
+    /// at a point.
+    pub fn set_whole(&mut self, on: bool) {
+        if self.whole == on {
+            return;
+        }
+        self.whole = on;
+        // (What is planned for each way stays.)
+        let other = &mut self.other;
+        std::mem::swap(&mut self.active, &mut other.active);
+        std::mem::swap(&mut self.seen_revision, &mut other.seen_revision);
+        std::mem::swap(&mut self.laid, &mut other.laid);
+        std::mem::swap(&mut self.facts, &mut other.facts);
+        self.canvases.forget();
+        if let Some((_, l)) = &self.laid {
+            self.canvases.list = l.canvases.clone();
+        }
+    }
+
+    /// Whether nobody else draws the film (default: yes). A frame that doesn't
+    /// fit into the GPU's memory when its scenes are drawn in one go is then
+    /// drawn layer by layer, which needs less but may round otherwise.
+    pub fn set_alone(&mut self, alone: bool) {
+        self.alone = alone;
+    }
+
     /// Whether shapes are drawn in stacks (default), or each into a texture
     /// of its own: a reference for checking the two draw the same.
     pub fn set_stacks(&mut self, on: bool) {
         self.stacks.wanted = on;
         self.active = None;
         self.seen_revision = None;
+        self.other = Other::default();
+    }
+
+    /// The GPU memory one pass over a canvas may use (bytes): what needs more
+    /// is drawn in bands, which look the same.
+    pub fn set_canvas_scratch(&mut self, bytes: u64) {
+        self.canvases.painter.scratch = Some(bytes);
+    }
+
+    /// Whether what is in each tile of a canvas is worked out before it is
+    /// painted (default), or at each of its texels: a reference for checking
+    /// the two paint the same.
+    pub fn set_canvas_steps(&mut self, on: bool) {
+        self.canvases.painter.plain = !on;
+    }
+
+    /// Whether the layers of a canvas that go as one are drawn once and moved
+    /// even where that saves little (default: no): so they are in small frames,
+    /// too, to check that nobody could tell.
+    pub fn set_canvas_plates(&mut self, always: bool) {
+        self.canvases.plates_always = always;
+    }
+
+    /// Bytes of pictures a canvas may copy, past those a kernel can read as
+    /// textures: a frame that needs more is drawn layer by layer.
+    pub fn set_canvas_copies(&mut self, bytes: u64) {
+        self.canvases.painter.copies_most = Some(bytes);
+    }
+
+    /// The fewest lines of outlines and texels of soft shapes the GPU keeps
+    /// room for, for all canvases together: past what they hold, they are put
+    /// in anew, which looks the same.
+    pub fn set_canvas_heap(&mut self, least: usize) {
+        self.canvases.painter.least = Some(least);
+    }
+
+    /// How wide and tall (texels) the picture may be that soft shapes of
+    /// canvases are kept in: a frame whose blur steps have more of them at once
+    /// is drawn a step at a time.
+    pub fn set_canvas_softs(&mut self, widest: u32) {
+        self.canvases.painter.widest = Some(widest);
     }
 
     /// The GPU memory one pass over a stack may use (bytes): what needs more
@@ -3900,7 +4493,8 @@ impl Renderer {
         list: &mut CommandList,
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
-        self.needs = reach::needs(&active.plan, doc, &[t], self.frame_t, self.view.px as f64);
+        let px = self.view.px as f64;
+        self.needs = reach::needs(&active.plan, doc, &[t], self.frame_t, px, &carry::Carried::default());
         self.encode_groups_masked(active, doc, t, list, report, Pass::default())
     }
 
@@ -3930,6 +4524,7 @@ impl Renderer {
             slot_groups,
             slot_desc,
             view: _,
+            fonts: _,
             group_used,
             cache,
             raster,
@@ -3939,6 +4534,7 @@ impl Renderer {
             bounds,
             low_readers,
             fine,
+            filled,
         } = active;
         self.ran.clear();
         self.ran.resize(plan.groups.len(), false);
@@ -3950,12 +4546,15 @@ impl Renderer {
         // windows, and everything only they use) is skipped.
         let live = match only {
             Some(m) => m.to_vec(),
-            None if self.no_skip => live_groups(plan, when),
+            None if self.no_skip => live_groups(plan, when, &mut |i| self.canvases.shows(plan, doc, i)),
             None => {
                 self.learn(plan, doc);
-                live_shown(plan, &self.facts, when.frame, &[when.t])
+                live_shown(plan, &self.facts, when.frame, &[when.t], &mut |i| {
+                    self.canvases.shows(plan, doc, i)
+                })
             }
         };
+        self.canvases.failure()?;
         let last = target.unwrap_or(plan.groups.len() - 1);
         // Live groups' slots get textures before anything reads them.
         for (gi, g) in plan.groups.iter().enumerate() {
@@ -3970,8 +4569,16 @@ impl Renderer {
             // Vector layers, blurs and particles always draw into textures
             // of their own size: a still one's slot of its own (two for a
             // soft-edged path) held a frame's texels that nothing wrote.
-            let own = gi != last && matches!(g.kind, GroupKind::Raster | GroupKind::Blur | GroupKind::Particles);
+            let own = gi != last && draws_apart(g);
             if s >= slots.len() || apart || own {
+                continue;
+            }
+            // (One that may be small takes its slot when it turns out not to
+            // be; what a still one drew there stays.)
+            if may_draw_apart(g) {
+                if cache[gi].is_some() && raster[gi].is_none() {
+                    slot_used[s] = self.frame_no;
+                }
                 continue;
             }
             slot_used[s] = self.frame_no;
@@ -3984,7 +4591,7 @@ impl Renderer {
             }
         }
         let px = self.view.px;
-        let placed_of = |raster: &Vec<Option<Placed>>, alias: &Vec<Option<usize>>, mut gi: usize| -> Placed {
+        let placed_of = |slots: &[Texture], raster: &[Option<Placed>], alias: &[Option<usize>], mut gi: usize| {
             while let Some(src) = alias[gi] {
                 gi = src;
             }
@@ -4010,9 +4617,9 @@ impl Renderer {
             // Motion blur: the group before, as its readers see it, joins
             // its average (before anything later can write its slot).
             if collect && gi > 0 && live[gi - 1] && self.mb_acc[gi - 1].is_some() {
-                let out = placed_of(raster, alias, gi - 1);
+                let out = placed_of(slots, raster, alias, gi - 1);
                 self.encoding = Some(gi - 1);
-                self.mb_collect(gi - 1, out, content[gi - 1], doc, list)?;
+                self.mb_collect(gi - 1, out, content[gi - 1], plan.groups[gi - 1].kind, doc, list)?;
             }
             early.settle(raster, borrowed);
             if gi > 0 {
@@ -4037,7 +4644,7 @@ impl Renderer {
                         origin: [0.0, 0.0],
                         scale: px,
                     }),
-                    TexSource::Group(s) => inputs.push(placed_of(raster, alias, *s)),
+                    TexSource::Group(s) => inputs.push(placed_of(slots, raster, alias, *s)),
                     TexSource::Resource(src) => {
                         let user = g.nodes.iter().map(|&n| &plan.nodes[n]).find(|n| n.variant == *src);
                         // Under motion blur, footage and image sequences hold
@@ -4078,18 +4685,33 @@ impl Renderer {
             // Where a fused group draws, when that is not the frame: only
             // where it has content, unless motion blur averages it (its
             // samples then share one region).
+            let mut cropped = false;
+            let averaged = collect && self.mb_acc.get(gi).is_some_and(Option::is_some);
+            let holds = |i: usize| holds(g, i, &inputs, content);
             let region = match self.needs.region(gi) {
                 Some(r) if g.kind == GroupKind::Fused && g.coarse.is_none() && gi != last => {
-                    let r = match self.mb_frame {
-                        Some(_) => r,
-                        None => intersect(
-                            r,
-                            subtree_bounds(plan, g, g.root, doc, when, &inputs, &res_info, &content),
-                        ),
+                    let r = match averaged {
+                        true => self.mb_spots[gi].map_or(r, |b| intersect(r, b)),
+                        false => intersect(r, subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds)),
                     };
                     Some(Region::on_grid(r, px))
                 }
-                Some(r) if g.kind == GroupKind::Stack && gi != last => Some(Region::on_grid(r, px)),
+                Some(r) if matches!(g.kind, GroupKind::Stack | GroupKind::Canvas) && gi != last => {
+                    Some(Region::on_grid(r, px))
+                }
+                // Within the frame: as much of it as it has content in, when
+                // that is much less than all.
+                None if may_draw_apart(g) && gi != last && !self.no_framed => {
+                    let b = subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds);
+                    let b = match self.needs.get(gi).copied().flatten() {
+                        // (A still one is drawn once, wherever it is read.)
+                        Some(n) if !g.is_static => intersect(b, n),
+                        _ => b,
+                    };
+                    let r = Region::part_of_frame(b, self.view);
+                    cropped = r.is_some();
+                    r
+                }
                 _ => None,
             };
 
@@ -4128,7 +4750,7 @@ impl Renderer {
                             self.scratch.push(on as u8 as f32);
                         }
                         if ops::guarded(pn.def) {
-                            let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &inputs, &res_info, &content);
+                            let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &res_info, &holds);
                             self.scratch.extend(b.map(|v| v as f32));
                         }
                         if let Some(tables) = &pn.tables {
@@ -4162,7 +4784,7 @@ impl Renderer {
                     if !on {
                         continue;
                     }
-                    let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &inputs, &res_info, &content);
+                    let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &res_info, &holds);
                     if b[0] >= b[2] || b[1] >= b[3] {
                         continue;
                     }
@@ -4210,7 +4832,7 @@ impl Renderer {
             match g.kind {
                 GroupKind::Fused => {
                     content[gi] = intersect(
-                        subtree_bounds(plan, g, g.root, doc, when, &inputs, &res_info, &content),
+                        subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds),
                         region.map_or(frame_rect, |r| r.rect(px)),
                     )
                 }
@@ -4218,7 +4840,7 @@ impl Renderer {
                     content[gi] = raster[gi].as_ref().map_or(ops::EMPTY, extent);
                 }
                 GroupKind::Render3D | GroupKind::Sim => content[gi] = frame_rect,
-                GroupKind::Stack => content[gi] = region.map_or(frame_rect, |r| r.rect(px)),
+                GroupKind::Stack | GroupKind::Canvas => content[gi] = filled[gi],
                 _ => {}
             }
 
@@ -4243,7 +4865,7 @@ impl Renderer {
                             return p.scale == px;
                         }
                         // (A texture of its own given back already.)
-                        if draws_apart(&plan.groups[f]) {
+                        if draws_apart(&plan.groups[f]) || early.gone[f] {
                             return false;
                         }
                         if crossing {
@@ -4256,11 +4878,11 @@ impl Renderer {
                             .unwrap_or(gi);
                         !(gi + 1..=last_use).any(|k| plan.groups[k].output == slot)
                     });
-                // What reads this one reads the source's texture. (A later
-                // phase reads the average of one that is sampled.)
+                // What reads this one reads the source's texture. (Of one that
+                // is sampled a later phase reads the average, but what draws
+                // all samples at once keeps each: see `keep_sample`.)
                 if let Some(src) = alias[gi] {
-                    let later = crossing && self.mb_sample.is_none();
-                    early.reads_through(src, gi, false, later, alias);
+                    early.reads_through(src, gi, false, crossing, alias);
                 }
                 if let Some(src) = alias[gi] {
                     if std::env::var_os("ULTRAFAST_DEBUG_ALIAS").is_some() {
@@ -4346,14 +4968,19 @@ impl Renderer {
                     need
                 };
                 let holds = spread.grow(src);
-                let room = reach::source_reach(spread.reach(), self.view.px as f64);
-                let window = reach::window(ask, spread.reach(), room, Some(holds), &doc.format);
+                let of = match g.textures[0] {
+                    TexSource::Group(s) => Some(plan.groups[s].kind),
+                    _ => None,
+                };
+                let pxd = self.view.px as f64;
+                let (window, _) = reach::window(ask, spread.reach(), of, Some(holds), &doc.format, pxd);
                 (src, intersect(holds, window), spread)
             });
             if g.is_static {
                 let mut ids: Vec<usize> = inputs.iter().map(|p| p.tex.id()).collect();
                 if let Some(r) = region {
                     ids.extend([r.x as usize, r.y as usize, r.w as usize, r.h as usize]);
+                    ids.extend(self.needs.cut(gi).into_iter().flatten().map(|v| v.to_bits() as usize));
                 }
                 if let Some((_, r, _)) = spread {
                     use std::hash::{Hash, Hasher};
@@ -4373,7 +5000,7 @@ impl Renderer {
                 if g.kind == GroupKind::Render3D {
                     ids.push(scene_key(plan, g, doc, when) as usize);
                 }
-                if g.kind == GroupKind::Stack {
+                if matches!(g.kind, GroupKind::Stack | GroupKind::Canvas) {
                     ids.extend([doc.instance as usize, doc.revision as usize]);
                 }
                 let upstream_ran = g
@@ -4411,8 +5038,8 @@ impl Renderer {
                     && *i == ids
                 {
                     report.groups_cached += 1;
-                    if matches!(g.kind, GroupKind::Raster | GroupKind::Blur) {
-                        content[gi] = extent(&placed_of(raster, alias, gi));
+                    if g.kind != GroupKind::Fused {
+                        content[gi] = filled[gi];
                     }
                     continue;
                 }
@@ -4435,7 +5062,7 @@ impl Renderer {
                     let m = lit.as_ref().map_or(0.0, |l| l.margin(texel as f64));
                     let need = need.map(|r| [r[0] - m, r[1] - m, r[2] + m, r[3] + m]);
                     let past = lit.as_ref().map_or(0.0, light::Paint::past);
-                    let region = self.raster_region(&geo, need, m, past, texel);
+                    let region = self.raster_region(&geo, need, past, texel);
                     // The same geometry in the same paint over the same
                     // region as last time: its texture still holds it (text
                     // that has settled, shapes between keys, motion-blur
@@ -4449,11 +5076,8 @@ impl Renderer {
                         }
                         h.finish() | 1
                     };
-                    if drawn[gi] == paint
-                        && !self.no_skip
-                        && let Some(p) = &raster[gi]
-                    {
-                        content[gi] = extent(p);
+                    if drawn[gi] == paint && !self.no_skip && raster[gi].is_some() {
+                        content[gi] = filled[gi];
                         report.groups_cached += 1;
                         continue;
                     }
@@ -4603,12 +5227,34 @@ impl Renderer {
                             raster[gi] = Some(src);
                             borrowed[gi] = true;
                             if let Some(TexSource::Group(from)) = g.textures.first() {
-                                let later = crossing && self.mb_sample.is_none();
-                                early.reads_through(*from, gi, true, later, alias);
+                                early.reads_through(*from, gi, true, crossing, alias);
                             }
                         }
                         content[gi] = src_bounds;
                     }
+                }
+                GroupKind::Canvas => {
+                    let times = match (&self.mb_times, self.mb_sample) {
+                        (Some(times), _) => times.to_vec(),
+                        (None, Some((_, n, tc, span))) => sample_times(tc, span, n),
+                        (None, None) => vec![t],
+                    };
+                    let run = match self.mb_sample {
+                        Some((s, ..)) => stack_draw::Run::One(&times, s as usize),
+                        None => stack_draw::Run::All(&times),
+                    };
+                    let onto = match gi == last {
+                        true => canvas::Onto::Frame(slots[g.output].clone()),
+                        false => canvas::Onto::Own(raster[gi].take()),
+                    };
+                    let own = self.pieces_of(plan, gi);
+                    let (placed, b) =
+                        self.encode_canvas(plan, gi, &inputs, &own, content, region, doc, run, onto, list)?;
+                    if gi != last {
+                        raster[gi] = Some(placed);
+                    }
+                    content[gi] = b;
+                    report.kernels_run += 1;
                 }
                 GroupKind::Fused | GroupKind::Stack => 'draw: {
                     // A group pinned for this frame (motion blur), or drawn
@@ -4646,11 +5292,29 @@ impl Renderer {
                         }),
                         (None, held) => held,
                     };
+                    if raster[gi].is_none() && self.mb_frame.as_ref().is_some_and(|f| f.pinned[gi]) {
+                        raster[gi] = Some(Placed {
+                            tex: self.pool.lease(&self.device, *slot_desc)?,
+                            origin: [0.0, 0.0],
+                            scale: px,
+                        });
+                    }
                     let out = &match &raster[gi] {
                         Some(p) => p.tex.clone(),
-                        None => slots[g.output].clone(),
+                        None => {
+                            let s = g.output;
+                            slot_used[s] = self.frame_no;
+                            if !resident[s] {
+                                slots[s] = self.pool.lease(&self.device, *slot_desc)?;
+                                resident[s] = true;
+                                for &w in slot_groups[s].iter().filter(|&&w| w != gi) {
+                                    cache[w] = None;
+                                }
+                            }
+                            slots[s].clone()
+                        }
                     };
-                    if g.kind == GroupKind::Stack {
+                    if g.kind != GroupKind::Fused {
                         let times = match self.mb_sample {
                             Some((_, n, tc, span)) => sample_times(tc, span, n),
                             None => vec![t],
@@ -4659,8 +5323,17 @@ impl Renderer {
                             Some((s, ..)) => stack_draw::Run::One(&times, s as usize),
                             None => stack_draw::Run::All(&times),
                         };
-                        let b = self.encode_stack(plan, gi, &inputs, &content[..], region, doc, run, out, list)?;
-                        content[gi] = intersect(b, content[gi]);
+                        let b = self.encode_stack(plan, gi, &inputs, content, region, doc, run, out, list)?;
+                        let b = intersect(b, region.map_or(frame_rect, |r| r.rect(px)));
+                        content[gi] = b;
+                        report.kernels_run += 1;
+                        break 'draw;
+                    }
+                    // (Nothing of it shows, whatever its kernel would make of a
+                    // layer without any size.)
+                    let [x0, y0, x1, y1] = content[gi];
+                    if x0 >= x1 || y0 >= y1 {
+                        list.dispatch(&self.kernels.utility("k_clear"), out, &[], &whole(out, t));
                         report.kernels_run += 1;
                         break 'draw;
                     }
@@ -4693,8 +5366,26 @@ impl Renderer {
                             report.kernels_run += 1;
                         }
                         KernelState::Pending => {
-                            let left_out =
-                                self.encode_fallback(plan, gi, &inputs, out, region, doc, t, list, &res_info)?;
+                            let left_out = match region.filter(|_| cropped) {
+                                None => {
+                                    self.encode_fallback(plan, gi, &inputs, out, region, doc, t, list, &res_info)?
+                                }
+                                // (Its parts one by one, which may lie anywhere,
+                                // then as much of them as it shows.)
+                                Some(r) => {
+                                    let all = self.pool.lease(&self.device, *slot_desc)?;
+                                    let left_out =
+                                        self.encode_fallback(plan, gi, &inputs, &all, None, doc, t, list, &res_info)?;
+                                    let src = Placed {
+                                        tex: all.clone(),
+                                        origin: r.origin(px).map(|v| -v),
+                                        scale: px,
+                                    };
+                                    self.copy_placed(&src, out, doc, t, list)?;
+                                    self.pool.give_back(all);
+                                    left_out
+                                }
+                            };
                             report.groups_fallback += 1;
                             report.ops_left_out += left_out;
                             // A fallback result is not final: never cache it
@@ -4710,20 +5401,25 @@ impl Renderer {
                     }
                 }
             }
+            if let (Some(r), Some(p)) = (self.needs.cut(gi), &raster[gi]) {
+                self.cut_off(p, r, t, list);
+                content[gi] = intersect(content[gi], r);
+            }
+            filled[gi] = content[gi];
             self.ran[gi] = true;
             self.time_group(plan, gi, list)?;
         }
         let gl = plan.groups.len();
         if collect && gl > 0 && live[gl - 1] && self.mb_acc[gl - 1].is_some() {
-            let out = placed_of(raster, alias, gl - 1);
+            let out = placed_of(slots, raster, alias, gl - 1);
             self.encoding = Some(gl - 1);
-            self.mb_collect(gl - 1, out, content[gl - 1], doc, list)?;
+            self.mb_collect(gl - 1, out, content[gl - 1], plan.groups[gl - 1].kind, doc, list)?;
         }
         early.settle(raster, borrowed);
         if gl > 0 {
             self.free_early(&mut early, gl - 1, plan, &live, last, raster, borrowed, drawn, cache);
         }
-        Ok(placed_of(raster, alias, last))
+        Ok(placed_of(slots, raster, alias, last))
     }
 
     /// Group `k` has run: the vector layers and blurs nothing after it reads
@@ -4765,7 +5461,7 @@ impl Renderer {
                 || crosses
                 || !matches!(
                     g.kind,
-                    GroupKind::Raster | GroupKind::Blur | GroupKind::Fused | GroupKind::Stack
+                    GroupKind::Raster | GroupKind::Blur | GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas
                 )
             {
                 continue;
@@ -4773,6 +5469,7 @@ impl Renderer {
             if let Some(p) = raster[s].take() {
                 let bytes = tex_bytes(p.tex.desc());
                 early.held = early.held.saturating_sub(bytes);
+                early.gone[s] = true;
                 self.freed.push((s, bytes));
                 self.pool.give_back_early(p.tex);
                 drawn[s] = 0;
@@ -5105,6 +5802,7 @@ impl Renderer {
                     buffers: &[BufferBinding::Buffer(&buf)],
                     grid: Some((w, h)),
                     threadgroup: Some((16, 16)),
+                    ..Default::default()
                 },
             );
         })?;
@@ -5299,6 +5997,39 @@ impl Region {
         }
     }
 
+    /// The texels of the frame that `r` (frame px) is in, out to steps, when
+    /// they are much fewer than all.
+    fn part_of_frame(r: ops::Rect, view: View) -> Option<Self> {
+        let step = RASTER_BUCKET as f64;
+        let side = |lo: f64, hi: f64, most: u32| {
+            let (lo, hi) = ((lo / view.px as f64).max(0.0), (hi / view.px as f64).min(most as f64));
+            match lo < hi {
+                true => {
+                    let from = ((lo / step).floor() * step) as u32;
+                    (from, (((hi / step).ceil() * step) as u32).min(most) - from)
+                }
+                false => (0, 0),
+            }
+        };
+        let ((x, w), (y, h)) = (side(r[0], r[2], view.w), side(r[1], r[3], view.h));
+        if w == 0 || h == 0 {
+            // (It shows nothing.)
+            let one = |n: u32| RASTER_BUCKET.min(n);
+            return Some(Self {
+                x: 0,
+                y: 0,
+                w: one(view.w),
+                h: one(view.h),
+            });
+        }
+        (w as u64 * h as u64 * 4 <= view.w as u64 * view.h as u64 * 3).then_some(Self {
+            x: x as i64,
+            y: y as i64,
+            w,
+            h,
+        })
+    }
+
     fn origin(&self, px: f32) -> [f32; 2] {
         [self.x as f32 * px, self.y as f32 * px]
     }
@@ -5333,10 +6064,13 @@ fn header(doc: &Document, t: f64, view: View) -> [f32; 4] {
 
 /// Which groups can affect the output at time `t`: walk back from the
 /// output; an inactive gated node keeps only its passthrough input alive.
-fn live_groups(plan: &Plan, t: impl Into<At>) -> Vec<bool> {
-    let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
-    live_from(plan, t, &roots)
+fn live_groups(plan: &Plan, t: impl Into<At>, canvases: Shows) -> Vec<bool> {
+    live_from(plan, t, &output_nodes(plan), canvases)
 }
+
+/// Which of its inputs a canvas shows now, by plan node; None for any other
+/// node.
+type Shows<'a> = &'a mut dyn FnMut(usize) -> Option<Vec<usize>>;
 
 /// What a group draws, for people: "node `hill`", or "nodes `a`, `b` and 5
 /// more". Document nodes: a vector layer alone, whatever was pushed down
@@ -5365,8 +6099,8 @@ fn group_label(plan: &Plan, g: &plan::Group) -> String {
 }
 
 /// Groups needed to evaluate `roots` (node indices) at time `t`.
-fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize]) -> Vec<bool> {
-    live_unless(plan, t.into(), roots, |_| false).1
+fn live_from(plan: &Plan, t: impl Into<At>, roots: &[usize], canvases: Shows) -> Vec<bool> {
+    live_unless(plan, t.into(), roots, |_| false, canvases).1
 }
 
 /// The node the picture is.
@@ -5430,6 +6164,12 @@ fn mb_phases(plan: &Plan, here: &[bool], live: &[bool]) -> Vec<u32> {
     phase
 }
 
+/// When a shutter opens that is open for `span`, half of that, and when it
+/// closes.
+fn shutter(t: f64, span: f64) -> carry::Three {
+    [t - span / 2.0, t, t + span / 2.0]
+}
+
 /// The instants of a motion-blurred frame's samples.
 fn sample_times(t: f64, span: f64, n: u32) -> Vec<f64> {
     (0..n)
@@ -5441,18 +6181,24 @@ fn sample_times(t: f64, span: f64, n: u32) -> Vec<f64> {
 /// `over`, a `blend` or an `opacity` shows at opacity 0, and vector layers
 /// whose own opacity is 0, over the whole shutter (`times`, with `t`). Films
 /// that run simulations keep them all: a simulation goes on unseen.
-fn live_shown(plan: &Plan, facts: &Facts, t: f64, times: &[f64]) -> Vec<bool> {
-    live_shown_nodes(plan, facts, t, times).1
+fn live_shown(plan: &Plan, facts: &Facts, t: f64, times: &[f64], canvases: Shows) -> Vec<bool> {
+    live_shown_nodes(plan, facts, t, times, canvases).1
 }
 
 /// The same, with the nodes that show, and those that hide themselves at the
 /// frame's time (whether they do at all of `times`).
 #[allow(clippy::type_complexity)]
-fn live_shown_nodes(plan: &Plan, facts: &Facts, t: f64, times: &[f64]) -> (Vec<bool>, Vec<bool>, Vec<(usize, bool)>) {
+fn live_shown_nodes(
+    plan: &Plan,
+    facts: &Facts,
+    t: f64,
+    times: &[f64],
+    canvases: Shows,
+) -> (Vec<bool>, Vec<bool>, Vec<(usize, bool)>) {
     let simulated = plan.groups.iter().any(|g| g.kind == GroupKind::Sim);
     let roots: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
     let mut hidden = Vec::new();
-    let (nodes, groups) = live_unless(plan, t.into(), &roots, |i| match facts.fades[i] {
+    let fades = |i: usize| match facts.fades[i] {
         _ if simulated => false,
         Fades::Never => false,
         Fades::Always => true,
@@ -5463,13 +6209,20 @@ fn live_shown_nodes(plan: &Plan, facts: &Facts, t: f64, times: &[f64]) -> (Vec<b
                 all
             }
         },
-    });
+    };
+    let (nodes, groups) = live_unless(plan, t.into(), &roots, fades, canvases);
     (nodes, groups, hidden)
 }
 
 /// Nodes and groups needed to evaluate `roots`, where a node that is `faded`
 /// shows nothing of its own (a composite shows its background).
-fn live_unless(plan: &Plan, t: At, roots: &[usize], mut faded: impl FnMut(usize) -> bool) -> (Vec<bool>, Vec<bool>) {
+fn live_unless(
+    plan: &Plan,
+    t: At,
+    roots: &[usize],
+    mut faded: impl FnMut(usize) -> bool,
+    canvases: Shows,
+) -> (Vec<bool>, Vec<bool>) {
     let n = plan.nodes.len();
     let mut live = vec![false; n];
     let mut stack: Vec<u32> = roots.iter().map(|&r| r as u32).collect();
@@ -5509,54 +6262,48 @@ fn live_unless(plan: &Plan, t: At, roots: &[usize], mut faded: impl FnMut(usize)
             }
         }
         live[i] = true;
-        stack.extend_from_slice(plan.links.inputs(i));
+        let inputs = plan.links.inputs(i);
+        match canvases(i) {
+            Some(shown) => stack.extend(shown.into_iter().map(|k| inputs[k])),
+            None => stack.extend_from_slice(inputs),
+        }
     }
     let groups = plan.groups.iter().map(|g| g.nodes.iter().any(|&m| live[m])).collect();
     (live, groups)
 }
 
-/// Per blur group, and per vector group that several nodes read, the fused
-/// groups reading it when every reader samples its inputs where it needs them
-/// (fused groups outside their loops, which read layer textures texel for
-/// texel, blurs and stacks): such a blur can stay at the reduced resolution it
-/// is computed at, such a layer be drawn finer. Never the output.
+/// Per blur group and per vector group, the fused groups reading it when every
+/// reader samples its inputs where it needs them (fused groups outside their
+/// loops, which read layer textures texel for texel, blurs, stacks and
+/// canvases): such a blur can stay at the reduced resolution it is computed at,
+/// such a layer be drawn finer, or coarser. Never the output.
 fn low_readers(plan: &Plan) -> Vec<Option<Vec<usize>>> {
-    let ng = plan.groups.len();
-    (0..ng)
-        .map(|g| {
-            let shared = match plan.groups[g].kind {
-                GroupKind::Blur => true,
-                GroupKind::Raster => plan.readers[plan.groups[g].root] > 1,
-                _ => false,
-            };
-            if !shared || g + 1 == ng {
-                return None;
+    let kept = |(g, group): (usize, &plan::Group)| {
+        (matches!(group.kind, GroupKind::Blur | GroupKind::Raster) && g + 1 < plan.groups.len()).then(Vec::new)
+    };
+    let mut out: Vec<Option<Vec<usize>>> = plan.groups.iter().enumerate().map(kept).collect();
+    for (c, gr) in plan.groups.iter().enumerate() {
+        let mut exact = vec![false; gr.textures.len()];
+        for (_, _, l) in gr.runs.iter().flat_map(|r| &r.layers) {
+            if let codegen::LayerRef::Texture(b) = l {
+                exact[*b] = true;
             }
-            let mut fused = Vec::new();
-            for (c, gr) in plan.groups.iter().enumerate() {
-                let bindings: Vec<usize> = (0..gr.textures.len())
-                    .filter(|&b| gr.textures[b] == TexSource::Group(g))
-                    .collect();
-                if bindings.is_empty() {
-                    continue;
-                }
-                match gr.kind {
-                    GroupKind::Blur | GroupKind::Stack => {}
-                    GroupKind::Fused
-                        if !gr.runs.iter().any(|r| {
-                            r.layers
-                                .iter()
-                                .any(|(_, _, l)| matches!(l, codegen::LayerRef::Texture(b) if bindings.contains(b)))
-                        }) =>
-                    {
+        }
+        for (t, exact) in gr.textures.iter().zip(exact) {
+            let TexSource::Group(g) = t else { continue };
+            let Some(fused) = &mut out[*g] else { continue };
+            match gr.kind {
+                GroupKind::Blur | GroupKind::Stack | GroupKind::Canvas => {}
+                GroupKind::Fused if !exact => {
+                    if fused.last() != Some(&c) {
                         fused.push(c)
                     }
-                    _ => return None,
                 }
+                _ => out[*g] = None,
             }
-            Some(fused)
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// A group's output as its readers see it (through passthroughs).
@@ -5722,24 +6469,21 @@ fn u32_bytes(v: &[u32]) -> &[u8] {
 }
 
 /// Bounds of node `ni`'s output as seen inside group `g` (for guards).
-/// Nodes outside the group are textures: their bounds are the placed
-/// texture's extent.
+/// Nodes outside the group are textures: `of` says where the one it reads as
+/// its `i`-th shows anything.
 fn subtree_bounds(
     plan: &Plan,
     g: &plan::Group,
     ni: usize,
     doc: &Document,
     t: At,
-    inputs: &[Placed],
     res_info: &HashMap<&str, ResourceInfo>,
-    content: &[ops::Rect],
+    of: &dyn Fn(usize) -> ops::Rect,
 ) -> ops::Rect {
     if !plan.in_group(plan.group_of[g.root], ni) {
         let gs = plan.group_of[ni];
-        return match g.textures.iter().position(|ts| *ts == TexSource::Group(gs)) {
-            Some(i) => intersect(extent(&inputs[i]), content[gs]),
-            None => ops::UNBOUNDED,
-        };
+        let read = g.textures.iter().position(|ts| *ts == TexSource::Group(gs));
+        return read.map_or(ops::UNBOUNDED, of);
     }
     let pn = &plan.nodes[ni];
     let (lt, on) = local_time(pn, t);
@@ -5747,14 +6491,14 @@ fn subtree_bounds(
     let heap: Vec<ops::Rect>;
     let ins: &[ops::Rect] = if pn.inputs.len() <= buf.len() {
         for (k, &c) in pn.inputs.iter().enumerate() {
-            buf[k] = subtree_bounds(plan, g, c, doc, t, inputs, res_info, content);
+            buf[k] = subtree_bounds(plan, g, c, doc, t, res_info, of);
         }
         &buf[..pn.inputs.len()]
     } else {
         heap = pn
             .inputs
             .iter()
-            .map(|&c| subtree_bounds(plan, g, c, doc, t, inputs, res_info, content))
+            .map(|&c| subtree_bounds(plan, g, c, doc, t, res_info, of))
             .collect();
         &heap
     };
@@ -5795,12 +6539,21 @@ fn passthrough_group(
         return passthrough_group(plan, g, pn.inputs[i], doc, t, inputs, res_info, content);
     }
     if pn.def.name == "over" && pn.inputs.len() == 2 {
-        let fg = subtree_bounds(plan, g, pn.inputs[0], doc, t, inputs, res_info, content);
+        let holds = |i: usize| holds(g, i, inputs, content);
+        let fg = subtree_bounds(plan, g, pn.inputs[0], doc, t, res_info, &holds);
         if fg[0] >= fg[2] || fg[1] >= fg[3] {
             return passthrough_group(plan, g, pn.inputs[1], doc, t, inputs, res_info, content);
         }
     }
     None
+}
+
+/// Where the texture that group `g` reads as its `i`-th shows anything.
+fn holds(g: &plan::Group, i: usize, inputs: &[Placed], content: &[ops::Rect]) -> ops::Rect {
+    match g.textures[i] {
+        TexSource::Group(s) => intersect(extent(&inputs[i]), content[s]),
+        _ => extent(&inputs[i]),
+    }
 }
 
 /// Frame extent of a placed texture.

@@ -4,7 +4,7 @@
 //! panic, in every command.)
 
 use serde_json::{Value, json};
-use ultrafast_gpu::Device;
+use ultrafast_gpu::{Class, Device};
 use ultrafast_graph::Document;
 use ultrafast_render::{RenderError, Renderer};
 
@@ -72,8 +72,10 @@ fn a_frame_that_does_not_fit_names_its_layer() {
     };
     assert!(what.contains("`a_"), "a layer of the first shot: {what}");
     assert_eq!(*t, 0.5);
+    // (Its texture, or what it is drawn with.)
+    let kinds = ["texture", "private buffer"];
     assert!(
-        shortage.bytes > 0 && shortage.what.starts_with("texture"),
+        shortage.bytes > 0 && kinds.iter().any(|k| shortage.what.starts_with(k)),
         "{shortage:?}"
     );
     let said = e.to_string();
@@ -388,6 +390,78 @@ fn a_frame_waits_for_other_programs_to_free_memory() {
     let t0 = Instant::now();
     assert!(r.render_rgba8(&d, 2.5).is_err());
     assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+}
+
+/// A scene that doesn't fit when it is drawn in one go is drawn layer by layer
+/// by whoever draws the film alone, from there on; one of several leaves it to
+/// the others.
+#[test]
+fn a_scene_with_no_room_in_one_go_is_drawn_layer_by_layer() {
+    // (No other GPU draws one in one go, unless it is told to.)
+    if Device::new().unwrap().traits().class == Class::Small {
+        return;
+    }
+    let mut n = json!({"bg": {"op": "solid", "params": {"color": "#182028"}}});
+    let mut under = "bg".to_string();
+    for i in 0..24 {
+        // (Nobody knows where a shader draws.)
+        let code = format!(
+            "float4 shade(float2 pos, float px) {{ float2 p = pos / 288.0 - float2({:.3}, 0.5); \
+             float a = 0.5 * exp(-90.0 * dot(p, p)); return float4(a, a * 0.7, 0, a); }}",
+            i as f64 / 14.0
+        );
+        n[format!("glow{i}")] = json!({"op": "shader", "params": {"code": code}});
+        n[format!("p{i}")] = json!({"op": "path", "params": {"color": "#c04030",
+            "d": format!("M {} 40 l 90 {} l -40 170 Z", 20 * i, 20 + i)}});
+        // (And as many paths as a film has that is drawn in one go.)
+        let dots = (0..5).map(|k| (format!("dot{i}_{k}"), k));
+        for (dot, k) in dots.clone() {
+            n[dot] = json!({"op": "path", "params": {"color": "#e0c080",
+                "d": format!("M {} {} l 9 0 l 0 9 Z", 24 * i, 30 + 40 * k)}});
+        }
+        let tops = [format!("glow{i}"), format!("p{i}")].into_iter();
+        for top in tops.chain(dots.map(|(dot, _)| dot)) {
+            n[format!("{top}_over")] = json!({"op": "over", "inputs": {"fg": top, "bg": under}});
+            under = format!("{top}_over");
+        }
+    }
+    let pan = json!({"keys": [{"t": 0, "v": [0, 0], "ease": "linear"}, {"t": 2, "v": [600, 0]}]});
+    n["cam"] = json!({"op": "transform", "inputs": {"source": under}, "params": {"position": pan}});
+    let d = doc(n, "cam", true);
+    let mut r = renderer(&d);
+    let most = |r: &mut Renderer, t: f64| {
+        r.release_gpu();
+        let base = r.device().memory_live();
+        r.device().reset_peak();
+        let (px, report) = r.render_rgba8(&d, t).unwrap();
+        (r.device().memory_peak() - base, px, report)
+    };
+    let (in_one_go, _, report) = most(&mut r, 0.5);
+    assert!(!report.by_layer);
+    r.set_whole(true);
+    let (by_layer, want, _) = most(&mut r, 0.5);
+    r.set_whole(false);
+    assert!(
+        by_layer * 3 < in_one_go * 2,
+        "{by_layer} bytes by layer, {in_one_go} in one go"
+    );
+    r.release_gpu();
+    let base = r.device().memory_live();
+    r.device().set_memory_limit(base + (by_layer + in_one_go) / 2);
+    r.set_alone(false);
+    let e = r.render_rgba8(&d, 0.5).unwrap_err();
+    assert!(e.is_out_of_memory(), "{e}");
+    r.set_alone(true);
+    let (px, report) = r.render_rgba8(&d, 0.5).unwrap();
+    assert!(report.by_layer && report.retried);
+    assert!(px == want);
+    // The next ones are, too, without another try.
+    let (_, report) = r.render_rgba8(&d, 0.55).unwrap();
+    assert!(report.by_layer && !report.retried);
+    // Another film starts anew.
+    r.release_document();
+    r.device().set_memory_limit(0);
+    assert!(!r.render_rgba8(&d, 0.5).unwrap().1.by_layer);
 }
 
 /// `figures` figures of four large overlapping parts each, each figure

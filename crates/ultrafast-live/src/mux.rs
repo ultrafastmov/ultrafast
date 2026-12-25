@@ -35,6 +35,32 @@ pub(crate) fn stream_of(t: &Target) -> Stream {
     }
 }
 
+/// A film larger than this has room left for its index, which is written there
+/// once it is known: ffmpeg would write all of the film again to put it first
+/// (seconds, of some gigabytes).
+const LARGE: u64 = 1 << 28;
+
+/// The bytes to leave in front of a film of so many frames for its index
+/// (None: it isn't large, or has none).
+fn index_room(t: &Target, frames: u64) -> Option<u64> {
+    // (About what films come to at the level's quality.)
+    let bytes = t.width as u64 * t.height as u64 * frames / 64;
+    if bytes < LARGE || !matches!(t.container, Container::Mp4 | Container::Mov) {
+        return None;
+    }
+    let sound = t.audio.map_or(0.0, |_| frames as f64 / t.fps.max(1e-6));
+    Some(index_bytes(frames, sound))
+}
+
+/// The most an index takes for so many frames and seconds of sound.
+fn index_bytes(frames: u64, sound: f64) -> u64 {
+    /// The most packets of sound there are in a second.
+    const PACKETS: f64 = 100.0;
+    // For a frame: its size (4), its times (8 + 8), its place in the file
+    // (8 + 12) and its kind (4 + 1). A packet of sound has fewer.
+    (frames + (sound * PACKETS) as u64) * 48 + (1 << 16)
+}
+
 /// ffmpeg putting encoded frames into a file, with the sound. It only
 /// muxes: the stream is copied as it was encoded, in a transport stream
 /// that gives each frame its times (with B-frames, decode order is not
@@ -47,8 +73,8 @@ pub(crate) struct Mux {
 
 impl Mux {
     /// Starts writing `path`; its first frame is `first` on the film's own
-    /// clock.
-    pub fn start(path: &Path, t: &Target, first: u64, sound: Option<Temp>) -> Result<Mux, String> {
+    /// clock, and it has `total` of them.
+    pub fn start(path: &Path, t: &Target, (first, total): (u64, u64), sound: Option<Temp>) -> Result<Mux, String> {
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "-"]
             .map(String::from)
             .to_vec();
@@ -71,7 +97,10 @@ impl Mux {
         if t.container != Container::Mkv {
             args.extend(["-video_track_timescale".into(), timescale.to_string()]);
         }
-        args.extend(ffmpeg::mux_args(t, first));
+        match index_room(t, total) {
+            Some(bytes) => args.extend(["-moov_size".into(), bytes.to_string()]),
+            None => args.extend(ffmpeg::mux_args(t, first)),
+        }
         let stream = stream_of(t);
         if stream == Stream::Hevc && t.container != Container::Mkv {
             args.extend(["-tag:v", "hvc1"].map(String::from));
@@ -172,16 +201,17 @@ impl Source {
 }
 
 /// Puts the parts of an export (where each is, and the frames it holds, in
-/// order) into one film. `film` is the one that was there before.
+/// order) into one film: its first frame on its own clock, and how many it
+/// has. `film` is the one that was there before.
 pub(crate) fn join(
     parts: &[(Source, std::ops::Range<u64>)],
     mut film: Option<Film>,
     path: &Path,
     t: &Target,
-    first: u64,
+    clock: (u64, u64),
     sound: Option<Temp>,
 ) -> Result<(), Unjoined> {
-    let mut mux = Mux::start(path, t, first, sound).map_err(Unjoined::Other)?;
+    let mut mux = Mux::start(path, t, clock, sound).map_err(Unjoined::Other)?;
     let written = (|| -> Result<(), Unjoined> {
         for (n, (source, frames)) in parts.iter().enumerate() {
             let damaged = |e: String| Unjoined::Damaged(n, format!("{}: {e}", source.name()));
@@ -231,6 +261,65 @@ pub(crate) fn join(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a large film has room left for its index, and it fits there: with
+    /// a place in the file, a size and two times of its own for every frame.
+    #[test]
+    fn a_large_film_has_room_for_its_index() {
+        let of = |settings: serde_json::Value, width, height| {
+            let format = ultrafast_graph::Format {
+                width,
+                height,
+                fps: 60.0,
+                duration: 1.0,
+                motion_blur: None,
+            };
+            let s = crate::output::Settings::from_json(&settings).unwrap();
+            s.resolve(None, &format).unwrap()
+        };
+        let mp4 = serde_json::json!({});
+        assert_eq!(index_room(&of(mp4.clone(), 320, 180), 6_000), None);
+        assert_eq!(index_room(&of(mp4.clone(), 3840, 2160), 60), None);
+        assert!(index_room(&of(mp4, 3840, 2160), 6_000).is_some());
+        let mkv = serde_json::json!({"format": "mkv"});
+        assert_eq!(index_room(&of(mkv, 3840, 2160), 6_000), None);
+        if !ffmpeg::encoder_opens("libx264") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ultrafast-mux-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let film = dir.join("film.mp4");
+        let (picture, sound) = (
+            "color=size=64x64:rate=60:duration=200",
+            "sine=duration=200:sample_rate=96000",
+        );
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound,
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-bf",
+                "2",
+                "-g",
+                "30",
+                "-c:a",
+                "aac",
+            ])
+            .args(["-moov_size", &index_bytes(12_000, 200.0).to_string()])
+            .arg(&film)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()));
+        let bytes = std::fs::read(&film).unwrap();
+        assert_eq!(&bytes[36..40], b"moov", "the index comes first");
+        let mut film = Film::open(&film).unwrap();
+        assert_eq!(film.frames(), 12_000);
+        assert!(film.unit(11_999).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn times_go_back_to_frames() {

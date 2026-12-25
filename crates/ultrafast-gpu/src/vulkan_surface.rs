@@ -249,7 +249,7 @@ impl Shared {
         // Nothing in flight may still use the old images: the window's frames
         // all go through this device's queue.
         {
-            let q = inner.queues[self.device.lane.queue].lock().unwrap();
+            let q = inner.queues[self.device.lane.queue].handle.lock().unwrap();
             unsafe { d.queue_wait_idle(*q) }.map_err(err)?;
         }
         let old = s.swapchain;
@@ -318,7 +318,7 @@ impl Drop for Shared {
         let d = &inner.device;
         let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            if let Ok(q) = inner.queues[self.device.lane.queue].lock() {
+            if let Ok(q) = inner.queues[self.device.lane.queue].handle.lock() {
                 let _ = d.queue_wait_idle(*q);
             }
             s.images.clear();
@@ -374,6 +374,7 @@ impl CommandList {
 
     /// Shows `drawable` on its window once this list's work is done.
     pub fn present(&mut self, drawable: &Drawable) {
+        self.come_back();
         self.prepare_drawable(&drawable.texture);
         let s = drawable.shared.state.lock().unwrap();
         let barrier = vk::ImageMemoryBarrier::default()

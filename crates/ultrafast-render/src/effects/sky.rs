@@ -18,6 +18,12 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("seed", 1.0),
             Arg::Num("shade_width", 1.0),
         ],
+        within: |u| {
+            band(
+                u[0] - 416.0 * u[2].max(0.05),
+                u[1].max(u[0] + 1.0) + 260.0 * u[2].max(0.05),
+            )
+        },
     },
     Shaded {
         op: "stars",
@@ -32,6 +38,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("horizon", 0.0),
             Arg::Num("seed", 0.0),
         ],
+        within: anywhere,
     },
     Shaded {
         op: "moon",
@@ -45,6 +52,10 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("halo", 1.0),
             Arg::Alpha("opacity", 1.0, "color"),
         ],
+        within: |u| {
+            let r = 3.3 * u[2].max(0.0) + 2.0;
+            around(u, [-r, -r, r, r])
+        },
     },
     Shaded {
         op: "milky_way",
@@ -60,6 +71,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("turn", 0.0),
             Arg::At("pole", 0.5, -0.8),
         ],
+        within: anywhere,
     },
     Shaded {
         op: "aurora",
@@ -75,6 +87,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("steps", 6.0),
             Arg::Num("seed", 0.0),
         ],
+        within: anywhere,
     },
 ];
 

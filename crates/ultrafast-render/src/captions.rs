@@ -480,7 +480,7 @@ pub fn build(words: &[Word], node: &Node, fmt: &Format, fonts: &mut Fonts, base:
         },
     );
     Ok(Component {
-        nodes: nodes_out,
+        nodes: nodes_out.into(),
         output: "captions_out".into(),
         params: [("opacity".to_string(), Param::Number(1.0))].into(),
         ..Default::default()

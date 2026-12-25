@@ -88,6 +88,7 @@ fn center_if_centered(device: &Device, doc: &mut Document, base: &Path, id: &str
         let mut r = Renderer::new(device.clone()).map_err(|e| e.to_string())?;
         r.set_base_dir(base);
         r.set_mode(Mode::Exact);
+        r.set_whole(true);
         r.render_rgba8(doc, t).map_err(|e| e.to_string())?;
         let b = r.node_bounds(id).ok_or("no bounds")?;
         Ok((b[0] + b[2]) as f64 / 2.0)

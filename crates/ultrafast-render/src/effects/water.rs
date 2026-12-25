@@ -20,6 +20,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("sun_x", 0.0),
             Arg::Num("sun_width", 0.0),
         ],
+        within: |u| band(u[0] - 2.0, 1e6),
     },
     Shaded {
         op: "mist",
@@ -33,6 +34,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("steps", 3.0),
             Arg::Num("seed", 0.0),
         ],
+        within: |u| band(u[0], u[1].max(u[0] + 1.0)),
     },
     Shaded {
         op: "steam",
@@ -50,5 +52,6 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("seed", 0.0),
             Arg::Num("puffs", 7.0),
         ],
+        within: super::fire::smoke_within,
     },
 ];

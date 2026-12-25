@@ -966,14 +966,20 @@ impl Engine {
     /// Runs `f`; a panic (a bug, or the GPU lost) rebuilds the renderer and
     /// fails the request instead of the instance. So does a film that takes
     /// too much memory (`ultrafast_live::memory`): the new renderer holds
-    /// nothing of it.
-    fn guarded<T>(&mut self, f: impl FnOnce(&mut Renderer) -> Result<T, ApiError>) -> Result<T, ApiError> {
+    /// nothing of it. Where the GPU gave up on a scene drawn in one go, `f`
+    /// runs again, and draws layer by layer.
+    fn guarded<T>(&mut self, mut f: impl FnMut(&mut Renderer) -> Result<T, ApiError>) -> Result<T, ApiError> {
         // (While it was read and checked.)
         let before = too_much();
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match before {
-            Some(e) => Err(e),
-            None => f(&mut self.renderer),
-        }));
+        let mut run = |r: &mut Renderer| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(r)));
+        let mut out = match before {
+            Some(e) => Ok(Err(e)),
+            None => run(&mut self.renderer),
+        };
+        if !matches!(out, Ok(Ok(_))) && ultrafast_render::gpu_gave_up_on_canvases() {
+            memory::let_go_of_all(|| self.renew());
+            out = run(&mut self.renderer);
+        }
         let over = too_much();
         let out = match out {
             Ok(out) if over.is_none() => return out,
@@ -1216,9 +1222,18 @@ impl Engine {
             fetch_s: t0.elapsed().as_secs_f64(),
             warnings: p.warnings,
         };
+        let mut f = Some(f);
         let out = self.guarded(|r| {
             r.set_base_dir(&dir);
             r.prefetch_fonts(&m.doc);
+            // (`f` can run once. The next request draws layer by layer.)
+            let Some(f) = f.take() else {
+                return Err(ApiError::new(
+                    500,
+                    "render_failed",
+                    "render failed: the GPU gave up; try again",
+                ));
+            };
             f(r, &m)
         });
         self.renderer.unpin_fonts();

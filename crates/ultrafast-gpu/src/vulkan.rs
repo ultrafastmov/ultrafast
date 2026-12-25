@@ -9,7 +9,7 @@
 //! | 1..=16  | input sampled images (T0..T15)   | texture(1..)     |
 //! | 17      | sampler (bilinear, clamp-to-zero)| sampler(0)       |
 //! | 18      | params storage buffer (arena)    | buffer(0)        |
-//! | 19..    | extra storage buffers (B1..B5)   | buffer(1..)      |
+//! | 19..    | extra storage buffers (B1..B9)   | buffer(1..)      |
 //!
 //! Images live in GENERAL layout for their whole life. Command lists track
 //! what each command reads and writes and put a memory barrier only before a
@@ -60,7 +60,10 @@ enum Dedicated {
 const MAX_INPUTS: u32 = 16;
 const BINDING_SAMPLER: u32 = 17;
 const BINDING_PARAMS: u32 = 18;
-const EXTRA_BUFFERS: u32 = 5;
+const EXTRA_BUFFERS: u32 = 9;
+/// Textures a kernel may read besides its inputs.
+const EXTRA_INPUTS: u32 = 2;
+const BINDING_EXTRA_INPUTS: u32 = BINDING_PARAMS + EXTRA_BUFFERS + 1;
 /// Commands recorded before the GPU gets them. It starts on a long frame
 /// while the rest is being recorded; and handing over a very long one at
 /// once, the driver waits until the GPU has worked through most of it.
@@ -74,8 +77,13 @@ const MINDED_PIECE: usize = 16;
 /// Pieces a list is handed over in at most (but for those it is minded with),
 /// and how many of them have their time taken.
 const MAX_PIECES: u32 = 256;
+/// Queues for what is drawn by renderers whose own only compute.
+const DRAWING: u32 = 2;
 
-fn err(e: impl std::fmt::Display) -> GpuError {
+fn err(e: impl std::fmt::Display + 'static) -> GpuError {
+    if (&e as &dyn std::any::Any).downcast_ref() == Some(&vk::Result::ERROR_DEVICE_LOST) {
+        crate::has_given_up();
+    }
     GpuError::Execution(e.to_string())
 }
 
@@ -83,7 +91,12 @@ fn err(e: impl std::fmt::Display) -> GpuError {
 fn vk_err(inner: &Inner, what: &str, e: vk::Result) -> GpuError {
     match e {
         vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => inner.shortage(what, 0),
-        e => GpuError::Execution(format!("{what}: {e}")),
+        e => {
+            if e == vk::Result::ERROR_DEVICE_LOST {
+                crate::has_given_up();
+            }
+            GpuError::Execution(format!("{what}: {e}"))
+        }
     }
 }
 
@@ -144,7 +157,10 @@ fn shared_pipeline_dir(uuid: &[u8; 16]) -> Option<std::path::PathBuf> {
 fn write_whole(path: &std::path::Path, data: &[u8]) {
     let Some(dir) = path.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    // (A name of its own: another thread may be writing the same.)
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{nth}", std::process::id()));
     if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -199,6 +215,11 @@ fn cached_pipeline(
 ) -> Result<vk::Pipeline, vk::Result> {
     let path = inner.cache_dir.as_ref().map(|d| d.join(format!("{key:032x}.bin")));
     let shared = inner.shared_dir.as_ref().map(|d| d.join(format!("{key:032x}.bin")));
+    // Whoever needs the same one meanwhile finds it stored.
+    let being_made = path
+        .as_ref()
+        .map(|_| inner.being_made.lock().unwrap().entry(key).or_default().clone());
+    let _made = being_made.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
     let stored = path.as_ref().and_then(|p| std::fs::read(p).ok()).or_else(|| {
         // Built before on another machine: kept locally from now on.
         let data = std::fs::read(shared.as_ref()?).ok()?;
@@ -289,6 +310,23 @@ struct Slot {
     /// Resources the last submission used, kept alive until its fence is
     /// waited (Metal command buffers retain them implicitly; Vulkan doesn't).
     retained: Vec<Retained>,
+    /// Where its lists draw, when their queue only computes.
+    away: Option<Away>,
+}
+
+/// What a list draws with on another queue than its own.
+struct Away {
+    pool: vk::CommandPool,
+    cbs: Vec<vk::CommandBuffer>,
+    /// The two queues take turns by it: a timeline, and how far it was taken.
+    turns: vk::Semaphore,
+    turn: u64,
+}
+
+/// A queue, and the family it is of.
+struct Queue {
+    family: u32,
+    handle: Mutex<vk::Queue>,
 }
 
 #[allow(dead_code)]
@@ -304,9 +342,16 @@ struct Inner {
     instance: ash::Instance,
     device: ash::Device,
     push: ash::khr::push_descriptor::Device,
-    /// The family's queues; each [`Device`] handle submits to one (a lane).
-    queues: Vec<Mutex<vk::Queue>>,
-    next_lane: std::sync::atomic::AtomicUsize,
+    /// What lists are submitted to; each [`Device`] handle has one of them (a
+    /// lane). The first `drawing` draw, too. Those after them only compute:
+    /// the GPU works on what several of these hold side by side, where the
+    /// others take turns.
+    queues: Vec<Queue>,
+    drawing: usize,
+    /// How many lanes submit to each, or draw there.
+    lanes: Mutex<Vec<usize>>,
+    /// Both families, when there are two: what is made is used by either.
+    families: Vec<u32>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pdev: vk::PhysicalDevice,
     /// VK_EXT_memory_budget is enabled: real per-heap usage is known.
@@ -351,12 +396,15 @@ struct Inner {
     max_buffer: u64,
     queue_family: u32,
     name: String,
+    traits: crate::Traits,
     /// The driver does the work on the CPU (llvmpipe, SwiftShader).
     cpu: bool,
     /// Compiled pipelines carried between processes ([`cached_pipeline`]).
     cache_dir: Option<std::path::PathBuf>,
     /// The same, shared between machines.
     shared_dir: Option<std::path::PathBuf>,
+    /// One lock for each that was asked for: it is held while it is made.
+    being_made: Mutex<std::collections::HashMap<u128, Arc<Mutex<()>>>>,
     /// Pipelines loaded from stored binaries, compiled by the driver, and
     /// the time those compiles took.
     cache_hits: std::sync::atomic::AtomicU64,
@@ -403,6 +451,8 @@ pub struct Device {
 /// One queue and its ring of frames in flight.
 struct Lane {
     queue: usize,
+    /// Where it draws: the same one, unless that only computes.
+    draws: usize,
     ring: Mutex<(usize, Vec<Slot>)>,
     /// Work new textures need before first use (layout setup, uploads),
     /// recorded at the front of this lane's next command list instead of
@@ -493,10 +543,18 @@ unsafe impl Sync for Lane {}
 impl Drop for Lane {
     fn drop(&mut self) {
         let inner = &self.inner;
+        {
+            let mut on = inner.lanes.lock().unwrap_or_else(|e| e.into_inner());
+            count_lane(&mut on, self.queue, self.draws, -1);
+        }
         unsafe {
             for mut s in self.ring.get_mut().unwrap_or_else(|e| e.into_inner()).1.drain(..) {
                 let _ = inner.device.wait_for_fences(&[s.fence], true, u64::MAX);
                 inner.device.destroy_command_pool(s.pool, None);
+                if let Some(a) = s.away.take() {
+                    inner.device.destroy_command_pool(a.pool, None);
+                    inner.device.destroy_semaphore(a.turns, None);
+                }
                 inner.device.destroy_fence(s.fence, None);
                 inner.device.destroy_query_pool(s.queries, None);
                 inner.destroy_buffer(&mut s.arena);
@@ -507,18 +565,45 @@ impl Drop for Lane {
 
 impl Lane {
     fn new(inner: &Arc<Inner>, arena: usize) -> Result<Self, GpuError> {
-        let n = inner.queues.len();
-        let queue = inner.next_lane.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
-        let mut slots = Vec::new();
-        for _ in 0..FRAMES_IN_FLIGHT {
-            slots.push(inner.new_slot(arena)?);
-        }
-        Ok(Self {
+        let (queue, draws) = {
+            let mut on = inner.lanes.lock().unwrap_or_else(|e| e.into_inner());
+            let (queue, draws) = queues_for_one_more(&on, inner.drawing);
+            count_lane(&mut on, queue, draws, 1);
+            (queue, draws)
+        };
+        let mut lane = Self {
             queue,
-            ring: Mutex::new((0, slots)),
+            draws,
+            ring: Mutex::new((0, Vec::new())),
             pending: Mutex::new(Vec::new()),
             inner: inner.clone(),
-        })
+        };
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let slot = inner.new_slot(inner.queues[queue].family, arena)?;
+            lane.ring.get_mut().unwrap_or_else(|e| e.into_inner()).1.push(slot);
+        }
+        Ok(lane)
+    }
+}
+
+/// Where one more lane submits, and where it draws, when so many are on each
+/// queue and the first `drawing` of them draw: where the fewest are. The
+/// first of all is the device's own, whose work is for one renderer; the
+/// others submit where there is only computing, if there is.
+fn queues_for_one_more(on: &[usize], drawing: usize) -> (usize, usize) {
+    let fewest = |queues: std::ops::Range<usize>| queues.min_by_key(|&q| on[q]).unwrap_or(0);
+    let draws = fewest(0..drawing);
+    match on.iter().all(|n| *n == 0) || on.len() == drawing {
+        true => (draws, draws),
+        false => (fewest(drawing..on.len()), draws),
+    }
+}
+
+/// So many lanes more (or fewer) submit to `queue` and draw on `draws`.
+fn count_lane(on: &mut [usize], queue: usize, draws: usize, more: isize) {
+    on[queue] = on[queue].saturating_add_signed(more);
+    if draws != queue {
+        on[draws] = on[draws].saturating_add_signed(more);
     }
 }
 
@@ -673,6 +758,12 @@ impl Kernel {
     pub fn name(&self) -> &str {
         &self.inner.name
     }
+
+    /// How many threads a group of it can have at most: as many as the device
+    /// says.
+    pub fn most_threads(&self) -> u32 {
+        u32::MAX
+    }
 }
 
 fn vk_format(f: PixelFormat) -> vk::Format {
@@ -719,10 +810,10 @@ fn new_pool(
 }
 
 impl Inner {
-    /// A ring slot: its command pool and buffer, fence, timestamp queries
-    /// and param arena.
-    fn new_slot(&self, arena: usize) -> Result<Slot, GpuError> {
-        let (pool, cb, fence) = new_pool(&self.device, self.queue_family)?;
+    /// A ring slot for the queues of a family: its command pool and buffer,
+    /// fence, timestamp queries and param arena.
+    fn new_slot(&self, family: u32, arena: usize) -> Result<Slot, GpuError> {
+        let (pool, cb, fence) = new_pool(&self.device, family)?;
         let queries = unsafe {
             self.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
@@ -744,7 +835,48 @@ impl Inner {
             pending: false,
             recording: false,
             retained: Vec::new(),
+            away: None,
         })
+    }
+
+    /// What a slot whose queue only computes draws with.
+    fn new_away(&self) -> Result<Away, GpuError> {
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family);
+        let pool = unsafe { self.device.create_command_pool(&info, None) }.map_err(err)?;
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        match unsafe { self.device.create_semaphore(&info, None) } {
+            Ok(turns) => Ok(Away {
+                pool,
+                cbs: Vec::new(),
+                turns,
+                turn: 0,
+            }),
+            Err(e) => {
+                unsafe { self.device.destroy_command_pool(pool, None) };
+                Err(err(e))
+            }
+        }
+    }
+
+    /// `info` for a buffer all queues use.
+    fn for_all<'a>(&'a self, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+        match self.families.len() {
+            0 | 1 => info,
+            _ => info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&self.families),
+        }
+    }
+
+    /// The same for an image.
+    fn image_for_all<'a>(&'a self, info: vk::ImageCreateInfo<'a>) -> vk::ImageCreateInfo<'a> {
+        match self.families.len() {
+            0 | 1 => info,
+            _ => info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&self.families),
+        }
     }
 
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32, GpuError> {
@@ -771,7 +903,10 @@ impl Inner {
         unsafe {
             let buffer = self
                 .device
-                .create_buffer(&vk::BufferCreateInfo::default().size(len as u64).usage(usage), None)
+                .create_buffer(
+                    &self.for_all(vk::BufferCreateInfo::default().size(len as u64).usage(usage)),
+                    None,
+                )
                 .map_err(err)?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             let alloc = match self.alloc(name, req, loc, Dedicated::Buffer(buffer)) {
@@ -960,7 +1095,7 @@ impl Inner {
             let cbs = [cb];
             let submit = vk::SubmitInfo::default().command_buffers(&cbs);
             {
-                let q = self.queues[0].lock().unwrap();
+                let q = self.queues[0].handle.lock().unwrap();
                 self.device
                     .queue_submit(*q, &[submit], fence)
                     .map_err(|e| vk_err(self, "one-off commands", e))?;
@@ -1076,6 +1211,22 @@ impl Device {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let cpu = props.device_type == vk::PhysicalDeviceType::CPU;
+        let traits = crate::Traits {
+            class: match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => crate::Class::Large,
+                vk::PhysicalDeviceType::CPU => crate::Class::Cpu,
+                _ => crate::Class::Small,
+            },
+            group_threads: props.limits.max_compute_work_group_invocations,
+            shared_bytes: props.limits.max_compute_shared_memory_size,
+            id: format!(
+                "{:04x}-{:04x}-{:08x}-{}",
+                props.vendor_id,
+                props.device_id,
+                props.driver_version,
+                props.pipeline_cache_uuid.map(|b| format!("{b:02x}")).concat()
+            ),
+        };
         // Said once a process: the device is opened once per command, but a
         // server opens one per session.
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1115,21 +1266,44 @@ impl Device {
         if swapchain_ext {
             exts.push(ash::khr::swapchain::NAME.as_ptr());
         }
-        // A queue per lane asked for, as far as the family has them
-        // (NVIDIA: 16).
-        let family_queues = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
-            [queue_family as usize]
-            .queue_count
-            .clamp(1, lanes.clamp(1, 8) as u32);
-        let priorities = vec![1.0f32; family_queues as usize];
-        let queue_info = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities)];
+        // A queue per lane asked for, as far as the family has them. Several
+        // lanes get those of a family that only computes, where there is one
+        // (NVIDIA: 8 queues, and 16 that draw): the GPU works on what these
+        // hold side by side, and on that of those that draw in turns.
+        let wanted = lanes.clamp(1, 9) as u32;
+        let all = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        let computes = |q: &vk::QueueFamilyProperties| {
+            q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                && q.queue_count > 1
+                && q.timestamp_valid_bits > 0
+        };
+        let beside = all.iter().position(computes).filter(|_| wanted > 1).map(|f| f as u32);
+        let drawing = match beside {
+            Some(_) => DRAWING,
+            None => wanted.min(8),
+        };
+        let drawing = drawing.min(all[queue_family as usize].queue_count);
+        let computing = beside.map_or(0, |f| (wanted - 1).min(all[f as usize].queue_count));
+        let priorities = vec![1.0f32; drawing.max(computing) as usize];
+        let mut queue_info = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(queue_family)
+                .queue_priorities(&priorities[..drawing as usize]),
+        ];
+        if let Some(f) = beside {
+            queue_info.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(f)
+                    .queue_priorities(&priorities[..computing as usize]),
+            );
+        }
+        let families: Vec<u32> = [Some(queue_family), beside].into_iter().flatten().collect();
         let features = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_write_without_format(true)
             .shader_storage_image_read_without_format(true);
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let device = unsafe {
             instance.create_device(
                 pdev,
@@ -1143,8 +1317,13 @@ impl Device {
             )
         }
         .map_err(err)?;
-        let queues: Vec<Mutex<vk::Queue>> = (0..family_queues)
-            .map(|i| Mutex::new(unsafe { device.get_device_queue(queue_family, i) }))
+        let of = |(family, n): (u32, u32)| (0..n).map(move |k| (family, k));
+        let queues: Vec<Queue> = of((queue_family, drawing))
+            .chain(beside.into_iter().flat_map(|f| of((f, computing))))
+            .map(|(family, k)| Queue {
+                family,
+                handle: Mutex::new(unsafe { device.get_device_queue(family, k) }),
+            })
             .collect();
         let push = ash::khr::push_descriptor::Device::new(&instance, &device);
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
@@ -1157,7 +1336,7 @@ impl Device {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        for i in 1..=MAX_INPUTS {
+        for i in (1..=MAX_INPUTS).chain(BINDING_EXTRA_INPUTS..BINDING_EXTRA_INPUTS + EXTRA_INPUTS) {
             bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -1288,8 +1467,10 @@ impl Device {
             _entry: entry,
             instance,
             push,
+            lanes: Mutex::new(vec![0; queues.len()]),
             queues,
-            next_lane: Default::default(),
+            drawing: drawing as usize,
+            families,
             mem_props,
             pdev,
             memory_budget,
@@ -1321,10 +1502,12 @@ impl Device {
             max_buffer: props.limits.max_storage_buffer_range as u64,
             queue_family,
             name,
+            traits,
             cpu,
             device,
             cache_dir,
             shared_dir,
+            being_made: Default::default(),
             cache_hits: Default::default(),
             cache_compiled: Default::default(),
             cache_compile_us: Default::default(),
@@ -1334,8 +1517,8 @@ impl Device {
         Ok(Self { inner, lane })
     }
 
-    /// A handle to the same GPU that submits to its own queue (the next
-    /// one round-robin): for a renderer on another thread.
+    /// A handle to the same GPU that submits to its own queue (the one the
+    /// fewest others submit to): for a renderer on another thread.
     pub fn fork(&self) -> Result<Device, GpuError> {
         Ok(Self {
             inner: self.inner.clone(),
@@ -1360,6 +1543,11 @@ impl Device {
     /// see [`crate::cpu_device_warning`].
     pub fn is_cpu(&self) -> bool {
         self.inner.cpu
+    }
+
+    /// What large kernels can count on.
+    pub fn traits(&self) -> crate::Traits {
+        self.inner.traits.clone()
     }
 
     pub fn backend(&self) -> &'static str {
@@ -1535,26 +1723,28 @@ impl Device {
         unsafe {
             let image = d
                 .create_image(
-                    &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk_format(desc.format))
-                        .extent(vk::Extent3D {
-                            width: desc.width.max(1),
-                            height: desc.height.max(1),
-                            depth: 1,
-                        })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(
-                            vk::ImageUsageFlags::STORAGE
-                                | vk::ImageUsageFlags::SAMPLED
-                                | vk::ImageUsageFlags::TRANSFER_SRC
-                                | vk::ImageUsageFlags::TRANSFER_DST
-                                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                        )
-                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    &self.inner.image_for_all(
+                        vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(vk_format(desc.format))
+                            .extent(vk::Extent3D {
+                                width: desc.width.max(1),
+                                height: desc.height.max(1),
+                                depth: 1,
+                            })
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(
+                                vk::ImageUsageFlags::STORAGE
+                                    | vk::ImageUsageFlags::SAMPLED
+                                    | vk::ImageUsageFlags::TRANSFER_SRC
+                                    | vk::ImageUsageFlags::TRANSFER_DST
+                                    | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                            )
+                            .initial_layout(vk::ImageLayout::UNDEFINED),
+                    ),
                     None,
                 )
                 .map_err(|e| vk_err(&self.inner, "texture", e))?;
@@ -1714,10 +1904,12 @@ impl Device {
             let mut ext_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
             let buffer = d
                 .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(len as u64)
-                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
-                        .push_next(&mut ext_info),
+                    &self.inner.for_all(
+                        vk::BufferCreateInfo::default()
+                            .size(len as u64)
+                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+                            .push_next(&mut ext_info),
+                    ),
                     None,
                 )
                 .map_err(err)?;
@@ -1780,7 +1972,9 @@ impl Device {
         let raw = self.or_reclaim(|| {
             self.inner.buffer_at(
                 len,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 MemoryLocation::GpuOnly,
                 "private buffer",
             )
@@ -1822,8 +2016,9 @@ impl Device {
             let idx = match free {
                 Some(i) => i,
                 None => {
+                    let family = self.inner.queues[self.lane.queue].family;
                     let arena = ring.1.first().map_or(ARENA_BYTES, |s| s.arena.len);
-                    ring.1.push(self.inner.new_slot(arena)?);
+                    ring.1.push(self.inner.new_slot(family, arena)?);
                     n
                 }
             };
@@ -1836,6 +2031,10 @@ impl Device {
                 s.retained.clear();
                 d.reset_command_pool(s.pool, vk::CommandPoolResetFlags::empty())
                     .map_err(|e| vk_err(&self.inner, "command pool", e))?;
+                if let Some(a) = &s.away {
+                    d.reset_command_pool(a.pool, vk::CommandPoolResetFlags::empty())
+                        .map_err(|e| vk_err(&self.inner, "command pool", e))?;
+                }
                 d.begin_command_buffer(
                     s.cb,
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
@@ -1870,6 +2069,9 @@ impl Device {
             commands: 0,
             handed: 0,
             pieces: 0,
+            drawn: 0,
+            turn: None,
+            away: None,
             handing: std::time::Duration::ZERO,
             submitted: false,
             retained: Vec::new(),
@@ -2335,6 +2537,22 @@ pub struct Bindings<'a> {
     pub grid: Option<(u32, u32)>,
     /// Ignored on Vulkan: the workgroup size is fixed by the shader.
     pub threadgroup: Option<(u32, u32)>,
+    /// Textures it reads besides its inputs (two at most).
+    pub more: &'a [&'a Texture],
+    /// How many threadgroups run (across, down, deep) is read from a private
+    /// buffer, from this byte on, where kernels before it may have put it.
+    pub counted: Option<(&'a Buffer, usize)>,
+    /// It uses nothing that the dispatch before it, or those before that which
+    /// were beside one another, write (all they share is only read, or written
+    /// in other places): it need not wait for them.
+    pub beside: bool,
+}
+
+/// A turn two queues take: a timeline, and how far it has to be.
+#[derive(Clone, Copy)]
+struct Turn {
+    of: vk::Semaphore,
+    at: u64,
 }
 
 /// Records one frame's commands. A long frame's are handed to the GPU in
@@ -2362,6 +2580,12 @@ pub struct CommandList {
     commands: usize,
     handed: usize,
     pieces: u32,
+    /// How often it drew on another queue than its own, and what the next
+    /// piece it hands to its own waits for.
+    drawn: usize,
+    turn: Option<Turn>,
+    /// It is drawing there, and what it goes on with after that.
+    away: Option<Leave>,
     /// The time handing those pieces took: the driver holds a piece there
     /// while the GPU is far behind.
     handing: std::time::Duration,
@@ -2379,6 +2603,52 @@ pub struct CommandList {
     /// Window images already made writable in this list.
     #[cfg(windows)]
     ready: std::collections::HashSet<u64>,
+}
+
+/// For a command buffer that is submitted once.
+fn once() -> vk::CommandBufferBeginInfo<'static> {
+    vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+}
+
+/// What a list that draws on another queue goes on with.
+struct Leave {
+    /// The turn what is drawn takes, and the one after it.
+    there: Turn,
+    back: Turn,
+    next: vk::CommandBuffer,
+    timed: bool,
+}
+
+/// Hands command buffers to a queue: they wait for turn `after`, those that
+/// wait for turn `then` go on when they are done, and `signals` are set.
+unsafe fn submit(
+    d: &ash::Device,
+    on: &Queue,
+    cbs: &[vk::CommandBuffer],
+    after: Option<Turn>,
+    then: Option<Turn>,
+    signals: &[vk::Semaphore],
+    fence: vk::Fence,
+) -> ash::prelude::VkResult<()> {
+    let waits: Vec<vk::Semaphore> = after.iter().map(|t| t.of).collect();
+    let waits_at: Vec<u64> = after.iter().map(|t| t.at).collect();
+    let all: Vec<vk::Semaphore> = then.iter().map(|t| t.of).chain(signals.iter().copied()).collect();
+    // (Those of a window are not counted: their numbers aren't looked at.)
+    let all_at: Vec<u64> = then.iter().map(|t| t.at).chain(signals.iter().map(|_| 0)).collect();
+    let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+    let mut turns = vk::TimelineSemaphoreSubmitInfo::default()
+        .wait_semaphore_values(&waits_at)
+        .signal_semaphore_values(&all_at);
+    let mut info = vk::SubmitInfo::default()
+        .command_buffers(cbs)
+        .wait_semaphores(&waits)
+        .wait_dst_stage_mask(&stages[..waits.len()])
+        .signal_semaphores(&all);
+    if after.is_some() || then.is_some() {
+        info = info.push_next(&mut turns);
+    }
+    let q = on.handle.lock().unwrap();
+    unsafe { d.queue_submit(*q, &[info], fence) }
 }
 
 impl CommandList {
@@ -2455,58 +2725,32 @@ impl CommandList {
         self.commands = 0;
         let wait = minded || heavy;
         let inner = self.device.inner.clone();
-        let lane = self.device.lane.clone();
         let d = &inner.device;
         // Without memory for another command buffer this one goes on.
-        let (next, fence) = {
-            let mut ring = lane.ring.lock().unwrap();
-            let s = &mut ring.1[self.slot];
-            if s.more.len() <= self.handed {
-                match new_command_buffer(d, s.pool) {
-                    Ok(cb) => s.more.push(cb),
-                    Err(_) => {
-                        self.fresh += fresh;
-                        return;
-                    }
-                }
-            }
-            (s.more[self.handed], s.fence)
-        };
-        let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        if unsafe { d.begin_command_buffer(next, &once) }.is_err() {
+        let Ok(next) = self.next_piece() else {
             self.fresh += fresh;
             return;
-        }
+        };
         let handing = std::time::Instant::now();
         let handed = unsafe {
             if timed {
-                let (done, start) = (self.pieces * 2 + 1, self.pieces * 2 + 2);
-                d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
-                d.cmd_reset_query_pool(next, self.queries, start, 2);
-                d.cmd_write_timestamp(next, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, start);
+                self.time_between(next);
             }
-            let cbs = [self.cb];
-            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
-            let hand = |fence| {
-                let q = inner.queues[lane.queue].lock().unwrap();
-                d.queue_submit(*q, &submit, fence)
-            };
-            d.end_command_buffer(self.cb).and_then(|()| match wait {
-                false => hand(vk::Fence::null()),
-                true => d
-                    .reset_fences(&[fence])
-                    .and_then(|()| hand(fence))
-                    .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX)),
-            })
+            match wait {
+                false => self.hand(None, vk::Fence::null()),
+                true => {
+                    let fence = self.device.lane.ring.lock().unwrap().1[self.slot].fence;
+                    d.reset_fences(&[fence])
+                        .and_then(|()| self.hand(None, fence))
+                        .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX))
+                }
+            }
         };
         self.handing += handing.elapsed();
         self.cb = next;
         match handed {
             Ok(()) => {
-                self.handed += 1;
                 self.pieces += timed as u32;
-                let setup = std::mem::take(&mut self.setup);
-                self.retained.extend(setup.into_iter().map(Retained::Setup));
                 if wait {
                     // (What they drew in is taken now.)
                     self.fresh = 0;
@@ -2518,6 +2762,125 @@ impl CommandList {
             Err(e) => self.failed = Some(vk_err(&inner, "submitting part of a frame", e)),
         }
         self.fresh += fresh;
+    }
+
+    /// The command buffer after this one, begun.
+    fn next_piece(&mut self) -> ash::prelude::VkResult<vk::CommandBuffer> {
+        let inner = &self.device.inner;
+        let mut ring = self.device.lane.ring.lock().unwrap();
+        let s = &mut ring.1[self.slot];
+        if s.more.len() <= self.handed {
+            s.more.push(new_command_buffer(&inner.device, s.pool)?);
+        }
+        let next = s.more[self.handed];
+        unsafe { inner.device.begin_command_buffer(next, &once())? };
+        Ok(next)
+    }
+
+    /// Takes the time the piece recorded so far ends at, and that `next`
+    /// starts at.
+    unsafe fn time_between(&self, next: vk::CommandBuffer) {
+        let d = &self.device.inner.device;
+        let (done, start) = (self.pieces * 2 + 1, self.pieces * 2 + 2);
+        unsafe {
+            d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
+            d.cmd_reset_query_pool(next, self.queries, start, 2);
+            d.cmd_write_timestamp(next, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, start);
+        }
+    }
+
+    /// Hands the GPU what was recorded so far, on this list's own queue. Those
+    /// that wait for `turn` go on then.
+    unsafe fn hand(&mut self, turn: Option<Turn>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
+        let inner = self.device.inner.clone();
+        let on = &inner.queues[self.device.lane.queue];
+        unsafe {
+            inner.device.end_command_buffer(self.cb)?;
+            submit(&inner.device, on, &[self.cb], self.turn.take(), turn, &[], fence)?;
+        }
+        self.handed += 1;
+        let setup = std::mem::take(&mut self.setup);
+        self.retained.extend(setup.into_iter().map(Retained::Setup));
+        Ok(())
+    }
+
+    /// Before something is drawn by a list whose queue only computes: what
+    /// comes next is recorded for one that draws, after all that was so far.
+    /// (Those that follow each other are drawn in one go.)
+    fn leave(&mut self) -> Result<(), GpuError> {
+        if self.away.is_some() || self.device.lane.draws == self.device.lane.queue {
+            return Ok(());
+        }
+        let inner = self.device.inner.clone();
+        let d = &inner.device;
+        let (cb, turn) = {
+            let mut ring = self.device.lane.ring.lock().unwrap();
+            let s = &mut ring.1[self.slot];
+            if s.away.is_none() {
+                s.away = Some(inner.new_away()?);
+            }
+            let a = s.away.as_mut().expect("made");
+            if a.cbs.len() <= self.drawn {
+                a.cbs.push(new_command_buffer(d, a.pool).map_err(err)?);
+            }
+            unsafe { d.begin_command_buffer(a.cbs[self.drawn], &once()) }.map_err(err)?;
+            // (Two turns: to that queue, and back.)
+            a.turn += 2;
+            (
+                a.cbs[self.drawn],
+                Turn {
+                    of: a.turns,
+                    at: a.turn,
+                },
+            )
+        };
+        let next = self.next_piece().map_err(err)?;
+        let timed = self.pieces + 2 < MAX_PIECES;
+        let there = Turn {
+            at: turn.at - 1,
+            ..turn
+        };
+        unsafe {
+            if timed {
+                self.time_between(cb);
+            }
+            self.hand(Some(there), vk::Fence::null())
+                .map_err(|e| vk_err(&inner, "submitting part of a frame", e))?;
+        }
+        self.pieces += timed as u32;
+        self.commands = 0;
+        self.drawn += 1;
+        self.cb = cb;
+        self.away = Some(Leave {
+            there,
+            back: turn,
+            next,
+            timed,
+        });
+        Ok(())
+    }
+
+    /// Hands what was drawn since [`CommandList::leave`] to the queue that
+    /// draws, and goes on.
+    fn come_back(&mut self) {
+        let Some(l) = self.away.take() else { return };
+        let inner = self.device.inner.clone();
+        let on = &inner.queues[self.device.lane.draws];
+        let handed = unsafe {
+            if l.timed {
+                self.time_between(l.next);
+            }
+            inner.device.end_command_buffer(self.cb).and_then(|()| {
+                let none = vk::Fence::null();
+                submit(&inner.device, on, &[self.cb], Some(l.there), Some(l.back), &[], none)
+            })
+        };
+        self.cb = l.next;
+        self.pieces += l.timed as u32;
+        match handed {
+            Ok(()) => self.turn = Some(l.back),
+            Err(e) => self.failed = Some(vk_err(&inner, "submitting part of a frame", e)),
+        }
     }
 
     /// Records setup and uploads of textures created since the last
@@ -2578,6 +2941,7 @@ impl CommandList {
     }
 
     pub fn dispatch_ex(&mut self, kernel: &Kernel, out: &Texture, inputs: &[&Texture], params: &[f32], b: Bindings) {
+        self.come_back();
         let buffers = b.buffers.iter().map(|b| match b {
             BufferBinding::Buffer(b) | BufferBinding::From(b, _) => self.fresh_buffer(b),
             BufferBinding::Data(_) => 0,
@@ -2597,6 +2961,7 @@ impl CommandList {
             .image_layout(vk::ImageLayout::GENERAL)];
         let in_infos: Vec<[vk::DescriptorImageInfo; 1]> = inputs
             .iter()
+            .chain(b.more)
             .map(|t| {
                 [vk::DescriptorImageInfo::default()
                     .image_view(t.inner.view)
@@ -2634,9 +2999,13 @@ impl CommandList {
                 .image_info(&out_info),
         ];
         for (i, info) in in_infos.iter().enumerate() {
+            let binding = match i.checked_sub(inputs.len()) {
+                None => 1 + i as u32,
+                Some(k) => BINDING_EXTRA_INPUTS + k as u32,
+            };
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_binding(1 + i as u32)
+                    .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(info),
             );
@@ -2665,7 +3034,7 @@ impl CommandList {
         let l = kernel.inner.local;
         self.retained.push(Retained::Kernel(kernel.inner.clone()));
         self.retained.push(Retained::Texture(out.inner.clone()));
-        for t in inputs {
+        for t in inputs.iter().chain(b.more) {
             self.retained.push(Retained::Texture(t.inner.clone()));
         }
         for binding in b.buffers {
@@ -2685,7 +3054,7 @@ impl CommandList {
             );
         }
         // Storage buffers may be read and written (accumulators).
-        let mut reads: Vec<u64> = inputs.iter().map(|t| t.inner.image.as_raw()).collect();
+        let mut reads: Vec<u64> = inputs.iter().chain(b.more).map(|t| t.inner.image.as_raw()).collect();
         let mut writes = vec![out.inner.image.as_raw()];
         for binding in b.buffers {
             if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
@@ -2693,11 +3062,28 @@ impl CommandList {
                 writes.push(buf.inner.raw.buffer.as_raw());
             }
         }
-        self.hazard(&reads, &writes);
+        if let Some((buf, _)) = b.counted {
+            reads.push(buf.inner.raw.buffer.as_raw());
+            self.retained.push(Retained::Buffer(buf.inner.clone()));
+        }
+        match b.beside {
+            true => {
+                self.read.extend(&reads);
+                self.written.extend(&writes);
+            }
+            false => self.hazard(&reads, &writes),
+        }
         unsafe {
-            inner
-                .device
-                .cmd_dispatch(self.cb, gw.max(1).div_ceil(l[0]), gh.max(1).div_ceil(l[1]), 1);
+            match b.counted {
+                Some((buf, at)) => {
+                    let buf = buf.inner.raw.buffer;
+                    inner.device.cmd_dispatch_indirect(self.cb, buf, at as u64);
+                }
+                None => {
+                    let (x, y) = (gw.max(1).div_ceil(l[0]), gh.max(1).div_ceil(l[1]));
+                    inner.device.cmd_dispatch(self.cb, x, y, 1);
+                }
+            }
         }
         Counters::add(&inner.counters.dispatches, 1);
     }
@@ -2706,8 +3092,14 @@ impl CommandList {
     pub fn draw_pass(&mut self, target: DrawTarget, draws: &[Draw]) {
         let drawn = [Some(target.resolve), target.color, target.depth];
         let fresh = drawn.into_iter().flatten().map(|t| self.fresh_texture(t)).sum();
-        self.count(fresh);
+        if self.away.is_none() {
+            self.count(fresh);
+        }
         self.commands += draws.len();
+        if let Err(e) = self.leave() {
+            self.failed.get_or_insert(e);
+            return;
+        }
         self.flush_pending();
         self.barrier_all();
         let inner = self.device.inner.clone();
@@ -2874,6 +3266,7 @@ impl CommandList {
         if len == 0 {
             return;
         }
+        self.come_back();
         self.count(self.fresh_buffer(buf));
         self.flush_pending();
         self.retained.push(Retained::Buffer(buf.inner.clone()));
@@ -2903,6 +3296,7 @@ impl CommandList {
                 height: d.height,
                 depth: 1,
             })];
+        self.come_back();
         self.count(self.fresh_texture(dst));
         self.flush_pending();
         self.retained.push(Retained::Texture(src.inner.clone()));
@@ -2935,6 +3329,7 @@ impl CommandList {
     /// ran out of memory, the driver refused it) is the error of waiting
     /// for it.
     pub fn submit(mut self) -> Submitted {
+        self.come_back();
         if self.failed.is_some() {
             return self.abandon();
         }
@@ -2950,22 +3345,17 @@ impl CommandList {
             let d = &inner.device;
             let done = self.pieces * 2 + 1;
             d.cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, done);
-            let cbs = [self.cb];
             #[cfg(windows)]
             let signals = surface::signals(&self.presents);
             #[cfg(not(windows))]
             let signals: [vk::Semaphore; 0] = [];
-            let submit = vk::SubmitInfo::default()
-                .command_buffers(&cbs)
-                .signal_semaphores(&signals);
+            let on = &inner.queues[lane.queue];
             d.end_command_buffer(self.cb)
                 .and_then(|()| d.reset_fences(&[s.fence]))
-                .and_then(|()| {
-                    let q = inner.queues[lane.queue].lock().unwrap();
-                    d.queue_submit(*q, &[submit], s.fence)?;
+                .and_then(|()| submit(d, on, &[self.cb], self.turn.take(), None, &signals, s.fence))
+                .inspect(|()| {
                     #[cfg(windows)]
-                    surface::present(&inner, *q, &self.presents);
-                    Ok(())
+                    surface::present(&inner, *on.handle.lock().unwrap(), &self.presents);
                 })
         };
         if let Err(e) = submitted {
@@ -3036,8 +3426,8 @@ impl Drop for CommandList {
             let d = &inner.device;
             let _ = d.end_command_buffer(self.cb);
             let _ = d.reset_fences(&[s.fence]);
-            let q = inner.queues[lane.queue].lock().unwrap();
-            let _ = d.queue_submit(*q, &[vk::SubmitInfo::default()], s.fence);
+            let on = &inner.queues[lane.queue];
+            let _ = submit(d, on, &[], self.turn.take(), None, &[], s.fence);
         }
     }
 }
@@ -3119,7 +3509,30 @@ impl Submitted {
 
 #[cfg(test)]
 mod tests {
-    use super::{bindings_key, busy, vk};
+    use super::{bindings_key, busy, count_lane, queues_for_one_more, vk};
+
+    /// The first lane draws where it submits. Others submit where there is
+    /// only computing, each to a queue of its own as long as there is one:
+    /// also those that come when others have gone.
+    #[test]
+    fn a_lane_gets_the_queue_with_the_fewest() {
+        // Two queues that draw, three that only compute.
+        let mut on = vec![0; 5];
+        let add = |on: &mut Vec<usize>| {
+            let (queue, draws) = queues_for_one_more(on, 2);
+            count_lane(on, queue, draws, 1);
+            (queue, draws)
+        };
+        let first: Vec<_> = (0..5).map(|_| add(&mut on)).collect();
+        assert_eq!(first, [(0, 0), (2, 1), (3, 0), (4, 1), (2, 0)]);
+        // The one on queue 3 goes, and another comes.
+        count_lane(&mut on, 3, 0, -1);
+        assert_eq!(add(&mut on), (3, 0));
+        // Where every queue draws, they take them in turn.
+        let mut on = vec![0; 2];
+        let all: Vec<_> = (0..4).map(|_| add(&mut on)).collect();
+        assert_eq!(all, [(0, 0), (1, 1), (0, 0), (1, 1)]);
+    }
 
     #[test]
     fn stored_pipelines_are_of_their_bindings() {

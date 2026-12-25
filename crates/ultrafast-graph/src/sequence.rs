@@ -359,7 +359,7 @@ impl Expander<'_> {
         self.made.insert(
             name.clone(),
             Component {
-                nodes: inside,
+                nodes: inside.into(),
                 output,
                 inputs: ports.iter().cloned().collect(),
                 ..Default::default()
@@ -789,28 +789,37 @@ impl Document {
         if trimmed.is_empty() {
             return Some(window);
         }
-        let mut doc = self.clone();
-        doc.instance = crate::next_instance();
+        let mut nodes = self.nodes.clone();
         for (id, items) in trimmed {
-            if let Some(n) = doc.nodes.get_mut(&id) {
+            if let Some(n) = nodes.get_mut(&id) {
                 n.items = items;
             }
         }
-        let kept = needed(&doc.nodes, &doc.output);
-        doc.nodes.retain(|id, _| kept.contains(id));
+        let kept = needed(&nodes, &self.output);
+        nodes.retain(|id, _| kept.contains(id));
         // A list's lines for what is left out go with it.
-        let lists: Vec<NodeId> = doc
-            .nodes
+        let lists: Vec<NodeId> = nodes
             .iter()
             .filter(|(_, n)| snap::is_list(n))
             .map(|(id, _)| id.clone())
             .collect();
         for id in lists {
-            match lines_of(&doc.nodes[&id], &self.nodes, |n| n.is_none_or(|n| kept.contains(n))) {
-                Some(list) => doc.nodes.insert(id, list),
-                None => doc.nodes.remove(&id),
+            match lines_of(&nodes[&id], &self.nodes, |n| n.is_none_or(|n| kept.contains(n))) {
+                Some(list) => nodes.insert(id, list),
+                None => nodes.remove(&id),
             };
         }
+        // And the components no node left is made of: all that lays the shots
+        // out goes through all of them.
+        let used = instanced(&nodes, &self.components);
+        let components = used.iter().map(|n| (n.clone(), self.components[n].clone())).collect();
+        let mut doc = self.with_graph(nodes, components);
+        if !doc.borrowed.is_empty() {
+            let left = self.own_components().filter(|(n, _)| !used.contains(*n));
+            left.for_each(|(_, c)| c.words(&mut doc.left_words));
+        }
+        doc.film_fonts = Some(self.fonts_named());
+        doc.instance = crate::next_instance();
         window.doc = Some(doc);
         Some(window)
     }
@@ -884,6 +893,22 @@ impl Document {
             given: Vec::new(),
         }
     }
+}
+
+/// The components that `nodes` and what they are made of are instances of.
+fn instanced(nodes: &BTreeMap<NodeId, Node>, components: &BTreeMap<String, Component>) -> BTreeSet<String> {
+    let mut used = BTreeSet::new();
+    let mut todo = vec![nodes];
+    while let Some(nodes) = todo.pop() {
+        for n in nodes.values() {
+            if let Some(c) = components.get(&n.op)
+                && used.insert(n.op.clone())
+            {
+                todo.push(&c.nodes);
+            }
+        }
+    }
+    used
 }
 
 /// What a film with nodes `nodes` and output `output` draws, or may: what the

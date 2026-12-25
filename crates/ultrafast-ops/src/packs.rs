@@ -176,7 +176,7 @@ fn document() -> Document {
             ..Default::default()
         },
     )];
-    Document::of_graph(1, format, "nothing".into(), nodes.into())
+    Document::of_graph(1, format, "nothing".into(), nodes)
 }
 
 /// Files in a pack's folder that packs don't have.

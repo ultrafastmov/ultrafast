@@ -3,8 +3,12 @@
 //! into a per-user cache and used from there. `ULTRAFAST_OFFLINE=1` turns
 //! downloading off; cached families still load.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Where downloaded fonts live: the platform cache directory.
 pub fn cache_dir() -> PathBuf {
@@ -37,6 +41,37 @@ fn slug(family: &str) -> String {
             }
         })
         .collect()
+}
+
+/// When the network last gave no answer for a family.
+type Silent = Option<Instant>;
+
+/// One at a time for each family: whoever wants one that is being downloaded
+/// waits for it, and finds all of it.
+fn alone<T>(family: &str, f: impl FnOnce(&mut Silent) -> T) -> T {
+    static EACH: Mutex<BTreeMap<String, Arc<Mutex<Silent>>>> = Mutex::new(BTreeMap::new());
+    let one = {
+        let mut each = EACH.lock().unwrap_or_else(PoisonError::into_inner);
+        each.entry(slug(family)).or_default().clone()
+    };
+    let mut silent = one.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut silent)
+}
+
+/// Writes `bytes` next to `path`, to be moved there ([`std::fs::rename`]) once
+/// it is all there.
+fn beside(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+    let part = path.with_extension(format!("{}-{nth}.part", std::process::id()));
+    std::fs::write(&part, bytes).map(|_| part)
+}
+
+/// Writes a file whole: whoever looks for it meanwhile, in this program or in
+/// another, finds all of it or nothing.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part = beside(path, bytes)?;
+    std::fs::rename(&part, path).inspect_err(|_| drop(std::fs::remove_file(&part)))
 }
 
 enum Got {
@@ -81,6 +116,10 @@ fn get_within(url: &str, seconds: u32) -> Got {
 /// COLR layers) or that has none. Downloaded once (10.7 MB) and checked
 /// against its hash; empty when offline or the download fails.
 pub fn fetch_emoji() -> Vec<PathBuf> {
+    alone("noto-color-emoji", |_| emoji())
+}
+
+fn emoji() -> Vec<PathBuf> {
     const URL: &str = "https://github.com/googlefonts/noto-emoji/raw/v2.051/fonts/NotoColorEmoji.ttf";
     const SHA256: &str = "72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b";
     let dir = cache_dir().join("noto-color-emoji");
@@ -115,32 +154,34 @@ pub fn fetch_emoji() -> Vec<PathBuf> {
         let _ = std::fs::write(&marker, b"");
         return Vec::new();
     };
-    let partial = dir.join("NotoColorEmoji.ttf.part");
-    if std::fs::write(&partial, &bytes)
-        .and_then(|_| std::fs::rename(&partial, &path))
-        .is_err()
-    {
-        return Vec::new();
+    match write_whole(&path, &bytes) {
+        Ok(()) => vec![path],
+        Err(_) => Vec::new(),
     }
-    vec![path]
 }
 
-/// Font files of `family`: from the cache, or downloaded into it. Empty
-/// when the family is unknown or the network is off.
+/// Font files of `family`, in the order of their names: from the cache, or
+/// downloaded into it. Empty when the family is unknown or the network is off.
 pub fn fetch(family: &str) -> Vec<PathBuf> {
+    alone(family, |silent| fetch_alone(family, silent))
+}
+
+fn fetch_alone(family: &str, silent: &mut Silent) -> Vec<PathBuf> {
     let dir = cache_dir().join(slug(family));
-    let cached = |dir: &PathBuf| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .map(|r| {
-                r.filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.extension().is_some_and(|x| x == "ttf" || x == "otf"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let have = cached(&dir);
+    let mut have: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|r| {
+            r.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "ttf" || x == "otf"))
+                .collect()
+        })
+        .unwrap_or_default();
+    have.sort();
     if !have.is_empty() || std::env::var_os("ULTRAFAST_OFFLINE").is_some() {
         return have;
+    }
+    // (Who asks next needn't wait for the same silence.)
+    if silent.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        return Vec::new();
     }
     // A family Google does not have is remembered for a day.
     let marker = dir.join(".missing");
@@ -173,6 +214,7 @@ pub fn fetch(family: &str) -> Vec<PathBuf> {
         jobs.into_iter().map(|j| j.join().unwrap_or(Got::Offline)).collect()
     });
     if answers.iter().all(|a| matches!(a, Got::Offline)) {
+        *silent = Some(Instant::now());
         return Vec::new();
     }
     for a in answers {
@@ -213,7 +255,10 @@ pub fn fetch(family: &str) -> Vec<PathBuf> {
                     break;
                 }
                 Got::No => continue,
-                Got::Offline => return Vec::new(),
+                Got::Offline => {
+                    *silent = Some(Instant::now());
+                    return Vec::new();
+                }
             }
         }
     }
@@ -231,8 +276,9 @@ pub fn fetch(family: &str) -> Vec<PathBuf> {
             urls.push(u.to_string());
         }
     }
-    // Every weight and style at once.
-    let out: Vec<PathBuf> = std::thread::scope(|scope| {
+    // Every weight and style at once, and in place together: a family that has
+    // only some of them so far would be taken for all there is of it.
+    let got: Vec<(PathBuf, PathBuf)> = std::thread::scope(|scope| {
         let jobs: Vec<_> = urls
             .iter()
             .enumerate()
@@ -242,12 +288,17 @@ pub fn fetch(family: &str) -> Vec<PathBuf> {
                     let Got::Body(bytes) = get(u) else { return None };
                     let ext = if u.ends_with(".otf") { "otf" } else { "ttf" };
                     let p = dir.join(format!("{}-{k}.{ext}", slug(family)));
-                    std::fs::write(&p, bytes).ok().map(|_| p)
+                    Some((beside(&p, &bytes).ok()?, p))
                 })
             })
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
+    let mut out: Vec<PathBuf> = got
+        .into_iter()
+        .filter_map(|(part, p)| std::fs::rename(part, &p).ok().map(|_| p))
+        .collect();
+    out.sort();
     if !out.is_empty() {
         eprintln!(
             "ultrafast: font `{family}` downloaded from Google Fonts into {}",
@@ -260,11 +311,65 @@ pub fn fetch(family: &str) -> Vec<PathBuf> {
 /// Fetches the families not yet cached, several at once (a document naming
 /// a few new families would otherwise wait for each in turn).
 pub fn prefetch(families: &[String]) {
-    std::thread::scope(|scope| {
-        for f in families {
-            scope.spawn(move || {
-                let _ = fetch(f);
-            });
-        }
-    });
+    // (Each asks for a dozen things at a time.)
+    for some in families.chunks(8) {
+        std::thread::scope(|scope| {
+            for f in some {
+                scope.spawn(move || {
+                    let _ = fetch(f);
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who asks for a family while another is getting it waits, and has it:
+    /// they are never at it together. Another family waits for nobody.
+    #[test]
+    fn a_family_is_got_by_one_at_a_time() {
+        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for name in ["Test Family One", "test family one"].repeat(8) {
+                let (inside, most) = (&inside, &most);
+                s.spawn(move || {
+                    alone(name, |_| {
+                        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(2));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                });
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        alone("Test Family One", |_| alone("Test Family Two", |_| {}));
+    }
+
+    /// Many who write the same file, and many who read it: nobody reads a part
+    /// of it, and nothing else is left lying there.
+    #[test]
+    fn a_file_is_there_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("ultrafast-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, all) = (dir.join("a.png"), vec![7u8; 1 << 20]);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..20).for_each(|_| write_whole(&path, &all).unwrap_or_default()));
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        assert!(std::fs::read(&path).map_or(true, |b| b == all));
+                    }
+                });
+            }
+        });
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["a.png"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

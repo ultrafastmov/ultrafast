@@ -156,16 +156,52 @@ impl Drop for Busy {
     }
 }
 
-/// Moments kept: the samples of a motion-blurred frame, and a little more.
-const KEPT: usize = 48;
+/// Moments kept: the samples of a motion-blurred frame, and a little more, for
+/// each of eight that draw at once.
+const KEPT: usize = 192;
+/// In so many parts, so that who asks for one moment seldom waits for who asks
+/// for another.
+const PARTS: usize = 8;
+
+/// Something about the last few moments it was asked for.
+struct Moments<T>([Mutex<VecDeque<(u64, T)>>; PARTS]);
+
+impl<T: Clone> Moments<T> {
+    fn new() -> Self {
+        Moments(std::array::from_fn(|_| Mutex::new(VecDeque::new())))
+    }
+
+    /// The part the moment `key` (the bits of its time) is in.
+    fn part(&self, key: u64) -> std::sync::MutexGuard<'_, VecDeque<(u64, T)>> {
+        let k = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PARTS.ilog2());
+        self.0[k as usize].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, key: u64) -> Option<T> {
+        let part = self.part(key);
+        part.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+    }
+
+    fn put(&self, key: u64, v: T) {
+        let mut part = self.part(key);
+        // (Another may have found it out meanwhile.)
+        if part.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if part.len() >= KEPT / PARTS {
+            part.pop_front();
+        }
+        part.push_back((key, v));
+    }
+}
 
 /// A [`Motion`], computed once per moment.
 pub struct Shared {
     motion: Box<dyn Motion>,
     name: Arc<str>,
-    kept: Mutex<VecDeque<(u64, Arc<Vec<f64>>)>>,
+    kept: Moments<Arc<Vec<f64>>>,
     /// And what [`Shared::beside`] keeps.
-    beside: Mutex<VecDeque<(u64, f64)>>,
+    beside: Moments<f64>,
     /// The motions it was found to wait for itself through.
     ring: Mutex<Option<Vec<String>>>,
 }
@@ -175,8 +211,8 @@ impl Shared {
         Arc::new(Shared {
             name: motion.name().into(),
             motion: Box::new(motion),
-            kept: Mutex::new(VecDeque::new()),
-            beside: Mutex::new(VecDeque::new()),
+            kept: Moments::new(),
+            beside: Moments::new(),
             ring: Mutex::new(None),
         })
     }
@@ -184,9 +220,8 @@ impl Shared {
     pub fn at(&self, t: f64) -> Arc<Vec<f64>> {
         let key = t.to_bits();
         let me = std::ptr::from_ref(self);
-        // (The lock is not held while it is worked out: that may ask other
-        // motions, and those this one.)
-        let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        // (No lock is held while it is worked out: that may ask other motions,
+        // and those this one.)
         if let Some(v) = self.known(key) {
             return v;
         }
@@ -226,11 +261,7 @@ impl Shared {
         if fresh.is_some() {
             return v;
         }
-        let mut kept = kept();
-        if kept.len() >= KEPT {
-            kept.pop_front();
-        }
-        kept.push_back((key, v.clone()));
+        self.kept.put(key, v.clone());
         v
     }
 
@@ -238,10 +269,7 @@ impl Shared {
     fn known(&self, key: u64) -> Option<Arc<Vec<f64>>> {
         let me = std::ptr::from_ref(self) as usize;
         let fresh = FRESH.with_borrow(|f| f.as_ref().map(|f| f.kept.get(&(me, key)).cloned()));
-        fresh.unwrap_or_else(|| {
-            let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            kept.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
-        })
+        fresh.unwrap_or_else(|| self.kept.get(key))
     }
 
     /// A number that goes with what it is at `t`, worked out once (none: it
@@ -249,9 +277,8 @@ impl Shared {
     pub fn beside(&self, t: f64, work: impl FnOnce() -> Option<f64>) -> Option<f64> {
         let key = t.to_bits();
         let me = (std::ptr::from_ref(self) as usize, key);
-        let kept = || self.beside.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, v)) = kept().iter().rev().find(|(k, _)| *k == key) {
-            return Some(*v);
+        if let Some(v) = self.beside.get(key) {
+            return Some(v);
         }
         if let Some(v) = FRESH.with_borrow(|f| f.as_ref()?.beside.get(&me).copied()) {
             return v;
@@ -262,11 +289,7 @@ impl Shared {
         if let (None, Some(v)) = (fresh, v)
             && GUESSES.get() == guesses
         {
-            let mut kept = kept();
-            if kept.len() >= KEPT {
-                kept.pop_front();
-            }
-            kept.push_back((key, v));
+            self.beside.put(key, v);
         }
         v
     }

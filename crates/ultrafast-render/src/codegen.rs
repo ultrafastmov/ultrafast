@@ -131,6 +131,8 @@ pub enum LayerRef {
 
 struct Emitter<'a> {
     spec: &'a [SpecNode],
+    /// Nothing hides more than all that lies below it.
+    most: bool,
     decls: String,
     code: String,
     vars: usize,
@@ -153,6 +155,13 @@ impl Emitter<'_> {
     fn var(&mut self) -> String {
         self.vars += 1;
         format!("v{}", self.vars)
+    }
+
+    fn func(&self, def: &OpDef) -> &'static str {
+        match def.func {
+            "over" if self.most => "over_most",
+            func => func,
+        }
     }
 
     fn texture(&mut self, ext: usize) -> String {
@@ -402,7 +411,10 @@ impl Emitter<'_> {
                 code += &format!("        {branch} ({k} == {kind}) {{ {read} }}\n");
             }
         }
-        code += &format!("        {v} = f_{}({ctx}, {f}, {v}, {o} + 1);\n    }}\n", cdef.func);
+        code += &format!(
+            "        {v} = f_{}({ctx}, {f}, {v}, {o} + 1);\n    }}\n",
+            self.func(cdef)
+        );
         self.code += &code;
         v
     }
@@ -460,7 +472,7 @@ impl Emitter<'_> {
                 let saved = self.memo.clone();
                 let fgv = self.child(&fg, ctx, identity);
                 self.memo = saved;
-                self.code += &format!("    {v} = f_{}({ctx}, {fgv}, {bgv}, {o});\n    }}\n", def.func);
+                self.code += &format!("    {v} = f_{}({ctx}, {fgv}, {bgv}, {o});\n    }}\n", self.func(def));
                 v
             }
             Form::Map => {
@@ -475,7 +487,7 @@ impl Emitter<'_> {
                 let v = self.var();
                 self.code += &format!(
                     "    float4 {v} = f_{}({ctx}, {}, {o}{res});\n",
-                    def.func,
+                    self.func(def),
                     args.join(", ")
                 );
                 v
@@ -548,7 +560,7 @@ impl Emitter<'_> {
                 self.code += &format!("    float4 {v} = {ns}::shade({ctx}.pos, {ctx}.px);\n");
                 v
             }
-            Form::Blur | Form::Raster | Form::Object | Form::Render3D | Form::Particles | Form::Sim => {
+            Form::Blur | Form::Raster | Form::Object | Form::Render3D | Form::Particles | Form::Sim | Form::Canvas => {
                 unreachable!("barriers and scene objects are never inlined")
             }
         }
@@ -556,9 +568,13 @@ impl Emitter<'_> {
 }
 
 /// Generates the kernel for `spec`, rooted at node `root`.
-pub fn generate(spec: &[SpecNode], root: usize) -> Generated {
+///
+/// `most`: nothing hides more than all that lies below it (light with an
+/// alpha past one only adds), as where layers are drawn in stacks.
+pub fn generate(spec: &[SpecNode], root: usize, most: bool) -> Generated {
     let mut e = Emitter {
         spec,
+        most,
         decls: String::new(),
         code: String::new(),
         vars: 0,
@@ -638,7 +654,7 @@ pub fn single_op(def: &'static OpDef) -> Option<Generated> {
         tag: 0,
         gated: false,
     }];
-    Some(generate(&spec, 0))
+    Some(generate(&spec, 0, false))
 }
 
 /// Renames the generated entry point to a unique symbol.
@@ -704,7 +720,7 @@ mod tests {
                 gated: false,
             },
         ];
-        let g = generate(&spec, 2);
+        let g = generate(&spec, 2, false);
         assert!(g.body.contains("w_transform(c0, 10)"), "{}", g.body);
         // The fg subtree only runs inside its bounds.
         assert!(g.body.contains("if (in_rect(c0.pos, pf4(6)))"), "{}", g.body);
@@ -754,7 +770,7 @@ mod tests {
     fn repeated_layers_loop_and_share_a_kernel_at_any_count() {
         let a = chain(6, 0);
         let b = chain(9, 0);
-        let (ga, gb) = (generate(&a, a.len() - 1), generate(&b, b.len() - 1));
+        let (ga, gb) = (generate(&a, a.len() - 1, false), generate(&b, b.len() - 1, false));
         assert!(ga.body.contains("for (uint"), "{}", ga.body);
         assert_eq!(ga.key, gb.key);
         assert_ne!(ga.param_len, gb.param_len);
@@ -762,13 +778,13 @@ mod tests {
         // Textures among the layers loop too, bound after the base.
         let c = chain(8, 3);
         let d = chain(11, 3);
-        let (gc, gd) = (generate(&c, c.len() - 1), generate(&d, d.len() - 1));
+        let (gc, gd) = (generate(&c, c.len() - 1, false), generate(&d, d.len() - 1, false));
         assert_eq!(gc.key, gd.key);
         assert!(gc.pad_textures);
         assert_eq!(gc.bindings[0], 0);
         // Short chains stay unrolled.
         let e = chain(3, 0);
-        assert!(!generate(&e, e.len() - 1).body.contains("for (uint"));
+        assert!(!generate(&e, e.len() - 1, false).body.contains("for (uint"));
     }
 
     #[test]

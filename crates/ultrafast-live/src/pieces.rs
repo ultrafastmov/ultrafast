@@ -195,22 +195,27 @@ impl<'a> Pieces<'a> {
     /// The frames `frames` are being encoded as a piece.
     #[cfg(any(target_os = "linux", windows))]
     fn begin(&self, frames: Range<u64>, stream: crate::ts::Stream) -> std::io::Result<crate::mux::Track> {
-        let stem = stem(frames.start);
+        let first = frames.start;
         let kept = self.shelf().is_some();
         if kept {
             // (Unless it is on the list, it is made again if this stops.)
             let key = self.key(&frames);
             if let Some((shelf, _)) = &mut *self.shelf() {
-                let _ = shelf.start(&stem, frames, key);
+                let _ = shelf.start(&stem(first), frames, key);
             }
         }
-        crate::mux::Track::create(&self.dir.join(stem + crate::resume::UNFINISHED), stream)
+        crate::mux::Track::create(&self.unfinished(first), stream)
     }
 
-    /// The piece `frames` is whole.
+    /// The file of the piece whose first frame is `first`, until it is done.
     #[cfg(any(target_os = "linux", windows))]
-    fn end(&self, frames: Range<u64>, track: crate::mux::Track) -> std::io::Result<()> {
-        track.finish()?;
+    fn unfinished(&self, first: u64) -> PathBuf {
+        self.dir.join(stem(first) + crate::resume::UNFINISHED)
+    }
+
+    /// The piece `frames` is whole: all of it is in its file, on the disk.
+    #[cfg(any(target_os = "linux", windows))]
+    fn end(&self, frames: Range<u64>) -> std::io::Result<()> {
         let stem = stem(frames.start);
         let name = format!("{stem}{ENDING}");
         // On the list before it has its name: it isn't lost if this stops in
@@ -222,10 +227,36 @@ impl<'a> Pieces<'a> {
                 let _ = shelf.put(&name, frames.clone(), key);
             }
         }
-        std::fs::rename(self.dir.join(stem + crate::resume::UNFINISHED), self.dir.join(&name))?;
+        std::fs::rename(self.unfinished(frames.start), self.dir.join(&name))?;
         self.done.lock().unwrap_or_else(|e| e.into_inner()).push(frames);
         give_back();
         Ok(())
+    }
+
+    /// How far the run that began at `start` got, when it ended early and
+    /// others go on from there: to the end of its last whole piece; and as
+    /// far as it was in the next, whose frames so far become a piece of their
+    /// own, if so many of them are worth one (it has a key frame more).
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn reached(&self, start: u64, worth: impl Fn(u64) -> bool) -> u64 {
+        let mut at = start;
+        for p in self.finished() {
+            if p.start == at {
+                at = p.end;
+            }
+        }
+        let file = self.unfinished(at);
+        let more = at..at + crate::resume::whole_frames(&file);
+        let kept = !more.is_empty()
+            && worth(more.end - more.start)
+            && crate::resume::on_the_disk(&file).is_some()
+            && self.end(more.clone()).is_ok();
+        if kept { more.end } else { at }
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub fn reached(&self, start: u64, _: impl Fn(u64) -> bool) -> u64 {
+        start
     }
 }
 
@@ -313,7 +344,8 @@ impl<'p, 'a> Writer<'p, 'a> {
     fn end(&mut self) -> std::io::Result<()> {
         let track = self.track.take().ok_or(std::io::ErrorKind::NotConnected)?;
         let next = self.start + self.frames;
-        self.pieces.end(self.start..next, track)?;
+        track.finish()?;
+        self.pieces.end(self.start..next)?;
         (self.start, self.frames) = (next, 0);
         Ok(())
     }
@@ -490,9 +522,25 @@ mod tests {
         // One that stops in the middle of a piece has what came of it.
         let mut w = Writer::start(&p, 280..300, Stream::H264).unwrap();
         w.write(&[1; 300], 0, true).unwrap();
+        w.write(&[2; 300], 1, false).unwrap();
         w.stop().unwrap();
         assert!(dir.join(stem(280) + crate::resume::UNFINISHED).exists());
         assert!(!p.file(280).exists());
+        // Others go on from there: after the last whole piece, or after the
+        // frame that is whole for certain, if it is worth a piece of its own.
+        assert_eq!(p.reached(100, |_| false), 280);
+        assert_eq!(p.reached(300, |_| true), 300);
+        assert_eq!(p.finished().len(), 3);
+        assert_eq!(p.reached(100, |n| n == 1), 281);
+        assert_eq!(p.finished().last(), Some(&(280..281)));
+        assert!(p.file(280).exists() && !dir.join(stem(280) + crate::resume::UNFINISHED).exists());
+        // Of HEVC's (0 4 3 2 1 8 ...), those up to where none is missing.
+        let mut w = Writer::start(&p, 281..300, Stream::Hevc).unwrap();
+        for f in [0, 4, 3, 2, 1, 8, 7] {
+            w.write(&[f as u8; 400], f + 3, f == 0).unwrap();
+        }
+        w.stop().unwrap();
+        assert_eq!(p.reached(281, |_| true), 286);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

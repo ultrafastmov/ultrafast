@@ -156,7 +156,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "most",
                 "number",
                 "20000",
-                "no more copies than this, where a formula or a setting says how many (a part of a pack is counted by it)",
+                "no more copies than this, where a formula or a setting says how many",
             ),
             ("spacing", "vec2|number", "100", "grid, along: px between copies"),
             ("position", "vec2", "[0,0]", "grid: the first copy px"),

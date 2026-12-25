@@ -25,12 +25,12 @@ pub(crate) const COPY_OF: &str = "_copy_of";
 const PART: &str = "\u{1f}";
 
 /// Widths of the lit and shaded edges, px in the shape's own space.
-const LIT_WIDTH: f64 = 6.5;
-const SHADE_WIDTH: f64 = 12.0;
+pub(crate) const LIT_WIDTH: f64 = 6.5;
+pub(crate) const SHADE_WIDTH: f64 = 12.0;
 /// How much of a shape's thickness both edges together may cover before its
 /// shade narrows (its lit edge never does: a thin shape is all lit, not all
 /// shade).
-const THIN: f64 = 1.2;
+pub(crate) const THIN: f64 = 1.2;
 
 pub fn used_by(doc: &Document) -> bool {
     doc.nodes.values().any(|n| n.op == "toon")
@@ -38,7 +38,7 @@ pub fn used_by(doc: &Document) -> bool {
 
 /// The input of `op` named `port` is seen in the picture as it was drawn
 /// (mattes, maps, sprites and textures are not).
-fn shows(op: &str, port: &str) -> bool {
+pub(crate) fn shows(op: &str, port: &str) -> bool {
     match op {
         "mask" => port != "matte",
         "displace" => port != "map",
@@ -48,7 +48,7 @@ fn shows(op: &str, port: &str) -> bool {
 }
 
 /// Whether a light paints `n`.
-fn lightable(n: &Node) -> bool {
+pub(crate) fn lightable(n: &Node) -> bool {
     let on = !matches!(n.params.get("toon"), Some(Param::Bool(false)));
     let sharp = || {
         n.params
@@ -134,6 +134,26 @@ impl Ways {
         }
         Some(self.all[a].depth)
     }
+}
+
+/// The limb the path `n` (`id`) is a part of: the instance it is in, and its
+/// name.
+pub(crate) fn limb_of(id: &str, n: &Node) -> Option<[String; 2]> {
+    let Some(Param::Text(limb)) = n.params.get("limb") else {
+        return None;
+    };
+    // (Of the art it is a copy of, if it is one.)
+    let of = match n.params.get(COPY_OF) {
+        Some(Param::Text(under)) => id.replacen(under.as_str(), "", 1),
+        _ => id.to_string(),
+    };
+    let scope = of.rsplit_once('/').map_or("", |(s, _)| s);
+    Some([scope.to_string(), limb.clone()])
+}
+
+/// Whether the shade of the path `n` is kept warm.
+pub(crate) fn warm(n: &Node) -> bool {
+    matches!(n.params.get("warm_shade"), Some(Param::Bool(true)))
 }
 
 /// Lights every path under a `toon` node. The node itself gives way to its
@@ -259,14 +279,8 @@ pub fn attach(flat: &mut Flat) -> Vec<(String, String)> {
             let ids = std::iter::once(light.to_string()).chain(under.iter().map(|t| format!("{t}~")));
             n.params
                 .insert(LIGHT.into(), Param::Text(ids.collect::<Vec<_>>().join("\n")));
-            if let Some(Param::Text(limb)) = n.params.get("limb") {
-                // (Of the art it is a copy of, if it is one.)
-                let of = match n.params.get(COPY_OF) {
-                    Some(Param::Text(under)) => id.replacen(under.as_str(), "", 1),
-                    _ => id.to_string(),
-                };
-                let scope = of.rsplit_once('/').map_or("", |(s, _)| s);
-                let key = (light.to_string(), scope.to_string(), limb.clone());
+            if let Some([scope, limb]) = limb_of(id, &n) {
+                let key = (light.to_string(), scope, limb);
                 limbs.entry(key).or_default().push((name.clone(), id.to_string(), *way));
             }
             if n.op == "shape" {
@@ -336,7 +350,7 @@ fn put(flat: &mut Flat, name: NodeId, n: Node, chain: Option<Vec<Timing>>) {
 }
 
 /// A shape drawn as a path, to be lit like one.
-fn as_path(n: &mut Node) {
+pub(crate) fn as_path(n: &mut Node) {
     let kind = match n.params.remove("kind") {
         Some(Param::Text(k)) => k,
         _ => "rect".into(),
@@ -417,7 +431,7 @@ impl Lit {
     }
 }
 
-fn num(n: &Node, name: &str, t: f64, default: f64) -> f64 {
+pub(crate) fn num(n: &Node, name: &str, t: f64, default: f64) -> f64 {
     n.params
         .get(name)
         .and_then(|p| p.eval(t))
@@ -594,10 +608,9 @@ impl Paint {
             1.0
         };
         let unit = |v: f64| v.clamp(0.0, 1.0) as f32;
-        let warm = matches!(path.params.get("warm_shade"), Some(Param::Bool(true)));
         let tones = match Own::of(path) {
             Some(own) => own.under(light, lt),
-            None => moods(light, lt, color, warm),
+            None => moods(light, lt, color, warm(path)),
         };
         let mut limb = Vec::new();
         for (p, under) in &lit.limb {
@@ -753,6 +766,7 @@ impl Renderer {
                     buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(f32_bytes(&segments))],
                     grid: Some((n as u32, 1)),
                     threadgroup: Some((64, 1)),
+                    ..Default::default()
                 },
             );
         }
@@ -784,6 +798,7 @@ impl Renderer {
                     buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(&[0u8; 32])],
                     grid: Some((256, rh as u32)),
                     threadgroup: Some((256, 1)),
+                    ..Default::default()
                 },
             );
         }
@@ -818,6 +833,7 @@ impl Renderer {
                 buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(&[0u8; 32])],
                 grid: Some((tex.desc().width, tex.desc().height)),
                 threadgroup: Some((8, 8)),
+                ..Default::default()
             },
         );
         Ok(Placed {
@@ -832,6 +848,7 @@ impl Renderer {
 /// is mixed with and by how much; then for shade and lit a change of value,
 /// a hue to pull toward and by how much, and a saturation factor. (The
 /// illustrated films' rule, exactly.)
+#[derive(Debug)]
 struct Mood {
     name: &'static str,
     base: ([u8; 3], f64),
@@ -1017,7 +1034,7 @@ fn mood_named(name: &str) -> Option<&'static Mood> {
 }
 
 /// A path's own tones.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Own {
     /// Base, shade and lit (sRGB).
     tones: [Rgb; 3],
@@ -1032,6 +1049,11 @@ impl Own {
             tones: ops::tones(ops::text(path, "tones")?)?.map(|c| [c[0], c[1], c[2]]),
             mixed: ops::text(path, "tones_in").and_then(mood_named),
         })
+    }
+
+    /// The same for all that have the same.
+    pub fn key(&self) -> ([[u64; 3]; 3], Option<&'static str>) {
+        (self.tones.map(|c| c.map(f64::to_bits)), self.mixed.map(|m| m.name))
     }
 
     /// What they are under `light` (linear).

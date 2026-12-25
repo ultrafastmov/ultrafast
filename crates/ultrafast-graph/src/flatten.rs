@@ -14,13 +14,13 @@
 
 use crate::cues::{CueProblem, Cues, on_clock};
 use crate::timing::Timing;
-use crate::{Document, DocumentError, Node, NodeId, Param, Point, outside};
+use crate::{Document, DocumentError, Node, NodeId, Nodes, Param, Point, outside};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Component {
-    pub nodes: BTreeMap<NodeId, Node>,
+    pub nodes: Nodes,
     pub output: NodeId,
     /// Exposed params and their defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

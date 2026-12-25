@@ -152,8 +152,12 @@ float4 from_encoded(float4 c) { return float4(srgb_to_linear(unpremul(c)) * c.a,
 
 // ---------------------------------------------------------------- generators
 
+// Where a layer without any size is looked at (`transform` at zero scale, see
+// `ops::pack`): nothing of it shows, also of one that is everywhere.
+bool nowhere(Ctx c) { return all(c.pos == float2(-1e9)); }
+
 // solid [4]: color
-float4 g_solid(Ctx c, uint o) { return pf4(o); }
+float4 g_solid(Ctx c, uint o) { return nowhere(c) ? float4(0.0) : pf4(o); }
 
 // Gradients [47]: [0] stop count, [1] space (0 linear, 1 sRGB-encoded),
 // [2..6] geometry, [6..46] 8 stops of (position, premultiplied rgba in the
@@ -197,6 +201,7 @@ float4 gradient_eval(float u, uint o, float du, bool around) {
 
 // linear geometry: start, end
 float4 g_gradient_linear(Ctx c, uint o) {
+    if (nowhere(c)) return float4(0.0);
     float2 s = pf2(o + 2), e = pf2(o + 4);
     float2 d = e - s;
     float u = saturate(dot(c.pos - s, d) / max(dot(d, d), 1e-6));
@@ -205,12 +210,14 @@ float4 g_gradient_linear(Ctx c, uint o) {
 
 // radial geometry: center, radius
 float4 g_gradient_radial(Ctx c, uint o) {
+    if (nowhere(c)) return float4(0.0);
     float r = max(pf(o + 4), 1e-3);
     return gradient_eval(saturate(length(c.pos - pf2(o + 2)) / r), o, c.px / r, false);
 }
 
 // conic geometry: center, start angle (rad)
 float4 g_gradient_conic(Ctx c, uint o) {
+    if (nowhere(c)) return float4(0.0);
     float2 d = c.pos - pf2(o + 2);
     float turn = c.px / max(2.0 * PI * length(d), 1e-3);
     return gradient_eval(frac((atan2(d.y, d.x) - pf(o + 4)) / (2.0 * PI)), o, turn, true);
@@ -253,6 +260,7 @@ float4 g_shape(Ctx c, uint o) {
 
 // checker [9]: a, b, cell size
 float4 g_checker(Ctx c, uint o) {
+    if (nowhere(c)) return float4(0.0);
     float2 cell = floor(c.pos / max(pf(o + 8), 1.0));
     return (int(cell.x + cell.y) & 1) == 0 ? pf4(o) : pf4(o + 4);
 }
@@ -303,6 +311,7 @@ float snoise(float3 v) {
 
 // noise [14]: a, b, scale (px per cell), offset, z (evolution), octaves
 float4 g_noise(Ctx c, uint o) {
+    if (nowhere(c)) return float4(0.0);
     float2 p = (c.pos + pf2(o + 10)) / max(pf2(o + 8), float2(1e-3));
     float z = pf(o + 12);
     int oct = clamp(pi(o + 13), 1, 8);
@@ -367,6 +376,15 @@ float4 f_over(Ctx c, float4 fg, float4 bg, uint o) {
         return from_encoded(f + b * (1.0 - f.a));
     }
     return fg + bg * (1.0 - fg.a);
+}
+
+// The same where nothing hides more than all that lies below it, as in stacks
+// of layers.
+float4 f_over_most(Ctx c, float4 fg, float4 bg, uint o) {
+    if (pi(o + 1) == 1) return f_over(c, fg, bg, o);
+    fg *= pf(o);
+    float a = 1.0 - fg.a;
+    return fg + bg * float4(float3(max(a, 0.0)), a);
 }
 
 float3 set_lum(float3 c, float l) {
@@ -596,6 +614,10 @@ float4 f_threshold(Ctx c, float4 v, uint o) {
     float k = smoothstep(pf(o) - w, pf(o) + w, l);
     return float4(float3(k) * v.a, v.a);
 }
+
+// The shader of a `stroke_outline`: the blurred coverage, cut where it is about
+// `width` px out.
+float4 f_edge(Ctx c, float4 v, uint o) { return float4(smoothstep(0.08, 0.2, v.a)); }
 
 // crop [5]: x, y, w, h, softness (px)
 float4 f_crop(Ctx c, float4 v, uint o) {
@@ -870,6 +892,15 @@ void k_encode_nv12(uint3 gid: SV_DispatchThreadID) {
 void k_clear(uint3 gid: SV_DispatchThreadID) {
     if (outside_frame(gid.xy)) return;
     OUT.Store(gid.xy, float4(0.0));
+}
+
+// Clears the output from (P[4], P[5]) on.
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void k_clear_part(uint3 gid: SV_DispatchThreadID) {
+    uint2 at = gid.xy + uint2(pf2(4));
+    if (outside_output(at)) return;
+    OUT.Store(at, float4(0.0));
 }
 
 // ---------------------------------------------------------------- paths

@@ -383,6 +383,9 @@ pub fn with_holds(doc: &Document) -> Option<Document> {
     for (k, g) in graphs.iter().enumerate() {
         let settings = g.component.and_then(|c| doc.components.get(c)).map(|c| &c.params);
         let more = rigs[k].changed(g, k, &events, settings);
+        if more.is_empty() {
+            continue;
+        }
         let nodes = match g.component {
             None => &mut out.nodes,
             Some(name) => match out.components.get_mut(name) {

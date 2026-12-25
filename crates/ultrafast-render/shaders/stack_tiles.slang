@@ -145,8 +145,9 @@ float4 shown(uint it, uint flags, uint s, Place at) {
     return float4(ff(o), ff(o + 1), ff(o + 2), ff(o + 3)) * c;
 }
 
-// Color so far (and, in alpha, how much of what lies below shows through).
-float4 under(float4 u, float4 c) { return float4(u.rgb + u.a * c.rgb, u.a * (1.0 - c.a)); }
+// Color so far (and, in alpha, how much of what lies below shows through:
+// nothing hides more than all of it).
+float4 under(float4 u, float4 c) { return float4(u.rgb + u.a * c.rgb, u.a * max(1.0 - c.a, 0.0)); }
 
 static const float4 NOTHING = float4(0.0, 0.0, 0.0, 1.0);
 

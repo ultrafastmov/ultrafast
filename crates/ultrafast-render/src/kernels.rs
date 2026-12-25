@@ -91,6 +91,7 @@ pub const UTILITY: &[&str] = &[
     "k_encode_srgb8",
     "k_encode_nv12",
     "k_clear",
+    "k_clear_part",
     "k_raster_lines",
     "k_raster_resolve",
     "k_atlas_put",

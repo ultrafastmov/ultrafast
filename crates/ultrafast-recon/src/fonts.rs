@@ -502,6 +502,7 @@ pub fn match_font(
     let mut renderer = Renderer::new(device.clone()).map_err(|e| e.to_string())?;
     renderer.set_base_dir(base_dir);
     renderer.set_mode(Mode::Exact);
+    renderer.set_whole(true);
     renderer.render_rgba8(doc, t).map_err(|e| e.to_string())?;
     let b = renderer
         .node_bounds(node)

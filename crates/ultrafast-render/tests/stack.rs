@@ -34,6 +34,8 @@ fn pile(nodes: &mut Value, layers: &[String]) -> String {
 
 fn renderer(stacks: bool) -> Renderer {
     let mut r = Renderer::new_on_demand(Device::new().unwrap()).unwrap();
+    // (Not in one go with all else.)
+    r.set_whole(true);
     r.set_stacks(stacks);
     r
 }

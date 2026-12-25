@@ -17,7 +17,7 @@ impl Scratch {
         if let Some(root) = ultrafast_live::cache_dir("") {
             for f in std::fs::read_dir(root).into_iter().flatten().flatten() {
                 let name = f.file_name();
-                if !["jobs", "films", "looks"].iter().any(|n| name == *n) {
+                if !["jobs", "films", "looks", "canvases"].iter().any(|n| name == *n) {
                     let _ = std::os::unix::fs::symlink(f.path(), dir.join("cache").join(name));
                 }
             }

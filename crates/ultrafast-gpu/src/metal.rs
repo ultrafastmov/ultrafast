@@ -132,6 +132,12 @@ impl Kernel {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// How many threads a group of it can have at most: fewer than the device
+    /// says, for a large one.
+    pub fn most_threads(&self) -> u32 {
+        self.pipeline.maxTotalThreadsPerThreadgroup() as u32
+    }
 }
 
 /// A GPU texture. Cheap to clone (reference counted).
@@ -265,6 +271,23 @@ impl Device {
         false
     }
 
+    /// What large kernels can count on. (How many threads a kernel can have
+    /// in a group depends on the kernel: see [`CommandList::dispatch_ex`].)
+    pub fn traits(&self) -> crate::Traits {
+        let device = &self.inner.device;
+        let name = self.name();
+        // (Not what a virtual machine makes of one.)
+        let own = name.starts_with("Apple M") || name.starts_with("Apple A");
+        let most = device.maxThreadsPerThreadgroup();
+        let system = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersionString();
+        crate::Traits {
+            class: if own { crate::Class::Large } else { crate::Class::Small },
+            group_threads: (most.width * most.height).min(u32::MAX as usize) as u32,
+            shared_bytes: device.maxThreadgroupMemoryLength().min(u32::MAX as usize) as u32,
+            id: format!("{name}-{system}"),
+        }
+    }
+
     pub fn backend(&self) -> &'static str {
         "metal"
     }
@@ -335,7 +358,8 @@ impl Device {
     }
 
     /// Limits the memory this device allocates to `bytes` (0: no limit of
-    /// its own); past it texture allocations fail as they do on a full GPU.
+    /// its own); past it textures and private buffers fail as they do on a
+    /// full GPU.
     /// ULTRAFAST_GPU_MEMORY_MB sets it from the start.
     pub fn set_memory_limit(&self, bytes: u64) {
         self.inner.limit.store(bytes, Ordering::Relaxed);
@@ -404,6 +428,12 @@ impl Device {
         })
     }
 
+    /// Whether `bytes` more are past the limit there is for this device.
+    fn past_limit(&self, bytes: u64) -> bool {
+        let limit = self.inner.limit.load(Ordering::Relaxed);
+        limit > 0 && self.memory_live() + bytes + self.inner.others.load(Ordering::Relaxed) > limit
+    }
+
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture, GpuError> {
         let bytes = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel() as u64;
         crate::host::taking(bytes);
@@ -412,9 +442,7 @@ impl Device {
             let what = format!("texture {}x{} {:?}", desc.width, desc.height, desc.format);
             self.shortage(&what, bytes)
         };
-        let limit = self.inner.limit.load(Ordering::Relaxed);
-        let others = self.inner.others.load(Ordering::Relaxed);
-        if limit > 0 && self.memory_live() + bytes + others > limit {
+        if self.past_limit(bytes) {
             return Err(shortage());
         }
         let raw = unsafe {
@@ -529,6 +557,9 @@ impl Device {
         crate::host::taking(len as u64);
         crate::host::may_go_on()?;
         let len = len.max(16);
+        if self.past_limit(len as u64) {
+            return Err(self.shortage("private buffer", len as u64));
+        }
         let raw = self
             .inner
             .device
@@ -877,6 +908,17 @@ pub struct Bindings<'a> {
     /// Overrides the threadgroup size (needed by kernels using groupshared
     /// memory).
     pub threadgroup: Option<(u32, u32)>,
+    /// Textures it reads besides its inputs (two at most), after room for all
+    /// of those.
+    pub more: &'a [&'a Texture],
+    /// How many threadgroups run (across, down, deep) is read from a private
+    /// buffer, from this byte on, where kernels before it may have put it.
+    pub counted: Option<(&'a Buffer, usize)>,
+    /// It uses nothing that the dispatch before it, or those before that which
+    /// were beside one another, write (all they share is only read, or written
+    /// in other places): it need not wait for them. (They run one after the
+    /// other here all the same.)
+    pub beside: bool,
 }
 
 impl CommandList {
@@ -891,6 +933,9 @@ impl CommandList {
             self.enc.setTexture_atIndex(Some(&out.raw), 0);
             for (i, t) in inputs.iter().enumerate() {
                 self.enc.setTexture_atIndex(Some(&t.raw), i + 1);
+            }
+            for (i, t) in b.more.iter().enumerate() {
+                self.enc.setTexture_atIndex(Some(&t.raw), 17 + i);
             }
             self.enc.setSamplerState_atIndex(Some(&self.device.inner.sampler), 0);
         }
@@ -916,25 +961,45 @@ impl CommandList {
         Counters::add(&self.device.inner.counters.uniform_bytes, bytes.len() as u64);
 
         let (gw, gh) = b.grid.unwrap_or((out.desc.width, out.desc.height));
+        let most = kernel.pipeline.maxTotalThreadsPerThreadgroup();
         let (tw, th) = match b.threadgroup {
+            // (Metal would end the program.)
+            Some((x, y)) if x as usize * y as usize > most => {
+                let e = format!(
+                    "it needs {} threads in a group, and this GPU has room for {most}",
+                    x * y
+                );
+                self.failed
+                    .get_or_insert(GpuError::Pipeline(kernel.name.to_string(), e));
+                return;
+            }
             Some((x, y)) => (x as usize, y as usize),
             None => {
                 let w = kernel.pipeline.threadExecutionWidth();
-                (w, (kernel.pipeline.maxTotalThreadsPerThreadgroup() / w).clamp(1, 16))
+                (w, (most / w).clamp(1, 16))
             }
         };
-        self.enc.dispatchThreads_threadsPerThreadgroup(
-            MTLSize {
-                width: gw.max(1) as usize,
-                height: gh.max(1) as usize,
-                depth: 1,
+        let group = MTLSize {
+            width: tw,
+            height: th,
+            depth: 1,
+        };
+        match b.counted {
+            Some((buf, at)) => unsafe {
+                self.enc
+                    .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                        &buf.raw, at, group,
+                    )
             },
-            MTLSize {
-                width: tw,
-                height: th,
-                depth: 1,
-            },
-        );
+            None => self.enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: gw.max(1) as usize,
+                    height: gh.max(1) as usize,
+                    depth: 1,
+                },
+                group,
+            ),
+        }
         Counters::add(&self.device.inner.counters.dispatches, 1);
     }
 
@@ -1149,14 +1214,16 @@ impl Submitted {
             MTLCommandBufferStatus::Completed => Some(Ok(GpuTiming {
                 gpu_ms: (self.cb.GPUEndTime() - self.cb.GPUStartTime()) * 1000.0,
             })),
-            MTLCommandBufferStatus::Error => Some(Err(GpuError::Execution(
-                self.cb
-                    .error()
-                    .map(|e| e.localizedDescription().to_string())
-                    .unwrap_or_default(),
-            ))),
+            MTLCommandBufferStatus::Error => Some(Err(self.error())),
             _ => None,
         }
+    }
+
+    /// What the GPU gave up on it for.
+    fn error(&self) -> GpuError {
+        crate::has_given_up();
+        let said = self.cb.error().map(|e| e.localizedDescription().to_string());
+        GpuError::Execution(said.unwrap_or_default())
     }
 
     pub fn wait(self) -> Result<GpuTiming, GpuError> {
@@ -1165,12 +1232,7 @@ impl Submitted {
         }
         self.cb.waitUntilCompleted();
         if self.cb.status() == MTLCommandBufferStatus::Error {
-            let msg = self
-                .cb
-                .error()
-                .map(|e| e.localizedDescription().to_string())
-                .unwrap_or_default();
-            return Err(GpuError::Execution(msg));
+            return Err(self.error());
         }
         let gpu_ms = (self.cb.GPUEndTime() - self.cb.GPUStartTime()) * 1000.0;
         Ok(GpuTiming { gpu_ms })

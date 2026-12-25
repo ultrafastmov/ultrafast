@@ -17,6 +17,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("spacing", 22.0),
             Arg::Num("seed", 0.0),
         ],
+        within: anywhere,
     },
     Shaded {
         op: "ripples",
@@ -31,6 +32,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Alpha("opacity", 0.55, "color"),
             Arg::Num("seed", 0.0),
         ],
+        within: anywhere,
     },
 ];
 

@@ -334,3 +334,22 @@ fn nothing_jumps_as_a_layer_changes_its_size() {
         }
     }
 }
+
+/// A blur that holds still is drawn once and kept: what reads it takes it to
+/// reach as far as when it was drawn, so nothing moves by a hair in the frames
+/// after. (Contrast shows what would go unseen.)
+#[test]
+fn a_blur_that_is_kept_reads_as_it_was_drawn() {
+    for radius in [2, 4, 11] {
+        let nodes = json!({
+            "bg": {"op": "gradient", "params": {"kind": "linear", "a": "#203040", "b": "#405060", "start": [0, 0], "end": [320, 180]}},
+            "leaf": path(json!({"d": "M-30 -20L35 -15L25 22L-10 10L-32 19Z", "color": "#e0a060", "position": [150, 91]})),
+            "soft": {"op": "blur", "inputs": {"source": "leaf"}, "params": {"radius": radius}},
+            "turned": {"op": "transform", "inputs": {"source": "soft"}, "params": {"rotation": keys(json!(0), json!(20)), "scale": 0.7}},
+            "softer": {"op": "blur", "inputs": {"source": "turned"}, "params": {"radius": 10}},
+            "all": over("softer", "bg"),
+            "seen": {"op": "adjust", "inputs": {"source": "all"}, "params": {"contrast": 60}},
+        });
+        same_after_any(&format!("radius {radius}"), &doc(nodes, "seen", false));
+    }
+}

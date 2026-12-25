@@ -18,6 +18,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("softness", 0.2),
             Arg::Num("seed", 0.0),
         ],
+        within: anywhere,
     },
     Shaded {
         op: "spindrift",
@@ -31,6 +32,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("steps", 4.0),
             Arg::Num("seed", 0.0),
         ],
+        within: |u| band(u[0], u[1].max(u[0] + 1.0) + 40.0),
     },
     Shaded {
         op: "frost",
@@ -42,6 +44,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Alpha("opacity", 0.9, "color"),
             Arg::Num("seed", 0.0),
         ],
+        within: anywhere,
     },
 ];
 

@@ -491,56 +491,38 @@ fn cut_lines(path: &BezPath, size: f64, most: usize, line: &mut impl FnMut(Point
 /// The lines of one curve at `size`, and which part of it each stands for: a
 /// cubic, or with `quad` a quadratic (its one control point twice).
 fn cut_curve(p: [Point; 4], quad: bool, size: f64, line: &mut impl FnMut([f64; 2], Point, Point)) {
-    // Its second derivative, at its start and its end: in between, it changes
-    // evenly.
-    let second = |a: Point, b: Point, c: Point| (a.to_vec2() + c.to_vec2()) - b.to_vec2() * 2.0;
-    let bend = match quad {
-        true => [second(p[0], p[1], p[3]) * 2.0; 2],
-        false => [second(p[0], p[1], p[2]) * 6.0, second(p[1], p[2], p[3]) * 6.0],
-    };
-    let ends = [(0.0, p[0], bend[0].hypot()), (1.0, p[3], bend[1].hypot())];
-    let mut halves = Halves {
-        p,
-        quad,
-        bend,
-        scale: size / (8.0 * CUT),
-        line,
-    };
-    halves.cut(ends[0], ends[1], 0);
+    cut_curves([Curve::new(p, quad)], size, &mut |on, [a], [b]| line(on, a, b));
 }
 
-/// A curve being cut.
-struct Halves<'a, F> {
+/// The lines of some curves at `size`, as many of each, and which part of them
+/// each stands for. Where one of them has to be halved, all are; what needn't
+/// be is halved in the middle of its line, so each comes to the same outline as
+/// by itself.
+fn cut_curves<const N: usize>(of: [Curve; N], size: f64, line: &mut impl FnMut([f64; 2], [Point; N], [Point; N])) {
+    let start = std::array::from_fn(|k| (of[k].p[0], of[k].bent(0.0)));
+    let end = std::array::from_fn(|k| (of[k].p[3], of[k].bent(1.0)));
+    let scale = size / (8.0 * CUT);
+    Halves { of, scale, line }.cut((0.0, start), (1.0, end), 0);
+}
+
+/// A curve: a cubic, or a quadratic (its one control point twice).
+#[derive(Clone, Copy)]
+struct Curve {
     p: [Point; 4],
     quad: bool,
-    /// Its second derivative at its start and its end.
+    /// Its second derivative at its start and its end: in between, it changes
+    /// evenly.
     bend: [Vec2; 2],
-    /// Times a bend and the square of a step: how far a line over that step
-    /// is off the curve, in tolerances.
-    scale: f64,
-    line: &'a mut F,
 }
 
-impl<F: FnMut([f64; 2], Point, Point)> Halves<'_, F> {
-    /// The lines from one point to another: where on the curve they are, where
-    /// the lines meet there, and how much the curve bends there.
-    fn cut(&mut self, from: (f64, Point, f64), to: (f64, Point, f64), depth: u32) {
-        let step = to.0 - from.0;
-        let off = from.2.max(to.2) * step * step * self.scale;
-        // (Not a number: no halves.)
-        if !(off > 1.0) || depth == MOST_HALVINGS {
-            (self.line)([from.0, to.0], from.1, to.1);
-            return;
-        }
-        // Where the halves meet: from 0, in the middle of the line, to 1, on
-        // the curve, which it is on before either half is halved itself.
-        let grown = if off < 4.0 { off.log2() * 0.5 } else { 1.0 };
-        let t = 0.5 * (from.0 + to.0);
-        let middle = from.1.midpoint(to.1);
-        let at = middle + (self.at(t) - middle) * grown;
-        let bent = self.bend[0].lerp(self.bend[1], t).hypot();
-        self.cut(from, (t, at, bent), depth + 1);
-        self.cut((t, at, bent), to, depth + 1);
+impl Curve {
+    fn new(p: [Point; 4], quad: bool) -> Curve {
+        let second = |a: Point, b: Point, c: Point| (a.to_vec2() + c.to_vec2()) - b.to_vec2() * 2.0;
+        let bend = match quad {
+            true => [second(p[0], p[1], p[3]) * 2.0; 2],
+            false => [second(p[0], p[1], p[2]) * 6.0, second(p[1], p[2], p[3]) * 6.0],
+        };
+        Curve { p, quad, bend }
     }
 
     fn at(&self, t: f64) -> Point {
@@ -550,6 +532,55 @@ impl<F: FnMut([f64; 2], Point, Point)> Halves<'_, F> {
             true => (a * (s * s) + b * (2.0 * s * t) + d * (t * t)).to_point(),
             false => (a * (s * s * s) + b * (3.0 * s * s * t) + c * (3.0 * s * t * t) + d * (t * t * t)).to_point(),
         }
+    }
+
+    /// How much it bends there.
+    fn bent(&self, t: f64) -> f64 {
+        match t {
+            0.0 => self.bend[0].hypot(),
+            1.0 => self.bend[1].hypot(),
+            t => self.bend[0].lerp(self.bend[1], t).hypot(),
+        }
+    }
+}
+
+/// Curves being cut.
+struct Halves<'a, const N: usize, F> {
+    of: [Curve; N],
+    /// Times a bend and the square of a step: how far a line over that step
+    /// is off the curve, in tolerances.
+    scale: f64,
+    line: &'a mut F,
+}
+
+/// Where on each curve something is, and how much that bends there.
+type Places<const N: usize> = [(Point, f64); N];
+
+impl<const N: usize, F: FnMut([f64; 2], [Point; N], [Point; N])> Halves<'_, N, F> {
+    /// The lines from one place to another: which part of the curves they are,
+    /// where the lines meet there, and how much the curves bend there.
+    fn cut(&mut self, from: (f64, Places<N>), to: (f64, Places<N>), depth: u32) {
+        let step = to.0 - from.0;
+        let off: [f64; N] = std::array::from_fn(|k| from.1[k].1.max(to.1[k].1) * step * step * self.scale);
+        // (Not a number: no halves.)
+        if !off.iter().any(|off| *off > 1.0) || depth == MOST_HALVINGS {
+            (self.line)([from.0, to.0], from.1.map(|p| p.0), to.1.map(|p| p.0));
+            return;
+        }
+        let t = 0.5 * (from.0 + to.0);
+        let mid = std::array::from_fn(|k| {
+            // Where the halves meet: from 0, in the middle of the line, to 1, on
+            // the curve, which it is on before either half is halved itself.
+            let grown = match off[k] {
+                off if off <= 1.0 => 0.0,
+                off if off < 4.0 => off.log2() * 0.5,
+                _ => 1.0,
+            };
+            let middle = from.1[k].0.midpoint(to.1[k].0);
+            (middle + (self.of[k].at(t) - middle) * grown, self.of[k].bent(t))
+        });
+        self.cut(from, (t, mid), depth + 1);
+        self.cut((t, mid), to, depth + 1);
     }
 }
 
@@ -645,41 +676,61 @@ pub enum PathTrouble {
 /// Path data as a path. (Its numbers are looked at before it is read: an arc
 /// becomes curves as it is, as many as its radius asks for, and one of 1e48 is
 /// a hundred million of them.)
+///
+/// A film reads the same path data again on every frame, and an outline that
+/// changes during the shutter at every sample, so what was read last is
+/// remembered by a keyed hash of all of it: other data can't pass for it, as
+/// the key is new in every program.
 pub fn read_path(d: &str) -> Result<BezPath, PathTrouble> {
-    if too_large(d) {
-        return Err(PathTrouble::Endless);
-    }
-    BezPath::from_svg(d).map_err(|e| PathTrouble::Invalid(e.to_string()))
-}
-
-/// Whether path data holds a number beyond [`LARGEST`]. A film reads the same
-/// path data again on every frame, so what has been looked at is remembered by
-/// a keyed hash of all of it: other data can't pass for it, as the key is new
-/// in every program.
-fn too_large(d: &str) -> bool {
     use std::hash::BuildHasher;
     use std::sync::{LazyLock, Mutex, PoisonError};
-    /// Shorter data is as quick to look at as to look up.
-    const SHORT: usize = 256;
-    /// How much it remembers (a few MB at most), before it starts again.
-    const MOST: usize = 1 << 18;
-    type Seen = (std::hash::RandomState, Mutex<std::collections::HashMap<u64, bool>>);
-    static SEEN: LazyLock<Seen> = LazyLock::new(Default::default);
-    let look = || ultrafast_graph::path_text::beyond(d, LARGEST);
+    /// Shorter data is as quick to read as to look up.
+    const SHORT: usize = 64;
+    /// How many points it remembers (some 30 MB), and how many paths, before
+    /// it starts again.
+    const POINTS: usize = 1 << 19;
+    const PATHS: usize = 1 << 17;
+    /// The paths by their data's hash (none: it is too large), and how many
+    /// points they have.
+    #[derive(Default)]
+    struct Read {
+        paths: HashMap<u64, Option<Arc<BezPath>>>,
+        points: usize,
+    }
+    static READ: LazyLock<(std::hash::RandomState, Mutex<Read>)> = LazyLock::new(Default::default);
+    let read = || match ultrafast_graph::path_text::beyond(d, LARGEST) {
+        true => Err(PathTrouble::Endless),
+        false => BezPath::from_svg(d).map_err(|e| PathTrouble::Invalid(e.to_string())),
+    };
     if d.len() < SHORT {
-        return look();
+        return read();
     }
-    let key = SEEN.0.hash_one(d);
-    if let Some(&large) = SEEN.1.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-        return large;
+    let key = READ.0.hash_one(d);
+    let known = READ
+        .1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .paths
+        .get(&key)
+        .cloned();
+    if let Some(path) = known {
+        return path.map_or(Err(PathTrouble::Endless), |p| Ok(BezPath::clone(&p)));
     }
-    let large = look();
-    let mut seen = SEEN.1.lock().unwrap_or_else(PoisonError::into_inner);
-    if seen.len() >= MOST {
-        seen.clear();
+    let path = read();
+    let keep = match &path {
+        Ok(p) if p.elements().len() > POINTS / 4 => return path,
+        Ok(p) => Some(Arc::new(p.clone())),
+        Err(PathTrouble::Endless) => None,
+        Err(PathTrouble::Invalid(_)) => return path,
+    };
+    let mut all = READ.1.lock().unwrap_or_else(PoisonError::into_inner);
+    let more = keep.as_ref().map_or(0, |p| p.elements().len());
+    if all.points + more > POINTS || all.paths.len() >= PATHS {
+        *all = Read::default();
     }
-    seen.insert(key, large);
-    large
+    all.points += more;
+    all.paths.insert(key, keep);
+    path
 }
 
 /// How many lines a drawing made on this thread may come to.
@@ -736,7 +787,11 @@ fn flatten_closed(path: &BezPath, weight: f32, group: u32, out: &mut Geometry) -
 pub struct Fonts {
     db: Option<fontdb::Database>,
     data: HashMap<fontdb::ID, (Arc<Vec<u8>>, u32)>,
-    files: HashMap<PathBuf, fontdb::ID>,
+    /// Font files opened by their path, with the faces in each.
+    files: HashMap<PathBuf, Vec<fontdb::ID>>,
+    /// Faces of font files and of families that were fetched (any other was
+    /// installed, or came with ultrafast).
+    later: HashMap<fontdb::ID, Later>,
     shaped: crate::lru::Lru<u64, Arc<ShapedLine>>,
     /// Outlines by face, glyph and variation-instance hash.
     glyphs: crate::lru::Lru<(fontdb::ID, u16, u64), Arc<BezPath>>,
@@ -766,6 +821,101 @@ pub struct Fonts {
     script_fonts: Vec<ScriptFont>,
     /// The film's own words, when it uses packs (see [`Fonts::set_own`]).
     own: Option<Arc<Vec<String>>>,
+    /// The fonts this document names (see [`Fonts::set_named`]).
+    named: Named,
+}
+
+/// The fonts a document names, looked up before the first of them is wanted.
+#[derive(Default)]
+struct Named {
+    /// As it writes them, and the folder it is in.
+    names: Arc<Vec<String>>,
+    base: PathBuf,
+    looked_up: bool,
+    /// The faces of the files among them, in order.
+    faces: Vec<fontdb::ID>,
+    /// How often others took their place.
+    changes: u64,
+}
+
+impl Named {
+    /// They have to be looked up again.
+    fn forget(&mut self) {
+        self.looked_up = false;
+        self.faces.clear();
+    }
+}
+
+/// How a face came to those a document finds installed.
+#[derive(Clone, Copy, PartialEq)]
+enum Later {
+    /// From a font file that was opened by its path.
+    File,
+    /// With its family.
+    Fetched,
+}
+
+/// Whether a font is named by its file.
+fn is_file(font: &str) -> bool {
+    [".ttf", ".otf", ".ttc"].iter().any(|e| font.ends_with(e))
+}
+
+/// The fonts in a CSS family list, first choice first (one that isn't a list:
+/// itself).
+fn in_list(font: &str) -> impl Iterator<Item = &str> {
+    font.split(',')
+        .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\''))
+        .filter(|f| !f.is_empty())
+}
+
+/// The font files among the fonts a document names (see [`Fonts::set_named`])
+/// that a family among them may be found in: text that names the family hangs
+/// on them too.
+pub fn files_of_families(names: &[String], base: &Path) -> Vec<PathBuf> {
+    let (files, families): (Vec<&str>, Vec<&str>) = names.iter().flat_map(|n| in_list(n)).partition(|n| is_file(n));
+    let families: Vec<String> = families.into_iter().map(str::to_lowercase).collect();
+    let named = |n: &str| {
+        families
+            .iter()
+            .any(|f| n.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with(' ')))
+    };
+    let has_one = |path: &PathBuf| {
+        let mut db = fontdb::Database::new();
+        let _ = db.load_font_file(path);
+        db.faces()
+            .any(|f| f.families.iter().any(|(n, _)| named(&n.to_lowercase())))
+    };
+    files.into_iter().map(|f| base.join(f)).filter(has_one).collect()
+}
+
+/// Whether `rest`, which follows a family's name, says a weight or a style of
+/// it (`Medium Italic`), not another family (`Sans`).
+fn says_weight(rest: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "thin",
+        "hairline",
+        "extralight",
+        "ultralight",
+        "light",
+        "book",
+        "regular",
+        "normal",
+        "medium",
+        "semibold",
+        "demibold",
+        "bold",
+        "extrabold",
+        "ultrabold",
+        "black",
+        "heavy",
+        "extra",
+        "ultra",
+        "semi",
+        "demi",
+        "italic",
+        "oblique",
+    ];
+    rest.split_whitespace().all(|w| WORDS.contains(&w))
 }
 
 /// Whether `path` is in `base` (the folder a program is in, if that is empty:
@@ -829,6 +979,53 @@ pub struct FontPin {
     pub weight: u16,
     pub italic: bool,
     pub path: PathBuf,
+}
+
+/// The fonts a document says it is set with, in its `meta`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DocFonts {
+    /// `meta.fonts`: files for its families (those that are on this machine,
+    /// with a local `src`, as a look lab writes them).
+    pub pins: Vec<FontPin>,
+    /// `meta.script_fonts`: how it sets the writing systems they do not cover.
+    pub scripts: Vec<ScriptFont>,
+}
+
+impl DocFonts {
+    /// Those of a document's own text (none where it can't be read).
+    pub fn of(json: &str) -> Result<DocFonts, String> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            #[serde(default)]
+            meta: serde_json::Value,
+        }
+        let Ok(File { meta }) = serde_json::from_str(json) else {
+            return Ok(DocFonts::default());
+        };
+        let text = |v: &serde_json::Value, key: &str| Some(v.get(key)?.as_str()?.to_string());
+        let pin = |f: &serde_json::Value| {
+            let path = PathBuf::from(text(f, "src")?);
+            (path.is_absolute() && path.is_file()).then(|| FontPin {
+                family: text(f, "family").unwrap_or_default(),
+                weight: f.get("weight").and_then(|v| v.as_u64()).unwrap_or(400) as u16,
+                italic: matches!(text(f, "style").as_deref(), Some("italic") | Some("oblique")),
+                path,
+            })
+        };
+        let pins = meta.get("fonts").and_then(|v| v.as_array());
+        let scripts = meta.get("script_fonts").cloned();
+        Ok(DocFonts {
+            pins: pins.into_iter().flatten().filter_map(pin).collect(),
+            scripts: match scripts {
+                Some(rows) => serde_json::from_value(rows).map_err(|e| format!("meta.script_fonts: {e}"))?,
+                None => Vec::new(),
+            },
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty() && self.scripts.is_empty()
+    }
 }
 
 /// A glyph of a laid-out line: its face (the requested one, or a fallback
@@ -1125,6 +1322,7 @@ impl Fonts {
             db: None,
             data: HashMap::new(),
             files: HashMap::new(),
+            later: HashMap::new(),
             // Bounded: text edited live would otherwise grow these forever.
             shaped: crate::lru::Lru::new(4096),
             glyphs: crate::lru::Lru::new(32768),
@@ -1138,6 +1336,7 @@ impl Fonts {
             pins: HashMap::new(),
             script_fonts: Vec::new(),
             own: None,
+            named: Named::default(),
         }
     }
 
@@ -1272,7 +1471,16 @@ impl Fonts {
             self.pins
                 .insert((p.family.trim().to_lowercase(), p.weight, p.italic), id);
         }
+        self.named.forget();
         self.forget_resolved();
+        Ok(())
+    }
+
+    /// Sets text with what a document names, until [`Fonts::unpin`] (see
+    /// [`Fonts::pin`] and [`Fonts::set_script_fonts`]).
+    pub fn set_for(&mut self, doc: &DocFonts) -> Result<(), String> {
+        self.pin(&doc.pins)?;
+        self.set_script_fonts(doc.scripts.clone());
         Ok(())
     }
 
@@ -1289,6 +1497,7 @@ impl Fonts {
             self.color.remove(&id);
             self.families.remove(&family);
         }
+        self.named.forget();
         self.forget_resolved();
     }
 
@@ -1314,29 +1523,126 @@ impl Fonts {
     }
 
     /// Whether `family` is available, loading it from the font cache or
-    /// downloading it from Google Fonts the first time it is missing.
+    /// downloading it from Google Fonts the first time it is missing (or only
+    /// files opened by their path have it: those are not all there is of it).
     fn ensure_family(&mut self, family: &str) -> bool {
         let key = family.to_lowercase();
         if let Some(&ok) = self.families.get(&key) {
             return ok;
         }
-        let has = |db: &fontdb::Database| {
-            db.faces()
-                .any(|f| f.families.iter().any(|(n, _)| n.to_lowercase() == key))
-        };
-        let mut ok = has(self.db());
+        let mut ok = self.has_family(&key);
         if !ok && !self.may_read(family.trim()) {
             return false;
         }
         if !ok {
             for p in crate::fontfetch::fetch(family) {
-                let _ = self.db().load_font_file(&p);
+                let faces = self.db().load_font_source(fontdb::Source::File(p));
+                self.later.extend(faces.iter().map(|id| (*id, Later::Fetched)));
             }
             self.resolved.clear();
-            ok = has(self.db());
+            ok = self.has_family(&key);
         }
         self.families.insert(key, ok);
         ok
+    }
+
+    /// The faces of the family `key` (lowercase), and how each came.
+    fn faces_of(&mut self, key: &str) -> Vec<(fontdb::ID, Option<Later>)> {
+        let of_it = |f: &&fontdb::FaceInfo| f.families.iter().any(|(n, _)| n.to_lowercase() == key);
+        let ids: Vec<fontdb::ID> = self.db().faces().filter(of_it).map(|f| f.id).collect();
+        ids.into_iter().map(|id| (id, self.later.get(&id).copied())).collect()
+    }
+
+    /// Whether the family `key` (lowercase) is installed, came with ultrafast
+    /// or was fetched.
+    fn has_family(&mut self, key: &str) -> bool {
+        self.faces_of(key).iter().any(|(_, l)| *l != Some(Later::File))
+    }
+
+    /// The fonts a document names from here on (see
+    /// [`ultrafast_graph::Document::fonts_named`]), and the folder it is in.
+    /// They are all looked up before any text is set, files first, so what a
+    /// name or a letter finds is the same whichever text is laid out first:
+    /// a family that nobody has installed is set from the files that the
+    /// document itself brings for it, where they have the weight.
+    pub fn set_named(&mut self, names: &Arc<Vec<String>>, base: &Path) {
+        let n = &self.named;
+        if (Arc::ptr_eq(&n.names, names) || n.names == *names) && n.base == base {
+            return;
+        }
+        self.named = Named {
+            names: names.clone(),
+            base: base.to_path_buf(),
+            changes: n.changes + 1,
+            ..Default::default()
+        };
+        // (Another document's files are not this one's.)
+        for id in std::mem::take(&mut self.files).into_values().flatten() {
+            self.db().remove_face(id);
+            self.data.remove(&id);
+            self.color.remove(&id);
+            self.later.remove(&id);
+        }
+        self.families.clear();
+        self.forget_resolved();
+    }
+
+    /// The fonts [`Fonts::set_named`] was told of last.
+    pub fn named(&self) -> &Arc<Vec<String>> {
+        &self.named.names
+    }
+
+    /// Changes whenever [`Fonts::set_named`] is told of other fonts than
+    /// before: text laid out until then may be set in others now.
+    pub fn changes(&self) -> u64 {
+        self.named.changes
+    }
+
+    /// Looks up the fonts the document names, unless that was done before.
+    /// (What can't be found is told of where it is wanted.)
+    fn look_up_named(&mut self) {
+        if std::mem::replace(&mut self.named.looked_up, true) {
+            return;
+        }
+        let (names, base) = (self.named.names.clone(), self.named.base.clone());
+        for file in names.iter().flat_map(|n| in_list(n)).filter(|n| is_file(n)) {
+            if let Ok(faces) = self.open(file, &base) {
+                self.named.faces.extend(faces);
+            }
+        }
+        // (Several at once, where they have to be downloaded first.)
+        let first = names.iter().filter_map(|n| in_list(n).next());
+        let first: Vec<String> = first.map(str::to_string).collect();
+        let missing: Vec<String> = first.into_iter().filter(|n| self.lacks(n)).collect();
+        if missing.len() > 1 {
+            crate::fontfetch::prefetch(&missing);
+        }
+        for n in names.iter() {
+            let _ = in_list(n).any(|n| !self.lacks(n) || self.ensure_family(n));
+        }
+        self.forget_resolved();
+    }
+
+    /// The face of `font` in the files the document names, unless that family
+    /// is installed: one of this weight, or one that has every weight.
+    fn in_own_files(&mut self, font: &str, weight: u16, italic: bool) -> Option<fontdb::ID> {
+        if self.named.faces.is_empty() {
+            return None;
+        }
+        let faces = self.faces_of(&font.to_lowercase());
+        if faces.iter().any(|(_, l)| l.is_none()) {
+            return None;
+        }
+        let mut own = self.named.faces.clone();
+        own.retain(|id| faces.iter().any(|f| f.0 == *id));
+        // (A condensed one is not what the family's name asks for.)
+        let of_style =
+            |f: &fontdb::FaceInfo| f.stretch == fontdb::Stretch::Normal && (f.style != fontdb::Style::Normal) == italic;
+        own.retain(|id| self.db().face(*id).is_some_and(of_style));
+        let has = |db: &fontdb::Database, id| db.face(id).is_some_and(|f| f.weight.0 == weight);
+        let varies = |a: Vec<([u8; 4], f32, f32, f32)>| a.iter().any(|a| &a.0 == b"wght");
+        let exact = own.iter().copied().find(|id| has(self.db(), *id));
+        exact.or_else(|| own.into_iter().find(|id| self.axes(*id).is_ok_and(varies)))
     }
 
     /// Whether `family` is a named family this machine does not have yet
@@ -1390,6 +1696,7 @@ impl Fonts {
             (font, weight, italic, base).hash(&mut h);
             h.finish()
         };
+        self.look_up_named();
         if let Some(&id) = self.resolved.get(&key) {
             return Ok(id);
         }
@@ -1399,11 +1706,7 @@ impl Fonts {
     }
 
     fn resolve_uncached(&mut self, font: &str, weight: u16, italic: bool, base: &Path) -> Result<fontdb::ID, String> {
-        let names: Vec<&str> = font
-            .split(',')
-            .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\''))
-            .filter(|f| !f.is_empty())
-            .collect();
+        let names: Vec<&str> = in_list(font).collect();
         if names.len() > 1 {
             for (i, name) in names.iter().enumerate() {
                 if let Some(id) = self.resolve_one(name, weight, italic, base, i + 1 == names.len())? {
@@ -1413,6 +1716,35 @@ impl Fonts {
         }
         self.resolve_one(names.first().copied().unwrap_or(""), weight, italic, base, true)?
             .ok_or_else(|| format!("no font matches `{font}`"))
+    }
+
+    /// The faces in a font file.
+    fn open(&mut self, font: &str, base: &Path) -> Result<Vec<fontdb::ID>, String> {
+        let path = if Path::new(font).is_absolute() {
+            PathBuf::from(font)
+        } else {
+            base.join(font)
+        };
+        // A service rendering many callers' documents reads font files
+        // only from the document's own inputs (its base directory), so
+        // markup cannot name another path on the machine.
+        if std::env::var("ULTRAFAST_NO_EXTERNAL_FILES").as_deref() == Ok("1") && !is_under(&path, base) {
+            return Err(format!("font file {} is outside the document's inputs", path.display()));
+        }
+        if !self.may_read(font) {
+            return Err("a pack names a font file: packs use the fonts that come with ultrafast".into());
+        }
+        if let Some(faces) = self.files.get(&path) {
+            return Ok(faces.clone());
+        }
+        let faces = self.db().load_font_source(fontdb::Source::File(path.clone())).to_vec();
+        self.resolved.clear();
+        if faces.is_empty() {
+            return Err(format!("no font in {}", path.display()));
+        }
+        self.later.extend(faces.iter().map(|id| (*id, Later::File)));
+        self.files.insert(path, faces.clone());
+        Ok(faces)
     }
 
     /// One family (or a file); with `fallback`, a missing family resolves
@@ -1425,30 +1757,8 @@ impl Fonts {
         base: &Path,
         fallback: bool,
     ) -> Result<Option<fontdb::ID>, String> {
-        let looks_like_file = font.ends_with(".ttf") || font.ends_with(".otf") || font.ends_with(".ttc");
-        if looks_like_file {
-            let path = if Path::new(font).is_absolute() {
-                PathBuf::from(font)
-            } else {
-                base.join(font)
-            };
-            // A service rendering many callers' documents reads font files
-            // only from the document's own inputs (its base directory), so
-            // markup cannot name another path on the machine.
-            if std::env::var("ULTRAFAST_NO_EXTERNAL_FILES").as_deref() == Ok("1") && !is_under(&path, base) {
-                return Err(format!("font file {} is outside the document's inputs", path.display()));
-            }
-            if !self.may_read(font) {
-                return Err("a pack names a font file: packs use the fonts that come with ultrafast".into());
-            }
-            if let Some(id) = self.files.get(&path) {
-                return Ok(Some(*id));
-            }
-            let ids = self.db().load_font_source(fontdb::Source::File(path.clone()));
-            self.resolved.clear();
-            let id = *ids.first().ok_or_else(|| format!("no font in {}", path.display()))?;
-            self.files.insert(path, id);
-            return Ok(Some(id));
+        if is_file(font) {
+            return self.open(font, base).map(|faces| faces.first().copied());
         }
         if let Some(id) = self.pinned(font, weight, italic) {
             return Ok(Some(id));
@@ -1472,6 +1782,9 @@ impl Fonts {
             _ => None,
         };
         if !font.is_empty() && generic.is_none() {
+            if let Some(id) = self.in_own_files(font, weight, italic) {
+                return Ok(Some(id));
+            }
             self.ensure_family(font);
         }
         let families: Vec<fontdb::Family> = if let Some(g) = generic {
@@ -1524,11 +1837,25 @@ impl Fonts {
                     .iter()
                     .any(|w| names.contains(w) && !key.contains(w))
         };
+        // (Nor is another family the document is set in a weight of this one:
+        // Merriweather Sans, next to Merriweather.)
+        let mut others: Vec<String> = self
+            .named
+            .names
+            .iter()
+            .flat_map(|n| in_list(n))
+            .map(str::to_lowercase)
+            .collect();
+        for id in self.named.faces.clone() {
+            let families = self.db().face(id).into_iter().flat_map(|f| &f.families);
+            others.extend(families.map(|(n, _)| n.to_lowercase()));
+        }
+        let other = |n: &String| n.strip_prefix(&prefix).is_some_and(|rest| !says_weight(rest)) && others.contains(n);
         let mut best: Option<(fontdb::ID, i32, bool)> = None;
         for f in self.db().faces() {
             let named = f.families.iter().any(|(n, _)| {
                 let n = n.to_lowercase();
-                n == key || n.starts_with(&prefix)
+                n == key || n.starts_with(&prefix) && !other(&n)
             });
             if !named || other_width(f) {
                 continue;
@@ -1650,6 +1977,7 @@ impl Fonts {
         if !same {
             // (What another film could look up may not be this one's.)
             self.resolved.clear();
+            self.named.forget();
         }
         self.own = own;
     }
@@ -2177,6 +2505,7 @@ fn placement(r: &Reader, default_anchor: [f64; 2]) -> Affine {
 }
 
 /// A node's own placement, its params found once: for asking at many times.
+#[derive(Debug, Clone)]
 pub struct Placement<'a> {
     position: Nums<'a, 2>,
     anchor: Nums<'a, 2>,
@@ -2197,6 +2526,22 @@ impl<'a> Placement<'a> {
     /// A path's (None: a shape's is in its outline).
     pub fn of_path(node: &'a Node) -> Option<Self> {
         (!node.params.contains_key(SHAPE)).then(|| Placement::of(node, [0.0, 0.0]))
+    }
+
+    /// With params of its own, for keeping longer than the node.
+    pub fn owned(self) -> Placement<'static> {
+        Placement {
+            position: self.position.owned(),
+            anchor: self.anchor.owned(),
+            scale: self.scale.owned(),
+            rotation: self.rotation.owned(),
+        }
+    }
+
+    /// Whether it changes over time.
+    pub fn changes(&self) -> bool {
+        let vectors = [&self.position, &self.anchor, &self.scale];
+        vectors.iter().any(|v| v.changes()) || self.rotation.changes()
     }
 
     /// At the node's own time `t`.
@@ -2496,43 +2841,113 @@ pub struct Lines {
 /// it changes its size, and it ends once curves come to `most` lines). One
 /// that comes to more than `far` texels keeps them exactly, too.
 pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
-    let straight = is_straight(path);
-    let mut pts: Vec<[Point; 2]> = Vec::new();
-    cut_lines(path, scale, most, &mut |a, b| pts.push([a, b]));
-    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    for p in pts.iter().flatten() {
-        b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+    let mut lines = Vec::new();
+    cut_lines(path, scale, most, &mut |a, b| lines.push([a, b]));
+    Lines::of(path, lines, scale, far)
+}
+
+/// Cuts one outline at three instants, between which it changes, into the same
+/// lines: each is what [`cut`] makes of it, but for corners on its lines where
+/// another has one. None when it is made of other curves at one of them, or
+/// comes to `most` lines or more.
+pub fn cut_alike(paths: [&BezPath; 3], scale: f64, most: usize, far: f64) -> Option<[Lines; 3]> {
+    let [a, b, c] = paths.map(BezPath::elements);
+    if a.len() != b.len() || a.len() != c.len() {
+        return None;
     }
-    let largest = reach(path);
-    let top = top_step(largest);
-    if pts.is_empty() || !b.iter().all(|v| v.is_finite()) {
-        return Lines {
+    let mut lines: [Vec<[Point; 2]>; 3] = Default::default();
+    let mut line = |from: [Point; 3], to: [Point; 3]| {
+        if from != to {
+            (0..3).for_each(|k| lines[k].push([from[k], to[k]]));
+        }
+        lines[0].len()
+    };
+    let (mut start, mut last, mut open) = ([Point::ZERO; 3], [Point::ZERO; 3], false);
+    for ((a, b), c) in a.iter().zip(b).zip(c) {
+        let mut made = 0;
+        match (*a, *b, *c) {
+            (PathEl::MoveTo(a), PathEl::MoveTo(b), PathEl::MoveTo(c)) => {
+                if open {
+                    made = line(last, start);
+                }
+                (start, last, open) = ([a, b, c], [a, b, c], true);
+            }
+            (PathEl::LineTo(a), PathEl::LineTo(b), PathEl::LineTo(c)) => {
+                made = line(last, [a, b, c]);
+                last = [a, b, c];
+            }
+            (PathEl::QuadTo(a, p), PathEl::QuadTo(b, q), PathEl::QuadTo(c, r)) => {
+                let (by, to) = ([a, b, c], [p, q, r]);
+                let of = std::array::from_fn(|k| Curve::new([last[k], by[k], by[k], to[k]], true));
+                cut_curves(of, scale, &mut |_, a, b| made = line(a, b));
+                last = to;
+            }
+            (PathEl::CurveTo(a, d, p), PathEl::CurveTo(b, e, q), PathEl::CurveTo(c, f, r)) => {
+                let (by, on, to) = ([a, b, c], [d, e, f], [p, q, r]);
+                let of = std::array::from_fn(|k| Curve::new([last[k], by[k], on[k], to[k]], false));
+                cut_curves(of, scale, &mut |_, a, b| made = line(a, b));
+                last = to;
+            }
+            (PathEl::ClosePath, PathEl::ClosePath, PathEl::ClosePath) => {
+                made = line(last, start);
+                (last, open) = (start, false);
+            }
+            _ => return None,
+        }
+        if made >= most {
+            return None;
+        }
+    }
+    if open {
+        line(last, start);
+    }
+    let [a, b, c] = lines;
+    Some([
+        Lines::of(paths[0], a, scale, far),
+        Lines::of(paths[1], b, scale, far),
+        Lines::of(paths[2], c, scale, far),
+    ])
+}
+
+impl Lines {
+    /// The `lines` that `path` was cut into at `scale` (see [`cut`]).
+    fn of(path: &BezPath, lines: Vec<[Point; 2]>, scale: f64, far: f64) -> Lines {
+        let straight = is_straight(path);
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for p in lines.iter().flatten() {
+            b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+        }
+        let largest = reach(path);
+        let top = top_step(largest);
+        if lines.is_empty() || !b.iter().all(|v| v.is_finite()) {
+            return Lines {
+                straight,
+                top,
+                reach: largest,
+                ..Default::default()
+            };
+        }
+        let middle = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+        let at = |p: &Point| [(p.x - middle[0]) as f32, (p.y - middle[1]) as f32];
+        let half = [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0];
+        Lines {
+            middle,
+            half,
             straight,
             top,
             reach: largest,
-            ..Default::default()
-        };
-    }
-    let middle = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
-    let at = |p: &Point| [(p.x - middle[0]) as f32, (p.y - middle[1]) as f32];
-    let half = [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0];
-    Lines {
-        middle,
-        half,
-        straight,
-        top,
-        reach: largest,
-        lines: pts
-            .iter()
-            .map(|[a, b]| {
-                let (a, b) = (at(a), at(b));
-                [a[0], a[1], b[0], b[1]]
-            })
-            .collect(),
-        exact: match (half[0] + half[1]) * 2.0 * scale > far {
-            true => pts,
-            false => Vec::new(),
-        },
+            lines: lines
+                .iter()
+                .map(|[a, b]| {
+                    let (a, b) = (at(a), at(b));
+                    [a[0], a[1], b[0], b[1]]
+                })
+                .collect(),
+            exact: match (half[0] + half[1]) * 2.0 * scale > far {
+                true => lines,
+                false => Vec::new(),
+            },
+        }
     }
 }
 
@@ -3969,6 +4384,41 @@ pub fn outline_at_rest(
     }
 }
 
+/// Params of a `text` that move, size or color it as one: whatever else changes
+/// as it plays changes its glyphs.
+const TEXT_AS_ONE: &[&str] = &["position", "anchor", "scale", "rotation", "color", "opacity"];
+
+/// The filled outlines of a `text` in its own space, one per color, each over
+/// the ones before (no color: its own); [`Placement::of_path`] puts them in
+/// place. None when they are not all there is to it: its glyphs change as it
+/// plays or are pictures, some show only in part, or their strokes depend on
+/// its size. (Nor for one that can't be laid out: drawing it says why.)
+pub fn text_at_rest(
+    id: &str,
+    node: &Node,
+    fmt: &Format,
+    fonts: &mut Fonts,
+    base: &Path,
+) -> Option<Vec<(BezPath, Option<[f32; 4]>)>> {
+    let changes = |(k, p): (&String, &Param)| p.is_animated() && !TEXT_AS_ONE.contains(&k.as_str());
+    if node.params.iter().any(changes) || ["scramble", "stroke"].iter().any(|k| node.params.contains_key(*k)) {
+        return None;
+    }
+    let ((paths, groups), images, _) = layout_text(id, node, fmt, 0.0, Affine::IDENTITY, 1.0, fonts, base).ok()?;
+    if !images.is_empty() || paths.iter().any(|p| p.1 != 1.0) {
+        return None;
+    }
+    let mut out: Vec<(BezPath, Option<[f32; 4]>)> = match groups.is_empty() {
+        true => vec![(BezPath::new(), None)],
+        false => groups.into_iter().map(|c| (BezPath::new(), c)).collect(),
+    };
+    for (path, _, group) in &paths {
+        out.get_mut(*group as usize)?.0.extend(path.elements().iter().copied());
+    }
+    out.retain(|(path, _)| !path.elements().is_empty());
+    Some(out)
+}
+
 /// Where a node's outline from [`outline_at_rest`] goes under `outer`.
 pub fn outline_place(node: &Node, t: f64, outer: Affine) -> Affine {
     let at = match node.params.contains_key(SHAPE) {
@@ -4017,6 +4467,58 @@ pub fn outline_changes(node: &Node) -> bool {
             .get("boil")
             .is_some_and(|p| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|b| *b > 0.0)));
     boils || outlined_by(node).next().is_some()
+}
+
+/// How far (px, in its own space) the points of a path's outline go between
+/// three instants (its own times), and how far at the second they are from
+/// halfway between the others; none when that can't be told, as it is made of
+/// other curves at each.
+pub fn outline_goes(id: &str, node: &Node, fmt: &Format, t: [f64; 3]) -> Option<[f64; 2]> {
+    // (Dashes go along a line as its length changes.)
+    if node.params.contains_key("dash") {
+        return None;
+    }
+    let half = t.map(|t| Reader { id, node, t }.num("stroke", 0.0).max(0.0) / 2.0);
+    // (With no width at all, it is filled.)
+    if half.iter().any(|w| (*w > 0.0) != (half[0] > 0.0)) {
+        return None;
+    }
+    let [a, b, c] = t.map(|t| local_path(id, node, fmt, t).ok());
+    let (a, b, c) = (a?, b?, c?);
+    if a.elements().len() != b.elements().len() || b.elements().len() != c.elements().len() {
+        return None;
+    }
+    let mut most = [
+        (half[2] - half[0])
+            .abs()
+            .max((half[1] - half[0]).abs())
+            .max((half[2] - half[1]).abs()),
+        (half[0] + half[2] - 2.0 * half[1]).abs() / 2.0,
+    ];
+    let [far, off] = most;
+    let mut point = |a: Point, b: Point, c: Point| {
+        let go = (c - a).hypot().max((b - a).hypot()).max((c - b).hypot());
+        most[0] = most[0].max(far + go);
+        most[1] = most[1].max(off + ((a.to_vec2() + c.to_vec2()) / 2.0 - b.to_vec2()).hypot());
+    };
+    for ((a, b), c) in a.iter().zip(b.iter()).zip(c.iter()) {
+        match (a, b, c) {
+            (PathEl::MoveTo(a), PathEl::MoveTo(b), PathEl::MoveTo(c))
+            | (PathEl::LineTo(a), PathEl::LineTo(b), PathEl::LineTo(c)) => point(a, b, c),
+            (PathEl::QuadTo(a, p), PathEl::QuadTo(b, q), PathEl::QuadTo(c, r)) => {
+                point(a, b, c);
+                point(p, q, r);
+            }
+            (PathEl::CurveTo(a, d, p), PathEl::CurveTo(b, e, q), PathEl::CurveTo(c, f, r)) => {
+                point(a, b, c);
+                point(d, e, f);
+                point(p, q, r);
+            }
+            (PathEl::ClosePath, PathEl::ClosePath, PathEl::ClosePath) => {}
+            _ => return None,
+        }
+    }
+    most.iter().all(|v| v.is_finite()).then_some(most)
 }
 
 /// Which of its outlines a path has at `t` (its own time); see
@@ -4231,8 +4733,9 @@ mod tests {
         };
         let (fine, large) = (long("999999999"), long("1000000001"));
         assert!(fine.len() >= 256 && fine.len() == large.len() - 1);
+        let once = BezPath::from_svg(&fine).unwrap();
         for _ in 0..3 {
-            assert!(read_path(&fine).is_ok());
+            assert_eq!(read_path(&fine).ok().as_ref(), Some(&once));
             assert!(matches!(read_path(&large), Err(PathTrouble::Endless)));
         }
         // the same text in another place

@@ -1,0 +1,766 @@
+//! Canvases in the renderer: what they show at the frame being drawn, and
+//! drawing it.
+
+use super::eval::{Of, Plate, Seen};
+use super::paint::Area;
+use super::*;
+use crate::carry::{Carried, Carry, Motion};
+use crate::stack_draw::Run;
+
+/// The frame canvases are looked at for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct When {
+    /// The shutter's start, the frame's own time and the shutter's end.
+    at: [f64; 3],
+    view: View,
+    doc: (u64, u64),
+}
+
+/// The canvases of the document that was laid out last, what they show at the
+/// frame being drawn, and what draws them.
+#[derive(Default)]
+pub(crate) struct Canvases {
+    pub list: Vec<Arc<Canvas>>,
+    pub painter: Painter,
+    /// Whether what goes as one is drawn once where that saves little, too.
+    pub plates_always: bool,
+    when: Option<When>,
+    /// Where the pictures of that frame are read while its shutter is open.
+    read: Option<reach::Reach>,
+    /// By the plan node that shows it.
+    looks: HashMap<usize, Arc<Look>>,
+    /// Some of them move pictures that are drawn once.
+    carries: bool,
+    /// What is kept of those that are drawn a sample at a time: by group, for
+    /// this frame.
+    ready: (u64, HashMap<usize, Ready>),
+    /// What went wrong as it was asked what shows.
+    failed: Option<RenderError>,
+}
+
+/// Bytes of pictures that are copied for all samples of a frame together, at
+/// most.
+const COPIES: u64 = 1 << 30;
+
+/// How many times large soft shapes may be drawn half as fine as they should,
+/// when a sample alone has too many of them.
+const COARSE: i32 = 6;
+
+/// Which canvas plan node `i` shows.
+fn number(plan: &Plan, doc: &Document, i: usize) -> Option<usize> {
+    match doc.nodes.get(&plan.nodes[i].id)?.params.get(NUMBER)? {
+        Param::Number(n) => Some(*n as usize),
+        _ => None,
+    }
+}
+
+impl Canvases {
+    /// The frame that is drawn next: at `t`, with its shutter open for `span`
+    /// seconds around it.
+    pub fn begin(&mut self, doc: &Document, view: View, t: f64, span: f64) {
+        let when = When {
+            at: [t - span / 2.0, t, t + span / 2.0],
+            view,
+            doc: (doc.instance, doc.revision),
+        };
+        if self.when != Some(when) || self.carries {
+            self.when = Some(when);
+            self.looks.clear();
+            (self.read, self.carries) = (None, false);
+        }
+        self.failed = None;
+    }
+
+    /// Picture `k` of the canvas at plan node `i` is not drawn at every sample, but
+    /// as `carry` says. Returns whether it shows.
+    pub fn carry(&mut self, i: usize, k: usize, carry: &Carry) -> bool {
+        let Some(look) = self.looks.get_mut(&i).and_then(Arc::get_mut) else {
+            return false;
+        };
+        let shows = look.carry(k, carry);
+        self.carries |= shows;
+        shows
+    }
+
+    /// Lets go of what is on the GPU.
+    pub fn release(&mut self) {
+        self.painter.release();
+        self.ready = Default::default();
+    }
+
+    /// Forgets what it shows.
+    pub fn forget(&mut self) {
+        self.list.clear();
+        self.looks.clear();
+        (self.when, self.read) = (None, None);
+    }
+
+    /// What the canvas at plan node `i` shows at the frame.
+    pub fn look(&mut self, plan: &Plan, doc: &Document, i: usize) -> Result<Arc<Look>, RenderError> {
+        if let Some(l) = self.looks.get(&i) {
+            return Ok(l.clone());
+        }
+        let when = self.when.expect("a frame");
+        let seen = self.seen(plan, doc, plan.owner[i], when);
+        let canvas = number(plan, doc, i).and_then(|n| self.list.get(n)).expect("a canvas");
+        let over = plan.groups.get(plan.owner[i]).and_then(|g| g.canvas.as_ref());
+        // (The outermost first.)
+        let outer = over.into_iter().flat_map(|c| c.transforms.iter().rev());
+        let outer = outer.map(|&t| {
+            let pn = &plan.nodes[t];
+            (pn.chain.clone(), Move::of(&doc.nodes[&pn.id], &doc.format))
+        });
+        let px = when.view.px as f64;
+        let look = Arc::new(Look::at(canvas, outer.collect(), doc.format, px, seen, when.at)?);
+        self.looks.insert(i, look.clone());
+        Ok(look)
+    }
+
+    /// How many times larger than it is drawn the frame shows group `g`.
+    pub fn larger(&mut self, plan: &Plan, doc: &Document, g: usize) -> f64 {
+        self.when.map_or(1.0, |when| self.seen(plan, doc, g, when).larger)
+    }
+
+    /// How canvas group `g` shows at the frame: where it is read while the
+    /// shutter is open, and how much larger the frame shows it.
+    fn seen(&mut self, plan: &Plan, doc: &Document, g: usize, when: When) -> Seen {
+        let [start, t, end] = when.at;
+        let all = [f64::MIN, f64::MIN, f64::MAX, f64::MAX];
+        let fewest = doc.format.motion_blur.map_or(1, |m| m.samples);
+        if start == end {
+            return Seen {
+                on: all,
+                larger: 1.0,
+                least: f64::MIN_POSITIVE,
+                fewest,
+            };
+        }
+        let px = when.view.px as f64;
+        let read = self
+            .read
+            .get_or_insert_with(|| reach::needs(plan, doc, &when.at, t, px, &Carried::default()));
+        let frame = [0.0, 0.0, when.view.w as f64, when.view.h as f64];
+        Seen {
+            on: read.region(g).map_or(frame, |r| r.map(|v| v / px)),
+            larger: read.larger(g),
+            least: eval::SEEN,
+            fewest,
+        }
+    }
+
+    /// The inputs of plan node `i` that show at the frame, when it is a
+    /// canvas.
+    pub fn shows(&mut self, plan: &Plan, doc: &Document, i: usize) -> Option<Vec<usize>> {
+        if plan.nodes[i].def.form != Form::Canvas {
+            return None;
+        }
+        match self.look(plan, doc, i) {
+            Ok(l) => Some(l.pictures()),
+            Err(e) => {
+                self.failed.get_or_insert(e);
+                Some(Vec::new())
+            }
+        }
+    }
+
+    /// What went wrong in [`Canvases::shows`].
+    pub fn failure(&mut self) -> Result<(), RenderError> {
+        self.failed.take().map_or(Ok(()), Err)
+    }
+
+    /// Whether what plan node `i` shows moves in a way that is blurred (as
+    /// far as it was looked at).
+    pub fn moves(&self, i: usize) -> bool {
+        self.looks.get(&i).is_some_and(|l| l.moves())
+    }
+
+    fn look_of(&self, plan: &Plan, g: usize) -> Option<&Arc<Look>> {
+        self.looks.get(&plan.groups[g].canvas.as_ref()?.node)
+    }
+
+    /// How many layers of canvas group `g` are blurred, as far as it was looked
+    /// at.
+    pub fn movers(&self, plan: &Plan, g: usize) -> usize {
+        self.look_of(plan, g).map_or(0, |l| l.movers())
+    }
+
+    /// Whether group `g` is a canvas that moves the picture that is its input
+    /// `k`: on a quad, or with one that is laid out flat.
+    pub fn moves_picture(&self, plan: &Plan, g: usize, k: usize) -> bool {
+        self.look_of(plan, g).is_some_and(|l| l.moves_picture(k))
+    }
+
+    /// How far (texels of the frame) the fastest thing on the canvases of
+    /// `shown` groups goes during the shutter, where the frame shows it.
+    pub fn travel(&self, plan: &Plan, shown: &[bool]) -> f64 {
+        let of = |g: usize| {
+            let look = self.look_of(plan, g)?;
+            Some(look.travel * look.seen.larger)
+        };
+        let all = (0..plan.groups.len()).filter(|&g| shown[g]).filter_map(of);
+        all.fold(0.0, f64::max)
+    }
+}
+
+/// What a canvas is drawn into.
+pub(crate) enum Onto {
+    /// This, all of it.
+    Frame(Texture),
+    /// A texture of its own, as large as what it draws: this one, when it is
+    /// that.
+    Own(Option<Placed>),
+}
+
+/// A canvas laid out to be drawn: where it is, and where it draws anything
+/// (frame px).
+#[derive(Clone)]
+struct Laid {
+    ready: painter::Ready,
+    area: Area,
+    bounds: ops::Rect,
+    /// The pictures it reads: of which input (its plates come after them), at
+    /// which sample; none where a binding is left empty.
+    reads: Vec<Option<(usize, usize)>>,
+}
+
+/// The layers of a canvas that are drawn once for all samples ([`Plate`]).
+#[derive(Default)]
+struct Plates {
+    of: Vec<Plate>,
+    /// Where each was drawn, and where in there anything is (frame px).
+    at: Vec<(Placed, ops::Rect)>,
+}
+
+/// What a canvas that is drawn a sample at a time has for all of them.
+#[derive(Clone)]
+struct Ready {
+    plates: Arc<Plates>,
+    /// The rest of it. (None: all samples are too much at once, each is laid
+    /// out alone.)
+    laid: Option<Laid>,
+}
+
+/// So far (texels) past where a picture is read it may be looked at: between
+/// its texels.
+fn past([x0, y0, x1, y1]: ops::Rect) -> ops::Rect {
+    [x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0]
+}
+
+/// How a canvas reads its pictures: as textures as far as a kernel can, the
+/// others copied into one buffer.
+struct Reads {
+    /// By input: where each is (none: nothing of it shows).
+    pictures: Vec<Option<paint::Shown>>,
+    copies: Vec<paint::Copied>,
+    /// Which input is read at which sample: the textures (none where one is
+    /// left empty), then the copies.
+    from: Vec<Option<(usize, usize)>>,
+}
+
+impl Reads {
+    /// `of`: what of the canvas `group` is drawn, `plates`: its plates.
+    /// `inputs`, `own`: as [`Renderer::encode_canvas`] has them. `content`:
+    /// where each group drew anything (frame px), `spots`: where at any sample,
+    /// if it is drawn again at each and this is to do for all of them. `times`:
+    /// the samples.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        look: &Look,
+        of: Of,
+        plates: &Plates,
+        group: &plan::Group,
+        (inputs, own): (&[Placed], &HashMap<usize, Vec<Placed>>),
+        content: &[ops::Rect],
+        area: Area,
+        px: f64,
+        times: &[f64],
+        spots: &[Option<ops::Rect>],
+    ) -> Reads {
+        struct Read {
+            input: usize,
+            at: ops::Rect,
+            samples: usize,
+            copy: Option<paint::Copied>,
+        }
+        let read = |r: eval::Reading| {
+            let input = r.picture;
+            let own = own.get(&input);
+            let at = match group.textures[input] {
+                _ if let Some(all) = own => all.iter().map(extent).fold(ops::EMPTY, ops::union),
+                TexSource::Group(g) if let Some(Some(all)) = spots.get(g) => *all,
+                TexSource::Group(g) => intersect(extent(&inputs[input]), content[g]),
+                _ => extent(&inputs[input]),
+            };
+            let at = at.map(|v| v / px);
+            let want = r.on_quads.map_or(area.rect(), |r| past(r.map(|v| v / px)));
+            let want = match &r.carry {
+                None => want,
+                Some(c) => past(eval::from_there(times.iter().map(|&t| c.put(t)), want)),
+            };
+            Read {
+                input,
+                at,
+                samples: own.map_or(1, |all| all.len()),
+                copy: paint::Copied::of(0, at, want),
+            }
+        };
+        let mut all: Vec<Read> = look.reads(of).into_iter().map(read).collect();
+        for (k, (p, (_, at))) in plates.of.iter().zip(&plates.at).enumerate() {
+            let at = at.map(|v| v / px);
+            let want = match &p.goes {
+                None => area.rect(),
+                Some(goes) => past(look.was(goes, times, area.rect())),
+            };
+            all.push(Read {
+                input: inputs.len() + k,
+                at,
+                samples: 1,
+                copy: paint::Copied::of(0, at, want),
+            });
+        }
+        // The largest are read as textures: copies take as much again.
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        if all.iter().map(|r| r.samples).sum::<usize>() > painter::PICTURES {
+            let size = |r: &Read| r.copy.map_or(0, |c| c.size[0] as u64 * c.size[1] as u64);
+            order.sort_by_key(|&i| std::cmp::Reverse(size(&all[i])));
+        }
+        let mut bound = vec![false; all.len()];
+        let mut left = painter::PICTURES;
+        for i in order {
+            if all[i].samples <= left {
+                left -= all[i].samples;
+                bound[i] = true;
+            }
+        }
+        let mut pictures = vec![None; inputs.len() + plates.of.len()];
+        let (mut copies, mut from, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for (r, bound) in all.iter().zip(bound) {
+            let samples = (0..r.samples).map(|s| Some((r.input, s)));
+            let how = match (bound, r.copy) {
+                (true, _) => {
+                    from.extend(samples);
+                    paint::What::Picture((from.len() - r.samples) as u8)
+                }
+                (false, None) => continue,
+                (false, Some(copy)) => {
+                    let first = copies.len() as u32;
+                    for s in samples {
+                        rest.push(s);
+                        let input = painter::PICTURES + rest.len() - 1;
+                        copies.push(paint::Copied { input, ..copy });
+                    }
+                    paint::What::Copied(first)
+                }
+            };
+            pictures[r.input] = Some(paint::Shown {
+                bounds: r.at,
+                how,
+                own: own.get(&r.input).map_or(0, |all| all.len() as u32),
+            });
+        }
+        if !rest.is_empty() {
+            from.resize(painter::PICTURES, None);
+            from.append(&mut rest);
+        }
+        Reads { pictures, copies, from }
+    }
+}
+
+impl Renderer {
+    /// Draws canvas group `gi`, where it is read outside the frame (`region`)
+    /// or on the frame. Returns that, and where it drew anything (frame px).
+    /// `own`: the inputs that are another picture at each sample, when it
+    /// draws them all.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_canvas(
+        &mut self,
+        plan: &Plan,
+        gi: usize,
+        inputs: &[Placed],
+        own: &HashMap<usize, Vec<Placed>>,
+        content: &[ops::Rect],
+        region: Option<Region>,
+        doc: &Document,
+        run: Run,
+        onto: Onto,
+        list: &mut CommandList,
+    ) -> Result<(Placed, ops::Rect), RenderError> {
+        let node = plan.groups[gi].canvas.as_ref().expect("a canvas").node;
+        let look = self.canvases.look(plan, doc, node)?;
+        let (mut sample, samples) = match run {
+            Run::All(t) => (0, t.len()),
+            Run::One(_, s) => (s, 1),
+        };
+        let one = matches!(run, Run::One(..));
+        let c = &mut self.canvases;
+        // More samples than a tile's steps are worked out for at once are drawn
+        // in several goes.
+        let goes = match c.painter.plain {
+            true => 1,
+            false => samples.div_ceil(paint::STEPPED),
+        };
+        let each = samples.div_ceil(goes);
+        if c.ready.0 != self.frame_no {
+            c.ready = (self.frame_no, HashMap::new());
+        }
+        let known = c.ready.1.get(&gi).filter(|_| one).cloned();
+        let area = match region {
+            Some(r) => Area {
+                origin: [r.x, r.y],
+                size: [r.w, r.h],
+            },
+            None => Area {
+                origin: [0, 0],
+                size: [self.view.w, self.view.h],
+            },
+        };
+        let plates = match &known {
+            Some(k) => k.plates.clone(),
+            None => Arc::new(self.encode_plates(plan, gi, &look, (inputs, own), content, area, doc, run, list)?),
+        };
+        let c = &mut self.canvases;
+        let mut gpu = painter::Gpu {
+            device: &self.device,
+            kernels: &self.kernels,
+            placeholder: &self.placeholder,
+            frame: self.frame_no,
+            turn: 0,
+            copies: COPIES,
+        };
+        let px = self.view.px as f64;
+        let laid = match known {
+            Some(Ready { laid: Some(l), .. }) => l,
+            known => {
+                // (One sample is all there is of a frame that holds still.)
+                let mut apart = known.is_some() || !one && samples == 1;
+                let start = Instant::now();
+                let mut coarse = 0;
+                let laid = loop {
+                    // Its samples, the one of them it is for if it is for one, and
+                    // when what it reads is read.
+                    let (times, alone, read) = match run {
+                        Run::One(t, s) if apart => {
+                            // (What the others have for one frame goes with it: they
+                            // are laid out alone from here on too.)
+                            c.ready.1.values_mut().for_each(|r| r.laid = None);
+                            (sample, gpu.turn) = (0, s + 1);
+                            (t, Some(s), &t[s..=s])
+                        }
+                        Run::All(t) | Run::One(t, _) => (t, None, t),
+                    };
+                    // What several samples copy is kept small: each by itself needs
+                    // less.
+                    gpu.copies = match (apart, c.painter.copies_most) {
+                        (_, Some(most)) => most,
+                        (true, None) => u64::MAX,
+                        (false, None) => COPIES,
+                    };
+                    let group = &plan.groups[gi];
+                    let of = Of::All(&plates.of);
+                    let Reads { pictures, copies, from } = Reads::of(
+                        &look,
+                        of,
+                        &plates,
+                        group,
+                        (inputs, own),
+                        content,
+                        area,
+                        px,
+                        read,
+                        if one && !apart { &self.mb_spots } else { &[] },
+                    );
+                    let scene = look.scene(of, times, alone, &pictures, copies, area, coarse)?;
+                    let made = start.elapsed();
+                    let area = match &onto {
+                        Onto::Frame(_) => area,
+                        Onto::Own(_) => {
+                            let room = scene.room(area);
+                            let ([x, y], [w, h]) = (room.origin, room.size.map(i64::from));
+                            let frame = [self.view.w, self.view.h].map(i64::from);
+                            let r = [x, y, x + w, y + h];
+                            // (More than a texture takes: what is nearest to the frame.)
+                            let [x0, y0, x1, y1] =
+                                reach::held(r, [0, 0, frame[0], frame[1]], reach::nine_frames(frame));
+                            Area {
+                                origin: [x0, y0],
+                                size: [(x1 - x0) as u32, (y1 - y0) as u32],
+                            }
+                        }
+                    };
+                    let most = c.painter.most(&gpu);
+                    let packed = scene.pack(area, each, most, !c.painter.plain);
+                    let laid = start.elapsed();
+                    if std::env::var_os("ULTRAFAST_DEBUG_CANVAS").is_some() {
+                        eprintln!(
+                            "canvas g{gi} t={:.3}{}: {}x{} at {},{}: {}, {} plates, {samples} samples, {} bands, {} KB; look {:.2} ms, \
+                         scene {:.2} ms, layout {:.2} ms",
+                            look.time(),
+                            if one { ", one sample" } else { "" },
+                            area.size[0],
+                            area.size[1],
+                            area.origin[0],
+                            area.origin[1],
+                            scene.describe(),
+                            plates.of.len(),
+                            packed.bands.len(),
+                            packed.words.len() / 256,
+                            look.took.as_secs_f64() * 1e3,
+                            made.as_secs_f64() * 1e3,
+                            (laid - made).as_secs_f64() * 1e3,
+                        );
+                    }
+                    match c.painter.ready(&gpu, &scene, packed, list) {
+                        Ok(ready) => {
+                            break Laid {
+                                ready,
+                                area,
+                                bounds: intersect(scene.bounds(), area.rect()).map(|v| v * px),
+                                reads: from,
+                            };
+                        }
+                        // (What all samples need at once is too much: each is
+                        // laid out alone. And what one does: large soft shapes are
+                        // drawn coarser, which hardly shows.)
+                        Err(RenderError::TooMuchAtOnce(..)) if one && !apart => apart = true,
+                        Err(RenderError::TooMuchAtOnce(..)) if apart && coarse < COARSE => coarse += 1,
+                        Err(RenderError::TooMuchAtOnce(_, needs, most)) => {
+                            return Err(RenderError::TooMuchAtOnce(plan.nodes[node].id.clone(), needs, most));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                if one {
+                    let laid = (!apart).then(|| laid.clone());
+                    c.ready.1.insert(
+                        gi,
+                        Ready {
+                            plates: plates.clone(),
+                            laid,
+                        },
+                    );
+                }
+                laid
+            }
+        };
+        let (out, area) = match onto {
+            Onto::Frame(t) => (t, laid.area),
+            Onto::Own(held) => {
+                let desc = TextureDesc {
+                    width: laid.area.size[0],
+                    height: laid.area.size[1],
+                    format: PixelFormat::Rgba16Float,
+                    cpu_readable: false,
+                };
+                let tex = match held {
+                    Some(p) if p.tex.desc() == desc => p.tex,
+                    held => {
+                        // (One a later phase may still read lasts the frame.)
+                        match (held, self.mb_frame.as_ref().is_some_and(|f| f.crosses[gi])) {
+                            (Some(p), true) => self.mb_release.push(p.tex),
+                            (Some(p), false) => self.pool.give_back(p.tex),
+                            (None, _) => {}
+                        }
+                        self.pool.lease(&self.device, desc)?
+                    }
+                };
+                (tex, laid.area)
+            }
+        };
+        let c = &mut self.canvases;
+        let head = header(doc, self.frame_t, self.view);
+        let nothing = Placed {
+            tex: self.placeholder.clone(),
+            origin: [0.0, 0.0],
+            scale: self.view.px,
+        };
+        let read = |r: &Option<(usize, usize)>| match r {
+            Some((k, _)) if *k >= inputs.len() => plates.at[k - inputs.len()].0.clone(),
+            Some((k, s)) => own.get(k).map_or(&inputs[*k], |all| &all[*s]).clone(),
+            None => nothing.clone(),
+        };
+        let inputs: Vec<Placed> = laid.reads.iter().map(read).collect();
+        if goes == 1 {
+            c.painter
+                .draw(&gpu, &laid.ready, head, (sample, samples), &inputs, &out, list)?;
+        } else {
+            let desc = |format| TextureDesc {
+                format,
+                cpu_readable: false,
+                ..out.desc()
+            };
+            // The sum so far, and how much it counts.
+            let mut sum: Option<(Texture, f32)> = None;
+            let mut spare = Vec::new();
+            for first in (0..samples).step_by(each) {
+                let n = each.min(samples - first);
+                let some = match spare
+                    .iter()
+                    .position(|t: &Texture| t.desc().format == PixelFormat::Rgba16Float)
+                {
+                    Some(k) => spare.swap_remove(k),
+                    None => self.pool.lease(&self.device, desc(PixelFormat::Rgba16Float))?,
+                };
+                c.painter
+                    .draw(&gpu, &laid.ready, head, (first, n), &inputs, &some, list)?;
+                let Some((far, counts)) = sum.take() else {
+                    sum = Some((some, n as f32));
+                    continue;
+                };
+                let last = first + n == samples;
+                let to = match last {
+                    true => out.clone(),
+                    false => match spare.iter().position(|t| t.desc().format == PixelFormat::Rgba32Float) {
+                        Some(k) => spare.swap_remove(k),
+                        None => self.pool.lease(&self.device, desc(PixelFormat::Rgba32Float))?,
+                    },
+                };
+                let by = if last { samples as f32 } else { 1.0 };
+                c.painter
+                    .mean(&gpu, (&far, counts), (&some, n as f32), (&to, by), list)?;
+                spare.extend([far, some]);
+                if !last {
+                    sum = Some((to, 1.0));
+                }
+            }
+            for t in spare {
+                self.pool.give_back(t);
+            }
+        }
+        // (What is drawn a sample at a time reads them again.)
+        if !one {
+            for (p, _) in &plates.at {
+                self.pool.give_back(p.tex.clone());
+            }
+        }
+        let placed = Placed {
+            tex: out,
+            origin: area.origin.map(|v| v as f32 * self.view.px),
+            scale: self.view.px,
+        };
+        Ok((placed, laid.bounds))
+    }
+
+    /// Draws the layers of canvas group `gi` that are drawn once for all samples
+    /// of `run`, for what is read in `area` of it.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_plates(
+        &mut self,
+        plan: &Plan,
+        gi: usize,
+        look: &Look,
+        (inputs, own): (&[Placed], &HashMap<usize, Vec<Placed>>),
+        content: &[ops::Rect],
+        area: Area,
+        doc: &Document,
+        run: Run,
+        list: &mut CommandList,
+    ) -> Result<Plates, RenderError> {
+        /// Their sides are so many texels, times some number: few sizes.
+        const STEP: f64 = 64.0;
+        /// A texture's side, at most.
+        const SIDE: f64 = 16384.0;
+        let group = &plan.groups[gi];
+        let (times, one) = match run {
+            Run::All(t) => (t, false),
+            Run::One(t, _) => (t, true),
+        };
+        let mut out = Plates::default();
+        if times.len() < 2 || self.mb_full {
+            return Ok(out);
+        }
+        // (What is drawn at every sample is another picture at each.)
+        let sampled = |s: usize| one && self.mb_frame.as_ref().is_none_or(|f| f.turn[s] == f.turn[gi]);
+        let goes = |k: usize| match group.textures[k] {
+            _ if own.contains_key(&k) => Motion::Own,
+            TexSource::Group(s) if sampled(s) => Motion::Own,
+            _ => look.carried(k).map_or(Motion::Still, |c| Motion::As(c.goes, 0.0)),
+        };
+        let px = self.view.px as f64;
+        let c = &mut self.canvases;
+        let gpu = painter::Gpu {
+            device: &self.device,
+            kernels: &self.kernels,
+            placeholder: &self.placeholder,
+            frame: self.frame_no,
+            turn: 0,
+            copies: COPIES,
+        };
+        let always = c.plates_always;
+        let head = header(doc, self.frame_t, self.view);
+        for p in look.plates(&goes, area.rect(), times.len(), always)? {
+            let want = match &p.goes {
+                Some(g) => past(look.was(g, times, area.rect())),
+                None => area.rect(),
+            };
+            let [x0, y0, x1, y1] = intersect(want, past(p.bounds));
+            let [x0, y0] = [x0, y0].map(|v| (v / STEP).floor() * STEP);
+            let [w, h] = [x1 - x0, y1 - y0].map(|v| (v / STEP).ceil() * STEP);
+            if !(w > 0.0 && h > 0.0 && w <= SIDE && h <= SIDE) {
+                continue;
+            }
+            let all = Area {
+                origin: [x0 as i64, y0 as i64],
+                size: [w as u32, h as u32],
+            };
+            let now = [look.time()];
+            let of = Of::One(&p);
+            let Reads { pictures, copies, from } = Reads::of(
+                look,
+                of,
+                &Plates::default(),
+                group,
+                (inputs, own),
+                content,
+                all,
+                px,
+                &now,
+                &[],
+            );
+            let scene = look.scene(of, &now, None, &pictures, copies, all, 0)?;
+            let on = scene.room(all);
+            let packed = scene.pack(on, 1, c.painter.most(&gpu), !c.painter.plain);
+            let ready = match c.painter.ready(&gpu, &scene, packed, list) {
+                Err(RenderError::TooMuchAtOnce(..)) => {
+                    // (Then all of it is drawn at each sample after all.)
+                    for (p, _) in out.at.drain(..) {
+                        self.pool.give_back(p.tex);
+                    }
+                    return Ok(Plates::default());
+                }
+                r => r?,
+            };
+            let tex = self.pool.lease(
+                &self.device,
+                TextureDesc {
+                    width: on.size[0],
+                    height: on.size[1],
+                    format: PixelFormat::Rgba16Float,
+                    cpu_readable: false,
+                },
+            )?;
+            let read = |r: &Option<(usize, usize)>| match r {
+                Some((k, _)) => inputs[*k].clone(),
+                None => Placed {
+                    tex: self.placeholder.clone(),
+                    origin: [0.0, 0.0],
+                    scale: self.view.px,
+                },
+            };
+            let reads: Vec<Placed> = from.iter().map(read).collect();
+            c.painter.draw(&gpu, &ready, head, (0, 1), &reads, &tex, list)?;
+            let bounds = intersect(scene.bounds(), on.rect()).map(|v| v * px);
+            let placed = Placed {
+                tex,
+                origin: on.origin.map(|v| v as f32 * self.view.px),
+                scale: self.view.px,
+            };
+            if one {
+                // (Until the frame is done.)
+                self.mb_release.push(placed.tex.clone());
+            }
+            out.at.push((placed, bounds));
+            out.of.push(p);
+        }
+        Ok(out)
+    }
+}

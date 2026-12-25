@@ -417,6 +417,18 @@ fn room_for_a_first() -> bool {
     }
 }
 
+/// How many more workers may begin while others draw a film with packs: as many
+/// as find room for what a first frame took.
+pub fn room_for_workers() -> usize {
+    let Some((own, most)) = limit() else { return usize::MAX };
+    match (FIRSTS.load(Ordering::SeqCst), FIRST.load(Ordering::SeqCst)) {
+        // (Not yet: one draws its first now.)
+        (1.., _) => 0,
+        (0, 0) => 1,
+        (0, took) => ((most / 8 * CROWDED).saturating_sub(own) / took) as usize,
+    }
+}
+
 /// This worker's first frame is drawn, if it drew one: what it took is known.
 fn first_drawn() {
     if let Some(from) = FIRST_FROM.with(|f| f.take()) {

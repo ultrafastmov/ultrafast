@@ -2,7 +2,7 @@
 //! only while pinned.
 
 use std::path::{Path, PathBuf};
-use ultrafast_geom::geom::{FontPin, Fonts, measure};
+use ultrafast_geom::geom::{DocFonts, FontPin, Fonts, measure};
 use ultrafast_graph::{Node, Param};
 
 fn text(font: &str) -> Node {
@@ -58,4 +58,35 @@ fn pins_answer_for_their_family_until_unpinned() {
     );
     fonts.unpin();
     assert!((advance(&mut fonts, "Geist") - by_file).abs() > 1.0);
+}
+
+#[test]
+fn a_documents_file_names_its_fonts() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = here.join("../../examples/assets/fonts/Unbounded-VF.ttf");
+    let row = |src: &str| serde_json::json!({"family": "Own", "weight": 700, "style": "italic", "src": src});
+    let json = serde_json::json!({
+        "version": 1,
+        "nodes": {"a": {"op": "solid"}},
+        "meta": {
+            // (Those that aren't on this machine count for nothing.)
+            "fonts": [row(file.to_str().unwrap()), row("Unbounded-VF.ttf"), row("/nowhere/Own.ttf"), {"family": "Own"}],
+            "script_fonts": [{"scripts": ["Deva"], "default": "Own"}],
+        },
+    });
+    let named = DocFonts::of(&json.to_string()).unwrap();
+    let pin = FontPin {
+        family: "Own".into(),
+        weight: 700,
+        italic: true,
+        path: file,
+    };
+    assert_eq!((named.pins.as_slice(), named.scripts.len()), (&[pin][..], 1));
+    let mut fonts = Fonts::new();
+    fonts.set_for(&named).unwrap();
+    // A document without any, and text that isn't one.
+    for json in [r#"{"version": 1, "nodes": {}}"#, r#"{"meta": 3}"#, "", "{"] {
+        assert!(DocFonts::of(json).unwrap().is_empty(), "{json}");
+    }
+    assert!(DocFonts::of(r#"{"meta": {"script_fonts": [{"scripts": 3}]}}"#).is_err());
 }

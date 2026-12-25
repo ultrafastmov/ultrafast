@@ -39,8 +39,10 @@
 //!   instead, where they look and as finely as the one that shows it biggest
 //!   needs (see `Renderer::fineness`).
 
+use crate::canvas;
 use std::collections::{BTreeMap, HashMap};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing, stopped};
+use ultrafast_ops::ops::CANVAS;
 
 /// Pixelwise ops: transforming their inputs is the same as transforming
 /// their output.
@@ -61,6 +63,7 @@ fn distributes(op: &str) -> bool {
             | "lut"
             | "invert"
             | "threshold"
+            | "_edge"
     )
 }
 
@@ -75,22 +78,49 @@ pub const UNDER: &str = "_under";
 /// The hidden param of a `transform` that undoes the move its params say.
 pub use ultrafast_ops::ops::INVERSE;
 
+/// Whether the blur `n` stays under the transforms over it.
+pub fn wide(n: &Node) -> bool {
+    let fine = |p: &Param| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|r| *r < FINE_BLUR));
+    !n.params.contains_key(crate::texture::VAST) && !n.params.get("radius").is_some_and(fine)
+}
+
+/// Whether the canvas `n` shows pictures that what moves it moves.
+fn shows(n: &Node) -> bool {
+    n.inputs.keys().any(|p| canvas::goes_along(p))
+}
+
 /// Whether a transform over `n` can move its inputs instead.
 fn passes(n: &Node) -> bool {
     match n.op.as_str() {
         "crop" | "wave" | "displace" => true,
-        "blur" => {
-            let fine =
-                |p: &Param| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|r| *r < FINE_BLUR));
-            n.params.contains_key(crate::texture::VAST) || n.params.get("radius").is_some_and(fine)
-        }
+        "blur" => !wide(n),
+        // (It moves by itself; the pictures it shows are to be moved too.)
+        op if op == CANVAS.name => shows(n),
         op => distributes(op),
     }
 }
 
+/// The canvas at the end of the transforms that `id` is the last of (itself,
+/// with none), when it shows pictures; and those, the last first.
+fn canvas_under<'a>(nodes: &'a BTreeMap<NodeId, Node>, id: &'a str) -> Option<(&'a str, Vec<&'a str>)> {
+    let (mut at, mut over) = (id, Vec::new());
+    // (No further than a chain can be: a document may hold a loop.)
+    while over.len() <= nodes.len() {
+        let n = nodes.get(at)?;
+        match n.op.as_str() {
+            "transform" => {
+                over.push(at);
+                at = n.inputs.get("source")?;
+            }
+            op => return (op == CANVAS.name && shows(n)).then_some((at, over)),
+        }
+    }
+    None
+}
+
 /// Drawn at the size it ends up, under any transform.
 fn sharp(op: &str) -> bool {
-    matches!(op, "text" | "path" | "particles" | "swarm" | "instances")
+    matches!(op, "text" | "path" | "particles" | "swarm" | "instances") || op == CANVAS.name
 }
 
 /// Whether `id` is a text, path or particles, or transforms stacked on one.
@@ -235,7 +265,7 @@ fn summary(n: &Node, ins: &[Below]) -> Below {
 fn worth_moving(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> bool {
     let Some(n) = nodes.get(id) else { return false };
     if !passes(n) {
-        return false;
+        return n.op == "transform" && canvas_under(nodes, id).is_some();
     }
     let b = below(nodes, id, known);
     if distributes(&n.op) {
@@ -259,7 +289,9 @@ pub const MAX_COPIES: usize = 8;
 /// than the frame is stretched past this zoom.
 const SHARED_ZOOM: f64 = 2.0;
 /// The same for a generator worth caching (a shader, noise): copies are
-/// evaluated again for every pixel.
+/// evaluated again for every pixel. One shown smaller counts as much less as
+/// it is smaller: drawn once, it would be drawn that much bigger than what
+/// shows, and only four frames of it fit.
 const MAX_HEAVY_COPIES: usize = 4;
 
 /// How a layer several transforms read is given to each.
@@ -267,20 +299,25 @@ const MAX_HEAVY_COPIES: usize = 4;
 enum Copies {
     /// Copied with everything under it, for any number of readers.
     Any,
-    /// Copied (a vector layer alone, anything else with all under it) for
-    /// readers with at most this many on screen at once.
+    /// Copied (alone) for readers with at most this many on screen at once.
     AtOnce(usize),
+    /// Copied with everything under it for readers that show as much of it at
+    /// once as this many at its own size.
+    Shown(usize),
 }
 
 /// Whether and how `id` is copied for a transform that reads it.
 fn copies(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Option<Copies> {
+    if nodes.get(id).is_some_and(|n| n.op == CANVAS.name) {
+        return Some(Copies::Any);
+    }
     if drawn(nodes, id) {
         return Some(Copies::AtOnce(MAX_COPIES));
     }
     let b = below(nodes, id, known);
     if b.inline && b.size <= LEAF {
         return Some(match b.heavy {
-            true => Copies::AtOnce(MAX_HEAVY_COPIES),
+            true => Copies::Shown(MAX_HEAVY_COPIES),
             false => Copies::Any,
         });
     }
@@ -290,11 +327,11 @@ fn copies(nodes: &BTreeMap<NodeId, Node>, id: &str, known: &mut Known) -> Option
 }
 
 /// Times (seconds) something is on screen: sorted, apart.
-type Spans = Vec<(f64, f64)>;
+pub(crate) type Spans = Vec<(f64, f64)>;
 
-const ALWAYS: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+pub(crate) const ALWAYS: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
 
-fn join(a: &mut Spans, b: &[(f64, f64)]) {
+pub(crate) fn join(a: &mut Spans, b: &[(f64, f64)]) {
     a.extend_from_slice(b);
     a.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut out: Spans = Vec::with_capacity(a.len());
@@ -316,7 +353,7 @@ fn within(a: &[(f64, f64)], w: (f64, f64)) -> Spans {
 
 /// When the windows of a timing chain are open, in composition time (at
 /// least: what a loop repeats is taken as always open).
-fn window(chain: &[Timing]) -> (f64, f64) {
+pub(crate) fn window(chain: &[Timing]) -> (f64, f64) {
     let mut w = ALWAYS;
     // Local time is `(t - start) * speed`.
     let (mut start, mut speed) = (0.0, 1.0);
@@ -361,12 +398,18 @@ fn on_screen(doc: &Document, chains: &HashMap<NodeId, Vec<Timing>>) -> HashMap<N
     on
 }
 
-/// Of readers on screen during `spans`, those that never share it with more
-/// than `most` readers, themselves included.
-fn seldom(spans: &[&Spans], most: usize) -> Vec<bool> {
+/// Of readers on screen during `spans`, those that never share it with readers
+/// that count more than `most` together, themselves included. How much each of
+/// them counts: `each`, in 64ths.
+fn seldom(spans: &[&Spans], each: impl Fn(usize) -> i32, most: usize) -> Vec<bool> {
+    let most = 64 * most as i32;
     let mut edges: Vec<(f64, i32)> = spans
         .iter()
-        .flat_map(|s| s.iter().flat_map(|&(a, b)| [(a, 1), (b, -1)]))
+        .enumerate()
+        .flat_map(|(i, s)| {
+            let n = each(i);
+            s.iter().flat_map(move |&(a, b)| [(a, n), (b, -n)])
+        })
         .collect();
     // (A reader that ends where another begins is gone by then.)
     edges.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
@@ -375,9 +418,9 @@ fn seldom(spans: &[&Spans], most: usize) -> Vec<bool> {
     for (t, d) in edges {
         let was = at_once;
         at_once += d;
-        if was <= most as i32 && at_once > most as i32 {
+        if was <= most && at_once > most {
             crowded.push((t, f64::INFINITY));
-        } else if was > most as i32 && at_once <= most as i32 {
+        } else if was > most && at_once <= most {
             crowded.last_mut().expect("opened").1 = t;
         }
     }
@@ -385,6 +428,12 @@ fn seldom(spans: &[&Spans], most: usize) -> Vec<bool> {
         .iter()
         .map(|s| !s.iter().any(|a| crowded.iter().any(|c| a.0 < c.1 && c.0 < a.1)))
         .collect()
+}
+
+/// Of transforms over one vector layer, on screen during `spans`, those that
+/// one drawing of it is stretched for.
+pub(crate) fn crowded(spans: &[&Spans]) -> Vec<bool> {
+    seldom(spans, |_| 64, MAX_COPIES).into_iter().map(|s| !s).collect()
 }
 
 /// Transforms over a layer something else reads too that get a copy of it.
@@ -418,11 +467,21 @@ fn shared(flat: &Flat, known: &mut Known) -> Vec<(NodeId, NodeId)> {
             continue;
         };
         let fits = match how {
-            Copies::AtOnce(most) if total > most => {
+            Copies::AtOnce(most) | Copies::Shown(most) if total > most => {
                 let on = on.get_or_insert_with(|| on_screen(doc, &flat.chains));
                 let none = Spans::new();
                 let spans: Vec<&Spans> = ts.iter().map(|t| on.get(*t).unwrap_or(&none)).collect();
-                seldom(&spans, most)
+                let each: Vec<i32> = match how {
+                    // (None counts for nothing, so there is an end to them.)
+                    Copies::Shown(_) => ts
+                        .iter()
+                        .map(|t| {
+                            (64.0 * zoom(&doc.nodes[*t], doc, flat.chains.get(*t)).powi(2)).clamp(4.0, 64.0) as i32
+                        })
+                        .collect(),
+                    _ => vec![64; ts.len()],
+                };
+                seldom(&spans, |i| each[i], most)
             }
             _ => vec![true; ts.len()],
         };
@@ -589,6 +648,8 @@ impl Push<'_> {
             n: String,
             id: String,
             copy: Node,
+            /// The transforms over it (a canvas), the last first.
+            over: Vec<String>,
             inputs: Vec<(String, String)>,
             next: usize,
         }
@@ -603,12 +664,21 @@ impl Push<'_> {
                     // may hold a loop, which is reported later.)
                     memo.insert(next.clone(), id.clone());
                     if !stopped() && worth_moving(self.nodes, &next, &mut self.known) {
-                        let copy = self.nodes[&next].clone();
-                        let inputs = copy.inputs.iter().map(|(p, s)| (p.clone(), s.clone())).collect();
+                        let (n, over) = match canvas_under(self.nodes, &next) {
+                            Some((n, over)) => (n.to_string(), over.into_iter().map(String::from).collect()),
+                            None => (next, Vec::new()),
+                        };
+                        let copy = self.nodes[&n].clone();
+                        let all = copy
+                            .inputs
+                            .iter()
+                            .filter(|(p, _)| copy.op != CANVAS.name || canvas::goes_along(p));
+                        let inputs = all.map(|(p, s)| (p.clone(), s.clone())).collect();
                         stack.push(Visit {
-                            n: next,
+                            n,
                             id,
                             copy,
+                            over,
                             inputs,
                             next: 0,
                         });
@@ -632,9 +702,23 @@ impl Push<'_> {
                     break;
                 }
                 let done = stack.pop().expect("a visit");
-                got = Some(self.place(t, tnode, &done.n, done.copy, done.id));
+                got = Some(match done.copy.op == CANVAS.name {
+                    true => self.canvas(t, tnode, &done.n, done.copy, &done.over, done.id),
+                    false => self.place(t, tnode, &done.n, done.copy, done.id),
+                });
             }
         }
+    }
+
+    /// `copy`, a copy of the canvas `n` that shows moved pictures, under the
+    /// transforms that were `over` it (the last first) and `t`, as `id`.
+    fn canvas(&mut self, t: &str, tnode: &Node, n: &str, copy: Node, over: &[String], id: String) -> String {
+        let mut at = self.add(format!("{id}#canvas"), copy, n);
+        for (k, o) in over.iter().rev().enumerate() {
+            let node = self.nodes[o].clone();
+            at = self.moved(o, &node, format!("{id}#{k}"), at);
+        }
+        self.moved(t, tnode, id, at)
     }
 
     /// `copy`, a copy of `n` over moved inputs, made to show `n` moved by the
@@ -761,13 +845,14 @@ pub fn notes(flat: &Flat) -> Vec<(NodeId, String)> {
         let n = &doc.nodes[id];
         below(&doc.nodes, id, &mut known);
         let has = matches!(n.op.as_str(), "text" | "path")
+            || n.op == CANVAS.name
             || n.inputs
                 .values()
                 .any(|s| lines.get(s.as_str()).copied().unwrap_or(false));
         lines.insert(id, has);
         // (What could have a copy for each was given one.)
         if let Some(&readers) = movers.get(id.as_str()).filter(|n| **n > 1)
-            && let Some(Copies::AtOnce(most)) = copies(&doc.nodes, id, &mut known)
+            && let Some(Copies::AtOnce(most) | Copies::Shown(most)) = copies(&doc.nodes, id, &mut known)
         {
             let why = match drawn(&doc.nodes, id) {
                 true => {

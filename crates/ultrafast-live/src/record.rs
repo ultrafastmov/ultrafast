@@ -125,6 +125,8 @@ pub fn record(
     let mut r = Renderer::new(device).map_err(|e| e.to_string())?;
     r.set_base_dir(base_dir);
     r.set_mode(Mode::Exact);
+    // (It asks where the layers are that are edited.)
+    r.set_whole(true);
     let fps = doc.format.fps;
     let dur = doc.format.duration.max(1e-6);
     let (w, h) = (opts.width & !1, opts.height & !1);

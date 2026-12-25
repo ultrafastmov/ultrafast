@@ -478,7 +478,7 @@ many copies of a layer: crowds, herds, grass, stars, streets. One still path is 
 - `along`: text - SVG path data: copies `spacing` apart along it, moving at `speed`
 - `points`: number[] - [x0,y0,x1,y1,...] places of your own
 - `count`: number = 40 (along: as many as fit) - copies
-- `most`: number = 20000 - no more copies than this, where a formula or a setting says how many (a part of a pack is counted by it)
+- `most`: number = 20000 - no more copies than this, where a formula or a setting says how many
 - `spacing`: vec2|number = 100 - grid, along: px between copies
 - `position`: vec2 = [0,0] - grid: the first copy px
 - `speed`: number = 0 - along: px/s; round again at its end

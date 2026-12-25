@@ -61,7 +61,7 @@ fn code_of(def: &OpDef) -> usize {
 /// point by point 1.
 fn size_of(def: &OpDef) -> usize {
     match def.form {
-        Form::Object | Form::Gen => 0,
+        Form::Object | Form::Gen | Form::Canvas => 0,
         Form::Map if def.name != "opacity" => 2,
         _ => 1,
     }
@@ -122,6 +122,8 @@ pub enum GroupKind {
     Raster,
     /// Many shapes over one another, drawn in one go ([`crate::stack`]).
     Stack,
+    /// A whole scene, drawn in one go ([`crate::canvas`]).
+    Canvas,
     /// 3D pass: meshes, lights and a camera rendered with depth and MSAA.
     Render3D,
     /// Particle sprites, drawn into a texture sized to their bounds.
@@ -130,8 +132,9 @@ pub enum GroupKind {
     Sim,
 }
 
-/// A raster or particle node plus the transforms stacked directly on it,
-/// which are applied to what it draws instead of resampling it.
+/// A raster or particle node (or a canvas) plus the transforms stacked
+/// directly on it, which are applied to what it draws instead of resampling
+/// it.
 #[derive(Debug, Clone)]
 pub struct RasterChain {
     pub node: usize,
@@ -191,6 +194,8 @@ pub struct Group {
     pub raster: Option<RasterChain>,
     /// What a stack draws.
     pub stack: Option<Arc<stack::Tree>>,
+    /// The canvas it draws, and what moves it.
+    pub canvas: Option<RasterChain>,
     /// A shader here that renders at a reduced resolution: the whole group
     /// (it and the transforms over it) does.
     pub coarse: Option<usize>,
@@ -317,6 +322,15 @@ fn held(holder: &str, o: &PlanNode) -> String {
     )
 }
 
+/// The op of node `n`: a document's own, or one that only the renderer makes.
+fn resolve(id: &str, n: &ultrafast_graph::Node) -> Result<&'static OpDef, ultrafast_ops::OpsError> {
+    ops::HIDDEN
+        .iter()
+        .copied()
+        .find(|d| d.name == n.op)
+        .map_or_else(|| ops::resolve(id, n), Ok)
+}
+
 pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -331,7 +345,7 @@ pub fn signature(doc: &Document, chains: Option<&Chains>) -> u64 {
         n.inputs.hash(&mut h);
         // Kernel variant (gradient kind, shader code, image source) and which
         // params are animated shape the plan; param values do not.
-        if let Ok(def) = ops::resolve(id, n) {
+        if let Ok(def) = resolve(id, n) {
             def.func.hash(&mut h);
             ops::variant_key(def, n).hash(&mut h);
         }
@@ -367,7 +381,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
     for id in &order {
         ultrafast_gpu::may_go_on()?;
         let node = &doc.nodes[id];
-        let def = ops::resolve(id, node)?;
+        let def = resolve(id, node)?;
         let ports = ops::connected_ports(def, id, node)?;
         let inputs: Vec<usize> = ports.iter().map(|p| index[node.inputs[p].as_str()]).collect();
         // Only a 3D pass reads objects: to every other node an input is a
@@ -456,7 +470,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
     let mut chain_head = vec![usize::MAX; n];
     let mut in_chain = vec![false; n];
     for i in 0..n {
-        if !matches!(nodes[i].def.form, Form::Raster | Form::Particles) {
+        if !matches!(nodes[i].def.form, Form::Raster | Form::Particles | Form::Canvas) {
             continue;
         }
         let mut head = i;
@@ -551,7 +565,13 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 let c = &nodes[consumers[i][0]];
                 if matches!(
                     c.def.form,
-                    Form::Blur | Form::Custom | Form::Object | Form::Render3D | Form::Particles | Form::Sim
+                    Form::Blur
+                        | Form::Custom
+                        | Form::Object
+                        | Form::Render3D
+                        | Form::Particles
+                        | Form::Sim
+                        | Form::Canvas
                 ) {
                     break 'own true;
                 }
@@ -603,8 +623,8 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
     let fit_textures = |materialize: &mut [bool]| {
         let mut contrib = vec![0usize; n];
         for i in 0..n {
-            // (A stack counts its own pictures.)
-            if nodes[i].def.form == Form::Object || stacks.holds(i) {
+            // (A stack counts its own pictures, and so does a canvas.)
+            if matches!(nodes[i].def.form, Form::Object | Form::Canvas) || stacks.holds(i) {
                 continue;
             }
             let resource = ops::uses_resource(nodes[i].def) as usize;
@@ -723,6 +743,28 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 body: String::new(),
                 raster: None,
                 stack: Some(Arc::new(tree)),
+                canvas: None,
+                coarse: None,
+            }
+        } else if let Some((r, transforms)) = chain.clone().filter(|(r, _)| nodes[*r].def.form == Form::Canvas) {
+            let mut members = vec![r];
+            members.extend(&transforms);
+            Group {
+                kind: GroupKind::Canvas,
+                root,
+                is_static: members.iter().all(|&m| nodes[m].is_static),
+                nodes: members,
+                textures: nodes[r].inputs.iter().map(|&s| TexSource::Group(group_of[s])).collect(),
+                params: Vec::new(),
+                pad_textures: false,
+                runs: Vec::new(),
+                param_len: 4,
+                output: usize::MAX,
+                key: String::new(),
+                body: String::new(),
+                raster: None,
+                stack: None,
+                canvas: Some(RasterChain { node: r, transforms }),
                 coarse: None,
             }
         } else if let Some((r, transforms)) = chain.clone().filter(|(r, _)| nodes[*r].def.form == Form::Particles) {
@@ -743,6 +785,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 body: String::new(),
                 raster: Some(RasterChain { node: r, transforms }),
                 stack: None,
+                canvas: None,
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Sim {
@@ -771,6 +814,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 body,
                 raster: None,
                 stack: None,
+                canvas: None,
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Render3D {
@@ -811,6 +855,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 body: String::new(),
                 raster: None,
                 stack: None,
+                canvas: None,
                 coarse: None,
             }
         } else if let Some((r, transforms)) = chain {
@@ -831,6 +876,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 body: String::new(),
                 raster: Some(RasterChain { node: r, transforms }),
                 stack: None,
+                canvas: None,
                 coarse: None,
             }
         } else if nodes[root].def.form == Form::Blur {
@@ -850,6 +896,7 @@ pub fn compile_with(doc: &Document, chains: Option<&Chains>, stacks: bool) -> Re
                 body: String::new(),
                 raster: None,
                 stack: None,
+                canvas: None,
                 coarse: None,
             }
         } else {
@@ -1118,7 +1165,9 @@ fn build_fused(
         &mut externals,
         &mut member,
     );
-    let k = codegen::generate(&spec, top);
+    // (As its scenes are drawn, where some are drawn in one go.)
+    let scenes = nodes.iter().any(|n| n.def.form == Form::Canvas);
+    let k = codegen::generate(&spec, top, scenes);
     if k.bindings.len() > MAX_TEXTURES {
         return Err(RenderError::TooManyInputs {
             node: nodes[root].id.clone(),
@@ -1169,6 +1218,7 @@ fn build_fused(
         body: k.body,
         raster: None,
         stack: None,
+        canvas: None,
         coarse: None,
     })
 }
@@ -1284,6 +1334,7 @@ impl Plan {
                     GroupKind::Blur => "blur",
                     GroupKind::Raster => "raster",
                     GroupKind::Stack => "stack",
+                    GroupKind::Canvas => "canvas",
                     GroupKind::Render3D => "3d",
                     GroupKind::Particles => "particles",
                     GroupKind::Sim => "sim",

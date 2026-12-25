@@ -202,7 +202,7 @@ backgrounds, fades, motion); `probe`, `ocr`, `match-font`, `plate`, `matte`,
 ## Long exports
 
     ultrafast estimate film.json --size 4k --memory
-    ultrafast export film.json film.mp4 --size 4k --workers auto --background
+    ultrafast export film.json film.mp4 --size 4k --background
     ultrafast wait film.mp4
 
 - `--background` starts it apart from your terminal and returns at once.
@@ -273,15 +273,32 @@ memory" will say (the frames in flight, and what it keeps from earlier frames
 while there is room), and keeping nothing for later frames, which is what is
 left when the GPU runs short. It says how many workers fit in what is free
 now: `--workers N` needs N times what one takes keeping nothing, and workers
-share a third of the GPU for what they keep. `--workers auto` starts with one
-and adds workers while the GPU has memory and time for them. A worker that runs out frees what it holds and
-leaves its frames to the others; an export fails for lack of memory only when
-a frame doesn't fit with the GPU to itself, and the error names the frame, the
-layer and the bytes. `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the
-first frame and every Nth after it, each frame's peak and largest layers
-included; `ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates (in MiB).
-Sizes are printed in powers of 1024 (KiB, MiB, GiB); `estimate --json` gives
-bytes.
+share a third of the GPU for what they keep.
+
+An export's workers draw different parts of the film side by side, up to eight
+of them (one for every two threads of the processor): one alone leaves the GPU
+and its encoders waiting. As many begin as there should be room for, and more
+once it shows what each takes. Hardware-encoded H.264 and HEVC at constant
+quality come out the same however many there were, so that is what these do
+where nobody says; other codecs, `--bitrate` and `--max-bitrate` have one
+worker unless `--workers N` or `--workers auto` says otherwise. A worker that
+runs out of memory frees what it holds and leaves its frames to the others, and
+another takes its place when there is room again; an export fails for lack of
+memory only when a frame doesn't fit with the GPU to itself, and the error
+names the frame, the layer and the bytes. `--workers 1` takes the least of the
+GPU, for work beside something else.
+
+A film with motion blur and more than a hundred paths and texts has whole
+scenes of them drawn in one go, which is many times faster than one layer after
+another. The first such film on a computer takes some seconds more, for the GPU
+is tried with a small scene first; where it can't draw them that way they are
+drawn layer by layer, and a line on stderr says so. `ULTRAFAST_CANVAS=0` does
+that for one command, should a frame ever look wrong.
+
+`ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the first frame and every
+Nth after it, each frame's peak and largest layers included;
+`ULTRAFAST_GPU_MEMORY_MB` limits what a process allocates (in MiB). Sizes are
+printed in powers of 1024 (KiB, MiB, GiB); `estimate --json` gives bytes.
 
 Several jobs on one GPU (other agents' renders, other programs): add `--wait`
 to a command that renders, or set `ULTRAFAST_GPU_LOCK=path` for all of them,

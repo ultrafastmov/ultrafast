@@ -590,8 +590,11 @@ pub fn review(r: &mut Renderer, doc: &Document, args: &Value) -> Result<Value, S
 /// `ultrafast_inspect`.
 pub fn inspect(r: &mut Renderer, doc: &Document, args: &Value) -> Result<Value, String> {
     let t = args.get("t").and_then(Value::as_f64).unwrap_or(0.0);
-    render_exact(r, doc, t)?;
-    let items = r.visible(doc, t);
+    // (Each of its layers by itself, for this.)
+    r.set_whole(true);
+    let items = render_exact(r, doc, t).map(|_| r.visible(doc, t));
+    r.set_whole(false);
+    let items = items?;
     Ok(json_text(&json!({ "t": t, "visible": items })))
 }
 

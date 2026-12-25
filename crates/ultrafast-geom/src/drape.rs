@@ -285,9 +285,12 @@ impl Drape {
         let mut out = BezPath::new();
         let line = |from: Point, to: Point, out: &mut BezPath| {
             let n = (from.distance(to) / step).ceil().max(1.0) as usize;
-            for i in 1..=n {
+            for i in 1..n {
                 out.line_to(moved(from.lerp(to, i as f64 / n as f64)));
             }
+            // (There to the last bit: a line that ends where it began has none
+            // of no length at all to close it.)
+            out.line_to(moved(to));
         };
         for el in lines {
             match el {

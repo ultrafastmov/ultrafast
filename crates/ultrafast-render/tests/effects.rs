@@ -115,6 +115,70 @@ fn a_camera_draws_effects_at_their_final_size() {
     }
 }
 
+/// An effect is drawn only where it says it draws, and looks the same.
+#[test]
+fn nothing_of_an_effect_is_left_out() {
+    let device = Device::new().unwrap();
+    let mut r = Renderer::new(device.clone()).unwrap();
+    let mut all_over = Renderer::new(device).unwrap();
+    all_over.set_raster_reach(false);
+    // (Over black: the color of what is hardly there is whatever it is.)
+    let laid = |p: &[u8]| -> Vec<u8> {
+        let over = |c: &[u8]| [0, 1, 2, 3].map(|k| (c[k] as u32 * if k < 3 { c[3] as u32 } else { 255 } / 255) as u8);
+        p.chunks_exact(4).flat_map(over).collect()
+    };
+    let cases = [
+        ("fire", json!({"position": [480, 400], "size": 0.12, "lean": 1.5})),
+        (
+            "fire",
+            json!({"position": [480, 500], "size": 0.8, "height": 1.4, "lean": -0.6, "glow": 0}),
+        ),
+        (
+            "fire",
+            json!({"position": [260, 480], "size": 0.7, "height": 0, "glow": 0}),
+        ),
+        ("fire", json!({"position": [480, 320], "size": 0.1, "glow": 3})),
+        ("torch", json!({"position": [480, 320], "height": 20})),
+        (
+            "torch",
+            json!({"position": [240, 480], "height": 160, "lean": 1.8, "sway": 3, "glow": 0}),
+        ),
+        (
+            "torch",
+            json!({"position": [480, 320], "height": 16, "lean": -14, "glow": 2}),
+        ),
+        (
+            "smoke",
+            json!({"position": [720, 560], "size": 0.8, "lean": -500, "opacity": 0.9, "puffs": 24}),
+        ),
+        ("steam", json!({"position": [400, 520], "size": 1, "opacity": 0.9})),
+        ("moon", json!({"center": [480, 320], "radius": 50, "phase": 0.4})),
+        ("clouds", json!({"top": 280, "bottom": 320, "size": 0.4, "density": 1})),
+        ("mist", json!({"top": 240, "bottom": 360, "opacity": 1})),
+        ("spindrift", json!({"top": 200, "bottom": 240, "opacity": 1})),
+        ("water", json!({"horizon": 400})),
+    ];
+    for (op, p) in cases {
+        // (A blur reads a picture of it; the turn puts what lies in a band on a
+        // slope.)
+        let d = Document::from_json(
+            &json!({"version": 1, "format": {"width": 960, "height": 640, "fps": 30, "duration": 6}, "output": "o",
+                "nodes": {"e": {"op": op, "params": p},
+                    "turned": {"op": "transform", "inputs": {"source": "e"}, "params": {"rotation": 8}},
+                    "o": {"op": "blur", "inputs": {"source": "turned"}, "params": {"radius": 1}}}})
+            .to_string(),
+        )
+        .unwrap();
+        for t in [0.0, 1.3, 2.9] {
+            let part = r.render_rgba8(&d, t).unwrap().0;
+            let whole = all_over.render_rgba8(&d, t).unwrap().0;
+            let off = laid(&part).iter().zip(laid(&whole)).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(off <= Some(1), "{op} at {t}: {off:?}");
+            assert!(shown(&whole) > 100, "{op} at {t}: {}", shown(&whole));
+        }
+    }
+}
+
 #[test]
 fn pale_colors_are_exact() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();

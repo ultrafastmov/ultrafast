@@ -264,7 +264,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn expanded(nodes: Value) -> std::collections::BTreeMap<NodeId, Node> {
+    fn expanded(nodes: Value) -> ultrafast_graph::Nodes {
         let doc = Document::from_json(
             &json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
             "output": "p", "nodes": nodes})

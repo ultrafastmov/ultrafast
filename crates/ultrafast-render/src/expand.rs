@@ -163,7 +163,7 @@ pub(crate) type Expansion = (Document, Vec<(String, String)>);
 
 /// Whether a node of the document or of one of its components is one of
 /// `ops`.
-fn uses_op(doc: &Document, ops: &[&str]) -> bool {
+pub(crate) fn uses_op(doc: &Document, ops: &[&str]) -> bool {
     let any = |nodes: &BTreeMap<String, ultrafast_graph::Node>| nodes.values().any(|n| ops.contains(&n.op.as_str()));
     any(&doc.nodes) || doc.components.values().any(|c| any(&c.nodes))
 }
@@ -224,6 +224,7 @@ fn expand_everywhere(
 /// Whether rendering `doc` goes through [`Renderer::flattened`].
 pub(crate) fn needs_flat(doc: &Document) -> bool {
     doc.needs_flatten()
+        || canvas::used_by(doc)
         || builtins::used_by(doc)
         || PASSES.iter().any(|p| (p.used_by)(doc))
         || pushdown::wanted(doc)
@@ -278,18 +279,60 @@ impl Renderer {
     /// The document with components expanded and every node of [`PASSES`]
     /// turned into what it stands for, cached per revision.
     pub(crate) fn flattened(&mut self, doc: &Document) -> Result<Arc<ultrafast_graph::Flat>, RenderError> {
-        let key = (doc.instance, doc.revision);
-        if let Some((k, f)) = &self.flat
+        let key = layouts::which(doc);
+        if let Some((k, l)) = &self.laid
             && *k == key
         {
-            let f = f.clone();
-            self.fonts.set_own(self.flat_own.clone());
-            return Ok(f);
+            let l = l.clone();
+            self.set_text(&l);
+            return Ok(l.flat.clone());
         }
-        let f = Arc::new(self.expander().moved(doc)?);
-        self.flat = Some((key, f.clone()));
-        self.flat_own = self.fonts.own();
-        Ok(f)
+        let whole = self.whole;
+        let mut said = Vec::new();
+        let layouts = self.layouts.clone();
+        let mut make = || {
+            let mut x = self.expander();
+            x.diagnostics = &mut said;
+            lay_out(x, doc, whole)
+        };
+        let made = match layouts {
+            Some(all) => all.laid(doc, whole, make),
+            None => make().map(Arc::new),
+        };
+        let l = match made {
+            Ok(l) => l,
+            Err(e) => {
+                said.into_iter().for_each(|d| self.diagnose(&d.node, d.message));
+                return Err(e);
+            }
+        };
+        for d in &l.said {
+            self.diagnose(&d.node, d.message.clone());
+        }
+        self.set_text(&l);
+        self.canvases.forget();
+        self.canvases.list = l.canvases.clone();
+        let flat = l.flat.clone();
+        self.laid = Some((key, l));
+        Ok(flat)
+    }
+
+    /// Text is set from here on as `l` sets it.
+    fn set_text(&mut self, l: &Laid) {
+        self.fonts.set_own(l.words.clone());
+        self.fonts.set_named(&l.fonts, &self.base_dir);
+        self.plain = None;
+    }
+
+    /// Text is set from here on as `doc` sets it, a document that needn't be
+    /// laid out.
+    pub(crate) fn set_plain_text(&mut self, doc: &Document) {
+        let key = layouts::which(doc);
+        if self.plain != Some(key) {
+            self.fonts.set_own(None);
+            self.fonts.set_named(&doc.fonts_named(), &self.base_dir);
+            self.plain = Some(key);
+        }
     }
 
     pub(crate) fn expander(&mut self) -> Expander<'_> {
@@ -300,6 +343,46 @@ impl Renderer {
             kept: &mut self.kept,
             diagnostics: &mut self.diagnostics,
             inspect: false,
+        }
+    }
+}
+
+/// Lays `doc` out for whoever draws it (`whole`: every layer a node of its
+/// own). What `x` says of it goes with it, unless it can't be.
+pub(crate) fn lay_out(mut x: Expander, doc: &Document, whole: bool) -> Result<Laid, RenderError> {
+    let (flat, canvases) = x.moved(doc, !whole)?;
+    Ok(Laid {
+        flat: Arc::new(flat),
+        canvases,
+        words: x.fonts.own(),
+        fonts: x.fonts.named().clone(),
+        said: std::mem::take(x.diagnostics),
+    })
+}
+
+/// Has what cuts out a `stroke_outline` done by an op of the renderer's: a shader
+/// has to be given a picture of what it reads, and could make anything of nothing.
+fn outlines(doc: &mut Document) {
+    static SHADER: std::sync::LazyLock<Option<ultrafast_graph::Param>> = std::sync::LazyLock::new(|| {
+        let (_, outline) = builtins::components()
+            .iter()
+            .find(|(name, _)| name == "stroke_outline")?;
+        outline.nodes.get("edge")?.params.get("code").cloned()
+    });
+    let is =
+        |n: &ultrafast_graph::Node| n.op == "shader" && n.params.len() == 1 && n.params.get("code") == SHADER.as_ref();
+    let ids: Vec<NodeId> = doc
+        .nodes
+        .iter()
+        .filter(|(_, n)| is(n))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        let Some(n) = doc.nodes.get_mut(&id) else { continue };
+        if let Some(from) = n.inputs.remove("in0") {
+            n.op = ultrafast_ops::ops::EDGE.name.into();
+            n.params = Default::default();
+            n.inputs.insert("source".into(), from);
         }
     }
 }
@@ -316,14 +399,29 @@ pub fn laid_out_nodes(doc: &Document, base_dir: &Path) -> Result<usize, RenderEr
         diagnostics: &mut diagnostics,
         inspect: false,
     };
-    x.moved(doc).map(|f| f.doc.nodes.len())
+    x.moved(doc, false).map(|f| f.0.doc.nodes.len())
 }
 
 impl Expander<'_> {
     /// The document laid out, what is lit by its light and every transform on
-    /// what it moves.
-    fn moved(&mut self, doc: &Document) -> Result<ultrafast_graph::Flat, RenderError> {
+    /// what it moves; with whole scenes on `canvases`, if they are wanted.
+    fn moved(
+        &mut self,
+        doc: &Document,
+        canvases: bool,
+    ) -> Result<(ultrafast_graph::Flat, Vec<Arc<canvas::Canvas>>), RenderError> {
         let (mut f, _) = self.laid_out(doc)?;
+        if let Some(id) = canvas::named(&f.doc) {
+            return Err(RenderError::UnknownOp {
+                node: id.clone(),
+                op: f.doc.nodes[id].op.clone(),
+            });
+        }
+        outlines(&mut f.doc);
+        let made = match canvases {
+            true => canvas::take(&mut f, self.fonts, self.base_dir),
+            false => Vec::new(),
+        };
         if light::used_by(&f.doc) {
             let problems = light::attach(&mut f);
             self.report(problems);
@@ -333,7 +431,7 @@ impl Expander<'_> {
             ultrafast_gpu::may_go_on()?;
             return Err(RenderError::Setup("transforms were not pushed down".into()));
         }
-        Ok(f)
+        Ok((f, made))
     }
 
     /// The document with every node turned into what it stands for and every
@@ -352,6 +450,12 @@ impl Expander<'_> {
         // What the film names itself: nothing a pack says has a font file
         // opened, or a font fetched.
         self.fonts.set_own(doc.own_words().map(Arc::new));
+        let before = self.fonts.changes();
+        self.fonts.set_named(&doc.fonts_named(), self.base_dir);
+        if self.fonts.changes() != before {
+            // (Blocks and captions were measured in the fonts there were.)
+            *self.kept = Kept::default();
+        }
         // Things that say how they are used may be named alone.
         let full = ultrafast_graph::used::named(doc);
         doc = full.as_ref().unwrap_or(doc);
@@ -512,7 +616,7 @@ impl Expander<'_> {
     /// `block` and `code` nodes of the document and its components.
     fn pass_blocks(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
-        self.in_scopes(&mut d, Self::expand_blocks);
+        self.in_scopes(&mut d, &["block", "code"], Self::expand_blocks);
         if self.kept.blocks.len() > 64 {
             self.kept.blocks.clear();
         }
@@ -576,10 +680,14 @@ impl Expander<'_> {
     fn pass_rigs(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
         let duration = d.format.duration;
-        let mut all: Vec<&mut ultrafast_graph::Node> = d.nodes.values_mut().collect();
-        all.extend(d.components.values_mut().flat_map(|c| c.nodes.values_mut()));
-        for n in all.into_iter().filter(|n| n.op == "rig") {
-            for p in n.params.values_mut() {
+        let hears = |n: &ultrafast_graph::Node| n.op == "rig" && n.params.values().any(|p| !p.sounds().is_empty());
+        let graphs = std::iter::once(&mut d.nodes).chain(d.components.values_mut().map(|c| &mut c.nodes));
+        for nodes in graphs.filter(|nodes| nodes.values().any(hears)) {
+            for p in nodes
+                .values_mut()
+                .filter(|n| hears(n))
+                .flat_map(|n| n.params.values_mut())
+            {
                 self.follow_sounds(p, duration);
             }
         }
@@ -606,7 +714,7 @@ impl Expander<'_> {
 
     fn pass_captions(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
-        self.in_scopes(&mut d, Self::expand_captions);
+        self.in_scopes(&mut d, &["captions"], Self::expand_captions);
         if self.kept.captions.len() > 32 {
             self.kept.captions.clear();
         }
@@ -615,7 +723,7 @@ impl Expander<'_> {
 
     fn pass_follow(&mut self, doc: &Document) -> Document {
         let mut d = doc.clone();
-        self.in_scopes(&mut d, Self::expand_follow);
+        self.in_scopes(&mut d, &["clip_camera"], Self::expand_follow);
         if self.kept.follows.len() > 32 {
             self.kept.follows.clear();
         }
@@ -648,12 +756,14 @@ impl Expander<'_> {
         d
     }
 
-    /// Runs an expansion pass on the document's own nodes and on each
-    /// component's (`scope` names where, for the components a pass makes),
-    /// adding what it makes to the document's components.
+    /// Runs the expansion pass of `ops` on the document's own nodes and on
+    /// each component's, where there are any (`scope` names where, for the
+    /// components a pass makes), adding what it makes to the document's
+    /// components.
     pub(crate) fn in_scopes(
         &mut self,
         d: &mut Document,
+        ops: &[&str],
         mut pass: impl FnMut(
             &mut Self,
             &mut BTreeMap<String, ultrafast_graph::Node>,
@@ -664,15 +774,12 @@ impl Expander<'_> {
     ) {
         let fmt = d.format;
         let mut made = BTreeMap::new();
-        pass(self, &mut d.nodes, &mut made, &fmt, "");
-        let names: Vec<String> = d.components.keys().cloned().collect();
-        for name in names {
-            let Some(c) = d.components.get_mut(&name) else { continue };
-            let mut nodes = std::mem::take(&mut c.nodes);
-            pass(self, &mut nodes, &mut made, &fmt, &format!("{name}/"));
-            if let Some(c) = d.components.get_mut(&name) {
-                c.nodes = nodes;
-            }
+        let has = |nodes: &ultrafast_graph::Nodes| nodes.values().any(|n| ops.contains(&n.op.as_str()));
+        if has(&d.nodes) {
+            pass(self, &mut d.nodes, &mut made, &fmt, "");
+        }
+        for (name, c) in d.components.iter_mut().filter(|(_, c)| has(&c.nodes)) {
+            pass(self, &mut c.nodes, &mut made, &fmt, &format!("{name}/"));
         }
         d.components.extend(made);
     }

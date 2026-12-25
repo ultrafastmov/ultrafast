@@ -122,9 +122,16 @@ impl ultrafast_mcp::http::Backend for Backend<'_> {
 
 /// Runs `f`; if it panics (a bug, or the GPU out of memory), the renderer
 /// is rebuilt and the request fails instead of the instance going down and
-/// the next request paying a cold start.
-pub fn guarded<T>(r: &mut Renderer, f: impl FnOnce(&mut Renderer) -> Result<T>) -> Result<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *r))) {
+/// the next request paying a cold start. Where the GPU gave up on a scene drawn
+/// in one go, `f` runs again, and draws layer by layer.
+pub fn guarded<T>(r: &mut Renderer, mut f: impl FnMut(&mut Renderer) -> Result<T>) -> Result<T> {
+    let mut run = |r: &mut Renderer| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(r)));
+    let mut out = run(r);
+    if !matches!(out, Ok(Ok(_))) && ultrafast_render::gpu_gave_up_on_canvases() {
+        renew(r)?;
+        out = run(r);
+    }
+    match out {
         Ok(result) => result,
         Err(panic) => {
             let msg = panic
@@ -132,12 +139,18 @@ pub fn guarded<T>(r: &mut Renderer, f: impl FnOnce(&mut Renderer) -> Result<T>) 
                 .cloned()
                 .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic".into());
-            let base = r.base_dir().to_path_buf();
-            let wait_fused = r.waits_for_fused();
-            *r = Renderer::new(Device::new()?)?;
-            r.set_base_dir(&base);
-            r.set_wait_for_fused(wait_fused);
+            renew(r)?;
             Err(anyhow::anyhow!("render failed: {msg} (renderer rebuilt)"))
         }
     }
+}
+
+/// A renderer that holds nothing, set as `r` was.
+fn renew(r: &mut Renderer) -> Result<()> {
+    let base = r.base_dir().to_path_buf();
+    let wait_fused = r.waits_for_fused();
+    *r = Renderer::new(Device::new()?)?;
+    r.set_base_dir(&base);
+    r.set_wait_for_fused(wait_fused);
+    Ok(())
 }

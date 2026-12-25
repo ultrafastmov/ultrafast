@@ -12,6 +12,7 @@ homepage.workspace = true
 ultrafast-graph.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 kurbo = "0.13"
 rustybuzz = "0.20"
 fontdb = "0.24"
@@ -23,6 +24,3 @@ unicode-bidi = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Checks the fetched Noto Color Emoji.
 sha2 = "0.11"
-
-[dev-dependencies]
-serde_json.workspace = true

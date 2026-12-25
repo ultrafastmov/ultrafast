@@ -285,6 +285,12 @@ pub fn prewarm() {
         });
 }
 
+/// Whether the drivers are there. (Which films the GPU can encode shows when
+/// an encoder is opened.)
+pub fn available() -> bool {
+    driver().is_ok()
+}
+
 impl Driver {
     /// The UUID of the machine's CUDA device, if it has exactly one.
     fn only_device(&self) -> Option<[u8; 16]> {

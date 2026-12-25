@@ -32,6 +32,25 @@ pub(crate) struct Shaded {
     op: &'static str,
     code: &'static str,
     args: &'static [Arg],
+    /// Where it draws, by the numbers its shader reads: nothing outside that.
+    within: fn(&[f64]) -> ops::Rect,
+}
+
+/// It may draw anywhere.
+fn anywhere(_: &[f64]) -> ops::Rect {
+    ops::UNBOUNDED
+}
+
+/// Between two heights, however far to the sides.
+fn band(top: f64, bottom: f64) -> ops::Rect {
+    const FAR: f64 = 1e6;
+    [-FAR, top, FAR, bottom]
+}
+
+/// Around the point (`u[0]`, `u[1]`), as far as `r` says (left, up, right,
+/// down).
+fn around(u: &[f64], r: ops::Rect) -> ops::Rect {
+    [u[0] + r[0], u[1] + r[1], u[0] + r[2], u[1] + r[3]]
 }
 
 /// Effects built of other nodes.
@@ -211,7 +230,24 @@ fn shader(s: &Shaded, n: &Node, fmt: &Format) -> Node {
         out
     };
     let count = values(0.0).len();
-    shader_of(n, s.code, moves, count, values)
+    let within = s.within;
+    if within(&values(0.0)) == ops::UNBOUNDED {
+        return shader_of(n, s.code, moves, count, values);
+    }
+    let values = std::sync::Arc::new(values);
+    let of = values.clone();
+    let mut out = shader_of(n, s.code, moves, count, move |t| values(t));
+    // (The shader reads single floats: a px more than it says.)
+    let rect = move |t: f64| {
+        let [x0, y0, x1, y1] = within(&of(t));
+        vec![x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]
+    };
+    out.params.extend(
+        worked_all(&[], moves, &[4], rect)
+            .into_iter()
+            .map(|p| (ops::WITHIN.to_string(), p)),
+    );
+    out
 }
 
 pub(crate) fn num(n: &Node, name: &str, default: f64) -> f64 {

@@ -390,7 +390,7 @@ fn component(src: &str, start: f64, track: &[CameraFrame], fps: f64) -> Componen
         },
     );
     Component {
-        nodes,
+        nodes: nodes.into(),
         output: "clip_camera_out".into(),
         params: [("opacity".to_string(), Param::Number(1.0))].into(),
         ..Default::default()

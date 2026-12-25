@@ -690,7 +690,7 @@ pub fn import(data: &[u8], resources: Option<&Path>, fit: Option<[f64; 2]>) -> R
     cparams.insert("opacity".to_string(), num(1.0));
     Ok(Imported {
         component: Component {
-            nodes: b.nodes,
+            nodes: b.nodes.into(),
             output: "svg_out".into(),
             params: cparams,
             ..Default::default()

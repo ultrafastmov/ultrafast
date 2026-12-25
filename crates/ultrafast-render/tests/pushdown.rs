@@ -729,3 +729,76 @@ fn a_soft_ground_wider_than_three_frames_stays_under_a_panning_camera() {
         );
     }
 }
+
+/// A soft ground reaching far past a frame `h` px tall, and a camera that
+/// looks at it far below its middle, a little closer. The frame's leftmost
+/// column, row by row.
+fn tall_ground(h: usize, blur: bool, zoom: f64) -> Vec<u8> {
+    let far = 20 * h as i64;
+    let nodes = json!({
+        "bg": {"op": "solid", "params": {"color": "#000000"}},
+        "ground": {"op": "path", "params": {"color": "#ffffff", "feather": 12.0,
+            "d": format!("M-200 {}H200V{far}H-200Z", -far)}},
+        "all": over("ground", "bg"),
+        "cam": {"op": "transform", "inputs": {"source": "all"}, "params": {
+            "anchor": [32, 2 * h], "position": [32, h / 2], "scale": zoom}},
+    });
+    let mut format = json!({"width": 64, "height": h, "fps": 30, "duration": 4});
+    if blur {
+        format["motion_blur"] = json!({"samples": 4, "shutter": 0.5});
+    }
+    let doc = json!({"version": 1, "format": format, "output": "cam", "nodes": nodes});
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let px = r
+        .render_rgba8(&Document::from_json(&doc.to_string()).unwrap(), 1.0)
+        .unwrap()
+        .0;
+    px.chunks_exact(64 * 4).map(|row| row[0]).collect()
+}
+
+/// What a soft layer is made of is drawn as far as it is read, however tall
+/// the frame: a frame as tall as a 4K short's had the lower part of it empty
+/// (nothing was drawn wider or taller than 8192 texels, counted from the top).
+#[test]
+fn a_soft_ground_is_whole_in_a_tall_frame() {
+    for h in [64, 4096] {
+        for blur in [false, true] {
+            for zoom in [1.0, 1.02, 1.4] {
+                let rows = tall_ground(h, blur, zoom);
+                let (least, row) = rows.iter().zip(0..).min().unwrap();
+                assert!(
+                    *least >= 254,
+                    "{h} rows, blur {blur}, zoom {zoom}: {least} in row {row}"
+                );
+            }
+        }
+    }
+}
+
+/// Eight squares of noise in a grid, shown much smaller than they are.
+/// `shared`: they all show the same one.
+fn grid_of_noise(shared: bool) -> Vec<u8> {
+    let mut nodes = json!({"bg": {"op": "solid", "params": {"color": "#ffffff"}}});
+    let mut under = "bg".to_string();
+    for i in 0..8 {
+        let own = if shared { 0 } else { i };
+        let [noise, square, tex] = ["noise", "square", "tex"].map(|n| format!("{n}{own}"));
+        nodes[&noise] = json!({"op": "noise", "params": {"scale": [60, 60], "octaves": 3}});
+        nodes[&square] = json!({"op": "path", "params": {"d": "M-250 -150H250V150H-250Z", "color": "#cc3355"}});
+        nodes[&tex] = json!({"op": "mask", "inputs": {"source": noise, "matte": square}});
+        nodes[format!("m{i}")] = json!({"op": "transform", "inputs": {"source": tex}, "params": {
+            "anchor": [0, 0], "scale": 0.12, "position": [40 + 80 * (i % 4), 45 + 90 * (i / 4)]}});
+        nodes[format!("o{i}")] = over(&format!("m{i}"), &under);
+        under = format!("o{i}");
+    }
+    frame(nodes, &under, 0.0)
+}
+
+/// Noise that many small transforms show is drawn for each where it shows: in
+/// one picture for all of them it would be far larger than the frame, and all
+/// of that but four frames was left out.
+#[test]
+fn noise_shown_small_many_times_is_whole() {
+    let (own, shared) = (grid_of_noise(false), grid_of_noise(true));
+    assert!(worst(&own, &shared) <= 1, "differs by {}", worst(&own, &shared));
+}

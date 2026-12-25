@@ -13,8 +13,10 @@ pub mod driver;
 mod edit;
 pub mod expr;
 mod flatten;
+mod fonts;
 mod items;
 pub mod mix;
+mod nodes;
 pub mod outside;
 pub mod pack;
 pub mod path_text;
@@ -36,6 +38,7 @@ pub use edit::{Change, Edit, EditError, parse_edits};
 pub use flatten::{Component, Flat};
 pub use items::{Item, ItemRef, names_apart};
 pub use mix::Mix;
+pub use nodes::Nodes;
 pub use points::Point;
 pub use stop::{stop, stop_here_by, stopped};
 pub use timing::{Timing, resolve_chain, resolve_chain_at};
@@ -402,21 +405,36 @@ impl Param {
 
 /// A param read as `N` numbers at many times, found by its name once: one
 /// number stands for all of them, and what is missing is 0.
+#[derive(Debug, Clone)]
 pub enum Nums<'a, const N: usize> {
     /// The same at any time.
     Always([f64; N]),
     /// The param, and what there is when it has no numbers.
-    Over(&'a Param, [f64; N]),
+    Over(std::borrow::Cow<'a, Param>, [f64; N]),
 }
 
 impl<'a, const N: usize> Nums<'a, N> {
     /// `node`'s `name`; `default` when it has none.
     pub fn of(node: &'a Node, name: &str, default: [f64; N]) -> Self {
+        let over = |p| Nums::Over(std::borrow::Cow::Borrowed(p), default);
         match node.params.get(name) {
             None => Nums::Always(default),
-            Some(p) if p.is_animated() => Nums::Over(p, default),
-            Some(p) => Nums::Always(Nums::Over(p, default).at(0.0)),
+            Some(p) if p.is_animated() => over(p),
+            Some(p) => Nums::Always(over(p).at(0.0)),
         }
+    }
+
+    /// With a param of its own, for keeping longer than the node.
+    pub fn owned(self) -> Nums<'static, N> {
+        match self {
+            Nums::Always(v) => Nums::Always(v),
+            Nums::Over(p, default) => Nums::Over(std::borrow::Cow::Owned(p.into_owned()), default),
+        }
+    }
+
+    /// Whether it changes over time.
+    pub fn changes(&self) -> bool {
+        matches!(self, Nums::Over(..))
     }
 
     /// At local time `t`.
@@ -646,7 +664,7 @@ pub struct Document {
     pub version: u32,
     pub format: Format,
     pub output: NodeId,
-    pub nodes: BTreeMap<NodeId, Node>,
+    pub nodes: Nodes,
     /// The packs it uses parts of, each by version and fingerprint (see
     /// [`pack`]).
     #[serde(default)]
@@ -668,6 +686,14 @@ pub struct Document {
     /// The components it has from packs.
     #[serde(skip)]
     pub(crate) borrowed: BTreeSet<String>,
+    /// What the film's own components say that this window of it left out
+    /// (see [`Document::window`] and [`Document::own_words`]).
+    #[serde(skip)]
+    pub(crate) left_words: Vec<String>,
+    /// The fonts of the whole film, in a window of it (see
+    /// [`Document::fonts_named`]).
+    #[serde(skip)]
+    pub(crate) film_fonts: Option<std::sync::Arc<Vec<String>>>,
     /// What is wrong with its packs.
     #[serde(skip)]
     pub(crate) troubles: Vec<pack::Trouble>,
@@ -1085,18 +1111,20 @@ impl Document {
 
     /// A document of one graph's nodes (a component's, say), without
     /// components or bookkeeping.
-    pub fn of_graph(version: u32, format: Format, output: NodeId, nodes: BTreeMap<NodeId, Node>) -> Self {
+    pub fn of_graph(version: u32, format: Format, output: NodeId, nodes: impl Into<Nodes>) -> Self {
         Document {
             version,
             format,
             output,
-            nodes,
+            nodes: nodes.into(),
             packs: BTreeMap::new(),
             components: BTreeMap::new(),
             cues: None,
             mix: None,
             store: None,
             borrowed: BTreeSet::new(),
+            left_words: Vec::new(),
+            film_fonts: None,
             troubles: Vec::new(),
             in_use: None,
             revision: 0,
@@ -1105,6 +1133,33 @@ impl Document {
             unread: Vec::new(),
             short_keys: false,
             raymarch_samples: None,
+        }
+    }
+
+    /// It with these nodes and components in place of its own.
+    pub(crate) fn with_graph(&self, nodes: Nodes, components: BTreeMap<String, Component>) -> Document {
+        let kept = |n: &&String| components.contains_key(*n);
+        Document {
+            version: self.version,
+            format: self.format,
+            output: self.output.clone(),
+            packs: self.packs.clone(),
+            cues: self.cues.clone(),
+            mix: self.mix.clone(),
+            store: self.store.clone(),
+            borrowed: self.borrowed.iter().filter(kept).cloned().collect(),
+            left_words: self.left_words.clone(),
+            film_fonts: self.film_fonts.clone(),
+            troubles: self.troubles.clone(),
+            in_use: self.in_use.clone(),
+            revision: self.revision,
+            structure_revision: self.structure_revision,
+            instance: self.instance,
+            unread: self.unread.clone(),
+            short_keys: self.short_keys,
+            raymarch_samples: self.raymarch_samples,
+            nodes,
+            components,
         }
     }
 

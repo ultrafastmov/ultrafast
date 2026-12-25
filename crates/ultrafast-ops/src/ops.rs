@@ -40,6 +40,9 @@ pub enum Form {
     /// Stateful simulation stepped once per frame (fluid, feedback):
     /// materialized, with its own persistent state textures.
     Sim,
+    /// A scene the renderer draws in one go, in place of the nodes it is made
+    /// of. Its inputs are the pictures it shows.
+    Canvas,
 }
 
 #[derive(Debug)]
@@ -60,6 +63,20 @@ macro_rules! op {
         OpDef { name: $name, func: $func, form: Form::$form, ports: &[$($p),*], params: $n }
     };
 }
+
+/// The op of a node that shows a scene drawn in one go. (No document may say
+/// it, so [`resolve`] knows nothing of it: the renderer puts such nodes in
+/// what it laid out.)
+pub static CANVAS: OpDef = op!("_canvas", "_canvas", Canvas, ["*"], 0);
+/// A param of such a node: nothing of what it shows ever changes.
+pub const STILL: &str = "still";
+
+/// What cuts a blurred outline to an edge again: the shader of a
+/// `stroke_outline`, in the renderer's own words.
+pub static EDGE: OpDef = op!("_edge", "edge", Map, ["source"], 0);
+
+/// The ops that no document may say.
+pub static HIDDEN: [&OpDef; 2] = [&CANVAS, &EDGE];
 
 pub static OPS: &[OpDef] = &[
     op!("solid", "solid", Gen, [], 4),
@@ -166,6 +183,7 @@ pub fn variant_key(def: &OpDef, node: &Node) -> String {
         // (each node has its own playhead).
         Form::GenResource => format!("{}:{}", node.op, text(node, "src").unwrap_or("")),
         _ if uses_resource(def) => format!("{}:{}", node.op, text(node, "src").unwrap_or("")),
+        Form::Canvas if node.params.contains_key(STILL) => STILL.to_string(),
         _ => String::new(),
     }
 }
@@ -178,7 +196,7 @@ pub fn variant_key(def: &OpDef, node: &Node) -> String {
 pub fn passthrough(def: &OpDef, connected: usize) -> Option<usize> {
     // Simulations show nothing outside their window (their state holds);
     // particles neither (their input is a sprite, not a layer to show).
-    if matches!(def.form, Form::Sim | Form::Particles) {
+    if matches!(def.form, Form::Sim | Form::Particles | Form::Canvas) {
         return None;
     }
     let i = match def.name {
@@ -211,6 +229,7 @@ pub fn time_varying(def: &OpDef, node: &Node) -> bool {
         || def.name == "swarm"
         || def.name == "instances"
         || def.form == Form::Sim
+        || (def.form == Form::Canvas && !node.params.contains_key(STILL))
         // A shader that reads the clock animates by itself.
         || (def.name == "shader" && text(node, "code").is_some_and(|c| c.contains("time(")))
         // A rough edge that is drawn again and again.
@@ -388,6 +407,7 @@ pub fn pack(
             }
             p.vec(out, "matrix", &ident);
         }
+        "edge" => {}
         "invert" => out.push(p.num("amount", 1.0) as f32),
         "lut" => {
             out.push(p.num("amount", 1.0) as f32);
@@ -428,15 +448,6 @@ pub fn pack(
             None => out.extend([0.0, 0.0, 0.0, 0.0, -1e9, -1e9, 1.0]),
         },
         "corner_pin" => {
-            let c = p.vecn("corners", &[0.0, 0.0, w, 0.0, w, h, 0.0, h]);
-            let src = p.vecn("source_rect", &[0.0, 0.0, w, h]);
-            let from = [
-                [src[0], src[1]],
-                [src[0] + src[2], src[1]],
-                [src[0] + src[2], src[1] + src[3]],
-                [src[0], src[1] + src[3]],
-            ];
-            let to = [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]];
             let area = |q: &[[f64; 2]; 4]| {
                 let mut a = 0.0;
                 for i in 0..4 {
@@ -445,13 +456,15 @@ pub fn pack(
                 }
                 (a / 2.0).abs()
             };
-            // Homography dest -> source, so the shader maps output to input,
-            // and the quad's edges, which keep the pin to its source rect
-            // (the plane around it maps to the source around the rect).
-            match quad_edges(&to).and_then(|e| Some((homography(&to, &from)?, e))) {
-                Some((hm, edges)) => {
-                    out.extend(hm.iter().map(|x| *x as f32));
-                    out.push((area(&from) / area(&to).max(1e-6)).sqrt() as f32);
+            match pin(node, fmt, t) {
+                Some(Pin {
+                    back,
+                    edges,
+                    quad,
+                    source,
+                }) => {
+                    out.extend(back.iter().map(|x| *x as f32));
+                    out.push((area(&source) / area(&quad).max(1e-6)).sqrt() as f32);
                     out.extend(edges.iter().flatten().map(|x| *x as f32));
                 }
                 // Corners on one point or one line: no area, so nothing
@@ -541,6 +554,10 @@ fn fade(out: &mut [f32], opacity: f64) {
     }
 }
 
+/// The hidden param of a `shader` that draws nothing outside a rect: which (x0,
+/// y0, x1, y1: px of the space it is drawn in, at its own time).
+pub const WITHIN: &str = "_within";
+
 /// The hidden param of a `transform` that undoes the move its params say
 /// (the renderer adds these where it moves a layer under a warp).
 pub const INVERSE: &str = "_inverse";
@@ -552,6 +569,7 @@ pub fn transform_affine(node: &Node, fmt: &Format, t: f64) -> Affine {
 }
 
 /// A `transform`'s move, its params found once: for asking at many times.
+#[derive(Debug, Clone)]
 pub struct Transform<'a> {
     position: Nums<'a, 2>,
     anchor: Nums<'a, 2>,
@@ -572,6 +590,24 @@ impl<'a> Transform<'a> {
             skew: Nums::of(node, "skew", [0.0]),
             undoes: undoes(node),
         }
+    }
+
+    /// With params of its own, for keeping longer than the node.
+    pub fn owned(self) -> Transform<'static> {
+        Transform {
+            position: self.position.owned(),
+            anchor: self.anchor.owned(),
+            scale: self.scale.owned(),
+            rotation: self.rotation.owned(),
+            skew: self.skew.owned(),
+            undoes: self.undoes,
+        }
+    }
+
+    /// Whether it changes over time.
+    pub fn changes(&self) -> bool {
+        let vectors = [&self.position, &self.anchor, &self.scale];
+        vectors.iter().any(|v| v.changes()) || self.rotation.changes() || self.skew.changes()
     }
 
     /// At the node's own time `t`.
@@ -725,7 +761,29 @@ pub fn bounds(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect], r
             }
             _ => UNBOUNDED,
         },
-        "opacity" | "adjust" | "levels" | "invert" | "tint" | "relight" | "threshold" => input(0),
+        "opacity" | "adjust" | "levels" | "lut" | "invert" | "tint" | "relight" | "threshold" | "edge" => input(0),
+        // What is empty stays so, unless its alpha row adds something.
+        "color_matrix" => match p.vecn("matrix", &[0.0; 20]).get(19) {
+            Some(&a) if a > 0.0 || a.is_nan() => UNBOUNDED,
+            _ => input(0),
+        },
+        // Each point moves across the wave by its amplitude at most.
+        "wave" => {
+            let a = p.num("amplitude", 10.0).abs() + 2.0;
+            grown(input(0), a, a)
+        }
+        // Nothing shows outside its quad (whose edges are smoothed over a
+        // texel, and one of a small preview is several px).
+        "corner_pin" => {
+            let b = input(0);
+            match pin(node, fmt, t) {
+                Some(pin) if b[0] < b[2] && b[1] < b[3] => {
+                    let all = pin.quad.iter().fold(EMPTY, |r, p| union(r, [p[0], p[1], p[0], p[1]]));
+                    grown(all, 8.0, 8.0)
+                }
+                _ => EMPTY,
+            }
+        }
         "crop" => {
             let r = p.vecn("rect", &[0.0, 0.0, w, h]);
             intersect(input(0), [r[0] - 1.0, r[1] - 1.0, r[0] + r[2] + 1.0, r[1] + r[3] + 1.0])
@@ -766,8 +824,61 @@ pub fn bounds(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect], r
                 f(ys, false) + 2.0,
             ]
         }
+        "shader" => match node.params.get(WITHIN).and_then(|r| r.eval_vals(t)) {
+            Some(r) if r.len() == 4 => [r[0], r[1], r[2], r[3]],
+            _ => UNBOUNDED,
+        },
         _ => UNBOUNDED,
     }
+}
+
+/// `r` a little larger: all of it, or nothing, stays that.
+fn grown(r: Rect, x: f64, y: f64) -> Rect {
+    match r[0] >= r[2] || r[1] >= r[3] || r[0] <= -1e8 {
+        true => r,
+        false => [r[0] - x, r[1] - y, r[2] + x, r[3] + y],
+    }
+}
+
+/// What a `corner_pin` does at an instant (frame px).
+#[derive(Debug, Clone, Copy)]
+pub struct Pin {
+    /// From its output to its source: a homography, row by row.
+    pub back: [f64; 9],
+    /// Its quad's edges as lines a*x + b*y + c, how far inside a point is:
+    /// they keep it to its source rect (the plane around the quad maps to the
+    /// source around the rect).
+    pub edges: [[f64; 3]; 4],
+    /// The corners it puts its source rect's on, and those: top left, top
+    /// right, bottom right, bottom left.
+    pub quad: [[f64; 2]; 4],
+    pub source: [[f64; 2]; 4],
+}
+
+/// What the `corner_pin` `node` does at its own time `t`; none when it shows
+/// nothing (its corners have no area, or are no convex quad).
+pub fn pin(node: &Node, fmt: &Format, t: f64) -> Option<Pin> {
+    let p = Packer { id: "", node, t };
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let c = p.vecn("corners", &[0.0, 0.0, w, 0.0, w, h, 0.0, h]);
+    let [x, y, w, h] = pinned_rect(node, fmt, t);
+    let source = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    let quad = [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]];
+    let edges = quad_edges(&quad)?;
+    Some(Pin {
+        back: homography(&quad, &source)?,
+        edges,
+        quad,
+        source,
+    })
+}
+
+/// The part of its source (x, y, width, height, frame px) that the
+/// `corner_pin` `node` shows at its own time `t`.
+pub fn pinned_rect(node: &Node, fmt: &Format, t: f64) -> [f64; 4] {
+    let p = Packer { id: "", node, t };
+    let v = p.vecn("source_rect", &[0.0, 0.0, fmt.width as f64, fmt.height as f64]);
+    std::array::from_fn(|k| v[k])
 }
 
 /// Whether `outer` holds all of `inner` (an empty `inner` is held by
@@ -827,7 +938,7 @@ pub fn opaque(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect]) -
         },
         "shape" => packed().map(|v| shape_interior(&v)).unwrap_or(EMPTY),
         "opacity" if one(p.num("opacity", 1.0)) => input(0),
-        "adjust" | "levels" | "lut" | "invert" | "tint" | "relight" | "threshold" => input(0),
+        "adjust" | "levels" | "lut" | "invert" | "tint" | "relight" | "threshold" | "edge" => input(0),
         // Alpha passes through when its row is the identity.
         "color_matrix" => match packed() {
             Some(v) if v[15..20] == [0.0, 0.0, 0.0, 1.0, 0.0] => input(0),

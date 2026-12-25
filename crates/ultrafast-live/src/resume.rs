@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ultrafast_graph::snap::{self, Tie};
 use ultrafast_graph::{Document, Node, NodeId, Param, Timing};
-use ultrafast_render::{media_path, ops};
+use ultrafast_render::{geom, media_path, ops};
 
 /// Ops whose picture depends on every frame before it.
 pub fn simulated(doc: &Document) -> bool {
@@ -66,6 +66,10 @@ impl<'a> Keys<'a> {
         ] {
             h.update(s.as_bytes());
             h.update(b"\0");
+        }
+        // (A family may be found in a file that other shots are set in.)
+        for file in geom::files_of_families(&doc.fonts_named(), dir) {
+            h.update(format!("{} {:?}", file.display(), stamp(&file)).as_bytes());
         }
         // (Where its cues look, and the words there.)
         h.update(&content(&serde_json::to_value(&doc.cues).unwrap_or_default(), dir));
@@ -451,7 +455,7 @@ pub fn unfinished_frames(dir: &Path) -> u64 {
 }
 
 /// The frames that are whole in an unfinished part.
-fn whole_frames(file: &Path) -> u64 {
+pub fn whole_frames(file: &Path) -> u64 {
     open_part(file).and_then(crate::ts::whole_units).unwrap_or(0)
 }
 
@@ -461,7 +465,7 @@ fn open_part(file: &Path) -> std::io::Result<impl std::io::Read> {
 
 /// What tells `file` apart (see [`stamp`]), once what is in it is on the disk
 /// (where that can be had).
-fn on_the_disk(file: &Path) -> Option<(u64, u64)> {
+pub fn on_the_disk(file: &Path) -> Option<(u64, u64)> {
     let file_to_write = std::fs::File::options().write(true).open(file);
     let _ = file_to_write.and_then(|f| f.sync_data());
     stamp(file)
@@ -835,6 +839,34 @@ mod tests {
                 "sound is mixed in at the end"
             );
         }
+    }
+
+    /// Text that names a family may be set from a file that another shot names.
+    #[test]
+    fn a_font_file_counts_where_its_family_is_named() {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/assets/fonts");
+        let film = |first: &str, second: &str| {
+            let text = |font: &str| serde_json::json!({"op": "text", "params": {"text": "Ag", "font": font}});
+            let d = Document::from_json(
+                &serde_json::json!({"version": 1, "format": {"width": 64, "height": 36, "fps": 30, "duration": 20}, "output": "film",
+                "nodes": {
+                    "a": text(first), "b": text(second),
+                    "film": {"op": "sequence", "items": [{"source": "a"}, {"source": "b", "start": 10}]}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            let t = Settings::default().resolve(None, &d.format).unwrap();
+            Keys::new(Cow::Owned(d.with_shots().doc), &fonts, &t, "gpu").part(10.0, 19.0)
+        };
+        let anton = film("Anton-Regular.ttf", "Anton");
+        assert_ne!(anton, film("VT323-Regular.ttf", "Anton"), "no such file any more");
+        assert_eq!(anton, film("Anton-Regular.ttf", "Anton"));
+        assert_eq!(
+            film("Anton-Regular.ttf", "Lora"),
+            film("VT323-Regular.ttf", "Lora"),
+            "other fonts"
+        );
     }
 
     /// A cup is seen from 10 to 20 s, in the hand of a man seen until 10 s; the

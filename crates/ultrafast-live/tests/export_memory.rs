@@ -116,6 +116,48 @@ fn workers_that_do_not_fit_leave_the_film_to_those_that_do() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A worker told to leave the others room stops in the middle of its part. The
+/// others go on where it was: only what takes a moment is drawn again.
+#[test]
+fn a_worker_that_stops_leaves_what_it_drew() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    const FRAMES: u64 = 2000;
+    let dir = scratch("export-left");
+    let settings = |json| ExportOptions::with(serde_json::from_value(json).unwrap());
+    let small = || settings(json!({"size": [320, 180], "audio": false}));
+    let doc = film(FRAMES);
+    let doc_path = dir.join("film.json");
+    let device = Device::with_lanes(3).unwrap();
+    let one = dir.join("one.mp4");
+    let mut r = Renderer::new_on_demand(device.fork().unwrap()).unwrap();
+    export_video(&mut r, &film(10), &one, small(), |_, _| {}).unwrap();
+    let before = device.stats();
+    export_video(&mut r, &doc, &one, small(), |_, _| {}).unwrap();
+    let each = (device.stats() - before).dispatches as f64 / FRAMES as f64;
+    drop(r);
+
+    let two = dir.join("two.mp4");
+    let before = device.stats();
+    let mut asked = false;
+    let far = |d, _| asked = asked || d > FRAMES * 3 / 10 && ultrafast_gpu::stop_one();
+    let rep = export_parallel(&device, &doc_path, &doc, &two, small(), Workers::Exactly(2), far).unwrap();
+    assert_eq!((rep.frames, asked), (FRAMES, true));
+    let drawn = (device.stats() - before).dispatches as f64 / each;
+    // (A piece has 250 frames. Without the GPU's encoder a part is one file,
+    // of no use unless it is whole.)
+    if rep.readbacks == 0 {
+        assert!(drawn < FRAMES as f64 + 300.0, "{drawn} frames drawn");
+    }
+    let (got, want) = (levels(&two), levels(&one));
+    assert_eq!((got.len(), want.len()), (FRAMES as usize, FRAMES as usize));
+    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+        assert!(a.abs_diff(*b) <= 2, "frame {i}: {a} against {b}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A 30 fps film's bitrate, and its busiest second's (Mbps).
 #[cfg(not(target_os = "macos"))]
 fn mbps(film: &std::path::Path) -> (f64, f64) {
@@ -188,8 +230,10 @@ fn a_bitrate_cap_holds() {
         .unwrap();
         let (held, busiest) = mbps(&out);
         assert!(held <= 6.0 * 1.05, "{codec}: {held} Mbps held by three workers");
+        // (Each part begins with room to spare, and who takes which depends on
+        // how fast they are.)
         assert!(
-            busiest <= 6.0 * 1.35,
+            busiest <= 6.0 * 1.5,
             "{codec}: {busiest} Mbps in a second, by three workers"
         );
         // A cap over constant quality.

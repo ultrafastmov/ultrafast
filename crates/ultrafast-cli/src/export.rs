@@ -231,6 +231,12 @@ pub fn run(
             crate::jobs::end(128 + why);
             std::process::exit(128 + why);
         }
+        Err(_) if ultrafast_render::gpu_gave_up_on_canvases() => {
+            // (Started again, it goes on from the frames it had.)
+            voice.finish();
+            crate::jobs::end(1);
+            return Err(crate::GaveUp.into());
+        }
         Err(e) => {
             // The log has it too; the process says it as it exits.
             voice.err(format!("Error: {e:#}"));
@@ -259,6 +265,24 @@ fn small(name: &str, f: &ultrafast_graph::Format, sized: bool) -> Option<String>
     }
 }
 
+/// Work on a thread of its own, which is waited for however the function that
+/// started it ends.
+struct Beside(Option<std::thread::JoinHandle<()>>);
+
+impl Beside {
+    fn new(work: impl FnOnce() + Send + 'static) -> Beside {
+        Beside(Some(std::thread::spawn(work)))
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 fn export(
     path: &Path,
     out: &Path,
@@ -267,7 +291,12 @@ fn export(
     has: &dyn Fn(&str) -> bool,
     voice: &Voice,
 ) -> Result<()> {
-    let doc = crate::load(path)?;
+    let doc = std::sync::Arc::new(crate::load(path)?);
+    // What is odd about it is said while the first frames are drawn.
+    let _checked = Beside::new({
+        let doc = doc.clone();
+        move || crate::warn_params(&doc)
+    });
     let format = doc.format;
     let preview = args.first().is_some_and(|a| a == "preview");
     let sized = flag("--size").or_else(|| flag("--scale")).is_some();
@@ -275,7 +304,6 @@ fn export(
         let unless = || preview.then(|| small(name, &format, sized)).flatten();
         flag(name).or_else(unless)
     };
-    crate::warn_params(&doc);
     // With a shot, times count from its start, and it ends where it ends.
     let shot = crate::named_shot(flag, path, &doc)?;
     let (from, to) = shot.map_or((0.0, None), |(a, b)| (a, Some(b)));
@@ -313,7 +341,7 @@ fn export(
         .map(|s| s.parse())
         .transpose()
         .map_err(anyhow::Error::msg)?
-        .unwrap_or(Workers::Exactly(1));
+        .unwrap_or_default();
     let mut last = Instant::now();
     let mut tick = |done: u64, total: u64| {
         if last.elapsed().as_secs_f64() > 1.0 || done == total {
@@ -321,12 +349,9 @@ fn export(
             voice.progress(format!("  {}", watched.progress(done, total).text()));
         }
     };
-    if workers != Workers::Exactly(1) || opts.keep == Keep::Always {
-        // A queue for each worker's fork, besides this handle's own.
-        let device = Device::with_lanes(match workers {
-            Workers::Exactly(n) => n + 1,
-            Workers::Auto => ultrafast_live::estimate::MAX_WORKERS + 1,
-        })?;
+    let lanes = workers.lanes(&doc, &target, &opts);
+    if lanes > 1 || opts.keep == Keep::Always {
+        let device = Device::with_lanes(lanes)?;
         let rep = export_parallel(&device, path, &doc, out, opts, workers, tick).map_err(anyhow::Error::msg)?;
         voice.out(format!(
             "exported {} with {} worker{}, {} readbacks -> {}",
@@ -337,6 +362,7 @@ fn export(
             out.display()
         ));
         details(voice, &rep, " (summed over workers)");
+        warnings(voice, &rep);
         crate::pipelines(&device).into_iter().for_each(|l| voice.out(l));
         return Ok(());
     }
@@ -349,11 +375,16 @@ fn export(
         out.display()
     ));
     details(voice, &rep, "");
-    for d in r.diagnostics() {
-        voice.err(format!("warning: node `{}`: {}", d.node, d.message));
-    }
+    warnings(voice, &rep);
     crate::pipelines(r.device()).into_iter().for_each(|l| voice.out(l));
     Ok(())
+}
+
+/// What was found wrong with the film while it was drawn.
+fn warnings(voice: &Voice, rep: &ExportReport) {
+    for d in &rep.found {
+        voice.err(format!("warning: node `{}`: {}", d.node, d.message));
+    }
 }
 
 /// Loudness, size, memory and time, a line each.

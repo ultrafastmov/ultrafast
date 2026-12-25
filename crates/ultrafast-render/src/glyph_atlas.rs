@@ -118,6 +118,7 @@ impl GlyphAtlas {
                 buffers: &[],
                 grid: Some((b.width, b.height)),
                 threadgroup: Some((8, 8)),
+                ..Default::default()
             },
         );
         let r = [at[0], at[1], b.width, b.height];

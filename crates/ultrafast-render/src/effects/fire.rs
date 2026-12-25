@@ -19,6 +19,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Rgb("glow_color", "#ff7333"),
             Arg::Num("lean", 0.0),
         ],
+        within: fire_within,
     },
     Shaded {
         op: "torch",
@@ -35,6 +36,7 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Rgb("glow_color", "#ff7333"),
             Arg::Num("seed", 0.0),
         ],
+        within: torch_within,
     },
     Shaded {
         op: "smoke",
@@ -52,8 +54,36 @@ pub(super) const SHADED: &[Shaded] = &[
             Arg::Num("seed", 0.0),
             Arg::Num("puffs", 9.0),
         ],
+        within: smoke_within,
     },
 ];
+
+/// Its flames, and the glow around them.
+fn fire_within(u: &[f64]) -> ops::Rect {
+    let (amp, s) = (u[2].max(0.0), u[3].max(1e-3));
+    let (tall, wide) = (250.0 * amp * s, 132.0 * (0.8 + 0.2 * amp) * s);
+    let x = 1.6 * wide + u[11].abs() * tall;
+    let flames = [-x, -1.2 * tall - wide, x, wide];
+    let (gx, gy) = (1500.0 * s / 0.9, 1500.0 * s);
+    let glow = if u[9] > 0.0 { [-gx, -gy, gx, gy] } else { flames };
+    around(u, ops::union(flames, glow))
+}
+
+/// Its flame, and the glow around it.
+fn torch_within(u: &[f64]) -> ops::Rect {
+    let h = u[2].max(0.1);
+    let x = 1.2 + u[4].abs();
+    let r = 160f64.sqrt();
+    let glow = if u[8] > 0.0 { [-r, -r, r, r] } else { ops::EMPTY };
+    around(u, ops::union([-x, -1.3, x, 0.2], glow).map(|v| v * h))
+}
+
+/// Its puffs. (`steam` too.)
+pub(super) fn smoke_within(u: &[f64]) -> ops::Rect {
+    let s = u[2].max(1e-3);
+    let (lean, rise, pad) = (u[3] * s, u[4] * s, 100.0 * s);
+    around(u, [lean.min(0.0) - pad, -rise - pad, lean.max(0.0) + pad, pad])
+}
 
 pub(super) const MADE: &[Made] = &[Made {
     op: "embers",

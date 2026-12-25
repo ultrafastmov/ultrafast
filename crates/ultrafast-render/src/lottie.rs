@@ -1889,7 +1889,9 @@ impl Builder<'_> {
             let path = self.images.join(format!("{:016x}.{ext}", h.finish()));
             if !path.exists() {
                 let _ = std::fs::create_dir_all(&self.images);
-                std::fs::write(&path, &bytes).ok()?;
+                // (Others may be at the same file, or reading it.)
+                let written = crate::fontfetch::write_whole(&path, &bytes);
+                written.ok().or_else(|| path.exists().then_some(()))?;
             }
             return Some(path.to_string_lossy().into_owned());
         }
@@ -2183,7 +2185,7 @@ pub fn import(
     .into();
     Ok(Imported {
         component: Component {
-            nodes,
+            nodes: nodes.into(),
             output: "lottie_out".into(),
             params,
             ..Default::default()

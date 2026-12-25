@@ -302,7 +302,7 @@ mod tests {
         Document::from_json(&text.to_string()).unwrap()
     }
 
-    fn expanded(nodes: Json) -> BTreeMap<NodeId, Node> {
+    fn expanded(nodes: Json) -> ultrafast_graph::Nodes {
         let (d, problems) = expand(&doc(nodes));
         assert!(problems.is_empty(), "{problems:?}");
         d.nodes

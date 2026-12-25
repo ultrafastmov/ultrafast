@@ -8599,7 +8599,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "no more copies than this, where a formula or a setting says how many (a part of a pack is counted by it). Default: 20000."
+                    "description": "no more copies than this, where a formula or a setting says how many. Default: 20000."
                   },
                   "opacity": {
                     "anyOf": [

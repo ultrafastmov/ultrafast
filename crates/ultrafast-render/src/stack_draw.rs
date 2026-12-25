@@ -1268,6 +1268,7 @@ impl Renderer {
                 buffers: &buffers,
                 grid: Some(grid),
                 threadgroup: Some(group),
+                ..Default::default()
             };
             for (first, blocks, n) in [(0, band.moving, samples), (band.moving, band.held, 1)] {
                 // (A dispatch takes at most 65535 threadgroups across.)
@@ -1522,6 +1523,7 @@ impl Renderer {
                     ],
                     grid: Some((part.len() as u32, 1)),
                     threadgroup: Some((64, 1)),
+                    ..Default::default()
                 },
             );
         }

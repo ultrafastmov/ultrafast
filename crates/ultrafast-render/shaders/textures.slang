@@ -4,15 +4,21 @@
 // and zooms with its shape and is drawn again at each size; `px` is how many
 // of them a device texel covers, and detail finer than that fades out.
 
-float tx_hash(float2 p) {
-    uint2 q = uint2(int2(floor(p)) + int2(32768));
-    uint h = q.x * 0x9E3779B9u ^ q.y * 0x85EBCA6Bu;
+static const uint2 TX_CELL = uint2(0x9E3779B9u, 0x85EBCA6Bu);
+uint2 tx_cell(float2 p) { return uint2(int2(floor(p)) + int2(32768)) * TX_CELL; }
+
+float tx_mixed(uint h) {
     h ^= h >> 15;
     h *= 0x2C1B3C6Du;
     h ^= h >> 12;
     h *= 0x297A2D39u;
     h ^= h >> 15;
-    return float(h) / 4294967296.0;
+    return float(h);
+}
+
+float tx_hash(float2 p) {
+    uint2 c = tx_cell(p);
+    return tx_mixed(c.x ^ c.y) / 4294967296.0;
 }
 
 float2 tx_hash2(float2 p) { return float2(tx_hash(p), tx_hash(p + float2(157.0, 89.0))); }
@@ -22,9 +28,12 @@ float tx_noise(float2 p) {
     float2 i = floor(p);
     float2 f = p - i;
     f = f * f * (3.0 - 2.0 * f);
-    float a = lerp(tx_hash(i), tx_hash(i + float2(1, 0)), f.x);
-    float b = lerp(tx_hash(i + float2(0, 1)), tx_hash(i + float2(1, 1)), f.x);
-    return lerp(a, b, f.y);
+    // (`tx_hash` at its four corners.)
+    uint2 c = tx_cell(i);
+    uint2 d = c + TX_CELL;
+    float a = lerp(tx_mixed(c.x ^ c.y), tx_mixed(d.x ^ c.y), f.x);
+    float b = lerp(tx_mixed(c.x ^ d.y), tx_mixed(d.x ^ d.y), f.x);
+    return lerp(a, b, f.y) / 4294967296.0;
 }
 
 // How much detail of this size (px) shows at `px` to a texel.
@@ -78,18 +87,25 @@ float tx_hatch(float2 p, float px) {
     return -tx_in(off - w, px);
 }
 
-// Dots, one a cell at most, of many sizes.
+// Dots, one a cell at most, of many sizes. (`squash` is 1 at most.)
 float tx_dots(float2 p, float cell, float least, float most, float2 squash, float share, float px) {
     float2 c = floor(p / cell);
     float m = 0.0;
-    for (int j = -1; j <= 1; j++) {
-        for (int i = -1; i <= 1; i++) {
+    // Those of the cells around it whose dots can be this far away. (Their
+    // middles are 0.15 of a cell or more from its edges.)
+    float far = most + 0.5 * max(px, 1e-4) / cell + 0.001;
+    float2 f = p / cell - c;
+    int2 lo = -int2(f + 0.15 < far);
+    int2 hi = int2(1.15 - f < far);
+    for (int j = lo.y; j <= hi.y; j++) {
+        for (int i = lo.x; i <= hi.x; i++) {
             float2 at = c + float2(i, j);
             if (tx_hash(at + 311.0) > share) continue;
             float2 o = (at + 0.15 + 0.7 * tx_hash2(at)) * cell;
+            float2 d = p - o;
+            if (dot(d, d) > far * far * cell * cell) continue;
             float r = cell * lerp(least, most, tx_hash(at + 53.0));
             float a = (tx_hash(at + 91.0) - 0.5) * 1.1;
-            float2 d = p - o;
             d = float2(cos(a) * d.x + sin(a) * d.y, cos(a) * d.y - sin(a) * d.x) / squash;
             m = max(m, tx_in(length(d) - r, px));
         }
@@ -102,6 +118,7 @@ float tx_stipple(float2 p, float px) { return -tx_dots(p, 7.0, 0.08, 0.2, float2
 // Flat spots of two sizes, as on stone, earth or hide.
 float tx_mottle(float2 p, float px) {
     float big = tx_dots(p, 46.0, 0.12, 0.36, float2(1.0, 0.66), 0.75, px);
+    if (big >= 0.7) return -big;
     float small = tx_dots(p + 400.0, 20.0, 0.1, 0.28, float2(1.0, 0.7), 0.5, px);
     return -max(big, small * 0.7);
 }

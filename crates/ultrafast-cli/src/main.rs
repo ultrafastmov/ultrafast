@@ -124,8 +124,9 @@ usage:
                                              encode the composition; the format follows <out>: .mp4 .mov .mkv
                                              .webm .gif, a folder/ or frames/{frame:05}.png|.exr for a
                                              sequence, .wav .mp3 .m4a .flac .opus for sound alone. H.264 and
-                                             HEVC hardware-encode with zero readback. --workers auto adds
-                                             workers while GPU memory has room and they make it faster.
+                                             HEVC hardware-encode with zero readback. Several workers draw
+                                             the film side by side, as many as there is room for (--workers N:
+                                             so many); --bitrate and other codecs have one unless told.
                                              --bitrate is an average; --max-bitrate holds the film to
                                              it. <out> appears when it is whole. --log appends what it
                                              says to FILE, and lets its output close.
@@ -240,6 +241,60 @@ fn version() -> String {
 
 fn main() -> Result<()> {
     quiet_on_closed_stdout();
+    // Whether a GPU can draw large scenes in one go is found out by a process
+    // of its own: its driver may crash over it.
+    ultrafast_render::try_canvases_with(|gpu| {
+        let mut c = std::process::Command::new(std::env::current_exe().ok()?);
+        c.args(["try-canvases", gpu]);
+        Some(c)
+    });
+    match run() {
+        Err(e) if e.is::<GaveUp>() || ultrafast_render::gpu_gave_up_on_canvases() => again(e),
+        done => done,
+    }
+}
+
+/// The GPU gave up on a scene it drew in one go.
+#[derive(Debug)]
+pub struct GaveUp;
+
+impl std::error::Error for GaveUp {}
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the GPU gave up on a large scene that was drawn in one go")
+    }
+}
+
+/// Starts this command again, to draw layer by layer. (A device that gave up
+/// does nothing more.) Returns `why` where that can't be done.
+fn again(why: anyhow::Error) -> Result<()> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Err(why);
+    };
+    say("ultrafast: the GPU gave up on a large scene; starting again, to draw layer by layer, which takes longer");
+    let mut c = std::process::Command::new(exe);
+    c.args(std::env::args_os().skip(1)).env("ULTRAFAST_CANVAS", "0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // (The driver's files must not stay open: they hold the memory of the
+        // GPU that this process took.)
+        for fd in 3..1024 {
+            // SAFETY: plain system calls, on files nobody uses any more.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let _ = c.exec();
+        Err(why)
+    }
+    #[cfg(not(unix))]
+    match c.status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(_) => Err(why),
+    }
+}
+
+fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
         println!("{USAGE}");
@@ -373,6 +428,11 @@ fn main() -> Result<()> {
             has: &has,
         })?,
         "keep-job" => jobs::keep(Path::new(pos.get(1).context("missing the job's folder")?))?,
+        "try-canvases" => {
+            let code = ultrafast_render::try_canvases(pos.get(1).context("missing the GPU's name")?);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            std::process::exit(code);
+        }
         "wait" => {
             let most = flag("--for")
                 .map(|s| s.parse())
@@ -556,6 +616,7 @@ fn main() -> Result<()> {
                 let mut drawn = Vec::new();
                 match r.try_small(&doc) {
                     Ok(()) => {}
+                    Err(_) if ultrafast_render::gpu_gave_up_on_canvases() => return Err(GaveUp.into()),
                     Err(e) => {
                         drawn.push(serde_json::json!({ "node": "", "severity": "error", "message": e.to_string() }))
                     }
@@ -860,6 +921,7 @@ fn main() -> Result<()> {
             let doc = load(&path)?;
             let t: f64 = flag("--at").map(|s| s.parse()).transpose()?.unwrap_or(0.0);
             let mut r = renderer(&path)?;
+            r.set_whole(true);
             r.render_rgba8(&doc, t)?;
             if let Some(pt) = flag("--point") {
                 // What is drawn on top at one frame point.
@@ -1592,37 +1654,12 @@ fn renderer_with(doc_path: &Path, mut r: Renderer) -> Result<Renderer> {
     if let Some(dir) = doc_path.parent() {
         r.set_base_dir(dir);
     }
-    // Font pins whose files are on this machine (`meta.fonts` with a local
-    // `src`, as a look lab writes them): the same faces the render service
-    // pins, ahead of system and downloaded fonts.
-    let pins: Vec<ultrafast_render::geom::FontPin> = std::fs::read_to_string(doc_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.pointer("/meta/fonts").and_then(|f| f.as_array()).cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|f| {
-            let path = PathBuf::from(f.get("src")?.as_str()?);
-            (path.is_absolute() && path.is_file()).then(|| ultrafast_render::geom::FontPin {
-                family: f.get("family").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                weight: f.get("weight").and_then(|v| v.as_u64()).unwrap_or(400) as u16,
-                italic: matches!(
-                    f.get("style").and_then(|v| v.as_str()),
-                    Some("italic") | Some("oblique")
-                ),
-                path,
-            })
-        })
-        .collect();
-    if !pins.is_empty() {
-        r.pin_fonts(&pins).map_err(anyhow::Error::msg)?;
-    }
-    let scripts = std::fs::read_to_string(doc_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.pointer("/meta/script_fonts").cloned());
-    if let Some(rows) = scripts {
-        r.set_script_fonts(serde_json::from_value(rows)?);
+    // The same faces the render service pins, ahead of system and downloaded
+    // fonts.
+    let json = std::fs::read_to_string(doc_path).unwrap_or_default();
+    let fonts = ultrafast_render::geom::DocFonts::of(&json).map_err(anyhow::Error::msg)?;
+    if !fonts.is_empty() {
+        r.set_doc_fonts(&fonts).map_err(anyhow::Error::msg)?;
     }
     Ok(r)
 }

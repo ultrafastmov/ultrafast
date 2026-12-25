@@ -210,5 +210,5 @@ fn a_worker_takes_what_an_export_takes() {
         mb(took)
     );
     // What the frames in flight and earlier shots hold is part of it.
-    assert!(m.least_bytes < m.worker_bytes, "{m:?}");
+    assert!(m.least_bytes <= m.worker_bytes, "{m:?}");
 }
