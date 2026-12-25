@@ -305,7 +305,7 @@ jobs:
           done
 
   crates:
-    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image]
+    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image, mcpb]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-24.04
     environment: release
@@ -404,7 +404,7 @@ jobs:
 
   # The SDKs: tested, built, and published unless that version is out.
   pypi:
-    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image]
+    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image, mcpb]
     runs-on: ubuntu-24.04
     environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     permissions:
@@ -438,7 +438,7 @@ jobs:
           packages-dir: sdk/python/dist
 
   npm:
-    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image]
+    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image, mcpb]
     runs-on: ubuntu-24.04
     environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     permissions:
