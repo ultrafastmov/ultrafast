@@ -253,8 +253,9 @@ pub fn ops_detail(vocab: &Value, store: &Store, want: &[&str]) -> (String, Vec<S
 
 /// What the pack `name` adds, and pictures of it: the ops of one that comes
 /// with ultrafast (`look` is how to get their params), or the parts of one
-/// on this computer (`tool` is what lists them). An unknown name is an error
-/// that says which there are.
+/// on this computer (`tool` is what lists them), all of them, those that
+/// `NAME/WORDS` finds, or the settings of one, `NAME:PART`. An unknown name
+/// is an error that says which there are.
 pub fn pack_text(
     vocab: &Value,
     store: &Store,
@@ -266,7 +267,15 @@ pub fn pack_text(
     if built_in.contains(name) {
         return ops_pack(vocab, name, look).map(|md| (md, Vec::new()));
     }
-    // `name`, `name@version`, and `/` with some of its groups.
+    if name.contains(':') && !name.contains('/') {
+        let (md, wrong) = packs::details(store, &[name]);
+        return if wrong.is_empty() {
+            Ok((md, Vec::new()))
+        } else {
+            Err(wrong.join("; "))
+        };
+    }
+    // `name`, `name@version`, and `/` with some of its groups or words.
     let (spec, groups) = match name.split_once('/') {
         Some((n, g)) => (n, Some(g)),
         None => (name, None),
@@ -812,6 +821,13 @@ mod tests {
         let md = content[0]["text"].as_str().unwrap();
         assert!(md.contains("- `toys:ball`: a ball"), "{md}");
         assert!(md.contains(r#"`ultrafast_ops {"ops": ["toys:ball"]}`"#), "{md}");
+        // Some of it by words, and one part, by either way to ask for it.
+        let r = ops(&json!({ "pack": "toys/a ball" }), &store);
+        let md = r["content"][0]["text"].as_str().unwrap();
+        assert!(md.contains("## a ball\n- `toys:ball`: a ball"), "{md}");
+        let r = ops(&json!({ "pack": "toys:ball" }), &store);
+        let md = r["content"][0]["text"].as_str().unwrap();
+        assert!(md.contains("## toys:ball\n"), "{md}");
         let r = ops(&json!({ "ops": ["toys:ball", "solid"] }), &store);
         let md = r["content"][0]["text"].as_str().unwrap();
         assert!(

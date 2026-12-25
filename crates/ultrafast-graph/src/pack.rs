@@ -156,6 +156,10 @@ pub struct Manifest {
     /// The headings of its parts, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// Other words that parts are looked for by, and what they are called
+    /// here, words or names of parts: `"cooker": "stove range gas_ring"`.
+    #[serde(default, deserialize_with = "fit", skip_serializing_if = "BTreeMap::is_empty")]
+    pub words: BTreeMap<String, String>,
     /// What its parts are shown under in pictures of them (a light): a
     /// component with one input, `part`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +178,13 @@ pub struct Manifest {
     /// without them is still being drawn: what it holds may change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, String>,
+}
+
+/// Something that packs may have held for themselves before it had a meaning
+/// here: what isn't fit is as if it weren't there. (`uf pack check` says so.)
+fn fit<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+    let given = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(given).unwrap_or_default())
 }
 
 /// A part in a pack's list.
@@ -269,6 +280,9 @@ pub fn sha256(bytes: &[u8]) -> String {
 pub struct Pack {
     pub dir: PathBuf,
     pub manifest: Manifest,
+    /// What it says of its parts that isn't fit to be read, and why: it is as
+    /// if it weren't there.
+    pub unfit: Vec<String>,
     /// The SHA-256 of its `pack.json`, which holds that of every other file.
     digest: String,
     /// The parts read so far.
@@ -308,7 +322,7 @@ impl Pack {
     /// The pack in a folder.
     pub fn open(dir: &Path) -> Result<Pack, String> {
         let bytes = read_plain(&dir.join(MANIFEST), MANIFEST_BYTES)?;
-        let manifest: Manifest =
+        let mut manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|e| line_of(&format!("{}: {e}", dir.join(MANIFEST).display())))?;
         if manifest.pack != FORMAT {
             return Err(format!(
@@ -334,10 +348,12 @@ impl Pack {
         if let Some(why) = rules::refused_pack(&manifest) {
             return Err(format!("{}: {why}", dir.join(MANIFEST).display()));
         }
+        let unfit = rules::leave_out_unfit(&mut manifest, &bytes);
         let pack = Pack {
             dir: dir.to_path_buf(),
             digest: sha256(&bytes),
             manifest,
+            unfit,
             parts: Mutex::default(),
             was: Mutex::default(),
         };

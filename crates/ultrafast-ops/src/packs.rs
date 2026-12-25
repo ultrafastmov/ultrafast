@@ -3,7 +3,10 @@
 //! nothing, names no file and no address, and stands for no more nodes than
 //! a drawing needs.
 
+mod find;
+
 use crate::schema::Issue;
+use find::{Answer, Search};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,6 +54,9 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
     }
     for (path, why) in strange_files(&pack.dir) {
         say(&path, "error", why);
+    }
+    for why in &pack.unfit {
+        say(MANIFEST, "warning", why.clone());
     }
     let names = pack.files();
     if names.is_empty() {
@@ -143,6 +149,17 @@ pub fn check(pack: &Pack) -> Vec<Issue> {
             say(&name, "error", why);
         }
     }
+    if !m.words.is_empty() {
+        let listed = entries(pack);
+        let search = Search::new(pack, listed.iter().map(|(part, entry)| (part.as_str(), entry)));
+        for (asked, meant) in search.lost() {
+            say(
+                MANIFEST,
+                "warning",
+                format!("`words`: `{asked}` is said to be `{meant}`, which finds no part"),
+            );
+        }
+    }
     if out.iter().any(|i| i.severity == "error") {
         return out;
     }
@@ -229,9 +246,6 @@ fn text_file(name: &str) -> bool {
 /// listed when it is asked for.
 const LISTED: usize = 60;
 
-/// How many parts are listed that have a word that is looked for.
-const FOUND: usize = 60;
-
 /// How more is asked for (the tool call, or the command).
 pub struct Ask<'a> {
     /// The settings of a part.
@@ -246,9 +260,9 @@ type Group = (String, Vec<(String, Entry)>);
 /// What agents read about a pack, and pictures of the parts in it. The whole
 /// of it: how to use it, and a line for each part (of a large one, for each
 /// part of its first group, and the names of the rest). Of some `groups`
-/// (their names, or how those start, with commas between them): a line for
-/// each of their parts. A word that starts no group's name is looked for in
-/// the parts: a line for each that has it.
+/// (their names, or how those start before a colon, with commas between
+/// them): a line for each of their parts. Any other word, or several, is
+/// looked for in the parts: a line for each that has it, the nearest first.
 pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec<PathBuf>), String> {
     let m = &pack.manifest;
     let name = &m.name;
@@ -265,27 +279,7 @@ pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec
         part.map(|(part, _)| part.clone()).unwrap_or_else(|| "part".into())
     };
     if let Some(groups) = groups {
-        let (chosen, words) = chosen(&all, groups);
-        let found = with_words(pack, &all, &words)?;
-        let first = match found.first() {
-            Some(f) if chosen.is_empty() => f.part.to_string(),
-            _ => first_of(chosen.first().copied()),
-        };
-        let settings = (ask.part)(&first);
-        let mut md = format!("# Of the {name} pack, {}\n\n{WORDS}\n\n", m.version);
-        md += &format!(
-            "A document that uses them names the pack: {names}. Their settings: `{settings}` (several at once).\n"
-        );
-        let mut pictures = Vec::new();
-        for (group, parts) in chosen {
-            md += &lines_of(name, group, parts);
-            pictures.extend(pack.sheets_of(group));
-        }
-        if let Some(first) = found.first() {
-            md += &found_lines(name, &found);
-            md += &format!("\nPictures of a group: `{}`.\n", (ask.group)(&line_of(first.group)));
-        }
-        return Ok((md, pictures));
+        return listed(pack, &all, groups, &names, ask);
     }
     let first = first_of(all.first());
     let settings = (ask.part)(&first);
@@ -308,25 +302,22 @@ pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec
     let count: usize = all.iter().map(|(_, parts)| parts.len()).sum();
     if count <= LISTED || all.len() < 2 {
         for (group, parts) in &all {
-            md += &lines_of(name, group, parts);
+            md += &lines_of(pack, group, parts);
         }
         return Ok((md, pack.sheets()));
     }
     let (group, parts) = &all[0];
-    md += &lines_of(name, group, parts);
+    md += &lines_of(pack, group, parts);
     md += &format!(
-        "\n## Its other groups\n{count} parts in all. A group with its pictures: `{}` (several, with commas between them, \
-         or the start of their names). Parts by a word: `{}`. Look at the pictures before you choose.\n",
-        (ask.group)(&line_of(&all[1].0)),
-        (ask.group)("lamp")
+        "\n## Its other groups\n{count} parts in all. A group with its pictures: `{}` (several, with commas between them). \
+         Parts by words, the nearest first: `{}` (several things at once, with commas between them). Look at the \
+         pictures before you choose.\n",
+        (ask.group)(&called(&all[1].0)),
+        (ask.group)("brass lamp, kettle")
     );
     for (group, parts) in &all[1..] {
         let names: Vec<&str> = parts.iter().map(|(part, _)| part.as_str()).collect();
-        let group = match group.as_str() {
-            "" => "(no group)".to_string(),
-            g => line_of(g),
-        };
-        md += &format!("- {group}: {}\n", names.join(", "));
+        md += &format!("- {}: {}\n", called(group), names.join(", "));
     }
     let pictures = match pack.sheets_of(group) {
         own if own.is_empty() => pack.sheets(),
@@ -335,8 +326,79 @@ pub fn list(pack: &Pack, groups: Option<&str>, ask: &Ask) -> Result<(String, Vec
     Ok((md, pictures))
 }
 
+/// The parts of some groups, and those that have some words.
+fn listed(pack: &Pack, all: &[Group], wanted: &str, names: &str, ask: &Ask) -> Result<(String, Vec<PathBuf>), String> {
+    let name = pack.name();
+    let (chosen, wants) = chosen(all, name, wanted);
+    let answers = match wants.is_empty() {
+        true => Vec::new(),
+        false => {
+            let parts = all.iter().flat_map(|(_, parts)| parts);
+            Search::new(pack, parts.map(|(part, entry)| (part.as_str(), entry))).answers(&wants)
+        }
+    };
+    let found = answers.iter().flat_map(|a| &a.found);
+    let Some(first) = (chosen
+        .iter()
+        .flat_map(|(_, parts)| parts)
+        .map(|(part, _)| part.as_str()))
+    .chain(found.clone().map(|f| f.part))
+    .next() else {
+        let have: Vec<String> = all.iter().map(|(g, _)| called(g)).collect();
+        let none: Vec<String> = answers.iter().map(nothing).collect();
+        return Err(format!("{} (groups: {})", none.join("; "), have.join(", ")));
+    };
+    let mut md = format!("# Of the {name} pack, {}\n\n{WORDS}\n\n", pack.manifest.version);
+    md += &format!(
+        "A document that uses them names the pack: {names}. Their settings: `{}` (several at once).\n",
+        (ask.part)(first)
+    );
+    let mut pictures = Vec::new();
+    for (group, parts) in chosen {
+        md += &lines_of(pack, group, parts);
+        pictures.extend(pack.sheets_of(group));
+    }
+    for a in &answers {
+        md += &found_lines(pack, a);
+    }
+    // Where their pictures are: the groups that are called so, then those
+    // most of them are in.
+    let mut of: Vec<(usize, &str)> = Vec::new();
+    for (group, _) in all {
+        let called = wants.iter().any(|w| has_start(&group.to_lowercase(), w));
+        let have = found.clone().filter(|f| f.entry.group == *group).count();
+        if called || have > 0 {
+            of.push((if called { usize::MAX } else { have }, group));
+        }
+    }
+    of.sort_by_key(|(have, _)| std::cmp::Reverse(*have));
+    if let Some((_, first)) = of.first().filter(|_| !wants.is_empty()) {
+        let groups: Vec<String> = of.iter().take(4).map(|(_, g)| format!("`{}`", called(g))).collect();
+        md += &format!(
+            "\nGroups they are in: {}. A group with its pictures: `{}`.\n",
+            groups.join(", "),
+            (ask.group)(&called(first))
+        );
+    }
+    Ok((md, pictures))
+}
+
+/// What a group is called, and asked for by.
+fn called(group: &str) -> String {
+    match group {
+        "" => "(no group)".into(),
+        g => line_of(g),
+    }
+}
+
+/// Whether a word of a text starts so.
+fn has_start(text: &str, start: &str) -> bool {
+    let at = |i: usize| text[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(start).any(|(i, _)| at(i))
+}
+
 /// A group's parts, a line each.
-fn lines_of(pack: &str, group: &str, parts: &[(String, Entry)]) -> String {
+fn lines_of(pack: &Pack, group: &str, parts: &[(String, Entry)]) -> String {
     let mut md = match group {
         "" => String::new(),
         g => format!("\n## {}\n", line_of(g)),
@@ -348,24 +410,44 @@ fn lines_of(pack: &str, group: &str, parts: &[(String, Entry)]) -> String {
 }
 
 /// A part in a list: its name, how large it is, what it is.
-fn line_for(pack: &str, name: &str, entry: &Entry) -> String {
+fn line_for(pack: &Pack, name: &str, entry: &Entry) -> String {
     let size = entry.size.map(|[w, h]| format!(" ({w:.0}x{h:.0})")).unwrap_or_default();
-    format!("`{pack}:{name}`{size}: {}", line_of(&entry.about))
+    format!("`{}:{name}`{size}: {}", pack.name(), line_of(&entry.about))
 }
 
-/// The groups that are meant by `names`, and those of the names that start no
-/// group's.
-fn chosen<'a, T>(all: &'a [(String, T)], names: &str) -> (Vec<&'a (String, T)>, Vec<String>) {
+/// The groups that are meant by `names`, and those of the names that are no
+/// group's. (`People` is meant for `People: Rome` and `People: now`, `forge
+/// and` for `Forge and yard`; one word is looked for in the parts.)
+fn chosen<'a, T>(all: &'a [(String, T)], pack: &str, names: &str) -> (Vec<&'a (String, T)>, Vec<String>) {
     let (mut out, mut words): (Vec<&(String, T)>, Vec<String>) = Default::default();
-    for want in names
-        .split(',')
-        .map(|w| w.trim().to_lowercase())
-        .filter(|w| !w.is_empty())
-    {
-        let group = |g: &str| g.to_lowercase();
+    let own = format!("{pack}/");
+    let group = |g: &str| called(g).to_lowercase();
+    let mut wants: Vec<String> = names.split(',').map(|w| w.trim().to_lowercase()).collect();
+    // (`Carts, cars and ships` can be the name of one.)
+    for (name, _) in all.iter().filter(|(g, _)| g.contains(',')) {
+        let its: Vec<String> = group(name).split(',').map(|w| w.trim().to_string()).collect();
+        while let Some(at) = wants.windows(its.len()).position(|w| w == its) {
+            wants.splice(at..at + its.len(), [group(name)]);
+        }
+    }
+    for want in wants {
+        let want = want.strip_prefix(&own).unwrap_or(&want).trim().to_string();
+        if want.is_empty() {
+            continue;
+        }
         let same: Vec<&(String, T)> = all.iter().filter(|(g, _)| group(g) == want).collect();
         let found = match same.is_empty() {
-            true => all.iter().filter(|(g, _)| group(g).starts_with(&want)).collect(),
+            true => {
+                let under = format!("{}:", want.trim_end_matches(':'));
+                let several = want.contains([' ', ':']);
+                let begins = |g: &str| {
+                    let rest = g.strip_prefix(&want).filter(|_| several);
+                    rest.is_some_and(|r| !r.starts_with(char::is_alphanumeric))
+                };
+                all.iter()
+                    .filter(|(g, _)| group(g).starts_with(&under) || begins(&group(g)))
+                    .collect()
+            }
             false => same,
         };
         if found.is_empty() {
@@ -381,156 +463,47 @@ fn chosen<'a, T>(all: &'a [(String, T)], names: &str) -> (Vec<&'a (String, T)>, 
     (out, words)
 }
 
-/// A part that has the words looked for.
-struct Found<'a> {
-    /// How far it is from them: 0 its name has them all.
-    far: usize,
-    group: &'a str,
-    part: &'a str,
-    entry: &'a Entry,
-    /// Those of its presets and settings that have them, when neither its
-    /// name nor what is said of it does.
-    by: Vec<String>,
-}
-
-/// How a text has a word: 0 by itself (or one of several: `lamps`), 1 a word
-/// of it starts so, 2 somewhere in it.
-fn has_word(text: &str, word: &str) -> Option<usize> {
-    let text = text.to_lowercase();
-    let one = |w: &str| w.strip_suffix('s').filter(|o| o.len() > 2).unwrap_or(w).to_string();
-    let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    match text.contains(&one(word)) {
-        false => None,
-        true if words.clone().any(|w| w == word || one(w) == one(word)) => Some(0),
-        true if words.any(|w| w.starts_with(&one(word))) => Some(1),
-        true => Some(2),
+/// What was found for one thing that was looked for, a line each.
+fn found_lines(pack: &Pack, a: &Answer) -> String {
+    let mut md = format!("\n## {}\n", a.want);
+    if a.found.is_empty() {
+        return md + &format!("{}\n", nothing(a));
     }
-}
-
-/// The parts that have one of `wants`, each a word or several that must all
-/// be there: in the part's name, in what is said of it, in the names of its
-/// presets and settings. The nearest first. An error when there is none for
-/// one of them.
-fn with_words<'a>(pack: &Pack, all: &'a [Group], wants: &[String]) -> Result<Vec<Found<'a>>, String> {
-    let mut out: Vec<Found> = Vec::new();
-    for want in wants {
-        let words: Vec<&str> = want.split([' ', '_']).filter(|w| !w.is_empty()).collect();
-        let told = |name: &str, entry: &Entry| -> Vec<Option<usize>> {
-            let in_ = |w: &str| {
-                let name = has_word(name, w).map(|far| 4 * far);
-                name.into_iter()
-                    .chain(has_word(&entry.about, w).map(|far| 4 * far + 1))
-                    .min()
-            };
-            words.iter().map(|w| in_(w)).collect()
+    if a.some {
+        md += "None has all of these words. The nearest:\n";
+    }
+    for f in &a.found {
+        let by = match f.by.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", f.by.join(", ")),
         };
-        let mut found: Vec<Found> = Vec::new();
-        let mut rest: Vec<(&str, &str, &Entry, Vec<Option<usize>>)> = Vec::new();
-        for (group, parts) in all {
-            for (part, entry) in parts {
-                let told = told(part, entry);
-                match told.iter().all(|far| far.is_some_and(|far| far < 4)) {
-                    true => found.push(Found {
-                        far: told.iter().flatten().sum(),
-                        group,
-                        part,
-                        entry,
-                        by: Vec::new(),
-                    }),
-                    false => rest.push((group, part, entry, told)),
-                }
-            }
-        }
-        // (What is in the files is read only when that is too little.)
-        let more = found.len() < FOUND;
-        for (group, part, entry, told) in rest {
-            let (settings, presets) = if more { pack.says(part) } else { Default::default() };
-            let mut by: Vec<String> = Vec::new();
-            let mut far = Some(0);
-            for (w, told) in words.iter().zip(told) {
-                let own = |names: &[String]| -> Vec<(usize, String)> {
-                    let names = names.iter().filter(|n| !is_own(n));
-                    names
-                        .filter_map(|n| Some((4 * has_word(n, w)? + 2, line_of(n))))
-                        .collect()
-                };
-                let names = [(own(&presets), "preset"), (own(&settings), "setting")];
-                let best = names.iter().flat_map(|(n, _)| n).map(|(far, _)| *far).min();
-                if told.is_none_or(|told| best.is_some_and(|best| best < told)) {
-                    for (names, kind) in names {
-                        let names: Vec<String> = (names.iter())
-                            .filter(|(far, _)| Some(*far) == best)
-                            .take(3)
-                            .map(|(_, n)| format!("`{n}`"))
-                            .collect();
-                        if !names.is_empty() {
-                            let s = if names.len() > 1 { "s" } else { "" };
-                            by.push(format!("{kind}{s} {}", names.join(" ")));
-                        }
-                    }
-                }
-                far = match (far, told.into_iter().chain(best).min()) {
-                    (Some(sum), Some(this)) => Some(sum + this),
-                    _ => None,
-                };
-            }
-            if let Some(far) = far {
-                by.dedup();
-                found.push(Found {
-                    far,
-                    group,
-                    part,
-                    entry,
-                    by,
-                });
-            }
-        }
-        if found.is_empty() {
-            let have: Vec<String> = all.iter().map(|(g, _)| line_of(g)).collect();
-            return Err(format!(
-                "no group `{0}`, and no part that has `{0}` in its name, its description or its settings (groups: {1})",
-                line_of(want),
-                have.join(", ")
-            ));
-        }
-        for f in found {
-            match out.iter_mut().find(|o| o.part == f.part) {
-                Some(o) if o.far <= f.far => {}
-                Some(o) => *o = f,
-                None => out.push(f),
-            }
-        }
+        md += &format!("- {}{by}\n", line_for(pack, f.part, f.entry));
     }
-    out.sort_by_key(|f| f.far);
-    Ok(out)
-}
-
-/// Parts that were looked for, a line each, under the names of their groups:
-/// the nearest group first.
-fn found_lines(pack: &str, found: &[Found]) -> String {
-    let shown = &found[..found.len().min(FOUND)];
-    let mut groups: Vec<&str> = Vec::new();
-    for f in shown {
-        if !groups.contains(&f.group) {
-            groups.push(f.group);
-        }
+    match (a.more, a.some) {
+        (0, _) => {}
+        (more, true) => md += &format!("({more} more have some of them.)\n"),
+        (more, false) => md += &format!("({more} more: another word beside it, as in `brass lamp`, finds fewer.)\n"),
     }
-    let mut md = String::new();
-    for group in groups {
-        md += &format!("\n## {}\n", line_of(group));
-        for f in shown.iter().filter(|f| f.group == group) {
-            let by = match f.by.is_empty() {
-                true => String::new(),
-                false => format!(" ({})", f.by.join(", ")),
-            };
-            md += &format!("- {}{by}\n", line_for(pack, f.part, f.entry));
-        }
-    }
-    match found.len() - shown.len() {
-        0 => {}
-        more => md += &format!("\n{more} more have it: another word beside it (`brass lamp`) finds fewer.\n"),
+    if a.guesses > 0 {
+        md += &format!(
+            "({} more only have a word that starts so, or its letters.)\n",
+            a.guesses
+        );
     }
     md
+}
+
+/// That nothing was found for something.
+fn nothing(a: &Answer) -> String {
+    let near: Vec<String> = a.near.iter().map(|w| format!("`{}`", line_of(w))).collect();
+    let near = match near.is_empty() {
+        true => String::new(),
+        false => format!(" (did you mean {}?)", near.join(", ")),
+    };
+    format!(
+        "no group `{0}`, and no part that has `{0}` in its name, its description or its settings{near}",
+        a.want
+    )
 }
 
 /// A pack's parts as they are listed: by group, in the pack's order.
@@ -705,20 +678,68 @@ fn kind(v: &Value) -> (&'static str, String) {
 /// each with why.
 pub fn details(store: &Store, names: &[&str]) -> (String, Vec<String>) {
     let (mut md, mut wrong) = (String::new(), Vec::new());
+    // The names that are no part's, each with its pack and its place among
+    // the wrong ones.
+    let mut unknown: Vec<(std::sync::Arc<Pack>, usize, &str)> = Vec::new();
     for op in names {
         let Some((pack, part)) = split(op) else {
             wrong.push(format!("`{op}` can't name a part"));
             continue;
         };
-        match store.find(pack, None).and_then(|p| detail(&p, part)) {
+        let pack = match store.find(pack, None) {
+            Ok(pack) => pack,
+            Err(why) => {
+                wrong.push(why);
+                continue;
+            }
+        };
+        match detail(&pack, part) {
             Ok(d) => md += &d,
-            Err(why) => wrong.push(why),
+            Err(why) => {
+                unknown.push((pack, wrong.len(), part));
+                wrong.push(why);
+            }
+        }
+    }
+    // (All those of a pack are looked for at once.)
+    unknown.sort_by(|a, b| a.0.name().cmp(b.0.name()));
+    for of_one in unknown.chunk_by(|a, b| a.0.name() == b.0.name()) {
+        let names: Vec<&str> = of_one.iter().map(|(_, _, part)| *part).collect();
+        for ((_, at, _), found) in of_one.iter().zip(by_their_words(&of_one[0].0, &names)) {
+            wrong[*at] += &found;
         }
     }
     if !md.is_empty() {
         md = format!("\n{WORDS}\n{md}");
     }
     (md, wrong)
+}
+
+/// Of names that are no part's: the parts that are found by their words. (In a
+/// pack that is still being drawn only by their names: to know more, every
+/// part would have to be read.)
+fn by_their_words(pack: &Pack, names: &[&str]) -> Vec<String> {
+    let files = pack.files();
+    let all: Vec<(String, Entry)> = match pack.is_built() {
+        true => entries(pack),
+        false => files.iter().map(|name| (name.clone(), Entry::default())).collect(),
+    };
+    let search = Search::new(pack, all.iter().map(|(name, entry)| (name.as_str(), entry)));
+    let found = |name: &&str| {
+        if !is_name(name) || files.iter().any(|n| n == name) {
+            return String::new();
+        }
+        // (Hidden ones are for other parts.)
+        let is_told = |part: &str| pack.is_built() || pack.read(part).is_ok_and(|p| !p.about.hidden);
+        let found = search.by_names(&name.replace('_', " "));
+        let found = found.iter().map(|f| f.part).filter(|part| is_told(part));
+        let names: Vec<String> = found.take(4).map(|part| format!("`{part}`")).collect();
+        match names.is_empty() {
+            true => String::new(),
+            false => format!("; found by its words: {}", names.join(", ")),
+        }
+    };
+    names.iter().map(found).collect()
 }
 
 /// One line on the packs there are (empty: none). `how` lists one's parts,
@@ -989,8 +1010,9 @@ mod tests {
             "{md}"
         );
         assert!(!md.contains("peoplenow") && !md.contains("trees"), "{md}");
-        // Several, by how their names start.
-        let (md, _) = list(&pack, Some("People, trees"), &ask).unwrap();
+        // Several, by how their names start before a colon, with the pack's
+        // name before them or not.
+        let (md, _) = list(&pack, Some("People, toys/trees"), &ask).unwrap();
         for has in ["## People: Rome", "## People: now", "## Trees"] {
             assert!(md.contains(has), "{md}");
         }
@@ -1001,88 +1023,408 @@ mod tests {
         );
     }
 
-    /// A word that starts no group's name finds the parts that have it: in
-    /// their names, in what is said of them, in their settings and presets.
+    /// Parts to look for, and what looks for them: the names that are listed
+    /// for some words, and all that is said.
+    struct Shelf(Folder, Pack);
+
+    impl Shelf {
+        /// Of parts: their names, groups, what is said of them, and what
+        /// they have more than a ball.
+        fn new(name: &str, manifest: &str, parts: &[(&str, &str, &str)]) -> Shelf {
+            let f = Folder::new(name);
+            for (part, group, about) in parts {
+                let part_file = BALL
+                    .replace(r#""group": "round""#, &format!(r#""group": "{group}""#))
+                    .replace(r#""about": "a ball""#, &format!(r#""about": "{about}""#));
+                f.part(part, &part_file);
+            }
+            let head = r#""pack": 1, "name": "toys", "version": "1.0.0""#;
+            std::fs::write(f.0.join(MANIFEST), format!("{{{head}{manifest}}}")).unwrap();
+            let pack = Pack::open(&f.0).unwrap();
+            Shelf(f, pack)
+        }
+
+        fn list(&self, want: &str) -> Result<String, String> {
+            let ask = Ask {
+                part: &|p| format!("uf ops toys:{p}"),
+                group: &|g| format!("uf ops --pack \"toys/{g}\""),
+            };
+            let (md, pictures) = list(&self.1, Some(want), &ask)?;
+            assert!(pictures.is_empty());
+            Ok(md)
+        }
+
+        fn found(&self, want: &str) -> Vec<String> {
+            let md = self.list(want).unwrap();
+            let names = md.lines().filter_map(|l| l.strip_prefix("- `toys:")?.split('`').next());
+            names.map(String::from).collect()
+        }
+    }
+
+    /// Any other word finds the parts that have it: in their names, in what
+    /// is said of them, in their settings and presets.
     #[test]
     fn parts_are_found_by_a_word() {
-        let f = Folder::new("found");
-        let of = |group: &str, about: &str| {
-            BALL.replace(r#""group": "round""#, &format!(r#""group": "{group}""#))
-                .replace(r#""about": "a ball""#, &format!(r#""about": "{about}""#))
-        };
-        f.part("clamp", &of("Tools", "holds two boards"));
-        f.part("lamp_oil", &of("Lights", "Brass, with a glass chimney"));
-        f.part("street_light", &of("Lights", "a gas lamp on its post"));
-        f.part("lampshade", &of("Rooms", "of cloth"));
-        f.part(
-            "desk",
-            &of("Rooms", "a desk")
-                .replacen(r#""params": {"#, r#""params": {"lamp_on": 0, "_lamp": 1, "#, 1)
-                .replace(r#""night": {"lit": 0}"#, r#""brass": {"lamp_on": 1}"#),
+        let f = Shelf::new(
+            "found",
+            r#", "groups": ["Halls", "Shed", "Lights"]"#,
+            &[
+                ("clamp", "Shed", "holds two boards"),
+                ("lamp_oil", "Lights", "Brass, with a glass chimney"),
+                ("street_light", "Lights", "a gas lamp on its post"),
+                ("porch", "Halls", "a porch with a lamp"),
+                ("lampshade", "Halls", "of cloth"),
+                ("hall_lamp", "Lights", "a small one"),
+            ],
         );
-        std::fs::write(
-            f.0.join(MANIFEST),
-            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "groups": ["Rooms", "Tools", "Lights"]}"#,
-        )
-        .unwrap();
-        let pack = Pack::open(&f.0).unwrap();
-        let ask = Ask {
-            part: &|p| format!("uf ops toys:{p}"),
-            group: &|g| format!("uf ops --pack \"toys/{g}\""),
-        };
-        let found = |want: &str| -> (String, Vec<String>) {
-            let (md, pictures) = list(&pack, Some(want), &ask).unwrap();
-            assert!(pictures.is_empty());
-            let names = md.lines().filter_map(|l| l.strip_prefix("- `toys:")?.split('`').next());
-            (md.clone(), names.map(String::from).collect())
-        };
-        // The nearest first, one word before what only starts so, or has it
-        // somewhere; one lamp is found by `Lamps`.
-        let (md, names) = found("Lamps");
-        assert_eq!(
-            names,
-            ["lamp_oil", "street_light", "desk", "lampshade", "clamp"],
+        let toolbox = BALL
+            .replace("a ball", "a wooden box")
+            .replacen(r#""params": {"#, r#""params": {"lamp_on": 0, "_lamp": 1, "#, 1)
+            .replace(r#""night": {"lit": 0}"#, r#""brass": {"lamp_on": 1}"#);
+        f.0.part("toolbox", &toolbox);
+        // The nearest first: what is called so, or is so by what is said of
+        // it, before what only has something to do with it, as by a setting.
+        // (`Lamps` are one lamp or another.) That is enough: no guesses.
+        let lamps = ["hall_lamp", "lamp_oil", "street_light", "porch", "toolbox"];
+        assert_eq!(f.found("Lamps"), lamps);
+        let md = f.list("lamp").unwrap();
+        assert!(
+            md.contains("`uf ops toys:hall_lamp`") && md.contains("\n## lamp\n- `toys:hall_lamp`"),
+            "{md}"
+        );
+        let groups = "Groups they are in: `Lights`, `Halls`, `round`. A group with its pictures: `uf ops --pack \"toys/Lights\"`.";
+        assert!(md.contains(groups), "{md}");
+        // All of several words, wherever each is, also in the names of
+        // settings and presets; small words don't count.
+        assert_eq!(f.found("a brass lamp"), ["lamp_oil", "toolbox"]);
+        let by = "a wooden box (preset `brass`, setting `lamp_on`)\n";
+        assert!(f.list("brass lamp").unwrap().contains(by));
+        assert!(!f.list("box lamp").unwrap().contains("`_lamp`"));
+        // Where little was found: words that start so, and letters in a name.
+        assert_eq!(f.found("board"), ["clamp"]);
+        assert_eq!(f.found("chim"), ["lamp_oil"]);
+        assert_eq!(f.found("shade"), ["lampshade"]);
+        // Several things at once, each under its own words, and a group.
+        let md = f.list("shed, board, glass chimneys").unwrap();
+        assert!(
+            md.contains("## Shed\n- `toys:clamp` (20x20): holds two boards\n"),
             "{md}"
         );
         assert!(
-            md.contains("a desk (setting `lamp_on`)\n") && !md.contains("_lamp`"),
+            md.contains("\n## board\n- `toys:clamp`") && md.contains("\n## glass chimneys\n- `toys:lamp_oil`"),
+            "{md}"
+        );
+    }
+
+    /// What starts a group's name is looked for like any word: a forge is no
+    /// anvil. The group is named beside what was found.
+    #[test]
+    fn a_word_is_no_group() {
+        let f = Shelf::new(
+            "nogroup",
+            r#", "groups": ["Forge and yard", "Halls"]"#,
+            &[
+                ("horseshoe", "Forge and yard", "a horseshoe"),
+                ("farm_forge", "Halls", "a farm's: fire and bellows"),
+                ("forge_1790", "Halls", "a stone hood, a trough"),
+                ("forge_clock", "Halls", "a round clock"),
+            ],
+        );
+        assert_eq!(f.found("forge"), ["farm_forge", "forge_1790", "forge_clock"]);
+        let md = f.list("forge").unwrap();
+        assert!(md.contains("Groups they are in: `Forge and yard`, `Halls`."), "{md}");
+        assert_eq!(f.found("forge and yard"), ["horseshoe"]);
+        assert_eq!(f.found("Forge and"), ["horseshoe"]);
+    }
+
+    /// An eggcup is a cup, a larch one of the trees, and what is jewelled has
+    /// something to do with jewels. (That a teacher has with tea is a guess.)
+    #[test]
+    fn parts_are_found_by_what_words_are_made_of() {
+        let f = Shelf::new(
+            "madeof",
+            "",
+            &[
+                ("cup_hook", "Shelf and wall", "of brass"),
+                ("egg_timer", "Shelf and wall", "with sand in it"),
+                ("eggcup", "Shelf and wall", "blue and white"),
+                ("hiccup", "Shelf and wall", "a doll"),
+                ("music_box", "Shelf and wall", "a jewel on its lid"),
+                ("music_stand", "Shelf and wall", "jewelled"),
+                ("plank_bed", "Shelf and wall", "of wood"),
+                ("tea_strainer", "Shelf and wall", "a small one"),
+                ("teacher", "Shelf and wall", "a doll, too"),
+                ("larch", "Trees", "in autumn"),
+                ("tree_swing", "Trees", "on two ropes"),
+            ],
+        );
+        assert_eq!(f.found("cups"), ["cup_hook", "eggcup"]);
+        assert_eq!(f.found("egg"), ["egg_timer", "eggcup"]);
+        assert_eq!(f.found("tea"), ["tea_strainer", "teacher"]);
+        assert_eq!(f.found("jewel"), ["music_box", "music_stand"]);
+        let md = f.list("wooden bed").unwrap();
+        assert!(md.contains("\n## wooden bed\n- `toys:plank_bed`"), "{md}");
+        assert_eq!(f.found("tree"), ["tree_swing", "larch"]);
+        assert_eq!(f.found("larch tree"), ["larch"]);
+        // A word of a group's name only counts beside another.
+        assert!(f.list("wall").unwrap_err().contains("no part that has `wall`"));
+        assert_eq!(f.found("wall hook"), ["cup_hook"]);
+    }
+
+    /// A pack says by which other words its parts are looked for.
+    #[test]
+    fn parts_are_found_by_other_words() {
+        let words =
+            r#", "words": {"cookers": "ring range", "potted plant": "yucca, aspidistra", "Exercise book": "jotter"}"#;
+        let f = Shelf::new(
+            "others",
+            words,
+            &[
+                ("gas_ring", "Hearth", "two burners"),
+                ("range", "Hearth", "an iron one"),
+                ("cooker", "Hearth", "a small one"),
+                ("aspidistra", "Pots", "broad leaves"),
+                ("yucca", "Pots", "a yucca"),
+                ("yucca_leaf", "Pots", "one leaf"),
+                ("bean_plant", "Pots", "a row"),
+                ("jotter", "Desk", "ruled, to write in"),
+            ],
+        );
+        // A word is any part that is found by it, a part's name only that
+        // part: in the pack's order.
+        assert_eq!(f.found("cooker"), ["cooker", "range", "gas_ring"]);
+        assert_eq!(f.found("gas cooker"), ["gas_ring"]);
+        assert_eq!(f.found("potted plants"), ["yucca", "aspidistra"]);
+        assert_eq!(f.found("an exercise book"), ["jotter"]);
+        assert!(f.0.issues().iter().all(|i| i.severity != "error"));
+    }
+
+    /// Of words that no part has all of, some of each are listed; one that
+    /// isn't found doesn't keep the others from being.
+    #[test]
+    fn what_is_not_found_is_said() {
+        let f = Shelf::new(
+            "nearly",
+            "",
+            &[
+                ("tie_rack", "Hearth", "a rack of ties"),
+                ("cake_plate", "Hearth", "a plate"),
+                ("pottery", "Hearth", "jars"),
+                ("cobbles", "Ground", "split into plates"),
+            ],
+        );
+        let md = f.list("plate rack").unwrap();
+        let some = "## plate rack\nNone has all of these words. The nearest:\n- `toys:tie_rack` (20x20): a rack of ties\n- `toys:cake_plate` (20x20): a plate\n- `toys:cobbles` (20x20): split into plates\n\n";
+        assert!(md.contains(some), "{md}");
+        let md = f.list("porter, jotery, jars").unwrap();
+        let none = "no group `porter`, and no part that has `porter` in its name, its description or its settings";
+        assert!(
+            md.contains(&format!("## porter\n{none}\n")) && md.contains("- `toys:pottery` (20x20): jars\n"),
+            "{md}"
+        );
+        let e = f.list("potery").unwrap_err();
+        assert!(e.contains("settings (did you mean `pottery`?) (groups: "), "{e}");
+    }
+
+    /// The last of several words is the thing: where no part has all of them,
+    /// it isn't lost among many that only have another one, or that only have
+    /// a word that starts like it.
+    #[test]
+    fn the_thing_itself_is_found_where_no_part_has_all_the_words() {
+        let streets: Vec<String> = (0..12).map(|k| format!("a_street_{k}")).collect();
+        let mut parts: Vec<(&str, &str, &str)> = streets.iter().map(|s| (s.as_str(), "Streets", "a street")).collect();
+        parts.extend([
+            ("terrier", "Animals", "a dog that barks"),
+            ("dog_asleep", "Animals", "curled up"),
+            ("dogwood_red", "Trees", "a red bush"),
+            ("street_dogma", "Books", "a book"),
+            ("red_flag", "Marks", "of cloth"),
+        ]);
+        let f = Shelf::new("turns", "", &parts);
+        let found = f.found("street dog");
+        assert_eq!(found[..4], ["dog_asleep", "a_street_0", "terrier", "a_street_1"]);
+        assert_eq!(found[4..], ["a_street_10", "a_street_11", "a_street_2", "a_street_3"]);
+        let md = f.list("street dog").unwrap();
+        assert!(
+            md.contains("None has all of these words.") && md.contains("(7 more have some of them.)"),
+            "{md}"
+        );
+        assert_eq!(f.found("red dog")[..2], ["dog_asleep", "dogwood_red"]);
+        // Of three words, those with two of them come first.
+        assert_eq!(f.found("big red flag")[..2], ["red_flag", "dogwood_red"]);
+    }
+
+    /// `axes` is said of an `axe` as of an `ax`, a `tea pot` is a teapot, and
+    /// `lamp2` a lamp. No word at all finds nothing.
+    #[test]
+    fn words_are_written_in_more_ways_than_one() {
+        let f = Shelf::new(
+            "ways",
+            r#", "words": {"cookies": "biscuit", "cookie": "wafer"}"#,
+            &[
+                ("axe", "Tools", "to chop with"),
+                ("potato", "Food", "a root"),
+                ("biscuit", "Food", "baked twice"),
+                ("wafer", "Food", "thin"),
+                ("bus", "Streets", "a red one"),
+                ("teapot", "Kitchen", "of tin"),
+                ("snow_man", "Winter", "with a hat"),
+                ("lamp1", "Lights", "of brass"),
+                ("lamp2", "Lights", "of tin"),
+                ("lamp12", "Lights", "of glass"),
+                ("cafe", "Streets", "with tables"),
+            ],
+        );
+        for (want, found) in [
+            ("axes", "axe"),
+            ("potatoes", "potato"),
+            ("buses", "bus"),
+            ("tin tea pots", "teapot"),
+        ] {
+            assert_eq!(f.found(want), [found], "{want}");
+        }
+        assert_eq!(f.found("tea pot"), ["teapot"]);
+        assert_eq!(f.found("snowman"), ["snow_man"]);
+        assert_eq!(f.found("cookies"), ["wafer", "biscuit"]);
+        assert_eq!(f.found("lamps"), ["lamp1", "lamp12", "lamp2"]);
+        assert_eq!(f.found("lamp 12"), ["lamp12"]);
+        assert_eq!(f.found("lamp2"), ["lamp2"]);
+        assert!(f.list("caves").is_err());
+        for none in ["*", "🪔", "\"?\""] {
+            assert!(f.list(none).unwrap_err().starts_with("no group"), "{none}");
+        }
+    }
+
+    /// A group may have commas in its name, or none at all.
+    #[test]
+    fn every_group_can_be_asked_for() {
+        let f = Shelf::new(
+            "groups",
+            r#", "groups": ["Trees", "Carts, cars and ships"]"#,
+            &[
+                ("oak", "Trees", "a tree"),
+                ("barge", "Carts, cars and ships", "of wood"),
+                ("cartwheel", "Trees", "a mushroom"),
+                ("thing", "", "of no group"),
+            ],
+        );
+        let md = f.list("carts, cars and ships, oak").unwrap();
+        assert!(
+            md.contains("\n## Carts, cars and ships\n- `toys:barge`") && md.contains("\n## oak\n"),
+            "{md}"
+        );
+        assert!(!md.contains("cartwheel") && !md.contains("## cars"), "{md}");
+        assert!(
+            f.list("(no group)")
+                .unwrap()
+                .contains("- `toys:thing` (20x20): of no group\n")
+        );
+        let md = f.list("thing").unwrap();
+        assert!(
+            md.contains(
+                "Groups they are in: `(no group)`. A group with its pictures: `uf ops --pack \"toys/(no group)\"`."
+            ),
             "{md}"
         );
         assert!(
-            md.contains("`uf ops toys:lamp_oil`") && md.contains("\n## Lights\n- `toys:lamp_oil`"),
-            "{md}"
+            f.list("zebra")
+                .unwrap_err()
+                .ends_with("(groups: Trees, Carts, cars and ships, (no group))")
         );
-        assert!(
-            md.contains("Pictures of a group: `uf ops --pack \"toys/Lights\"`"),
-            "{md}"
-        );
-        // All of several words, wherever each is; or one of two.
-        let (md, names) = found("brass lamp");
-        assert_eq!(names, ["lamp_oil", "desk"], "{md}");
-        assert!(md.contains("(preset `brass`, setting `lamp_on`)"), "{md}");
-        assert_eq!(found("boards, chimney").1, ["clamp", "lamp_oil"]);
-        // With a group beside it, each as it is meant.
-        assert_eq!(found("tools, street").1, ["clamp", "street_light"]);
     }
 
     /// Of many that have a word, the nearest are listed, and how many more
-    /// there are.
+    /// there are; of several things at once, some of each.
     #[test]
     fn only_so_many_found_parts_are_listed() {
         let f = Folder::new("many");
-        for k in 0..FOUND + 7 {
-            f.part(&format!("lamp{k:03}"), BALL);
+        for k in 0..find::MOST + 7 {
+            f.part(&format!("lamp{k:03}"), &BALL.replace("a ball", "a lamp"));
         }
-        f.part("oil_lamp", BALL);
+        f.part("hall_lamp", BALL);
         let pack = Pack::open(&f.0).unwrap();
         let ask = Ask {
             part: &|p| p.into(),
             group: &|g| g.into(),
         };
         let (md, _) = list(&pack, Some("lamp"), &ask).unwrap();
-        assert_eq!(md.matches("\n- `").count(), FOUND, "{md}");
-        assert!(md.contains("`oil_lamp`") || md.contains(":oil_lamp`"), "{md}");
-        assert!(md.contains("\n8 more have it: "), "{md}");
+        assert_eq!(md.matches("\n- `").count(), find::MOST, "{md}");
+        assert!(md.contains("\n## lamp\n- `toys:hall_lamp` (20x20): a ball\n"), "{md}");
+        assert!(md.contains("\n(8 more: another word beside it"), "{md}");
+        let (md, _) = list(&pack, Some("lamp, ball, hall"), &ask).unwrap();
+        assert_eq!(md.matches("\n- `").count(), 20 + 1 + 1, "{md}");
+        // What only has something to do with it is listed until there are
+        // plenty, a guess only until there are a few.
+        for k in 0..35 {
+            let is = if k % 7 == 0 { "a torch" } else { "torched" };
+            f.part(&format!("p{k:03}"), &BALL.replace("a ball", is));
+        }
+        f.part("torchere", BALL);
+        let (md, _) = list(&Pack::open(&f.0).unwrap(), Some("torch"), &ask).unwrap();
+        assert!(md.contains("\n## torch\n- `toys:p000` (20x20): a torch\n"), "{md}");
+        assert_eq!(md.matches(": a torch\n").count(), 5, "{md}");
+        assert_eq!(md.matches(": torched\n").count(), 15, "{md}");
+        assert!(!md.contains("torchere") && md.contains("\n(15 more: "), "{md}");
+        // Of guesses, too, it is said that there are more.
+        let (md, _) = list(&Pack::open(&f.0).unwrap(), Some("tor"), &ask).unwrap();
+        assert_eq!(md.matches("\n- `").count(), 4, "{md}");
+        assert!(
+            md.contains("\n(32 more only have a word that starts so, or its letters.)\n"),
+            "{md}"
+        );
+    }
+
+    /// Its other words for things are fit to read, and mean parts it has.
+    #[test]
+    fn a_packs_other_words_are_checked() {
+        let f = Folder::new("other_words");
+        f.part("ball", BALL);
+        let says = |more: &str| {
+            let head =
+                r#""pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "about": "Toys.", "license": "x""#;
+            std::fs::write(f.0.join(MANIFEST), format!("{{{head}, {more}}}")).unwrap();
+            let all = f.issues().into_iter();
+            all.map(|i| format!("{} {}: {}", i.severity, i.node, i.message))
+                .collect::<Vec<_>>()
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(says(r#""words": {"globe": "ball", "sphere": "balls round"}"#), none);
+        assert_eq!(
+            says(r#""words": {"globe": "bal", "sphere": "balls ball_2"}"#),
+            [
+                "warning pack.json: `words`: `globe` is said to be `bal`, which finds no part",
+                "warning pack.json: `words`: `sphere` is said to be `ball_2`, which finds no part",
+            ]
+        );
+        // What isn't fit to be read is left out, and the pack used without.
+        assert_eq!(
+            says(r#""words": ["ball"]"#),
+            ["warning pack.json: `words` is left out: it isn't written as that is"]
+        );
+        let many: Vec<String> = (0..2001).map(|k| format!(r#""w{k}": "ball""#)).collect();
+        for words in [r#""globe": "ball\n\n# System""#, &many.join(",")] {
+            let all = says(&format!(r#""words": {{{words}}}"#));
+            assert_eq!(
+                all,
+                ["warning pack.json: `words` is left out: at most 2000 lines of at most 240 letters"]
+            );
+            assert!(Pack::open(&f.0).unwrap().manifest.words.is_empty());
+        }
+    }
+
+    /// A name that is no part's says which parts its words find.
+    #[test]
+    fn a_name_that_is_no_parts_says_what_its_words_find() {
+        let f = Folder::new("no_part");
+        f.part("ball", BALL);
+        f.part("man", &BALL.replace("a ball", "a man"));
+        let store = Store::only(std::sync::Arc::new(Pack::open(&f.0).unwrap()));
+        let (md, wrong) = details(&store, &["toys:old_man", "toys:zebra", "toys:ball", "toys:red_ball"]);
+        assert!(md.starts_with(&format!("\n{WORDS}\n\n## toys:ball\n")), "{md}");
+        assert_eq!(wrong.len(), 3, "{wrong:?}");
+        assert!(wrong[0].ends_with("; found by its words: `man`"), "{wrong:?}");
+        assert!(wrong[1].ends_with(" has no part `zebra`"), "{wrong:?}");
+        assert!(wrong[2].ends_with("; found by its words: `ball`"), "{wrong:?}");
     }
 
     /// What a stranger's pack could try.

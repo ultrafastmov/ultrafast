@@ -53,6 +53,8 @@ const MOST_PATH: usize = 1 << 20;
 const MOST_NAMES: usize = 300;
 pub(super) const MOST_PARTS: usize = 4_000;
 const MOST_NOTES: usize = 20;
+/// Other words that a pack's parts are looked for by.
+const MOST_WORDS: usize = 2_000;
 /// Letters in a line a pack says about itself.
 pub const LINE: usize = 240;
 
@@ -490,6 +492,25 @@ pub fn refused_pack(m: &Manifest) -> Option<String> {
         return Some(format!("more than {MOST_PARTS} parts, or {MOST_NAMES} groups"));
     }
     None
+}
+
+/// Leaves out of a manifest (`bytes`) the other words for its parts, where
+/// they aren't fit to be read: a pack that has something else by that name is
+/// a pack without them. What was left out, and why.
+pub(super) fn leave_out_unfit(m: &mut Manifest, bytes: &[u8]) -> Vec<String> {
+    let given: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    // (What had another shape was read as nothing.)
+    let odd = m.words.is_empty() && given.get("words").is_some_and(|v| *v != serde_json::json!({}));
+    let wordy = m.words.iter().any(|(k, v)| too_wordy(k) || too_wordy(v));
+    let why = match odd {
+        true => "it isn't written as that is".to_string(),
+        false if wordy || m.words.len() > MOST_WORDS => {
+            format!("at most {MOST_WORDS} lines of at most {LINE} letters")
+        }
+        false => return Vec::new(),
+    };
+    m.words.clear();
+    vec![format!("`words` is left out: {why}")]
 }
 
 /// What a pack's pictures are shown under, as a part to look at.
