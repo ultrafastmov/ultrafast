@@ -37,7 +37,7 @@ fn person() -> Json {
 
 /// A cup, held upright by its middle, 8 px over its foot; a hat for a head
 /// of 30 px; a stone that says nothing.
-fn parts() -> Json {
+pub(super) fn parts() -> Json {
     json!({
         "person": person(),
         "cup": {"output": "c", "nodes": {"c": art()}, "held": "cup",
@@ -52,12 +52,12 @@ fn parts() -> Json {
     })
 }
 
-fn stage(nodes: Json) -> Document {
+pub(super) fn stage(nodes: Json) -> Document {
     film(nodes, parts())
 }
 
 /// Where in the order they are drawn two pictures of `figure` are.
-fn order(flat: &Flat, figure: &str, a: &str, b: &str) -> std::cmp::Ordering {
+pub(super) fn order(flat: &Flat, figure: &str, a: &str, b: &str) -> std::cmp::Ordering {
     let mut all: Vec<NodeId> = Vec::new();
     let mut at = figure.to_string();
     // (The top of a chain first.)

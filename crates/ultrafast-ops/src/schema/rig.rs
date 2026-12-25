@@ -201,7 +201,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "slot",
                 "text",
                 "",
-                "no bone but a place among them, for what the figure has: what is stuck to these points of it (`\"grip_near hand_near\"`: names of the component's points, or bones) is drawn here, over the items before it and under those after, however far from the figure it is in the film's own layers; its `source`, when it has one, is drawn here too (`\"$holds\"`: what the component is given), and is stuck there by itself: by its `grip` in a hand, else by its point of the slot's own name",
+                "no bone but a place among them, for what the figure has: what is stuck to these points of it (`\"grip_near hand_near\"`: names of the component's points, or bones) is drawn here, over the items before it and under those after, however far from the figure it is in the film's own layers (what the film cuts something out by, or itself cuts, blends, blurs, tints or fades, stays where it is in those); its `source`, when it has one, is drawn here too (`\"$holds\"`: what the component is given), and is stuck there by itself: by its `grip` in a hand, else by its point of the slot's own name",
             ),
             (
                 "bend",

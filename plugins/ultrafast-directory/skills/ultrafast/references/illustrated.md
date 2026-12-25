@@ -166,7 +166,9 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
 - `"to": "man.hand_near"` in `snap` gives it to a hand. A figure that is a
   component takes it better as an input, drawn in its own place under the
   fingers: a bone `{ "id": "in_near", "slot": "hand_near", "source": "$holds" }`
-  just before the hand's.
+  just before the hand's. What is stuck to that point is drawn there too, not
+  in your layers. A shape you cut by, and what you blend, blur, tint or fade by
+  itself, stays in those.
 - The figure's setting called `cup_near` (`pen_near`, `tool_far`) is 1 while it
   has such a thing: a `with` or a pose on it closes the fingers the right way.
 

@@ -11,6 +11,17 @@ use ultrafast_graph::{Document, Format, Item, KeySpace, Node, NodeId, Param, Tim
 /// Ops this expands.
 pub const OPS: &[&str] = &["scene2d", "camera2d"];
 
+/// End the ids of what a camera lays over a layer for how far away it is: air,
+/// and the softness of what is out of focus.
+const HAZE: &str = "/__haze";
+const SOFT: &str = "/__soft";
+
+/// Whether a node is one of those: what stands at another depth has that
+/// one's.
+pub(crate) fn is_of_depth(id: &str) -> bool {
+    id.ends_with(HAZE) || id.ends_with(SOFT)
+}
+
 pub fn used_by(doc: &Document) -> bool {
     doc.nodes.values().any(|n| OPS.contains(&n.op.as_str()))
 }
@@ -259,7 +270,7 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
                     [("source", top)],
                 );
                 r.timing = clock;
-                top = format!("{named}/__haze");
+                top = format!("{named}{HAZE}");
                 out.insert(top.clone(), r);
             }
         }
@@ -271,7 +282,7 @@ fn camera(id: &str, n: &Node, nodes: &BTreeMap<NodeId, Node>, fmt: &Format) -> R
         if radius[0] != Param::Number(0.0) && !fixed {
             let mut b = node("blur", [("radius", radius[0].clone())], [("source", top)]);
             b.timing = clock;
-            top = format!("{named}/__soft");
+            top = format!("{named}{SOFT}");
             out.insert(top.clone(), b);
         }
         shown.push((top, mode(item).to_string()));

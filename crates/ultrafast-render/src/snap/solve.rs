@@ -101,6 +101,8 @@ pub(crate) struct Held {
     pub side: f64,
     /// It is had by its grip.
     pub gripped: bool,
+    /// It is in a slot that is for it: a hat on a head, by its `head`.
+    pub worn: bool,
     /// Whether it is seen mirrored from when it is taken.
     mirrored: OnceLock<bool>,
     /// Where it has what it moves when it lets go.
@@ -134,6 +136,7 @@ impl Held {
             slot: false,
             aside: 0.0,
             gripped: false,
+            worn: false,
             eases: false,
             tips: None,
             upright: false,
@@ -1143,11 +1146,19 @@ impl Motion for Handy {
     }
 }
 
-/// Where a thing that slots of figures show is drawn: in the one hold `slot`
-/// is stuck to, or (none) in its own place, at no size while it is not there.
+/// One of the places a thing that slots of figures show is drawn in.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Place {
+    /// The slot that a hold has it in.
+    Slot(usize),
+    /// Its own; there while these holds have it in a slot, too.
+    Own(Vec<usize>),
+}
+
+/// Where a thing is drawn in one of those: at no size while it is not there.
 struct Shown {
     cell: Arc<Cell>,
-    slot: Option<usize>,
+    place: Place,
 }
 
 impl Motion for Shown {
@@ -1156,9 +1167,10 @@ impl Motion for Shown {
             return self.cell.rest.clone();
         };
         let when = s.when(t);
-        match (self.slot, s.in_slot(when)) {
-            (None, None) => s.at(t),
-            (Some(i), Some(k)) if i == k => numbers(s.within(i, when)),
+        match (&self.place, s.in_slot(when)) {
+            (Place::Own(_), None) => s.at(t),
+            (Place::Own(too), Some(k)) if too.contains(&k) => s.at(t),
+            (Place::Slot(i), Some(k)) if *i == k => numbers(s.within(k, when)),
             _ => numbers(Affine::scale(0.0, 0.0)),
         }
     }
@@ -1229,12 +1241,12 @@ impl Motion for Hangs {
     }
 }
 
-/// The params of a transform over a thing that slots show: in slot `slot`, or
-/// in its own place.
-pub(crate) fn shown(cell: &Arc<Cell>, slot: Option<usize>) -> Vec<(String, Param)> {
+/// The params of a transform over a thing that slots show, for it in one of its
+/// places.
+pub(crate) fn shown(cell: &Arc<Cell>, place: Place) -> Vec<(String, Param)> {
     let motion = Shown {
         cell: cell.clone(),
-        slot,
+        place,
     };
     let still = cell.solved.get().is_some_and(|s| !s.changes());
     let of = |from: usize, len: usize, numbers: &Numbered| match numbers {

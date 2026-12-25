@@ -676,7 +676,10 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
             .filter(|f| counts(f))
             .map(|f| When::at(fmt.time_of(*f)))
             .collect();
-        out.extend(in_front(laid, &pair, l, &held));
+        // (In a slot of its figure it is behind the body too.)
+        if !solved.holds.iter().any(|h| h.slot && h.hold.id == l.hold.id) {
+            out.extend(in_front(laid, &pair, l, &held));
+        }
     }
     out
 }
@@ -690,8 +693,7 @@ fn in_front(laid: &Laid, pair: &Pair, l: &Line, held: &[When]) -> Option<Problem
     };
     let scene = laid.scene;
     let rig = scene.rig(bone.graph, &bone.rig_id)?;
-    // (In a place of its own among what the figure draws it is behind too.)
-    if l.slot.is_some() || !rig.behind_body(bone.bone) {
+    if !rig.behind_body(bone.bone) {
         return None;
     }
     let over = |w: &Way| laid.drawn_over(&pair.me, w.mine, other, w.beside.way);

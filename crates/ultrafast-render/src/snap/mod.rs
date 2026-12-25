@@ -30,7 +30,8 @@ mod tests;
 use crate::looks::{clear, node};
 use crate::schema::{self, may_name};
 use places::{Beside, Laid, P, Point, Scene, Spot, When};
-use solve::{Held, Moves, Numbers, Solved, Touching, Windows};
+use solve::{Held, Moves, Numbers, Place, Solved, Touching, Windows};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -317,6 +318,16 @@ struct Mover {
     amount: Option<Param>,
 }
 
+impl Mover {
+    /// Of a drawing: the node, laid out, that stands for it in the slot that
+    /// the line of `hold` puts it in, when it has one.
+    fn slot(&self, scene: &Scene, hold: &Hold) -> Option<NodeId> {
+        let line = self.lines.iter().find(|l| l.hold.id == hold.id)?;
+        let slot = line.slot.as_ref()?;
+        Some(format!("{}{}", scene.graphs[slot.graph].prefix, slot.holds()))
+    }
+}
+
 /// A line, and the graph it is read in.
 #[derive(Clone)]
 struct Line {
@@ -347,6 +358,13 @@ impl Slot {
     /// until that is laid out.
     fn holds(&self) -> NodeId {
         format!("{}/__slot{}", self.rig, self.item)
+    }
+
+    /// Whether what has a point of this name goes there by that: a hat by its
+    /// `head`.
+    fn is_for(&self, scene: &Scene, point: &str) -> bool {
+        let rig = scene.node(self.graph, &self.rig);
+        rig.is_some_and(|n| slot_names(&n.items[self.item]).any(|name| name == point))
     }
 
     /// The slot of what is stuck to `part` of node `id` in graph `g`, however
@@ -1046,7 +1064,9 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     let mut still: Vec<(NodeId, Vec<f64>)> = Vec::new();
     let mut films: Vec<NodeId> = Vec::new();
     let mut lost: Vec<usize> = Vec::new();
+    let mut apart: BTreeMap<NodeId, Apart> = BTreeMap::new();
     {
+        let mut figures: Figures = HashMap::new();
         let held = held_things(holds);
         let laid = Laid::of(&holds.scene, flat, held);
         let handy: BTreeMap<&str, Arc<Shared>> = holds.movers.iter().flat_map(|m| handy(&holds.scene, m)).collect();
@@ -1055,13 +1075,15 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
             if m.kind == Kind::Drawing {
                 films.push(me.clone());
             }
-            let Some(solved) = solve(&laid, m, &me, (&handy, &holds.tips), &mut problems) else {
+            let Some(mut solved) = solve(&laid, m, &me, (&handy, &holds.tips), &mut problems) else {
                 lost.extend((laid.seen(&me) > 0).then_some(at));
                 continue;
             };
-            if m.kind == Kind::Drawing && !solved.changes() {
+            let more = in_its_place(&laid, m, &me, &mut solved, &mut figures);
+            if m.kind == Kind::Drawing && !solved.changes() && !solved.holds.iter().any(|h| h.slot) {
                 still.push((me.clone(), solved.at(0.0)));
             }
+            apart.insert(me, more);
             let _ = m.numbers.cell.solved.set(solved);
         }
         // (What no line of counts for is known now, too: asked for as if it
@@ -1080,7 +1102,7 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
         flat.chains.remove(&id);
     }
     if !holds.inspect {
-        in_slots(flat, holds);
+        in_slots(flat, holds, &apart);
     }
     for (id, v) in still {
         if let Some(n) = flat.doc.nodes.get_mut(&id) {
@@ -1095,10 +1117,43 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     holds.lost = lost;
 }
 
+/// What reads a thing that is in slots, and goes on seeing it in its own place
+/// while these holds have it there.
+type Apart = BTreeMap<NodeId, Vec<usize>>;
+
+/// The pictures figures are in, by a place among their own drawings, for things
+/// in a graph.
+type Figures = HashMap<(NodeId, usize), Option<places::Within>>;
+
+/// Settles which holds have a thing (`me`) in a slot of its figure: only where
+/// it looks there as it does in its own place, but for what it is over and
+/// under. One the film cuts something out by, blends or fades stays where the
+/// film has it.
+fn in_its_place(laid: &Laid, m: &Mover, me: &str, solved: &mut Solved, figures: &mut Figures) -> Apart {
+    let mut apart = Apart::new();
+    let list = m.lines.first().map_or(&[][..], |l| &laid.scene.graphs[l.graph].chain);
+    for (i, h) in solved.holds.iter_mut().enumerate().filter(|(_, h)| h.slot) {
+        let figure = m.slot(laid.scene, &h.hold).and_then(|there| {
+            let of = |(there, g): &(NodeId, usize)| laid.within(there, *g);
+            figures.entry((there, m.graph)).or_insert_with_key(of).as_ref()
+        });
+        let when = LazyCell::new(|| places::moments(&h.hold, list, &laid.scene.doc.format));
+        let had = h.gripped || h.worn;
+        let all = figure.map_or(Vec::new(), |f| laid.readers_beside((m.graph, me), had, f, &when));
+        h.slot = all.iter().any(|(_, same)| *same);
+        for (r, _) in all.into_iter().filter(|(_, same)| h.slot && !same) {
+            apart.entry(r.clone()).or_default().push(i);
+        }
+    }
+    apart
+}
+
 /// Shows things in the slots of the figures they are stuck to, and not in
 /// their own places meanwhile. (What is worked out from them goes on as if
-/// they were in those: they are seen in the same place.)
-fn in_slots(flat: &mut Flat, holds: &Holds) {
+/// they were in those: they are seen in the same place.) What `apart` has for
+/// one reads it in its own place all the same: a shadow it throws, a mask it is
+/// the shape of as well.
+fn in_slots(flat: &mut Flat, holds: &Holds, apart: &BTreeMap<NodeId, Apart>) {
     let mut there: BTreeMap<NodeId, Vec<(NodeId, Vec<(String, Param)>)>> = BTreeMap::new();
     for m in holds.movers.iter().filter(|m| m.kind == Kind::Drawing) {
         let Some(solved) = m.numbers.cell.solved.get() else {
@@ -1112,20 +1167,36 @@ fn in_slots(flat: &mut Flat, holds: &Holds) {
             continue;
         };
         for (i, h) in solved.holds.iter().enumerate().filter(|(_, h)| h.slot) {
-            let slot = m
-                .lines
-                .iter()
-                .find(|l| l.hold.id == h.hold.id)
-                .and_then(|l| l.slot.as_ref());
-            let Some(slot) = slot else { continue };
-            let id = format!("{}{}", holds.scene.graphs[slot.graph].prefix, slot.holds());
+            let Some(id) = m.slot(&holds.scene, &h.hold) else {
+                continue;
+            };
             there
                 .entry(id)
                 .or_default()
-                .push((source.clone(), solve::shown(&m.numbers.cell, Some(i))));
+                .push((source.clone(), solve::shown(&m.numbers.cell, Place::Slot(i))));
         }
-        if let Some(n) = flat.doc.nodes.get_mut(&own) {
-            n.params.extend(solve::shown(&m.numbers.cell, None));
+        let mut copies: BTreeMap<&Vec<usize>, NodeId> = BTreeMap::new();
+        for (r, holds) in apart.get(&own).into_iter().flatten() {
+            let next = format!("{own}/__apart{}", copies.len());
+            let copy = copies.entry(holds).or_insert(next);
+            let inputs = flat
+                .doc
+                .nodes
+                .get_mut(r)
+                .into_iter()
+                .flat_map(|n| n.inputs.values_mut());
+            inputs.filter(|s| **s == own).for_each(|s| *s = copy.clone());
+        }
+        let copies = copies.into_iter().map(|(holds, id)| (id, Place::Own(holds.clone())));
+        for (id, place) in copies
+            .chain([(own.clone(), Place::Own(Vec::new()))])
+            .collect::<Vec<_>>()
+        {
+            let Some(mut n) = flat.doc.nodes.get(&own).cloned() else {
+                continue;
+            };
+            n.params.extend(solve::shown(&m.numbers.cell, place));
+            flat.doc.nodes.insert(id, n);
         }
     }
     for (id, things) in there {
@@ -1406,6 +1477,7 @@ fn solve(
         };
         let mut held = Held::new(hold, beside, to, by);
         held.slot = line.slot.is_some();
+        held.worn = matches!((&line.part, &line.slot), (Part::Point(p), Some(slot)) if slot.is_for(scene, p));
         let grip = matches!(&line.part, Part::Point(p) if sided(p).0 == GRIP);
         held.gripped = grip;
         let on = match &line.hold.to {

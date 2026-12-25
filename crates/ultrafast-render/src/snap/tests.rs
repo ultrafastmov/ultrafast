@@ -1,6 +1,7 @@
 //! Scenes with things stuck in them, laid out without a GPU. Where a point
 //! lands is worked out here from the transforms that are drawn, on their own.
 
+mod apart;
 mod held;
 mod trips;
 

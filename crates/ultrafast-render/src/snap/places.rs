@@ -733,6 +733,27 @@ fn loses(op: &str) -> bool {
     )
 }
 
+/// How much of something one way up shows, and in what light: the clocks whose
+/// windows must be open and the opacities that fade it, each by a node that has
+/// it.
+#[derive(Clone, Default)]
+struct Through {
+    open: Vec<usize>,
+    fades: Vec<usize>,
+    light: u8,
+}
+
+/// The kinds of light that has: a `toon`'s or a `relight`'s, one drawn over it,
+/// and (which makes it another color) a grade of its own; and what a room does
+/// to one of its layers: a waterline, a window.
+const LIT: u8 = 1;
+const SHADED: u8 = 2;
+const COLORED: u8 = 4;
+const CUT: u8 = 8;
+
+/// The pictures a figure is in as it is drawn, and the ways up to each.
+pub(crate) struct Within(HashMap<usize, Vec<Through>>);
+
 /// A film laid out, and how each of its nodes is seen.
 pub(crate) struct Laid<'a> {
     pub scene: &'a Scene,
@@ -785,6 +806,12 @@ struct Route {
     fades: Vec<(Param, Vec<Timing>)>,
 }
 
+/// How faded something may be and still not be seen.
+const SEEN: f64 = 0.02;
+
+/// The moments something counts at, worked out when they are asked for.
+pub(crate) type Moments<'m> = &'m dyn std::ops::Deref<Target = Vec<When>>;
+
 /// When things are seen at once: the routes of each.
 pub(crate) struct Shows(Vec<Vec<Route>>);
 
@@ -794,7 +821,7 @@ impl Shows {
         let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
         let shows = |(p, clock): &(Param, Vec<Timing>)| {
             let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
-            v.is_none_or(|v| v > 0.02)
+            v.is_none_or(|v| v > SEEN)
         };
         let seen = |r: &Route| r.open.iter().all(open) && r.fades.iter().all(shows);
         self.0.iter().all(|routes| routes.iter().any(seen))
@@ -903,6 +930,210 @@ impl<'a> Laid<'a> {
         laid
     }
 
+    /// The nodes that read a node.
+    fn readers(&self, i: usize) -> BTreeSet<usize> {
+        let first = self.ways[i].iter().filter_map(|w| w.via);
+        let more = self.also[i].iter().map(|(_, from)| *from);
+        first.chain(more).map(|(r, _)| r).collect()
+    }
+
+    /// How something that the node `s` shows `by` is seen in the one `r` that
+    /// reads it, when that has it as it is: among other layers, moved, faded or
+    /// lit. (A mask, a blend or a blur makes something else of it: None, or
+    /// what one of a `room` around it counts as.)
+    fn seen_in(&self, r: usize, s: usize, by: &Through, room: &dyn Fn() -> Option<u8>) -> Option<Through> {
+        let (id, n) = (self.ids[r], &self.flat.doc.nodes[self.ids[r]]);
+        let mut by = by.clone();
+        if let Some(clock) = self.window_on(r, s)
+            && !by.open.iter().any(|k| self.window(*k) == Some(clock))
+        {
+            by.open.push(r);
+        }
+        // (What stands at another depth has the air and the softness of that.)
+        if crate::camera2d::is_of_depth(id) {
+            return Some(by);
+        }
+        let on = |port: &str| n.inputs.get(port) == Some(self.ids[s]);
+        let word = |name: &str, usual: &'static str| match n.params.get(name) {
+            Some(Param::Text(t)) => t.clone(),
+            _ => usual.to_string(),
+        };
+        // (One color over all of it is a grade.)
+        let laid = || match n.inputs.get("fg").and_then(|fg| self.flat.doc.nodes.get(fg)) {
+            Some(fg) if fg.op != "solid" => SHADED,
+            _ => COLORED,
+        };
+        by.light |= match n.op.as_str() {
+            "over" | "transform" | "opacity" => 0,
+            "toon" | "relight" => LIT,
+            "blend" if on("bg") => laid(),
+            "blend" if word("mode", "normal") == "normal" => 0,
+            "composite" => match word("operator", "over").as_str() {
+                "over" => 0,
+                "multiply" | "atop" if on("bg") => laid(),
+                _ => return None,
+            },
+            "adjust" | "levels" | "lut" | "tint" | "color_matrix" | "invert" => COLORED,
+            "mask" | "crop" | "blur" if on("source") => room()?,
+            _ => return None,
+        };
+        if fades(n, Some(self.ids[s])) && !matches!(n.params.get("opacity"), None | Some(Param::Number(1.0))) {
+            by.fades.push(r);
+        }
+        Some(by)
+    }
+
+    /// Whether two ways are open at the same times.
+    fn same_clocks(&self, a: &Through, b: &Through) -> bool {
+        let known = |k: &usize| b.open.iter().any(|j| self.window(*j) == self.window(*k));
+        a.open.len() == b.open.len() && a.open.iter().all(known)
+    }
+
+    /// Notes a way that leads to a node; false when one like it is known.
+    fn is_new(&self, ways: &mut Vec<Through>, by: &Through) -> bool {
+        let like = |w: &Through| (w.light, &w.fades) == (by.light, &by.fades) && self.same_clocks(w, by);
+        let new = ways.len() < ROUTES && !ways.iter().any(like);
+        if new {
+            ways.push(by.clone());
+        }
+        new
+    }
+
+    /// The pictures a figure is in, by a place `there` among its own drawings,
+    /// for a thing in graph `g`. None when nothing shows that.
+    pub fn within(&self, there: &str, g: usize) -> Option<Within> {
+        let mut whole = HashMap::new();
+        let mut ahead = vec![(*self.index.get(there)?, Through::default())];
+        while let Some((s, by)) = ahead.pop() {
+            for r in self.readers(s) {
+                // (What the figure does to itself it does to all it has.)
+                let room = || {
+                    self.room(r, g)
+                        .map(|room| if there.starts_with(room) { 0 } else { CUT })
+                };
+                let by = self.seen_in(r, s, &by, &room);
+                ahead.extend(
+                    by.filter(|by| self.is_new(whole.entry(r).or_default(), by))
+                        .map(|by| (r, by)),
+                );
+            }
+        }
+        Some(Within(whole))
+    }
+
+    /// How the ids begin of what the node `r` is part of, when that is
+    /// something else in graph `g` or in one around it (a room, that things and
+    /// people are given to), not one of the nodes there.
+    fn room(&self, r: usize, g: usize) -> Option<&str> {
+        let id = self.ids[r].as_str();
+        let up = |g: &usize| self.scene.graphs[*g].of.as_ref().map(|(up, _)| *up);
+        let own = std::iter::successors(Some(g), up).find(|g| id.starts_with(&self.scene.graphs[*g].prefix))?;
+        let from = self.scene.graphs[own].prefix.len();
+        let ends = id[from..].match_indices('/').map(|(i, _)| from + i);
+        let end = ends
+            .into_iter()
+            .find(|end| self.scene.inside(own, &id[from..*end]).is_some())?;
+        Some(&id[..=end])
+    }
+
+    /// The nodes that read a thing stuck to a figure, and whether each shows it
+    /// as it would be seen among that figure's own drawings, but for what it is
+    /// over and under and for a light on the figure. `g`: the graph the thing is
+    /// in. `had`: a hand has it by its grip, a head by its `head`. `when`: the
+    /// moments it is stuck there.
+    pub fn readers_beside(
+        &self,
+        (g, me): (usize, &str),
+        had: bool,
+        figure: &Within,
+        when: Moments,
+    ) -> Vec<(&'a NodeId, bool)> {
+        let Some(&me) = self.index.get(me) else {
+            return Vec::new();
+        };
+        // The ways up from each, to where the figure is seen.
+        let ways = |first: usize| {
+            let mut found: Vec<(Through, &[Through])> = Vec::new();
+            let mut seen: HashMap<usize, Vec<Through>> = HashMap::new();
+            let mut ahead = vec![(me, first, Through::default())];
+            while let Some((s, r, by)) = ahead.pop() {
+                // (Of a layer of the room that who has it is in, too.)
+                let room = || {
+                    let room = self.room(r, g).filter(|_| had)?;
+                    figure.0.keys().any(|k| self.ids[*k].starts_with(room)).then_some(CUT)
+                };
+                let faded = by.fades.len();
+                let Some(mut by) = self.seen_in(r, s, &by, &room) else {
+                    continue;
+                };
+                // (How that room shows its own layer stays behind with it.)
+                if room().is_some() {
+                    by.fades.truncate(faded);
+                }
+                if let Some(there) = figure.0.get(&r) {
+                    found.push((by, there));
+                } else if self.is_new(seen.entry(r).or_default(), &by) {
+                    ahead.extend(self.readers(r).into_iter().map(|up| (r, up, by.clone())));
+                }
+            }
+            found
+        };
+        let all = self.readers(me).into_iter().map(|r| (r, ways(r)));
+        let all: Vec<_> = all.map(|(r, w)| (r, self.seen_alike(me, &w, had, when), w)).collect();
+        // (By day by one of them, by night by another.)
+        let any = all.iter().any(|(_, alike, _)| *alike);
+        let ways: Vec<_> = all.iter().flat_map(|(.., w)| w.iter().cloned()).collect();
+        let together = !any && self.seen_alike(me, &ways, had, when);
+        let same = |(r, alike, w): (usize, bool, Vec<_>)| (self.ids[r], alike || together && !w.is_empty());
+        all.into_iter().map(same).collect()
+    }
+
+    /// Whether a thing (`me`) is seen by the first of each of `ways` as much as
+    /// the figure it is stuck to is by the second, whenever both could be. A
+    /// color that only one of them has tells them apart, and a light that the
+    /// thing has alone, which it would lose there. What is held or worn (`had`)
+    /// goes by who has it: it has their light, is seen when they are, and has
+    /// left the layer of the room it was in for theirs.
+    fn seen_alike(&self, me: usize, ways: &[(Through, &[Through])], had: bool, when: Moments) -> bool {
+        let fits = |by: &Through, f: &Through| {
+            (had || by.light & !f.light == 0 && f.light & CUT == 0) && (by.light ^ f.light) & COLORED == 0
+        };
+        let both = |(by, there): &'_ (Through, &[Through])| -> Vec<(Through, Through)> {
+            let there = there.iter().filter(|f| fits(by, f));
+            there.map(|f| (by.clone(), f.clone())).collect()
+        };
+        let ways: Vec<(Through, Through)> = ways.iter().flat_map(both).collect();
+        let full = |(by, f): &(Through, Through)| by.fades.is_empty() && f.fades.is_empty() && self.same_clocks(by, f);
+        if ways.iter().any(full) {
+            return true;
+        }
+        let open = |clock: Option<&Vec<Timing>>, at: &When| {
+            clock.is_none_or(|c| ultrafast_graph::resolve_chain(c, at.frame).is_some())
+        };
+        let much = |way: &Through, at: &When| {
+            let faded = |k: &usize| {
+                let clock = self.flat.chains.get(self.ids[*k]).map_or(&[][..], |c| c);
+                let p = &self.flat.doc.nodes[self.ids[*k]].params["opacity"];
+                let v = p.eval(local(clock, at.t)).and_then(|v| v.first().copied());
+                v.unwrap_or(1.0).clamp(0.0, 1.0)
+            };
+            match way.open.iter().all(|k| open(self.window(*k), at)) {
+                true => way.fades.iter().map(faded).product(),
+                false => 0.0,
+            }
+        };
+        let mut seen = false;
+        for at in when.iter().filter(|at| open(self.window(me), at)) {
+            let thing = ways.iter().map(|(by, _)| much(by, at)).fold(0.0, f64::max);
+            let figure = ways.iter().map(|(_, f)| much(f, at)).fold(0.0, f64::max);
+            if figure - thing > SEEN || !had && thing - figure > SEEN {
+                return false;
+            }
+            seen |= figure > SEEN;
+        }
+        seen
+    }
+
     /// How many ways a node is seen (none: not in the picture).
     pub fn seen(&self, id: &str) -> usize {
         self.index.get(id).map_or(0, |i| self.ways[*i].len())
@@ -919,25 +1150,30 @@ impl<'a> Laid<'a> {
 
     /// The same by one route.
     fn open(&self, path: &[(usize, usize)]) -> Vec<Vec<Timing>> {
-        let windowed = |r: &NodeId| {
-            // (What holds a thing is on the film's clock, and shown by the
-            // thing's.)
-            let chain = match self.holders.contains(r) {
-                true => self.flat.chains.get(self.flat.doc.nodes[r].inputs.get("source")?)?,
-                false => self.flat.chains.get(r)?,
-            };
-            chain.iter().any(Timing::has_window).then(|| chain.clone())
+        let over = path.windows(2).filter_map(|w| self.window_on(w[0].0, w[1].0));
+        let me = path.last().and_then(|(i, _)| self.window(*i));
+        over.chain(me).cloned().collect()
+    }
+
+    /// The clock of a node, when it has a window.
+    fn window(&self, i: usize) -> Option<&Vec<Timing>> {
+        let r = self.ids[i];
+        // (What holds a thing is on the film's clock, and shown by the
+        // thing's.)
+        let chain = match self.holders.contains(r) {
+            true => self.flat.chains.get(self.flat.doc.nodes[r].inputs.get("source")?)?,
+            false => self.flat.chains.get(r)?,
         };
-        let over = path.windows(2).filter_map(|w| {
-            let (r, s) = (self.ids[w[0].0], self.ids[w[1].0]);
-            // (Closed, a composite shows what it is over, and an effect what
-            // it is on.)
-            let inputs = &self.flat.doc.nodes[r].inputs;
-            let through = ["bg", "a", "source"].iter().find_map(|p| inputs.get(*p));
-            windowed(r).filter(|_| through != Some(s))
-        });
-        let me = path.last().and_then(|(i, _)| windowed(self.ids[*i]));
-        over.chain(me).collect()
+        chain.iter().any(Timing::has_window).then_some(chain)
+    }
+
+    /// The same, when the node `r` shows the one `s` that it reads only while
+    /// that is open. (Closed, a composite shows what it is over, and an effect
+    /// what it is on.)
+    fn window_on(&self, r: usize, s: usize) -> Option<&Vec<Timing>> {
+        let inputs = &self.flat.doc.nodes[self.ids[r]].inputs;
+        let through = ["bg", "a", "source"].iter().find_map(|p| inputs.get(*p));
+        self.window(r).filter(|_| through != Some(self.ids[s]))
     }
 
     /// When things are seen at once, each by one of its ways: by any of the
