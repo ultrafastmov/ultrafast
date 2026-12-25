@@ -363,7 +363,23 @@ pub fn with_holds(doc: &Document) -> Option<Document> {
     let events: Vec<Event> = (0..graphs.len())
         .flat_map(|k| rigs[k].events(doc, k, &graphs))
         .collect();
+    let given = handed(&graphs, &rigs, &events);
     let mut out = doc.clone();
+    let mut fewer = false;
+    for (k, id, act) in given {
+        let nodes = match graphs[k].component {
+            None => Some(&mut out.nodes),
+            Some(name) => out.components.get_mut(name).map(|c| &mut c.nodes),
+        };
+        if let Some(n) = nodes.and_then(|nodes| nodes.get_mut(id)) {
+            let had = n.items.len();
+            leave_out(n, |name| name == act);
+            fewer |= n.items.len() < had;
+        }
+    }
+    if fewer {
+        return with_holds(&out).or(Some(out));
+    }
     for (k, g) in graphs.iter().enumerate() {
         let settings = g.component.and_then(|c| doc.components.get(c)).map(|c| &c.params);
         let more = rigs[k].changed(g, k, &events, settings);
@@ -377,6 +393,57 @@ pub fn with_holds(doc: &Document) -> Option<Document> {
         nodes.extend(more);
     }
     Some(out)
+}
+
+/// What figures say too much of to hand something over: the graph, the figure
+/// and the act. Who takes a thing out of a hand comes for it there; held out
+/// to the taker's own hand besides, each would wait for the other.
+fn handed<'a>(graphs: &[Graph], rigs: &'a [Rigs], events: &[Event]) -> Vec<(usize, &'a str, &'a str)> {
+    /// Seconds after something was to be put in a hand in which that takes it.
+    const SOON: f64 = 1.0;
+    let mut out = Vec::new();
+    for (k, g) in graphs.iter().enumerate() {
+        for (id, n, rig) in &rigs[k].of {
+            for a in (rig.acts.iter()).filter(|a| matches!(a.does, Does::Bring | Does::PutDown) && !a.touches) {
+                let Some(to) = a.named.as_deref() else { continue };
+                let Some((_, (prefix, them))) = thing(g, graphs, to) else {
+                    continue;
+                };
+                let name = to.rsplit_once('\u{1}').map_or(to, |(_, name)| name);
+                if let Some((_, point)) = name.rsplit_once(['.', '#'])
+                    && !["hand", "finger", "pen", "grip"].contains(&used::sided(point).0)
+                {
+                    continue;
+                }
+                let has = |e: &&Event| {
+                    let hand = (0..2).any(|s| e.act.arms[s] && a.arms[s]);
+                    (e.graph, e.rig) == (k, id.as_str()) && hand && e.act.does.takes_hold() && e.act.at <= a.at
+                };
+                let Some(has) = events.iter().filter(has).max_by(|x, y| x.act.at.total_cmp(&y.act.at)) else {
+                    continue;
+                };
+                let ends = match a.does {
+                    Does::Bring => a.until + a.after,
+                    _ => a.at + SOON,
+                };
+                let film = |t: f64| g.film(outside(&n.timing, t));
+                let (from, until) = (film(a.at - a.before), film(ends));
+                let takes = |e: &Event| {
+                    let of = &graphs[e.graph];
+                    let is_them = match of.prefix.strip_prefix(prefix.as_str()) {
+                        Some("") => *placed(of.nodes, &e.rig.to_string()) == them || e.rig == them,
+                        Some(inner) => inner.strip_prefix(them.as_str()).is_some_and(|s| s.starts_with('/')),
+                        None => false,
+                    };
+                    is_them && e.act.does == Does::PickUp && e.thing == has.thing && from <= e.film && e.film <= until
+                };
+                if events.iter().any(takes) {
+                    out.push((k, id.as_str(), a.name.as_str()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The figures of a graph that do something.
@@ -994,6 +1061,45 @@ mod tests {
             d.nodes.insert(id.to_string(), n);
         }
         d
+    }
+
+    #[test]
+    fn who_takes_a_thing_from_a_hand_comes_for_it() {
+        let acts = |d: &Document, who: &str| {
+            let does = |i: &Item| match i.params.get("do") {
+                Some(Param::Text(s)) => Some(s.clone()),
+                _ => None,
+            };
+            d.nodes[who].items.iter().filter_map(does).collect::<Vec<_>>()
+        };
+        let film = |gives: &str, takes: f64| {
+            let man = format!(r#"[{{"do":"pick_up","what":"log","at":1}},{gives}]"#);
+            let woman = format!(r#"[{{"do":"pick_up","what":"log","at":{takes}}}]"#);
+            with_holds(&doc(&[("man", &man), ("woman", &woman)])).unwrap()
+        };
+        let plain = film(r#"{"do":"walk","to":[400,0],"at":3}"#, 5.0);
+        // Held out to the hand that takes it then, put in it, or by her name.
+        for gives in [
+            r#"{"do":"bring","to":"woman.hand_near","at":4.6,"until":5}"#,
+            r#"{"do":"bring","what":"log","to":"woman#hand_near","at":4.6}"#,
+            r#"{"do":"bring","to":"woman","at":4.6,"until":5.4}"#,
+            r#"{"do":"put_down","to":"woman.hand_near","at":4.8}"#,
+        ] {
+            let d = film(&format!(r#"{{"do":"walk","to":[400,0],"at":3}},{gives}"#), 5.0);
+            assert_eq!(acts(&d, "man"), ["pick_up", "walk"], "{gives}");
+            assert_eq!(lines(&d, "man/things"), lines(&plain, "man/things"), "{gives}");
+        }
+        // Shown to her, brought elsewhere, or taken another time, it is as
+        // it was said.
+        for (gives, takes) in [
+            (r#"{"do":"bring","to":"woman.hand_near","at":2,"until":3}"#, 5.0),
+            (r#"{"do":"bring","to":"woman.mouth","at":4.6,"until":5}"#, 5.0),
+            (r#"{"do":"touch","to":"woman.hand_near","at":4.6,"until":5}"#, 5.0),
+            (r#"{"do":"put_down","to":"table.top","at":4.8}"#, 5.0),
+            (r#"{"do":"put_down","to":"woman.hand_near","at":4.8}"#, 7.0),
+        ] {
+            assert_eq!(acts(&film(gives, takes), "man").len(), 2, "{gives}");
+        }
     }
 
     /// The lines of a list, as one text each.
