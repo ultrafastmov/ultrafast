@@ -381,6 +381,9 @@ pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> V
     let Ok(order) = flat.doc.reachable_topo_order() else {
         return problems;
     };
+    // Who reads each node, looked up once for the whole film: sources come
+    // first, so nothing above a node changes before that node's turn.
+    let mut readers = None;
     // (Sources first: a crowd may be made of crowds.)
     for id in order {
         if flat.doc.nodes.get(&id).is_some_and(carries) {
@@ -422,7 +425,11 @@ pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> V
             Some(path) => {
                 flat.doc.nodes.insert(at, path);
             }
-            None => stamped(flat, &at, &id, n, &source, fonts, base),
+            None => {
+                let above = readers.get_or_insert_with(|| readers_of(&flat.doc));
+                let ways = ways_up(flat, above, &id);
+                stamped(flat, &at, &id, n, &source, ways, fonts, base)
+            }
         }
     }
     problems
@@ -561,7 +568,7 @@ fn merged(flat: &Flat, n: &Node, source: &str) -> Option<Node> {
 /// How much the cameras over a node zoom, the most of them.
 struct Zoom {
     /// The transforms from it to the picture, by each way there.
-    ways: Vec<Vec<(Node, Vec<Timing>)>>,
+    ways: Vec<Way>,
     fmt: Format,
     /// The largest copy.
     size: f64,
@@ -602,16 +609,29 @@ impl Motion for Zoom {
     }
 }
 
-/// Every way from `id` to the output, as the transforms on it.
-fn ways_up(flat: &Flat, id: &str) -> Vec<Vec<(Node, Vec<Timing>)>> {
-    let mut readers: HashMap<&str, Vec<&NodeId>> = HashMap::new();
-    for (r, n) in &flat.doc.nodes {
+/// The transforms on one way from a layer to the output, and their clocks.
+type Way = Vec<(Node, Vec<Timing>)>;
+
+/// The nodes that read each node.
+fn readers_of(doc: &Document) -> HashMap<NodeId, Vec<NodeId>> {
+    let mut readers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for (r, n) in &doc.nodes {
         for s in n.inputs.values() {
-            readers.entry(s).or_default().push(r);
+            match readers.get_mut(s) {
+                Some(all) => all.push(r.clone()),
+                None => {
+                    readers.insert(s.clone(), vec![r.clone()]);
+                }
+            }
         }
     }
+    readers
+}
+
+/// Every way from `id` to the output, as the transforms on it.
+fn ways_up(flat: &Flat, readers: &HashMap<NodeId, Vec<NodeId>>, id: &str) -> Vec<Way> {
     let mut out = Vec::new();
-    let mut stack: Vec<(&str, Vec<(Node, Vec<Timing>)>)> = vec![(id, Vec::new())];
+    let mut stack: Vec<(&str, Way)> = vec![(id, Vec::new())];
     let mut steps = 0;
     while let Some((at, way)) = stack.pop() {
         steps += 1;
@@ -623,10 +643,10 @@ fn ways_up(flat: &Flat, id: &str) -> Vec<Vec<(Node, Vec<Timing>)>> {
             out.push(way.clone());
         }
         for r in readers.get(at).into_iter().flatten() {
-            let n = &flat.doc.nodes[*r];
+            let n = &flat.doc.nodes[r];
             let mut way = way.clone();
             if n.op == "transform" {
-                let chain = flat.chains.get(*r).cloned().unwrap_or_default();
+                let chain = flat.chains.get(r).cloned().unwrap_or_default();
                 way.push((n.clone(), chain));
             }
             stack.push((r, way));
@@ -636,7 +656,17 @@ fn ways_up(flat: &Flat, id: &str) -> Vec<Vec<(Node, Vec<Timing>)>> {
 }
 
 /// The sheet `at` is stamped from, and `at` as the node that stamps it.
-fn stamped(flat: &mut Flat, at: &str, id: &str, mut n: Node, source: &str, fonts: &mut geom::Fonts, base: &Path) {
+#[allow(clippy::too_many_arguments)]
+fn stamped(
+    flat: &mut Flat,
+    at: &str,
+    id: &str,
+    mut n: Node,
+    source: &str,
+    ways: Vec<Way>,
+    fonts: &mut geom::Fonts,
+    base: &Path,
+) {
     let fmt = flat.doc.format;
     let frame = [fmt.width as f64, fmt.height as f64];
     let r = R { node: &n, t: 0.0 };
@@ -673,7 +703,6 @@ fn stamped(flat: &mut Flat, at: &str, id: &str, mut n: Node, source: &str, fonts
         pictures: moments * (1 + both as usize),
         frame,
     };
-    let ways = ways_up(flat, id);
     let mut zoom = Zoom {
         ways,
         fmt,
@@ -685,7 +714,7 @@ fn stamped(flat: &mut Flat, at: &str, id: &str, mut n: Node, source: &str, fonts
     let widest = (0..=24)
         .map(|i| fmt.duration * i as f64 / 24.0)
         .map(|t| {
-            let way = |w: &Vec<(Node, Vec<Timing>)>| {
+            let way = |w: &Way| {
                 w.iter()
                     .filter_map(|(n, c)| {
                         Some(
@@ -1087,6 +1116,38 @@ mod tests {
         let s = scale("o/p0")[0];
         assert!(s >= FINER);
         assert_eq!(scale("o/p4"), [-s, s]);
+        f.doc.reachable_topo_order().unwrap();
+    }
+
+    /// Who reads what is looked up once for a film. A crowd of crowds, crowds
+    /// of one and the same layer and a crowd that two cameras show are drawn
+    /// as large as the nearest camera over each of them asks for.
+    #[test]
+    fn crowds_of_crowds_know_the_cameras_over_them() {
+        let f = attached(
+            r##""body":{"op":"path","params":{"d":"M-20 -80h40v80h-40Z"}},"hat":{"op":"path","params":{"d":"M-20 -95h40v15h-40Z"}},
+            "man":{"op":"over","inputs":["body","hat"]},"wall":{"op":"path","params":{"d":"M0 0h9v9h-9Z"}},
+            "pair":{"op":"instances","inputs":{"source":"man"},"params":{"points":[0,0,60,0]}},
+            "ranks":{"op":"instances","inputs":{"source":"pair","behind":"wall"},"params":{"points":[0,0,150,0],"clock":[0,1],"moments":3}},
+            "camera":{"op":"transform","inputs":{"source":"ranks"},"params":{"scale":{"keys":[[0,1],[4,2]]}}},
+            "close":{"op":"transform","inputs":{"source":"pair"},"params":{"scale":3}},
+            "others":{"op":"instances","inputs":{"source":"man"},"params":{"points":[0,0,60,0]}},
+            "far":{"op":"transform","inputs":{"source":"others"},"params":{"scale":0.5}},
+            "two":{"op":"over","inputs":["camera","close"]},"o":{"op":"over","inputs":["two","far"]}"##,
+        );
+        let sheet = |id: &str, t: f64| f.doc.nodes[id].params[SHEET].eval(t).unwrap()[0];
+        // (Half as fine again, and in steps of the root of two.)
+        for (id, t, want) in [
+            ("pair", 0.0, 32f64.sqrt()),
+            ("pair", 4.0, 32f64.sqrt()),
+            ("ranks/copies", 0.0, 2.0),
+            ("ranks/copies", 4.0, 4.0),
+            ("others", 0.0, 1.0),
+            // (The crowd in the crowd, at another of its moments.)
+            ("ranks/m1/pair", 0.0, 32f64.sqrt()),
+        ] {
+            assert!((sheet(id, t) - want).abs() < 1e-9, "{id} at {t}: {}", sheet(id, t));
+        }
         f.doc.reachable_topo_order().unwrap();
     }
 

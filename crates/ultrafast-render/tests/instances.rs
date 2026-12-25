@@ -62,6 +62,31 @@ fn copies_are_the_layer_itself() {
     assert_eq!(at(&a, 60, 100)[0], 0xd0);
 }
 
+/// A crowd of crowds beside another crowd of the same figure, seen closer.
+#[test]
+fn copies_of_copies_are_the_layer_itself() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let crowd = |of: &str, points: Value, scale: f64| json!({"op": "instances", "inputs": {"source": of}, "params": {"points": points, "scale": scale}});
+    let put = |of: &str, x: f64, y: f64, scale: f64| json!({"op": "transform", "inputs": {"source": of}, "params": {"anchor": [0, 0], "position": [x, y], "scale": scale}});
+    let closer = |of: &str| put(of, 0.0, 0.0, 2.0);
+    let copies = with(
+        figure(),
+        json!({"pair": crowd("man", json!([0, 0, 50, 0]), 1.0), "rows": crowd("pair", json!([20, 40, 20, 80]), 0.5),
+            "one": crowd("man", json!([110, 70]), 0.8), "all": {"op": "over", "inputs": ["rows", "one"]}, "o": closer("all")}),
+    );
+    let by_hand = with(
+        figure(),
+        json!({"left": put("man", 0.0, 0.0, 1.0), "right": put("man", 50.0, 0.0, 1.0), "pair": {"op": "over", "inputs": ["left", "right"]},
+            "back": put("pair", 20.0, 40.0, 0.5), "front": put("pair", 20.0, 80.0, 0.5), "rows": {"op": "over", "inputs": ["back", "front"]},
+            "one": put("man", 110.0, 70.0, 0.8), "all": {"op": "over", "inputs": ["rows", "one"]}, "o": closer("all")}),
+    );
+    let (a, b) = (draw(&mut r, copies, 0.0), draw(&mut r, by_hand, 0.0));
+    assert!(off(&a, &b) < 0.006, "{}", off(&a, &b));
+    for (x, y) in [(40, 60), (90, 60), (40, 140), (90, 140), (220, 100)] {
+        assert_eq!(at(&a, x, y)[0], 0xd0, "{x} {y}");
+    }
+}
+
 #[test]
 fn a_camera_keeps_copies_sharp() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
