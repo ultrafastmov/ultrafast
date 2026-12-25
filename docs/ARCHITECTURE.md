@@ -325,8 +325,10 @@ and one that moves takes them again at every sample of the motion blur. In an
 illustrated shot of thousands of paths the GPU then waits for the thread that
 writes them. So a film with motion blur and 128 paths and texts or more has
 whole scenes drawn as one node each, a **canvas** (`canvas/`), by kernels that
-paint the picture tile by tile, all of a frame's samples at once. Films with
-fewer, and films without motion blur, are as fast drawn one by one, and are.
+paint the picture tile by tile, all of a frame's samples at once. Its drafts,
+which have no motion blur, are drawn that way too (`Document::with_blur`).
+Films with fewer paths are as fast drawn one by one, and are. So are films
+without motion blur, though the large ones would take less time on canvases.
 
 - **What is on one** (`canvas::take`): trees of paths, texts, solids,
   gradients, shapes, noise and checkers, blurs of a single path, and what joins

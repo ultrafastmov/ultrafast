@@ -714,8 +714,7 @@ pub(crate) fn tuned(doc: &Document, target: &Target) -> Option<Document> {
     if mb == fmt.motion_blur.filter(|m| m.samples > 1) && samples == doc.raymarch_samples {
         return None;
     }
-    let mut d = doc.fork();
-    d.format.motion_blur = mb;
+    let mut d = doc.with_blur(mb);
     d.raymarch_samples = samples;
     Some(d)
 }

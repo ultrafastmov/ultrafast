@@ -518,9 +518,7 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
     let tuned;
     let mb = target.quality.motion_blur(fmt.motion_blur);
     let doc = if mb != fmt.motion_blur.filter(|m| m.samples > 1) {
-        let mut d = doc.fork();
-        d.format.motion_blur = mb;
-        tuned = d;
+        tuned = doc.with_blur(mb);
         &tuned
     } else {
         doc

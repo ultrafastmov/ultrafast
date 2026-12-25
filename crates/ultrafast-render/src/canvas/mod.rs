@@ -89,7 +89,7 @@ const MOST_SCOPES: usize = 31;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Which {
     None,
-    /// Those with motion blur and more than a few paths.
+    /// Those of films with motion blur and more than a few paths.
     Heavy,
     All,
 }
@@ -114,9 +114,11 @@ pub fn draw_all_on_canvases() {
     ALL.store(true, Relaxed);
 }
 
-/// Whether motion blur draws the layers of `doc` again and again.
+/// Whether motion blur draws the layers of `doc` again and again. So it would those of
+/// a draft, which goes without: that is drawn as the film will be, and in far less time
+/// than layer by layer.
 fn blurs(doc: &Document) -> bool {
-    doc.format.motion_blur.is_some_and(|m| m.samples > 1)
+    doc.blur_left_out || doc.format.motion_blur.is_some_and(|m| m.samples > 1)
 }
 
 /// Whether `doc` is worth canvases, as far as it is written (or laid out).
