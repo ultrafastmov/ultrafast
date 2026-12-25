@@ -950,8 +950,10 @@ fn shapes_far_larger_than_the_frame_match() {
             let mut r = renderer(true);
             let (b, _) = r.render_rgba8(&reaching(big, moving), 0.5).unwrap();
             assert!(stacks(&r) > 0);
-            let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
-            assert!(worst <= 2, "{big} px, moving: {moving}: {worst} levels");
+            let diff = |(x, y): (&u8, &u8)| x.abs_diff(*y);
+            let worst = a.iter().zip(&b).map(diff).max().unwrap();
+            let off = a.iter().zip(&b).map(diff).filter(|d| *d > 2).count();
+            assert!(worst <= 2, "{big} px, moving: {moving}: worst {worst}, {off} off by more than 2");
         }
     }
 }
