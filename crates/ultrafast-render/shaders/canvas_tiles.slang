@@ -10,7 +10,7 @@
 // A scope with one thing in it isn't drawn aside either: that is laid the way
 // the scope is.
 
-static const uint LEVELS = 17;
+static const uint LEVELS = DEEP + 1;
 static const uint LANES = GROUP;
 // Things drawn aside in one another that any painter keeps, shares of what lies
 // below, and fronts.

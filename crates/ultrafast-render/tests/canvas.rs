@@ -670,6 +670,104 @@ fn tiles_are_painted_the_same_either_way() {
     }
 }
 
+/// `deep` groups in one another, each with shapes of its own that move, below
+/// the group in it and above. `scope`: what makes the one so deep a picture of
+/// its own, if anything does.
+fn groups(deep: usize, scope: impl Fn(usize) -> Option<Value>) -> Document {
+    let mut d = Dice(61);
+    let mut nodes = json!({});
+    let mut inside = None;
+    for k in 0..deep {
+        let mut layers = Vec::new();
+        for side in ["below", "above"] {
+            let size = d.of(10.0, 30.0);
+            let (x, y) = (d.of(0.0, W as f64), d.of(0.0, H as f64));
+            let to = [x + d.of(-90.0, 90.0), y + d.of(-50.0, 50.0)];
+            let id = format!("{side}{k}");
+            nodes[&id] = json!({"op": "path", "params": {"color": color(&mut d),
+                "d": polygon(&mut d, 5, 0.0, 0.0, size),
+                "position": {"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": to}]}}});
+            layers.push(id);
+        }
+        if let Some(inside) = inside {
+            layers.insert(1, inside);
+        }
+        let mut below = layers.remove(0);
+        for (i, top) in layers.iter().enumerate() {
+            let id = format!("group{k}_{i}");
+            nodes[&id] = json!({"op": "over", "inputs": {"fg": top, "bg": below}});
+            below = id;
+        }
+        if let Some(mut own) = scope(k) {
+            own["inputs"]["source"] = json!(below);
+            if own["op"] == "mask" {
+                let id = format!("matte{k}");
+                let outline = format!("M{} 4L316 {}L300 176L6 170Z", 4 + k, 6 + k % 7);
+                nodes[&id] = json!({"op": "path", "params": {"color": "#ffffff", "d": outline}});
+                own["inputs"]["matte"] = json!(id);
+            }
+            below = format!("one{k}");
+            nodes[&below] = own;
+        }
+        inside = Some(below);
+    }
+    let out = pile(&mut nodes, &[inside.unwrap()]);
+    doc(&nodes, &out)
+}
+
+/// Whether all of `d` is drawn in one go, as it is planned by `r`.
+fn one_scene(r: &mut Renderer, d: &Document) -> bool {
+    r.prepare(d).unwrap();
+    canvases(r) == 1 && r.plan().unwrap().groups.len() == 1
+}
+
+/// Groups in groups are one scene however deep, when all but a few of them are
+/// just laid over what is below them.
+#[test]
+fn groups_in_groups_match() {
+    let faded = |k: usize| match k % 8 {
+        3 => Some(json!({"op": "opacity", "params": {"opacity": 0.8}})),
+        6 => Some(json!({"op": "opacity", "params":
+            {"opacity": {"keys": [{"t": 0, "v": 1, "ease": "linear"}, {"t": 1, "v": 0.6}]}}})),
+        _ => None,
+    };
+    let d = groups(40, faded);
+    assert!(one_scene(&mut renderer(true), &d));
+    let (worst, off, report) = both(&d, 0.5, 4);
+    assert!(report.mb_samples > 1);
+    assert!(worst <= 8 && off < 60, "worst {worst}, {off} off by more than 4");
+}
+
+/// As many scopes in one another as one scene may have, each faded, changed or
+/// cut as one, with what moves in all of them: by either painter.
+#[test]
+fn the_deepest_scopes_match() {
+    let scope = |k: usize| match k % 3 {
+        0 => json!({"op": "opacity", "params": {"opacity": 0.96}}),
+        1 => json!({"op": "adjust", "params": {"exposure": 0.05}}),
+        _ => json!({"op": "mask"}),
+    };
+    let deep = |n: usize| groups(n, |k| Some(scope(k)));
+    let mut r = renderer(true);
+    let most = (6..100).take_while(|&n| one_scene(&mut r, &deep(n))).last().unwrap();
+    assert!((12..99).contains(&most), "{most} deep at most");
+    for n in [most / 2, most - 1, most] {
+        let d = deep(n);
+        let (worst, off, report) = both(&d, 0.5, 4);
+        assert!(report.mb_samples > 1);
+        assert!(
+            worst <= 8 && off < 60,
+            "{n} deep: worst {worst}, {off} off by more than 4"
+        );
+        let (a, _) = renderer(true).render_rgba8(&d, 0.5).unwrap();
+        let mut plain = renderer(true);
+        plain.set_canvas_steps(false);
+        let (b, _) = plain.render_rgba8(&d, 0.5).unwrap();
+        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max();
+        assert!(worst <= Some(1), "{n} deep: {worst:?}");
+    }
+}
+
 /// The same frame drawn again is the same picture to the last bit, whatever the
 /// GPU does first. (Tiles share masks, as the light on a shape looks for its
 /// edges in the tiles around: where several asked for one at once, some got

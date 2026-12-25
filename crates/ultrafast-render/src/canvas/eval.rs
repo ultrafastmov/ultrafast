@@ -3900,6 +3900,11 @@ impl Build<'_> {
                 stops: n as u32,
             });
         }
+        // (Never more than the plan counted: the shaders have no room for them.)
+        debug_assert!(depth as usize <= MOST_SCOPES, "{depth} scopes in one another");
+        if depth as usize > MOST_SCOPES {
+            return Err(RenderError::NoCanvases);
+        }
         self.scene.scopes = out;
         self.scene.depth = depth;
         Ok(())

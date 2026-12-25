@@ -82,7 +82,7 @@ const SHAPE: u8 = 3;
 /// How deep layers may be inside one another.
 const DEEPEST: usize = 180;
 /// How many of those may be faded, masked or changed as one, each inside the
-/// one before.
+/// one before: as many as the shaders have room for.
 const MOST_SCOPES: usize = 15;
 
 /// Which documents are drawn on canvases (ULTRAFAST_CANVAS=0: none, 1: all
@@ -742,8 +742,10 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
     let mut looked = false;
     loop {
         for i in 0..order.len() {
+            let steps = texts.get(&i).map_or(1, Vec::len);
             all[i] = Size {
-                steps: texts.get(&i).map_or(1, Vec::len),
+                steps,
+                one: steps == 1,
                 paths: match parts[i] {
                     Part::Path | Part::Text | Part::Soft => 1,
                     // (What a light falls on in a picture is drawn on canvases,
@@ -778,7 +780,8 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             }
             let (below, front) = below_and_front(nodes[i], parts[i]);
             let (below, front) = (&all[index[below]], front.map(|f| &all[index[f]]));
-            let mut size = Size::of(parts[i], below, front);
+            let fades = !matches!(Nums::of(nodes[i], "opacity", [1.0]), Nums::Always([1.0]));
+            let mut size = Size::of(parts[i], fades, below, front);
             size.moves |= parts[i] == Part::Move && all[i].moves;
             // (Outside its window it is what is below in it, as that is.)
             size.blends |= below.blends
@@ -1045,6 +1048,8 @@ struct Size {
     /// scopes.
     deep: usize,
     scopes: usize,
+    /// It is one layer: faded, it is no scope.
+    one: bool,
     /// Some of it is blended with what lies below it: a layer of it is one of
     /// its own.
     blends: bool,
@@ -1054,22 +1059,28 @@ struct Size {
 
 impl Size {
     /// Of a node that is part `p`, from what is below and what is laid over
-    /// that.
-    fn of(p: Part, below: &Size, front: Option<&Size>) -> Size {
+    /// that. `fades`: its opacity may be other than 1.
+    fn of(p: Part, fades: bool, below: &Size, front: Option<&Size>) -> Size {
         // (A long way down through backgrounds is no depth.)
         let over = matches!(p, Part::Over | Part::Blend(_));
-        // How many scopes it puts around what is below, and around the front.
+        // Whether it puts a scope around what is below, and how many around the
+        // front: those the walk through its steps (eval.rs) may come to, as
+        // most layers are laid straight over what is below them.
+        let faded = |of: &Size| fades && !of.one;
         let (s, f) = match p {
-            Part::Over | Part::Blend(_) => (0, 1),
-            Part::Fade | Part::Change => (1, 0),
-            Part::Mask(_) | Part::Both => (1, 2),
-            _ => (0, 0),
+            Part::Over => (false, front.map_or(0, |f| (f.blends || faded(f)) as usize)),
+            Part::Blend(_) => (false, 1),
+            Part::Fade => (faded(below), 0),
+            Part::Change => (true, 0),
+            Part::Mask(_) | Part::Both => (true, 2),
+            _ => (false, 0),
         };
         let mut size = Size {
             steps: below.steps.saturating_add(1),
             paths: below.paths,
             deep: below.deep + !over as usize,
-            scopes: below.scopes + s,
+            scopes: below.scopes + s as usize,
+            one: below.one && matches!(p, Part::Fade | Part::Move | Part::Light),
             blends: match p {
                 Part::Blend(_) => true,
                 Part::Mask(_) | Part::Both | Part::Change => false,

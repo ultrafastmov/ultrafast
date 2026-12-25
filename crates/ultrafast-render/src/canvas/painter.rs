@@ -18,8 +18,10 @@ const TEXELS: usize = 1 << 20;
 const LARGE: usize = 64 << 20;
 /// Pictures of other groups a scene may show: a kernel's inputs.
 pub(super) const PICTURES: usize = 16;
-/// How deep scopes may be, and one.
-const DEEP: u32 = 16;
+/// How deep scopes may be, and one. (Of each that is drawn aside, up to 16,
+/// canvas_tiles.slang counts what is drawn aside in it: `high`.)
+const DEEP: usize = MOST_SCOPES + 1;
+const _: () = assert!(DEEP <= 16);
 
 const BASE: &str = include_str!("../../shaders/canvas.slang");
 const PUT: &str = concat!(
@@ -80,7 +82,7 @@ static TILES: LazyLock<String> = LazyLock::new(|| {
     let tiles = include_str!("../../shaders/canvas_tiles.slang");
     let can = DRAWS.map(|d| d.can().to_string()).join(", ");
     format!(
-        "{BASE}\n#define GROUP 32\n#define SLOTS {SLOTS}\n{marks}{cover}{state}{}\n\
+        "{BASE}\n#define GROUP 32\n#define SLOTS {SLOTS}\n#define DEEP {DEEP}\n{marks}{cover}{state}{}\n\
          // What each of the others can do.\n\
          static const uint CAN[REST] = {{ {can} }};\n{tiles}",
         *STEPS

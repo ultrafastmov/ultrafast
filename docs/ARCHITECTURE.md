@@ -336,7 +336,10 @@ fewer, and films without motion blur, are as fast drawn one by one, and are.
   particles, shaders, warps, a blur of several layers) stays a node of its own,
   and a canvas shows its picture where the transforms over it put that. So do a
   film's finishing looks and what lies under its lowest path, which are drawn
-  once a frame anyway.
+  once a frame anyway. Groups may be up to 180 deep in one another. Of those
+  that are faded, masked or changed as one, and not just laid over what is below
+  them, a canvas holds 15, each in the one before, and a picture of what is
+  deeper.
 - **On the CPU, each frame** (`canvas/eval.rs`): where every layer is at the
   shutter's start, middle and end, and from those at each sample; which of them
   show; their outlines as lines, kept for as long as they don't change; their
