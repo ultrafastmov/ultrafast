@@ -1,7 +1,8 @@
 #!/bin/sh
 # Every test on a Mac, on its GPU: what CI runs before a release. Needs Rust
 # and ffmpeg; fetches Slang once (its place: ULTRAFAST_SLANG_DIR, if set).
-# A real Mac takes some 10 minutes.
+#   tools/ci/macos-test.sh [cargo test arguments]
+#   tools/ci/macos-test.sh -p ultrafast-render --test canvas
 set -eu
 cd "$(dirname "$0")/../.."
 # Release speed without the release build's thin LTO and debug info, which cost
@@ -18,4 +19,5 @@ if [ -z "${ULTRAFAST_SLANG_DIR:-}" ]; then
 fi
 export ULTRAFAST_SLANG_DIR SLANG_DIR="$ULTRAFAST_SLANG_DIR"
 sh examples/assets/make_test_video.sh
-cargo test --release --workspace --no-fail-fast
+[ $# != 0 ] || set -- --workspace --no-fail-fast
+cargo test --release "$@"

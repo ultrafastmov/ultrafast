@@ -17,6 +17,8 @@ name: Release
 #              secrets.RELEASE_APP_PRIVATE_KEY), installed on homebrew-tap
 #              only, with contents: write
 #   ghcr.io    this workflow's GITHUB_TOKEN
+#   the Mac    a GitHub App that may only ask it for jobs
+#              (vars.MAC_MINI_APP_ID, secrets.MAC_MINI_APP_KEY)
 
 on:
   push:
@@ -105,27 +107,39 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  macos:
+  # Every test on a Mac, as in ci.yml: at once if these files have passed.
+  # Nothing is published without them.
+  test-macos:
     needs: version
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: ./.github/actions/mac-mini
         with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          script: tools/ci/macos-test.sh
+          key: ${{ secrets.MAC_MINI_APP_KEY }}
+          app-id: ${{ vars.MAC_MINI_APP_ID }}
+
+  # Built and tried on the project's own Mac (.github/actions/mac-mini), in an
+  # account the tests there can't touch.
+  macos:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      run: ${{ steps.mac.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: mac
+        uses: ./.github/actions/mac-mini
         with:
-          key: release-macos
-      - run: cargo build --release --locked -p ultrafast
-      - run: packaging/dist.sh aarch64-apple-darwin target/release dist
-      - name: Smoke test the archive
-        run: |
-          mkdir -p "$RUNNER_TEMP/x" && tar -xzf dist/ultrafast-*-aarch64-apple-darwin.tar.gz -C "$RUNNER_TEMP/x"
-          uf=$(ls "$RUNNER_TEMP"/x/ultrafast-*/uf)
-          "$uf" --version && "$uf" ops >/dev/null
-          # Hosted runners are VMs; render only where Metal has a device.
-          if "$uf" info; then ULTRAFAST_SLANG_FETCH=0 packaging/smoke.sh "$uf"
-          else echo "::warning::no Metal device on this runner; rendering not tested"; fi
+          script: packaging/macos/build.sh
+          kind: build
+          out: dist
+          key: ${{ secrets.MAC_MINI_APP_KEY }}
+          app-id: ${{ vars.MAC_MINI_APP_ID }}
+      - run: cd dist && sha256sum -c ./*.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-aarch64-apple-darwin
@@ -185,11 +199,7 @@ jobs:
   # just built, installed with brew and tested on both platforms.
   homebrew:
     needs: [linux, macos]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
@@ -208,10 +218,23 @@ jobs:
           brew test ultrafastmov/tap/ultrafast
           brew audit --strict ultrafastmov/tap/ultrafast
           uf --version
-          if [ "$RUNNER_OS" = macOS ] && uf info; then ULTRAFAST_SLANG_FETCH=0 packaging/smoke.sh "$(command -v uf)"; fi
+
+  homebrew-macos:
+    needs: macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/mac-mini
+        with:
+          script: packaging/macos/homebrew-check.sh
+          homebrew: "true"
+          from-run: ${{ needs.macos.outputs.run }}
+          key: ${{ secrets.MAC_MINI_APP_KEY }}
+          app-id: ${{ vars.MAC_MINI_APP_ID }}
 
   image:
-    needs: [version, linux]
+    needs: [version, linux, test-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -282,7 +305,7 @@ jobs:
           done
 
   crates:
-    needs: [linux, macos, homebrew, image]
+    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-24.04
     environment: release
@@ -305,7 +328,7 @@ jobs:
         run: packaging/publish-crates.sh
 
   github-release:
-    needs: [version, linux, macos, homebrew, image, mcpb]
+    needs: [version, linux, macos, test-macos, homebrew, homebrew-macos, image, mcpb]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-24.04
     permissions:
@@ -381,7 +404,7 @@ jobs:
 
   # The SDKs: tested, built, and published unless that version is out.
   pypi:
-    needs: [linux, macos, homebrew, image]
+    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image]
     runs-on: ubuntu-24.04
     environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     permissions:
@@ -415,7 +438,7 @@ jobs:
           packages-dir: sdk/python/dist
 
   npm:
-    needs: [linux, macos, homebrew, image]
+    needs: [linux, macos, test-macos, homebrew, homebrew-macos, image]
     runs-on: ubuntu-24.04
     environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     permissions:

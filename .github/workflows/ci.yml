@@ -73,31 +73,30 @@ jobs:
           done
       - run: cargo test --release --workspace --no-fail-fast
 
-  # Metal.
+  # Metal, on the project's own Mac (.github/actions/mac-mini). Files that
+  # passed there once aren't tested again, whatever they arrive with: a branch,
+  # a pull request, the push to main or the release.
   test-macos:
-    runs-on: macos-15
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: ./.github/actions/mac-mini
         with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-      - name: Slang and ffmpeg
-        run: |
-          brew install ffmpeg
-          mkdir -p "$RUNNER_TEMP/slang"
-          curl -fsSL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-macos-aarch64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/slang"
-          echo "SLANG_DIR=$RUNNER_TEMP/slang" >> "$GITHUB_ENV"
-          echo "ULTRAFAST_SLANG_DIR=$RUNNER_TEMP/slang" >> "$GITHUB_ENV"
-      - name: Test footage
-        run: sh examples/assets/make_test_video.sh
-      - run: cargo test --release --workspace --no-fail-fast
+          script: tools/ci/macos-test.sh
+          key: ${{ secrets.MAC_MINI_APP_KEY }}
+          app-id: ${{ vars.MAC_MINI_APP_ID }}
+
+  # That Mac runs only what is on this repository's branches, so a pull request
+  # from outside, or from Dependabot, isn't tested on one before a maintainer
+  # has looked at it and put it on a branch here (or on main).
+  test-macos-later:
+    name: test-macos (not run yet, pull request from outside)
+    if: github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "::warning title=Not tested on a Mac::The macOS tests run once a maintainer has reviewed this and put it on a branch of this repository."
 
   # Every crate packs for crates.io: nothing it includes lies outside its
   # folder (packaging/README.md). Building them is the release's job.
