@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 use ultrafast_gpu::{Device, GpuError, PixelFormat, Texture, TextureDesc};
 
@@ -93,6 +94,70 @@ fn parse3<'a>(mut it: impl Iterator<Item = &'a str>) -> Option<[f32; 3]> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// What a cache and its decodes on other threads share. The decodes hold the
+/// device while they run and only then, and the cache waits for them as it is
+/// dropped: the last handle to a device, let go on a thread nobody waits for,
+/// destroyed it while the process was ending, and the driver with it (a
+/// crash, after the work was done).
+#[derive(Default)]
+struct Decodes {
+    now: Mutex<Now>,
+    one_less: Condvar,
+}
+
+#[derive(Default)]
+struct Now {
+    /// Decoders write straight into GPU-visible buffers on this device.
+    device: Option<Device>,
+    running: usize,
+    /// The cache is gone: what hasn't begun isn't wanted any more.
+    over: bool,
+}
+
+/// One that runs, until this is dropped.
+struct Running<'a> {
+    decodes: &'a Decodes,
+    device: Option<Device>,
+}
+
+impl Decodes {
+    fn now(&self) -> MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before one begins (None: nobody wants it any more).
+    fn begin(&self) -> Option<Running<'_>> {
+        let mut now = self.now();
+        if now.over {
+            return None;
+        }
+        now.running += 1;
+        Some(Running {
+            decodes: self,
+            device: now.device.clone(),
+        })
+    }
+
+    /// Those that run are waited for, and no other begins.
+    fn end(&self) {
+        let mut now = self.now();
+        now.over = true;
+        while now.running > 0 {
+            now = self.one_less.wait(now).unwrap_or_else(PoisonError::into_inner);
+        }
+        now.device = None;
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        // (Before it counts as over.)
+        self.device = None;
+        self.decodes.now().running -= 1;
+        self.decodes.one_less.notify_all();
+    }
+}
+
 /// Runs image decodes on a fixed pool of threads (all cores but two, which
 /// render and encode), in request order: a sequence's frames prefetched
 /// ahead decode in parallel without oversubscribing the CPU.
@@ -179,8 +244,7 @@ pub struct ImageCache {
     /// Requested ahead of need (the next frames of a sequence): decoded on
     /// their own threads meanwhile, and not waited for until asked for.
     ahead: std::collections::HashSet<String>,
-    /// Decoders write straight into GPU-visible buffers on this device.
-    device: Option<Device>,
+    decodes: Arc<Decodes>,
     /// Each entry's file as it was when it was read.
     stamps: HashMap<String, Option<FileStamp>>,
 }
@@ -197,7 +261,7 @@ impl ImageCache {
             tick: 0,
             base_dir: PathBuf::from("."),
             ahead: Default::default(),
-            device: None,
+            decodes: Default::default(),
             stamps: HashMap::new(),
         }
     }
@@ -230,7 +294,7 @@ impl ImageCache {
     /// Decode into buffers `device` reads (sparing the render thread the
     /// upload copy).
     pub fn set_device(&mut self, device: &Device) {
-        self.device = Some(device.clone());
+        self.decodes.now().device = Some(device.clone());
     }
 
     /// Starts decoding `src` ahead of need (a sequence's coming frames).
@@ -255,15 +319,16 @@ impl ImageCache {
         let path = crate::media_path(&self.base_dir, src);
         self.stamps.insert(src.to_string(), file_stamp(&path));
         let (tx, rx) = channel();
-        let device = self.device.clone();
+        let decodes = self.decodes.clone();
         decode_pool(Box::new(move || {
+            let Some(running) = decodes.begin() else { return };
             let is_cube = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube"));
             let r = if is_cube {
                 std::fs::read_to_string(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))
                     .and_then(|t| parse_cube(&t).map_err(|e| format!("{}: {e}", path.display())))
             } else {
-                decode_webp(&path, device.as_ref()).map(Ok).unwrap_or_else(|| {
+                decode_webp(&path, running.device.as_ref()).map(Ok).unwrap_or_else(|| {
                     image::open(&path)
                         .map(|img| {
                             let rgba = img.to_rgba8();
@@ -392,6 +457,12 @@ impl ImageCache {
     }
 }
 
+impl Drop for ImageCache {
+    fn drop(&mut self) {
+        self.decodes.end();
+    }
+}
+
 impl Default for ImageCache {
     fn default() -> Self {
         Self::new()
@@ -408,6 +479,29 @@ mod tests {
         assert_eq!(f32_to_f16(0.5), 0x3800);
         assert_eq!(f32_to_f16(0.0), 0);
         assert_eq!(f32_to_f16(-2.0), 0xc000);
+    }
+
+    /// Decodes hold the device, so none may outlive the renderer they are for.
+    #[test]
+    fn a_cache_waits_for_its_decodes() {
+        let cache = ImageCache::new();
+        let decodes = cache.decodes.clone();
+        let (begun, wait) = channel();
+        let one = std::thread::spawn({
+            let decodes = decodes.clone();
+            move || {
+                let _running = decodes.begin().unwrap();
+                begun.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        wait.recv().unwrap();
+        assert_eq!(decodes.now().running, 1);
+        drop(cache);
+        assert_eq!(decodes.now().running, 0);
+        // What was asked for and hasn't begun isn't decoded any more.
+        assert!(decodes.begin().is_none());
+        one.join().unwrap();
     }
 
     #[test]
