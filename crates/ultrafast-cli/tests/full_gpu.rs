@@ -2,6 +2,8 @@
 //! half-written file. `check` and `plan` need almost none, so they work
 //! where the film itself does not fit.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};

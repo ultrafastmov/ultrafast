@@ -1,0 +1,9 @@
+[package]
+name = "ultrafast-test-cache"
+description = "Gives ultrafast's tests a cache folder of their own"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false

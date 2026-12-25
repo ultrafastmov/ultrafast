@@ -2,6 +2,8 @@
 //! `--keep-parts` renders again only what changed.
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};

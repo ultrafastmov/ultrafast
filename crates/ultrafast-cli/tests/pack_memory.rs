@@ -2,6 +2,8 @@
 //! cleanly at more; any other film is held to nothing.
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 

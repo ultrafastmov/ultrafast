@@ -22,6 +22,9 @@
     clippy::should_implement_trait
 )]
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 pub mod audio;
 pub mod beats;
 #[cfg(not(all(target_os = "macos", not(feature = "vulkan"))))]

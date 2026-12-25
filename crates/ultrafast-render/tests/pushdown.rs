@@ -2,6 +2,8 @@
 //! moving a picture of it: sharp through crops, warps and blurs, and whole
 //! wherever its layers sit.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

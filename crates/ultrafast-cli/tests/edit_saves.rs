@@ -3,6 +3,8 @@
 //! unless asked with `--out`); `--out` saves it elsewhere and leaves the
 //! document as it was; an edit that fails saves nothing.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Output};

@@ -1,5 +1,7 @@
 //! `stack` places children by their measured bounds.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

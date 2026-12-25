@@ -4,6 +4,8 @@
 //! (bucket inputs and output are ultrafast Cloud's). Needs a GPU and ffmpeg
 //! (with an H.264 encoder) to make the test media; skips without ffmpeg.
 
+ultrafast_test_cache::own!();
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use ultrafast_service::api::*;

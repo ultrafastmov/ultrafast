@@ -16,6 +16,9 @@
 
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 use serde_json::Value;
 use std::collections::HashMap;
 

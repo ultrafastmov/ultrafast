@@ -1,6 +1,8 @@
 //! Pinned font files answer for their family ahead of everything else, and
 //! only while pinned.
 
+ultrafast_test_cache::own!();
+
 use std::path::{Path, PathBuf};
 use ultrafast_geom::geom::{DocFonts, FontPin, Fonts, measure};
 use ultrafast_graph::{Node, Param};

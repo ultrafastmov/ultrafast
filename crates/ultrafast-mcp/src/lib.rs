@@ -14,6 +14,9 @@
 //!   [`http::Backend`]; a server that signs clients in with OAuth (ultrafast
 //!   Cloud) adds an [`http::SignIn`].
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 pub mod core;
 pub mod http;
 pub mod look;

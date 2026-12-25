@@ -39,4 +39,5 @@ ultrafast-shaderc.workspace = true
 ring = "0.17"
 
 [dev-dependencies]
+ultrafast-test-cache.workspace = true
 zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2"] }

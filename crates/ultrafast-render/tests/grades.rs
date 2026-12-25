@@ -1,6 +1,8 @@
 //! `adjust` and `levels` keep light: glows (color brighter than their
 //! alpha) and highlights past white.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

@@ -1,6 +1,9 @@
 //! `uf`: the `ultrafast` command, short. Runs the `ultrafast` binary that is
 //! installed next to it with the same arguments.
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {

@@ -1,5 +1,7 @@
 //! What a font's name finds doesn't hang on which text is laid out first.
 
+ultrafast_test_cache::own!();
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ultrafast_geom::geom::{Fonts, measure};

@@ -1,6 +1,8 @@
 //! A film may not ask for more than a driver can draw at once: a 3D scene of
 //! millions of triangles, a chart of a hundred thousand bars.
 
+ultrafast_test_cache::own!();
+
 use serde_json::json;
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

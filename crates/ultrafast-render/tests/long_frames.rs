@@ -1,5 +1,7 @@
 //! Frames of thousands of commands, which the GPU is handed in pieces.
 
+ultrafast_test_cache::own!();
+
 use serde_json::json;
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

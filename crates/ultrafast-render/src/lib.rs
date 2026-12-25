@@ -20,6 +20,9 @@
     clippy::should_implement_trait
 )]
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 pub mod autofaces;
 pub mod blocks;
 mod camera2d;

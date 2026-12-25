@@ -2,6 +2,8 @@
 //! own: it looks at the memory of the whole process.)
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use std::sync::Mutex;
 use ultrafast_shaderc::{Compiler, Target};
 

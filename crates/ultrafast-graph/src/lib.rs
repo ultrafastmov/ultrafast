@@ -5,6 +5,9 @@
 //! diffed anywhere. All mutation goes through [`Edit`] so that every change is
 //! serializable and classifiable as param-only or structural.
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 mod canonical;
 pub mod computed;
 pub mod cues;

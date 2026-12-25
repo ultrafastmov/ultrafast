@@ -2,6 +2,8 @@
 //! no pixel: films rendered in sequence match a renderer that draws
 //! everything every time.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

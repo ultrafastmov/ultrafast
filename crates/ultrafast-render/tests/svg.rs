@@ -1,5 +1,7 @@
 //! SVG files become editable vector nodes that render like the SVG.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

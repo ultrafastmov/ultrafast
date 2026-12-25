@@ -13,3 +13,6 @@ ultrafast-graph.workspace = true
 ultrafast-geom.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

@@ -1,6 +1,8 @@
 //! `ultrafast batch --docs DIR`: each row's document, written to DIR, reads
 //! the same files the template does, and keeps the template's `meta`.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "tools/test-cache"]
 
 [workspace.package]
 version = "0.6.1"
@@ -24,6 +24,8 @@ ultrafast-geom = { path = "crates/ultrafast-geom", version = "0.6.1" }
 ultrafast-ops = { path = "crates/ultrafast-ops", version = "0.6.1" }
 ultrafast-mcp = { path = "crates/ultrafast-mcp", version = "0.6.1", package = "ultrafastmov-mcp" }
 ultrafast-service = { path = "crates/ultrafast-service", version = "0.6.1" }
+# (Only for tests, so without a version: crates.io never hears of it.)
+ultrafast-test-cache = { path = "tools/test-cache" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"

@@ -2,6 +2,9 @@
 //! `ultrafast serve` runs, as a library so tests can drive the engine
 //! without HTTP and other crates can mount routes on the server.
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 pub mod api;
 pub mod archive;
 pub mod auth;

@@ -1,6 +1,8 @@
 //! SVG text is set from the faces the text op uses. Its own test binary:
 //! it turns downloads off for the process.
 
+ultrafast_test_cache::own!();
+
 /// Text is set from the faces the text op uses: a generic family maps to an
 /// installed face and a bundled family is found by name. A family neither
 /// installed nor on Google Fonts falls back with a warning, not silently.

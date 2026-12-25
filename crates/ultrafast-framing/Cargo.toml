@@ -12,3 +12,6 @@ homepage.workspace = true
 ultrafast-graph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

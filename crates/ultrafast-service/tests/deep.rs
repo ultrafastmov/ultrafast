@@ -3,6 +3,8 @@
 //! program is one of its own: what runs out of stack ends at once.)
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

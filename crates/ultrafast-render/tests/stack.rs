@@ -1,5 +1,7 @@
 //! Stacks: shapes drawn in one go look as they did drawn one by one.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit};

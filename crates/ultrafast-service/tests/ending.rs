@@ -1,6 +1,8 @@
 //! A server that has to end answers everything that waits for it, at once.
 //! (For the whole process: a file of its own.)
 
+ultrafast_test_cache::own!();
+
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;

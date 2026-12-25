@@ -3,6 +3,8 @@
 //! and the player, rendered a node at its old offset until a structural
 //! edit replanned.)
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Timing};
 use ultrafast_render::Renderer;

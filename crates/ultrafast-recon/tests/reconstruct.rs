@@ -3,6 +3,8 @@
 //! backgrounds, alignment and fade.
 #![cfg(all(target_os = "macos", not(feature = "vulkan")))]
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Param};
 use ultrafast_live::export::{ExportOptions, export_video};

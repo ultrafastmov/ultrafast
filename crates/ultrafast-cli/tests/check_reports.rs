@@ -1,6 +1,8 @@
 //! What `ultrafast check` says about documents that go wrong in ways films
 //! tripped over, always as JSON.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};

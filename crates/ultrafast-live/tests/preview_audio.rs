@@ -2,6 +2,8 @@
 //! when the machine has no audio output. The track plays at zero gain.
 #![cfg(all(feature = "audio", any(all(target_os = "macos", not(feature = "vulkan")), windows)))]
 
+ultrafast_test_cache::own!();
+
 use std::time::{Duration, Instant};
 use ultrafast_graph::Document;
 use ultrafast_live::Session;

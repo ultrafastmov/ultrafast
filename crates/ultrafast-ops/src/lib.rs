@@ -12,6 +12,9 @@
 // (the homography solve) are the clearest form here.
 #![allow(clippy::needless_range_loop)]
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 pub mod batch;
 pub mod builtins;
 pub mod json_schema;

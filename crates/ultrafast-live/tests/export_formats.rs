@@ -5,6 +5,8 @@
 //! format keeps it, flattened over black where it doesn't). Skips what this
 //! machine's ffmpeg can't encode or decode.
 
+ultrafast_test_cache::own!();
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use ultrafast_gpu::Device;

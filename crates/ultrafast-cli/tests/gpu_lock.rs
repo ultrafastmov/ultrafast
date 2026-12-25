@@ -2,6 +2,8 @@
 //! the lock for the `uf` it starts, and other `uf`s wait for it.
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

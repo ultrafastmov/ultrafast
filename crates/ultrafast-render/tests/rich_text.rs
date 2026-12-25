@@ -1,6 +1,8 @@
 //! Inline styling: spans take their own color, highlights sit behind the
 //! type, and `em_draw` sweeps marks across lines.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

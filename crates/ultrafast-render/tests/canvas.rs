@@ -1,6 +1,8 @@
 //! Canvases: a whole scene drawn in one go looks as it does drawn layer by
 //! layer.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Node, NodeId, Param, resolve_chain_at};

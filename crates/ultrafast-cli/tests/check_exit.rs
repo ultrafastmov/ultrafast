@@ -7,6 +7,8 @@
 //! as a process exits, while they still use it; glibc then aborts on a
 //! corrupted heap, or the process segfaults.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Map, Value, json};
 use std::process::Command;
 

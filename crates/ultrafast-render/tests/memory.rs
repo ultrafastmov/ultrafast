@@ -3,6 +3,8 @@
 //! draws the next frame that fits as if nothing had happened. (It used to
 //! panic, in every command.)
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::{Class, Device};
 use ultrafast_graph::Document;

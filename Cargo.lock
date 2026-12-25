@@ -2822,6 +2822,7 @@ dependencies = [
  "ultrafast-recon",
  "ultrafast-render",
  "ultrafast-service",
+ "ultrafast-test-cache",
  "ultrafastmov-mcp",
  "ureq",
  "zip",
@@ -2834,6 +2835,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ultrafast-graph",
+ "ultrafast-test-cache",
 ]
 
 [[package]]
@@ -2849,6 +2851,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "ultrafast-graph",
+ "ultrafast-test-cache",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-script",
@@ -2868,6 +2871,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "thiserror 2.0.21",
+ "ultrafast-test-cache",
 ]
 
 [[package]]
@@ -2878,6 +2882,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "ultrafast-test-cache",
 ]
 
 [[package]]
@@ -2896,6 +2901,7 @@ dependencies = [
  "ultrafast-media",
  "ultrafast-render",
  "ultrafast-shaderc",
+ "ultrafast-test-cache",
  "winit",
 ]
 
@@ -2919,6 +2925,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "ultrafast-gpu",
+ "ultrafast-test-cache",
 ]
 
 [[package]]
@@ -2929,6 +2936,7 @@ dependencies = [
  "thiserror 2.0.21",
  "ultrafast-geom",
  "ultrafast-graph",
+ "ultrafast-test-cache",
 ]
 
 [[package]]
@@ -2945,6 +2953,7 @@ dependencies = [
  "ultrafast-live",
  "ultrafast-media",
  "ultrafast-render",
+ "ultrafast-test-cache",
 ]
 
 [[package]]
@@ -2967,6 +2976,7 @@ dependencies = [
  "ultrafast-media",
  "ultrafast-ops",
  "ultrafast-shaderc",
+ "ultrafast-test-cache",
  "usvg",
 ]
 
@@ -2993,6 +3003,7 @@ dependencies = [
  "ultrafast-ops",
  "ultrafast-render",
  "ultrafast-shaderc",
+ "ultrafast-test-cache",
  "ureq",
  "zip",
 ]
@@ -3005,7 +3016,12 @@ dependencies = [
  "libloading 0.9.0",
  "sha2",
  "thiserror 2.0.21",
+ "ultrafast-test-cache",
 ]
+
+[[package]]
+name = "ultrafast-test-cache"
+version = "0.6.1"
 
 [[package]]
 name = "ultrafastmov-mcp"
@@ -3023,6 +3039,7 @@ dependencies = [
  "ultrafast-media",
  "ultrafast-ops",
  "ultrafast-render",
+ "ultrafast-test-cache",
 ]
 
 [[package]]

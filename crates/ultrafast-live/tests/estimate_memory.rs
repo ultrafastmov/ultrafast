@@ -2,6 +2,8 @@
 //! among many light ones, as much as an export takes, and how many workers
 //! that lets run.
 
+ultrafast_test_cache::own!();
+
 use serde_json::json;
 use std::collections::VecDeque;
 use ultrafast_gpu::Device;

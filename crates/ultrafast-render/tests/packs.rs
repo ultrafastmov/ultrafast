@@ -1,5 +1,7 @@
 //! Documents that use parts of packs, in pixels.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;

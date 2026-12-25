@@ -9,6 +9,9 @@
 //! A [`Compiler`] is not thread-safe; the renderer owns one on a dedicated
 //! compile thread.
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 mod spirv;
 
 use libloading::{Library, Symbol};

@@ -1,5 +1,7 @@
 //! The reviewer finds what it should, measured on rendered frames.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

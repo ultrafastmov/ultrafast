@@ -5,6 +5,8 @@
 //! says. (A frame shown to an agent on a white page hid near-white type;
 //! a session kept a node's old offset after the edit.)
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

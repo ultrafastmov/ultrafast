@@ -1,5 +1,7 @@
 //! Exports on a GPU without room for all they were asked to run at once.
 
+ultrafast_test_cache::own!();
+
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;

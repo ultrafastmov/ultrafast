@@ -10,8 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Where downloaded fonts live: the platform cache directory.
+/// Where downloaded fonts live: the platform cache directory
+/// (`ULTRAFAST_FONT_CACHE_DIR` names another; `ULTRAFAST_CACHE_DIR` doesn't
+/// count here, and who sets it would have every font downloaded again).
 pub fn cache_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ULTRAFAST_FONT_CACHE_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
     if cfg!(windows)
         && let Some(local) = std::env::var_os("LOCALAPPDATA")
     {

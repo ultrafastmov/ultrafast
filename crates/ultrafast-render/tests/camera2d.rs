@@ -1,5 +1,7 @@
 //! `camera2d` over a `scene2d`, in pixels.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

@@ -19,6 +19,11 @@ Linux for every pull request, on a software GPU, and on a Mac once a
 maintainer has looked at it; please run the whole suite on a GPU before
 sending a change to the renderer.
 
+Tests never use the cache your own films are drawn with: theirs is
+`test-cache` in the folder Cargo builds in (`ULTRAFAST_TEST_CACHE_DIR` names
+another). A new test program needs `ultrafast_test_cache::own!();` at its
+top, and a test fails that finds one without.
+
 ## Changes
 
 - Keep a pull request to one change, with a test when it fixes a bug or

@@ -13,3 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 sha2 = "0.11"
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

@@ -35,3 +35,6 @@ libc = "0.2"
 # (and ALSA on Linux) out of headless builds.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 cpal = { version = "0.18.2", optional = true }
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

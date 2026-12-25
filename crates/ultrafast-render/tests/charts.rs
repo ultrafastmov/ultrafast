@@ -1,6 +1,8 @@
 //! Chart blocks build from `values`: bars end proportional to their values,
 //! a donut's segments cover the ring in their shares.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

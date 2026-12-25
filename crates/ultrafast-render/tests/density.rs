@@ -4,6 +4,8 @@
 //! in their places, not shifted, cut to a quarter or scaled up), and going
 //! back to the document's size renders as before.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

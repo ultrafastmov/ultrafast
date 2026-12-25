@@ -1,6 +1,8 @@
 //! Simulations are pure functions of the document and the frame: a frame
 //! reached by playing, by seeking forward, or by seeking back is the same.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

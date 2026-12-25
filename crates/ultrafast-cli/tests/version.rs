@@ -1,6 +1,8 @@
 //! `ultrafast --version` prints the version and the commit it was built from,
 //! so two builds of one version can be told apart.
 
+ultrafast_test_cache::own!();
+
 use std::path::Path;
 use std::process::Command;
 

@@ -2,6 +2,8 @@
 //! `ultrafast serve` does: the request fails, the program goes on.
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

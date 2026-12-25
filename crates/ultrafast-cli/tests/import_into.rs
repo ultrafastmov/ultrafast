@@ -3,6 +3,8 @@
 //! written short (`[t, v, ease]`) stay short, and an `over`'s layers stay a
 //! list.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::process::Command;
 

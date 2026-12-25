@@ -2,6 +2,8 @@
 //! by layer where they can't, without anybody seeing to it.
 #![cfg(unix)]
 
+ultrafast_test_cache::own!();
+
 mod common;
 
 use common::*;

@@ -2,6 +2,8 @@
 //! `uf jobs`.
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 mod common;
 
 use common::*;

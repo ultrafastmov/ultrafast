@@ -1,5 +1,8 @@
 //! `ultrafast` command line.
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

@@ -1,6 +1,8 @@
 //! Motion blur samples only what moves, and looks the same as sampling
 //! everything.
 
+ultrafast_test_cache::own!();
+
 use serde_json::json;
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

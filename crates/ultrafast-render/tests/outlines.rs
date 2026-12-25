@@ -4,6 +4,8 @@
 //! on from where an earlier frame had it. A layer that only turns is cut the
 //! same at every angle, and nothing jumps as a layer grows or shrinks.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

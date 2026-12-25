@@ -4,6 +4,8 @@
 //! export through an ffmpeg pipe.
 #![cfg(all(target_os = "macos", not(feature = "vulkan")))]
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_live::export::{ExportOptions, export_video};

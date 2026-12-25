@@ -4,6 +4,8 @@
 //! memory. (What others keep to go on from: export_resume.rs.)
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;

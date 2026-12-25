@@ -3,6 +3,8 @@
 //! for far less memory. (The reach of each reader is worked out from the
 //! frame alone, so a frame is the same whichever frames came before it.)
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;

@@ -37,3 +37,6 @@ libwebp-sys = { version = "0.14", default-features = false, features = ["std", "
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 libwebp-sys = { version = "0.14", default-features = false, features = ["std", "parallel", "neon"] }
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

@@ -12,6 +12,9 @@
 // parallel arrays are the clearest form here.
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::needless_range_loop)]
 
+#[cfg(test)]
+ultrafast_test_cache::own!();
+
 pub mod fonts;
 pub mod layers;
 pub mod metrics;

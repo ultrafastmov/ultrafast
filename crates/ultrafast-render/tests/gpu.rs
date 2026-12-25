@@ -1,5 +1,7 @@
 //! End-to-end checks on the real GPU.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Param};
 use ultrafast_render::Renderer;

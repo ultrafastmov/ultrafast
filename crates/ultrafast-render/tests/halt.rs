@@ -1,6 +1,8 @@
 //! What is drawn gets nothing more once it is told to stop, and what is drawn
 //! next gets everything again. (For the whole process: a file of its own.)
 
+ultrafast_test_cache::own!();
+
 use std::time::{Duration, Instant};
 
 use ultrafast_gpu::Device;

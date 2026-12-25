@@ -36,3 +36,6 @@ objc2-core-audio-types = "0.3"
 objc2-vision = "0.3"
 objc2-core-foundation = "0.3"
 block2 = "0.6"
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

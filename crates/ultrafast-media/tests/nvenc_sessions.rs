@@ -5,6 +5,8 @@
 
 #![cfg(target_os = "linux")]
 
+ultrafast_test_cache::own!();
+
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::time::Duration;

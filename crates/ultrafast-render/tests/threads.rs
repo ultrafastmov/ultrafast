@@ -2,6 +2,8 @@
 //! matches the same frame drawn alone (frames recorded at once each get
 //! their own slice of the device's per-frame memory).
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

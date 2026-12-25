@@ -1,6 +1,8 @@
 //! A timed transform outside its window passes its source through: a path or
 //! text absorbed into it keeps drawing, unmoved, at its own times.
 
+ultrafast_test_cache::own!();
+
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
 use ultrafast_render::Renderer;

@@ -14,3 +14,6 @@ blake3 = "1"
 thiserror.workspace = true
 # Checks the Slang release fetched when none is installed.
 sha2 = "0.11"
+
+[dev-dependencies]
+ultrafast-test-cache.workspace = true

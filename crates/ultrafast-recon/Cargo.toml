@@ -23,4 +23,5 @@ fontdb = "0.24"
 kurbo = "0.13"
 
 [dev-dependencies]
+ultrafast-test-cache.workspace = true
 ultrafast-live = { path = "../ultrafast-live", default-features = false }

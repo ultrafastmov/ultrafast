@@ -1,5 +1,7 @@
 //! A shader whose arrays take more than a thread may keep is not compiled.
 
+ultrafast_test_cache::own!();
+
 use std::time::{Duration, Instant};
 
 use ultrafast_gpu::Device;

@@ -1,5 +1,7 @@
 //! The document's `mix`, on sounds made here.
 
+ultrafast_test_cache::own!();
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use ultrafast_graph::Document;
