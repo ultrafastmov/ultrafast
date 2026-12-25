@@ -699,6 +699,17 @@ fn shows_source(op: &str) -> bool {
     )
 }
 
+/// Whether a node's `opacity` fades what it shows of its input `from`, or
+/// (None) all it shows: a layer over another fades itself alone, a shadow only
+/// what it throws.
+fn fades(n: &Node, from: Option<&NodeId>) -> bool {
+    match n.op.as_str() {
+        "over" | "blend" => from.is_some_and(|s| n.inputs.get("bg") != Some(s)),
+        "drop_shadow" => false,
+        _ => true,
+    }
+}
+
 /// Ops that put what they show somewhere else.
 fn moves(op: &str) -> bool {
     op == "transform" || loses(op)
@@ -735,6 +746,9 @@ pub(crate) struct Laid<'a> {
     /// The ways each node is seen: the moves on its way to the output, and
     /// what it was reached from (a node, and which of its ways).
     ways: Vec<Vec<Way>>,
+    /// What else shows each node by one of its ways, moved alike (an evening's
+    /// light laid over the day's): the way, and what that is reached from.
+    also: Vec<Vec<(usize, (usize, usize))>>,
     /// The transforms cameras move their layers by.
     layers: HashSet<NodeId>,
 }
@@ -748,6 +762,9 @@ struct Way {
 /// More ways to see one node than this are not told apart.
 const WAYS: usize = 64;
 
+/// The most routes one way is looked at by.
+const ROUTES: usize = 16;
+
 /// The most moments one line is looked at: a longer one skips some.
 pub(crate) const MOMENTS: usize = 2000;
 
@@ -760,22 +777,27 @@ pub(crate) fn moments(hold: &Hold, list: &[Timing], fmt: &Format) -> Vec<When> {
     some.map(|f| When::at(fmt.time_of(f))).collect()
 }
 
-/// What must be open, and how faded it is, for something to be seen.
+/// What must be open, and how faded it is, for something to be seen by one
+/// route.
 #[derive(Default)]
-pub(crate) struct Shows {
+struct Route {
     open: Vec<Vec<Timing>>,
     fades: Vec<(Param, Vec<Timing>)>,
 }
 
+/// When things are seen at once: the routes of each.
+pub(crate) struct Shows(Vec<Vec<Route>>);
+
 impl Shows {
-    /// Whether it is on screen at a moment.
+    /// Whether they are on screen at a moment.
     pub fn at(&self, when: When) -> bool {
         let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
         let shows = |(p, clock): &(Param, Vec<Timing>)| {
             let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
             v.is_none_or(|v| v > 0.02)
         };
-        self.open.iter().all(open) && self.fades.iter().all(shows)
+        let seen = |r: &Route| r.open.iter().all(open) && r.fades.iter().all(shows);
+        self.0.iter().all(|routes| routes.iter().any(seen))
     }
 
     fn ever(&self, when: &[When]) -> bool {
@@ -827,6 +849,7 @@ impl<'a> Laid<'a> {
             ids: Vec::new(),
             index: HashMap::new(),
             ways: Vec::new(),
+            also: Vec::new(),
             layers: HashSet::new(),
         };
         for g in 0..scene.graphs.len() {
@@ -845,6 +868,7 @@ impl<'a> Laid<'a> {
             laid.ids.push(id);
         }
         laid.ways = vec![Vec::new(); laid.ids.len()];
+        laid.also = vec![Vec::new(); laid.ids.len()];
         // Moves on a way, as a list that shares its beginning.
         let mut known: HashMap<(usize, usize), usize> = HashMap::new();
         let mut count = 1;
@@ -866,12 +890,12 @@ impl<'a> Laid<'a> {
                     let Some(&s) = laid.index.get(s.as_str()) else {
                         continue;
                     };
-                    let there = &mut laid.ways[s];
-                    if there.len() < WAYS && !there.iter().any(|x| x.moves == over) {
-                        there.push(Way {
-                            moves: over,
-                            via: Some((r, k)),
-                        });
+                    let (there, also) = (&mut laid.ways[s], &mut laid.also[s]);
+                    let via = Some((r, k));
+                    match there.iter().position(|x| x.moves == over) {
+                        Some(w) if there[w].via != via && also.len() < WAYS => also.push((w, (r, k))),
+                        None if there.len() < WAYS => there.push(Way { moves: over, via }),
+                        _ => {}
                     }
                 }
             }
@@ -890,7 +914,11 @@ impl<'a> Laid<'a> {
         let Some(&i) = self.index.get(id) else {
             return Vec::new();
         };
-        let path = self.path(i, way);
+        self.open(&self.path(i, way))
+    }
+
+    /// The same by one route.
+    fn open(&self, path: &[(usize, usize)]) -> Vec<Vec<Timing>> {
         let windowed = |r: &NodeId| {
             // (What holds a thing is on the film's clock, and shown by the
             // thing's.)
@@ -908,28 +936,35 @@ impl<'a> Laid<'a> {
             let through = ["bg", "a", "source"].iter().find_map(|p| inputs.get(*p));
             windowed(r).filter(|_| through != Some(s))
         });
-        over.chain(windowed(self.ids[i])).collect()
+        let me = path.last().and_then(|(i, _)| windowed(self.ids[*i]));
+        over.chain(me).collect()
     }
 
-    /// When things are seen at once, each by one of its ways.
+    /// When things are seen at once, each by one of its ways: by any of the
+    /// routes that are one.
     pub fn shows(&self, of: &[(&str, usize)]) -> Shows {
-        let mut all = Shows::default();
-        for (id, way) in of {
-            all.open.extend(self.windows(id, *way));
-            all.fades.extend(self.fades(id, *way));
-        }
-        all
+        let route = |path: Vec<(usize, usize)>| Route {
+            open: self.open(&path),
+            fades: self.fades(&path),
+        };
+        let routes = |(id, way): &(&str, usize)| match self.index.get(*id) {
+            Some(&i) => self.routes(i, *way).into_iter().map(route).collect(),
+            None => vec![Route::default()],
+        };
+        Shows(of.iter().map(routes).collect())
     }
 
-    /// How faded a node is by one of its ways: opacities, and their clocks.
-    fn fades(&self, id: &str, way: usize) -> Vec<(Param, Vec<Timing>)> {
-        let of = |r: &NodeId| {
-            let n = &self.flat.doc.nodes[r];
+    /// How faded a node is by one route: opacities, and their clocks.
+    fn fades(&self, path: &[(usize, usize)]) -> Vec<(Param, Vec<Timing>)> {
+        let of = |r: usize, from: Option<usize>| {
+            let n = &self.flat.doc.nodes[self.ids[r]];
             let p = n.params.get("opacity").filter(|p| !matches!(p, Param::Text(_)))?;
-            Some((p.clone(), self.flat.chains.get(r).cloned().unwrap_or_default()))
+            let clocks = || self.flat.chains.get(self.ids[r]).cloned().unwrap_or_default();
+            fades(n, from.map(|s| self.ids[s])).then(|| (p.clone(), clocks()))
         };
-        let me = self.index.get(id).map(|i| self.ids[*i]);
-        self.over(id, way).into_iter().chain(me).filter_map(of).collect()
+        let over = path.windows(2).filter_map(|w| of(w[0].0, Some(w[1].0)));
+        let me = path.last().and_then(|(i, _)| of(*i, None));
+        over.chain(me).collect()
     }
 
     /// From the output down to a node, by one of its ways.
@@ -941,6 +976,24 @@ impl<'a> Laid<'a> {
             at = up;
         }
         out.reverse();
+        out
+    }
+
+    /// Every such path that counts as the same way, that one first.
+    fn routes(&self, node: usize, way: usize) -> Vec<Vec<(usize, usize)>> {
+        let mut out = Vec::new();
+        let mut path = Vec::new();
+        let mut ahead = vec![(0, (node, way))];
+        while let Some((depth, at)) = ahead.pop().filter(|_| out.len() < ROUTES) {
+            path.truncate(depth);
+            path.push(at);
+            let also = self.also[at.0].iter().filter(|(w, _)| *w == at.1);
+            ahead.extend(also.rev().map(|(_, up)| (path.len(), *up)));
+            match self.ways[at.0][at.1].via {
+                Some(up) => ahead.push((path.len(), up)),
+                None => out.push(path.iter().rev().copied().collect()),
+            }
+        }
         out
     }
 

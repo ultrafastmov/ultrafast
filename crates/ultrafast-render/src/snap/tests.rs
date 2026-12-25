@@ -1780,6 +1780,40 @@ fn jumps_and_things_left_in_the_air_are_named() {
             .any(|m| m.contains("`cup_at` jumps") && m.contains("as it is taken to `man.hand_near` at 2.0 s")),
         "{found:?}"
     );
+    // So it does under a layer or a shadow that is faded away (an evening's
+    // light by day), and not where all of it is.
+    let among = |more: Json| {
+        let mut n = nodes(json!([{"what": "cup_at", "to": "man.hand_near", "from": 2}]));
+        n["cup_at"]["params"]["position"] = json!([1500, 300]);
+        let sides = json!({"in": {"op": "over", "inputs": ["man", "cup_at"]}});
+        let found = said(with(with(n, sides), more), json!({}));
+        found.iter().any(|m| m.contains("`cup_at` jumps"))
+    };
+    let layers = json!({"bg": "in", "fg": "light"});
+    for (top, seen) in [
+        (json!({"op": "blend", "inputs": layers}), true),
+        (json!({"op": "over", "inputs": layers}), true),
+        (json!({"op": "drop_shadow", "inputs": {"source": "in"}}), true),
+        (json!({"op": "over", "inputs": {"bg": "light", "fg": "in"}}), false),
+        (json!({"op": "opacity", "inputs": {"source": "in"}}), false),
+    ] {
+        let out = with(top.clone(), json!({"params": {"opacity": 0}}));
+        assert_eq!(among(json!({"light": art(), "out": out})), seen, "{top}");
+    }
+    // Lit twice, for the day and the evening, it is seen while one of them is.
+    let turns = |from: i32, to: i32| json!({"keys": [[0, from], [1, to]]});
+    for (day, evening, seen) in [
+        (json!(1), json!(0), true),
+        (json!(0), json!(1), true),
+        (turns(1, 0), turns(0, 1), true),
+        (turns(1, 0), json!(0), false),
+        (json!(0), turns(1, 0), false),
+    ] {
+        let lit = |by: &Json| json!({"op": "opacity", "inputs": {"source": "in"}, "params": {"opacity": by}});
+        let out = json!({"op": "over", "inputs": ["day", "evening"]});
+        let all = json!({"day": lit(&day), "evening": lit(&evening), "out": out});
+        assert_eq!(among(all), seen, "{day} {evening}");
+    }
     let slow = json!([{"what": "cup_at", "to": "man.hand_near", "from": 2, "before": 0.5}]);
     assert_eq!(said(nodes(slow), json!({})), Vec::<String>::new());
     // Let go as the arm moves on.
