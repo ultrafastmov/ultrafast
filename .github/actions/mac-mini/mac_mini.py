@@ -133,8 +133,9 @@ def follow(app, run):
             return r["conclusion"]
         if time.time() - start > LONGEST:
             app("POST", f"/runs/{run}/cancel")
-            end(f"gave up after {LONGEST // 3600} hours: the run was still {last}. "
-                + ("The Mac mini is off or can't be reached." if last == "queued" else "It was stopped."))
+            end(f"gave up after {LONGEST // 3600} hours, so nothing passed. " + (
+                "It was making way for app builds on the Mac mini, or still running." if last == "in_progress"
+                else "The Mac mini never took it: it is off, can't be reached, or was busy with other jobs."))
         time.sleep(15)
 
 
