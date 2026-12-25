@@ -266,6 +266,13 @@ impl Device {
         self.inner.device.name().to_string()
     }
 
+    /// Whether it is a GPU of Apple's own, not what a virtual machine makes of
+    /// one.
+    fn own(&self) -> bool {
+        let name = self.name();
+        name.starts_with("Apple M") || name.starts_with("Apple A")
+    }
+
     /// Metal always runs on the GPU.
     pub fn is_cpu(&self) -> bool {
         false
@@ -275,9 +282,7 @@ impl Device {
     /// in a group depends on the kernel: see [`CommandList::dispatch_ex`].)
     pub fn traits(&self) -> crate::Traits {
         let device = &self.inner.device;
-        let name = self.name();
-        // (Not what a virtual machine makes of one.)
-        let own = name.starts_with("Apple M") || name.starts_with("Apple A");
+        let (name, own) = (self.name(), self.own());
         let most = device.maxThreadsPerThreadgroup();
         let system = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersionString();
         crate::Traits {
@@ -647,6 +652,9 @@ impl Device {
     /// as a readback.
     pub fn readback(&self, tex: &Texture) -> Result<Vec<u8>, GpuError> {
         assert!(tex.desc.cpu_readable, "readback of a GPU-private texture");
+        if !self.own() {
+            return self.read_by_copy(tex);
+        }
         let (w, h) = (tex.desc.width as usize, tex.desc.height as usize);
         let row = w * tex.desc.format.bytes_per_pixel();
         let mut out = vec![0u8; row * h];
@@ -661,6 +669,27 @@ impl Device {
         Counters::add(&self.inner.counters.readbacks, 1);
         Counters::add(&self.inner.counters.readback_bytes, out.len() as u64);
         Ok(out)
+    }
+
+    /// What is in a texture, from a buffer the GPU copies it into. On a virtual
+    /// Mac what the texture itself gives is now and then what was in it before
+    /// the GPU last wrote it, though the GPU is done.
+    fn read_by_copy(&self, tex: &Texture) -> Result<Vec<u8>, GpuError> {
+        let all = region(tex.desc.width, tex.desc.height);
+        let row = all.size.width * tex.desc.format.bytes_per_pixel();
+        let bytes = row * all.size.height;
+        let buf = self.create_buffer(bytes, None)?;
+        let cb = self.inner.queue.commandBuffer().expect("command buffer");
+        let blit = cb.blitCommandEncoder().expect("blit encoder");
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &tex.raw, 0, 0, all.origin, all.size, &buf.raw, 0, row, bytes,
+            );
+        }
+        blit.endEncoding();
+        cb.commit();
+        Submitted { cb, failed: None }.wait()?;
+        Ok(self.read_buffer(&buf, bytes))
     }
 
     /// Raw Metal device, for platform interop (IOSurface, CoreVideo).
@@ -1236,5 +1265,40 @@ impl Submitted {
         }
         let gpu_ms = (self.cb.GPUEndTime() - self.cb.GPUStartTime()) * 1000.0;
         Ok(GpuTiming { gpu_ms })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a virtual Mac reads, a buffer the GPU copies a picture into, is the
+    /// picture, whatever its size and format, and what a real one reads.
+    #[test]
+    fn a_picture_read_by_copy_is_the_same() {
+        let dev = Device::new().unwrap();
+        for format in [PixelFormat::Rgba8Unorm, PixelFormat::Rgba16Float, PixelFormat::R16Float] {
+            for (width, height) in [(1, 1), (7, 3), (320, 180), (1921, 5)] {
+                let desc = TextureDesc {
+                    width,
+                    height,
+                    format,
+                    cpu_readable: false,
+                };
+                let bytes = (width * height) as usize * format.bytes_per_pixel();
+                let px: Vec<u8> = (0..bytes).map(|i| (i % 59) as u8).collect();
+                let from = dev.upload_texture(desc, &px).unwrap();
+                let shared = TextureDesc {
+                    cpu_readable: true,
+                    ..desc
+                };
+                let to = dev.create_texture(shared).unwrap();
+                let mut list = dev.begin().unwrap();
+                list.copy_texture(&from, &to);
+                list.submit().wait().unwrap();
+                assert!(dev.read_by_copy(&to).unwrap() == px, "{format:?} {width}x{height}");
+                assert!(dev.readback(&to).unwrap() == px, "{format:?} {width}x{height}");
+            }
+        }
     }
 }
