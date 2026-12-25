@@ -32,13 +32,13 @@ fn a_shader_too_large_for_its_threads_says_so() {
     let said = r.diagnostics();
     // ultrafast reads what a SPIR-V kernel keeps before a driver compiles it.
     // A Metal kernel is MSL, which it doesn't read: Metal's compiler refuses
-    // the kernel itself, and says only that.
-    let why = match ultrafast_gpu::BACKEND {
-        "vulkan" => "take 381 MiB for each pixel",
-        _ => "Compilation failed",
+    // the kernel itself, and says only that, or since macOS 26 also why.
+    let why: &[&str] = match ultrafast_gpu::BACKEND {
+        "vulkan" => &["take 381 MiB for each pixel"],
+        _ => &["Compilation failed", "exceeds available stack space"],
     };
     assert!(
-        said.len() == 1 && said[0].node == "a" && said[0].message.contains(why),
+        said.len() == 1 && said[0].node == "a" && why.iter().any(|w| said[0].message.contains(w)),
         "{said:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
