@@ -6,6 +6,7 @@
 //! document they are leveled together (see [`crate::master`]).
 
 use crate::master::{Loudness, Master};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -88,7 +89,9 @@ impl AudioMix {
         let range = range.filter(|_| doc.mix.is_none());
         let flat;
         let (nodes, chains) = if doc.needs_flatten() {
-            flat = doc.flatten_in(base_dir).map_err(|e| e.to_string())?;
+            // (Nothing is laid out here: the places its parts are given by name
+            // aren't known.)
+            flat = doc.flatten_unplaced_in(base_dir).map_err(|e| e.to_string())?;
             (&flat.doc.nodes, Some(&flat.chains))
         } else {
             (&doc.nodes, None)
@@ -113,13 +116,26 @@ impl AudioMix {
                 .clamp(0.01, 100.0);
             let chain = chains.and_then(|c| c.get(id)).cloned().unwrap_or_default();
             let key = format!("{src}\u{1f}{rate}");
+            // Numbers that go by where a place is aren't known. (The others
+            // still say when it doesn't play.)
+            let unplaced = node.params.iter().find_map(|(k, p)| Some((k, p.unplaced()?)));
+            let mut known = Cow::Borrowed(node);
+            if unplaced.is_some() {
+                known.to_mut().params.retain(|_, p| p.unplaced().is_none());
+            }
             if let Some((a, b)) = range {
                 // Nothing of it plays: nothing to decode.
-                let Some((s0, s1)) = played_span(node, &chain, rate, a, b) else {
+                let Some((s0, s1)) = played_span(&known, &chain, rate, a, b) else {
                     continue;
                 };
                 let e = spans.entry(key.clone()).or_insert((s0, s1));
                 *e = (e.0.min(s0), e.1.max(s1));
+            }
+            if let Some((k, place)) = unplaced {
+                return Err(format!(
+                    "audio node `{id}`: its `{k}` goes by where `{place}` is, and a sound can't follow a place by its \
+                     name yet: give it the place as numbers"
+                ));
             }
             wanted.push((id, node, src, rate, chain, key));
         }
@@ -400,6 +416,79 @@ mod tests {
         let out = mix(serde_json::json!({"src": "x", "from": 0.5, "start": 0.25}));
         assert!(out[(1.249 * RATE as f64) as usize] > 0.0);
         assert_eq!(out[(1.26 * RATE as f64) as usize], 0.0);
+    }
+
+    /// A cord hung from a hook by its name: where that is isn't known here,
+    /// and nobody hears it.
+    #[test]
+    fn what_hangs_from_a_named_place_changes_no_sound() {
+        let film = |sound: serde_json::Value| {
+            let mut film = serde_json::json!({
+                "version": 1,
+                "format": {"width": 16, "height": 16, "fps": 30, "duration": 2},
+                "components": {"cord": {"params": {"to": [0, 0]}, "output": "l", "nodes": {
+                    "l": {"op": "path", "params": {"d": "M0 0H1", "position": {"expr": ["$to.x / 2", "$to.y"]}}}}}},
+                "nodes": {"hook": {"op": "solid"}, "c": {"op": "cord", "params": {"to": "hook.top"}},
+                    "s": {"op": "over", "inputs": ["hook", "c"]}},
+                "output": "s"
+            });
+            film["nodes"]
+                .as_object_mut()
+                .unwrap()
+                .extend(sound.as_object().unwrap().clone());
+            let doc = Document::from_json(&film.to_string()).unwrap();
+            let pcm = Arc::new(Pcm {
+                samples: vec![0.25; RATE as usize * CHANNELS],
+            });
+            AudioMix::from_doc_with(&doc, Path::new("."), |_, _| Ok(Some(pcm.clone()))).unwrap()
+        };
+        assert!(film(serde_json::json!({})).is_none());
+        let m = film(serde_json::json!({"a": {"op": "audio", "params": {"src": "x", "from": 1}}})).unwrap();
+        let out = m.render(0, 2 * RATE as usize);
+        assert_eq!((out[0], out[3 * RATE as usize / 2 * CHANNELS]), (0.0, 0.25));
+    }
+
+    /// A hum that is louder the further right a place is: by its name that
+    /// isn't known here, and silence is not what was asked for.
+    #[test]
+    fn a_sound_that_goes_by_a_named_place_says_so() {
+        let hum = |to: serde_json::Value, more: serde_json::Value, range| {
+            let mut sound = serde_json::json!({"src": "x", "from": 1, "gain": {"expr": "$to.x / 400"}});
+            sound.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let doc = Document::from_json(
+                &serde_json::json!({
+                    "version": 1,
+                    "format": {"width": 16, "height": 16, "fps": 30, "duration": 4},
+                    "components": {"hum": {"params": {"to": [0, 0]}, "output": "a", "nodes": {
+                        "a": {"op": "audio", "params": sound, "timing": {"out": 3}}}}},
+                    "nodes": {"hook": {"op": "solid"}, "h": {"op": "hum", "params": {"to": to}}},
+                    "output": "hook"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let pcm = Arc::new(Pcm {
+                samples: vec![0.5; 4 * RATE as usize * CHANNELS],
+            });
+            AudioMix::collect(&doc, Path::new("."), range, |_, _, _| Ok(Some(pcm.clone())))
+        };
+        let (none, r) = (serde_json::json!({}), RATE as usize);
+        let named = |more: &serde_json::Value, range| hum("hook.top".into(), more.clone(), range);
+        let why = named(&none, None).err().unwrap();
+        assert!(
+            why.contains("`h/a`") && why.contains("`gain`") && why.contains("`hook.top`"),
+            "{why}"
+        );
+        // With numbers it is heard.
+        let m = hum(serde_json::json!([200, 0]), none.clone(), None).unwrap().unwrap();
+        assert_eq!(m.render(0, 2 * r)[3 * r / 2 * CHANNELS], 0.25);
+        // Seconds it doesn't play in don't need to know.
+        assert!(named(&none, Some((0, r / 2))).unwrap().is_none());
+        assert!(named(&none, Some((0, 2 * r))).is_err());
+        // When it begins isn't known either: any time while it is there.
+        let when = serde_json::json!({"from": {"expr": "$to.x"}, "gain": 1});
+        assert!(named(&when, Some((0, r / 2))).err().unwrap().contains("`from`"));
+        assert!(named(&when, Some((3 * r, 4 * r))).unwrap().is_none());
     }
 
     #[test]

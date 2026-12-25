@@ -196,7 +196,9 @@ impl Document {
             }
             next.validate()?;
             if next.needs_flatten() {
-                next.flatten()?;
+                // (Where a place is that a part is given by its name isn't
+                // known here.)
+                next.flatten_unplaced()?;
             }
         }
         if change != Change::None {
@@ -577,6 +579,36 @@ mod tests {
             ))
             .unwrap_err();
         assert!(e.to_string().contains("items#two.source"), "{e}");
+    }
+
+    /// A cord hung from a hook by its name: where that is, only who draws the
+    /// film knows. A setting that isn't there is still a mistake.
+    #[test]
+    fn a_film_with_something_tied_to_a_named_place_can_be_edited() {
+        let mut doc = Document::from_json(
+            r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":1},"output":"o",
+            "components":{"cord":{"params":{"to":[0,0]},"output":"l","nodes":{
+                "l":{"op":"path","params":{"d":"M0 0H1","position":{"expr":["$to.x / 2","$to.y"]}}}}}},
+            "nodes":{"hook":{"op":"solid"},"c":{"op":"cord","params":{"to":"hook.top"}},
+                     "o":{"op":"over","inputs":["hook","c"]}}}"##,
+        )
+        .unwrap();
+        let node = |k: &str, what: serde_json::Value| {
+            parse_edits(&serde_json::json!([{"edit": "add_node", "id": k, "node": what}])).unwrap()
+        };
+        let another = node("d", serde_json::json!({"op": "cord", "params": {"to": "hook"}}));
+        assert_eq!(doc.apply(&another).unwrap(), Change::Structure);
+        let mut bad = doc.components["cord"].clone();
+        bad.nodes.get_mut("l").unwrap().params = serde_json::from_str(r##"{"width":{"expr":"$thick * 2"}}"##).unwrap();
+        let before = doc.clone();
+        let e = doc
+            .apply(&[Edit::SetComponent {
+                name: "cord".into(),
+                component: Some(bad),
+            }])
+            .unwrap_err();
+        assert!(e.to_string().contains("`$thick` is not defined"), "{e}");
+        assert_eq!(doc, before);
     }
 
     #[test]

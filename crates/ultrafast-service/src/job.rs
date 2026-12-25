@@ -1099,7 +1099,7 @@ fn internal(e: &dyn std::fmt::Display) -> ApiError {
 fn only_reads_from(doc: &Document, dir: &Path) -> Result<(), ApiError> {
     let flat;
     let nodes = if doc.needs_flatten() {
-        flat = doc.flatten().map_err(|e| bad(e.to_string()))?;
+        flat = doc.flatten_unplaced().map_err(|e| bad(e.to_string()))?;
         &flat.doc.nodes
     } else {
         &doc.nodes
@@ -1474,6 +1474,12 @@ mod tests {
             r#"{"about": "a picture", "rest": "pic", "nodes": {"pic": {"op": "image"}}, "output": "pic"}"#,
         )
         .unwrap();
+        std::fs::write(
+            dir.join("parts/hung.json"),
+            r#"{"about": "a picture on a cord", "params": {"photo": "", "to": [0, 0]},
+                "nodes": {"pic": {"op": "image", "params": {"src": "$photo", "position": {"expr": ["$to.x", "$to.y + 9"]}}}}, "output": "pic"}"#,
+        )
+        .unwrap();
         let store = std::sync::Arc::new(ultrafast_graph::pack::Store::new(vec![home.clone()]));
         let inputs = Path::new("/srv/inputs/7");
         let reads = |op: &str, params: Value| {
@@ -1502,7 +1508,19 @@ mod tests {
         )
         .unwrap();
         reads("toys:any", serde_json::json!({"src": ok})).unwrap();
+        // Hung by the name of a place, which nobody has worked out yet.
+        reads("toys:hung", serde_json::json!({"photo": ok, "to": "hook.top"})).unwrap();
         for (op, params) in [
+            (
+                "toys:hung",
+                serde_json::json!({"photo": "/etc/passwd", "to": "hook.top"}),
+            ),
+            // (However such a name is noted inside, a path is read as it is
+            // written.)
+            (
+                "toys:hung",
+                serde_json::json!({"photo": format!("\u{2}/etc/\u{2}{ok}"), "to": "hook.top"}),
+            ),
             ("toys:frame", serde_json::json!({"photo": "/etc/passwd"})),
             (
                 "toys:frame",

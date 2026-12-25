@@ -16,12 +16,15 @@ pub struct Usage {
     pub whole: bool,
 }
 
+/// What says which seconds of its source a video or a sound plays.
+const TIMES: &[&str] = &["time", "start", "speed", "rate", "at", "from", "duration"];
+
 /// Usage per param string (the references as the document spells them)
 /// for the document's seconds `[from, to]`.
 pub fn usage(doc: &Document, from: f64, to: f64) -> Result<HashMap<String, Usage>, String> {
     let flat;
     let (nodes, chains) = if doc.needs_flatten() {
-        flat = doc.flatten().map_err(|e| e.to_string())?;
+        flat = doc.flatten_unplaced().map_err(|e| e.to_string())?;
         (&flat.doc.nodes, Some(&flat.chains))
     } else {
         (&doc.nodes, None)
@@ -62,6 +65,11 @@ pub fn usage(doc: &Document, from: f64, to: f64) -> Result<HashMap<String, Usage
             _ => None,
         };
         let chain = chains.and_then(|c| c.get(id)).cloned().unwrap_or_default();
+        // Nor is it when a time goes by where a place is.
+        let anytime = anytime
+            || TIMES
+                .iter()
+                .any(|k| node.params.get(*k).is_some_and(|p| p.unplaced().is_some()));
         match node.op.as_str() {
             "video" | "clip_camera" => {
                 let Some(src) = text("src") else { continue };
@@ -164,5 +172,67 @@ mod tests {
             assert!((a - 3600.0).abs() < 1e-3 && (b - 3603.0).abs() < 1e-3, "{a} {b}");
         }
         assert!(u["gs://b/logo.png#2"].whole);
+    }
+
+    /// A picture hung by the name of a place, before anybody knows where that
+    /// is: what is read of it, and of the film's sound, is known.
+    #[test]
+    fn what_hangs_from_a_named_place_is_read_too() {
+        let doc = Document::from_json(
+            &serde_json::json!({
+                "version": 1,
+                "format": {"width": 64, "height": 64, "fps": 10, "duration": 4},
+                "components": {"hung": {"params": {"to": [0, 0], "photo": ""}, "output": "p", "nodes": {
+                    "p": {"op": "image", "params": {"src": "$photo", "position": {"expr": ["$to.x", "$to.y + 9"]}}}}}},
+                "nodes": {
+                    "hook": {"op": "solid"},
+                    "h": {"op": "hung", "params": {"to": "hook.top", "photo": "gs://b/hook.top.png"}},
+                    "a": {"op": "audio", "params": {"src": "gs://b/song.mp3", "from": 1}},
+                    "o": {"op": "over", "inputs": ["hook", "h"]}
+                },
+                "output": "o"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let u = usage(&doc, 0.0, 4.0).unwrap();
+        assert!(u["gs://b/hook.top.png"].whole);
+        assert_eq!(u["gs://b/song.mp3"].windows, [(0.0, 3.0)]);
+    }
+
+    /// Which seconds play may go by where a place is: any may be read then.
+    #[test]
+    fn times_by_a_named_place_read_the_whole_file() {
+        let used = |op: &str, params: serde_json::Value| {
+            let doc = Document::from_json(
+                &serde_json::json!({
+                    "version": 1,
+                    "format": {"width": 64, "height": 64, "fps": 10, "duration": 4},
+                    "components": {"clip": {"params": {"to": [0, 0]}, "output": "v", "nodes": {
+                        "v": {"op": op, "params": params}}}},
+                    "nodes": {"hook": {"op": "solid"}, "c": {"op": "clip", "params": {"to": "hook.top"}}},
+                    "output": "c"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            usage(&doc, 0.0, 4.0).unwrap()["gs://b/long.mp4"].clone()
+        };
+        let src = "gs://b/long.mp4";
+        let by = serde_json::json!({"expr": "$to.x / 100"});
+        for (op, k) in [
+            ("video", "start"),
+            ("video", "time"),
+            ("clip_camera", "start"),
+            ("audio", "from"),
+        ] {
+            let u = used(op, serde_json::json!({"src": src, k: by}));
+            assert!(u.whole, "{op} `{k}`: {u:?}");
+        }
+        // Where it is shown, or how loud it is, changes no second of it.
+        for (op, k) in [("video", "opacity"), ("audio", "gain")] {
+            let u = used(op, serde_json::json!({"src": src, k: by}));
+            assert!(!u.whole && u.windows.len() == 1, "{op} `{k}`: {u:?}");
+        }
     }
 }

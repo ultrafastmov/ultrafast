@@ -13,6 +13,7 @@
 //! applies to every node inside it.
 
 use crate::cues::{CueProblem, Cues, on_clock};
+use crate::snap::{may_name, scoped, unscoped};
 use crate::timing::Timing;
 use crate::{Document, DocumentError, Node, NodeId, Nodes, Param, Point, outside};
 use serde::{Deserialize, Serialize};
@@ -102,9 +103,22 @@ impl Document {
     }
 
     pub fn flatten(&self) -> Result<Flat, DocumentError> {
+        self.flattened(false)
+    }
+
+    /// [`Document::flatten`], for what reads the files and sounds of a
+    /// document before anybody has laid it out. Where a place is that a
+    /// component is given by its name (`"to": "cup.handle"`) isn't known then:
+    /// a formula that reads it keeps the name, which has no value. Files,
+    /// sounds and when they play are what they will be.
+    pub fn flatten_unplaced(&self) -> Result<Flat, DocumentError> {
+        self.flattened(true)
+    }
+
+    fn flattened(&self, unplaced: bool) -> Result<Flat, DocumentError> {
         if self.uses_shots() {
             let x = self.with_shots();
-            let mut flat = x.doc.flatten()?;
+            let mut flat = x.doc.flattened(unplaced)?;
             flat.cue_problems.extend(x.cue_problems);
             return Ok(flat);
         }
@@ -126,6 +140,7 @@ impl Document {
             &mut nodes,
             &mut chains,
             &mut cues,
+            unplaced,
         )?;
         let output = ids
             .get(&self.output)
@@ -158,12 +173,21 @@ impl Document {
     /// [`Document::flatten`], with the words its cues look in read from a
     /// file under `base` (when they were not read before).
     pub fn flatten_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
+        self.flattened_in(base, false)
+    }
+
+    /// [`Document::flatten_unplaced`], with its cues' words read like that.
+    pub fn flatten_unplaced_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
+        self.flattened_in(base, true)
+    }
+
+    fn flattened_in(&self, base: &std::path::Path, unplaced: bool) -> Result<Flat, DocumentError> {
         if !self.cues_unread() {
-            return self.flatten();
+            return self.flattened(unplaced);
         }
         let mut read = self.clone();
         let failed = read.load_cues(base).err();
-        let mut flat = read.flatten()?;
+        let mut flat = read.flattened(unplaced)?;
         if let Some(message) = failed {
             flat.cue_problems = vec![(String::new(), CueProblem { error: true, message })];
         }
@@ -242,6 +266,7 @@ impl Document {
         out: &mut BTreeMap<NodeId, Node>,
         chains: &mut HashMap<NodeId, Vec<Timing>>,
         cues: &mut Reader,
+        unplaced: bool,
     ) -> Result<HashMap<NodeId, NodeId>, DocumentError> {
         let mut ids = HashMap::new();
         for id in graph.keys() {
@@ -277,14 +302,21 @@ impl Document {
             true => BTreeMap::new(),
             false => outside::given(params, prefix),
         };
+        // What formulas read of these: any text may be the name of a place.
+        let named = |given: &BTreeMap<String, Param>| unplaced.then(|| names(given, prefix));
+        let (inside, before) = (named(params), named(&from_outside));
         for (id, node) in graph {
-            let params = if ahead.contains(id) { &from_outside } else { params };
+            let (params, read) = match ahead.contains(id) {
+                true => (&from_outside, &before),
+                false => (params, &inside),
+            };
+            let read = read.as_ref().unwrap_or(params);
             let timing = cues.timing(node, &format!("{prefix}{id}"), chain);
             let mut node_chain = chain.to_vec();
             if let Some(t) = timing {
                 node_chain.push(t);
             }
-            let substituted = substitute(&node.params, params, prefix)?;
+            let substituted = substitute(&node.params, params, read, prefix)?;
             match self.components.get(&node.op) {
                 Some(comp) => {
                     // A timed instance acts as one layer: inside its window it
@@ -324,7 +356,7 @@ impl Document {
                     let inner_params = given.values;
                     let mut items = node.items.clone();
                     for i in &mut items {
-                        i.params = substitute(&i.params, params, prefix)?;
+                        i.params = substitute(&i.params, params, read, prefix)?;
                     }
                     let mut own = None;
                     if !given.rest.is_empty() || !items.is_empty() {
@@ -349,6 +381,7 @@ impl Document {
                         out,
                         chains,
                         cues,
+                        unplaced,
                     )?;
                     stack.pop();
                     if let Some(t) = windowed {
@@ -401,7 +434,7 @@ impl Document {
                         .map(|(port, src)| Ok((port.clone(), resolve_input(id, port, src)?)))
                         .collect::<Result<_, DocumentError>>()?;
                     for item in &mut n.items {
-                        item.params = substitute(&item.params, params, prefix)?;
+                        item.params = substitute(&item.params, params, read, prefix)?;
                         cues.params(&mut item.params, &flat_id, &node_chain);
                         for src in item.sources_mut() {
                             *src = resolve_input(id, "items", src)?;
@@ -530,11 +563,37 @@ fn lay_over(
     }
 }
 
+impl Param {
+    /// The name of a place it reads that has no value yet: of a document
+    /// opened by [`Document::flatten_unplaced`].
+    pub fn unplaced(&self) -> Option<&str> {
+        let mut place = None;
+        self.each(&mut |p| {
+            if let Param::Text(s) = p {
+                place = place.or(unscoped(s).map(|(_, name)| name));
+            }
+        });
+        place
+    }
+}
+
+/// An instance's values, each text that may name a place noted as the name of
+/// one around the graph at `prefix`: a formula takes such a one as it is.
+fn names(params: &BTreeMap<String, Param>, prefix: &str) -> BTreeMap<String, Param> {
+    let named = |v: &Param| match v {
+        Param::Text(s) if may_name(s) => Param::Text(scoped(prefix, s)),
+        v => v.clone(),
+    };
+    params.iter().map(|(k, v)| (k.clone(), named(v))).collect()
+}
+
 /// The params of a node inside the instance at `prefix`, with the settings'
-/// `values` in. (A document's own nodes have no settings.)
+/// `values` in; formulas read them from `read`. (A document's own nodes have
+/// no settings.)
 fn substitute(
     params: &BTreeMap<String, Param>,
     values: &BTreeMap<String, Param>,
+    read: &BTreeMap<String, Param>,
     prefix: &str,
 ) -> Result<BTreeMap<String, Param>, DocumentError> {
     if prefix.is_empty() {
@@ -547,7 +606,7 @@ fn substitute(
                 // `$$` escapes a literal leading dollar sign.
                 Param::Text(s) if s.starts_with("$$") => Param::Text(s[1..].to_string()),
                 v => v
-                    .with_settings(values)
+                    .with_settings(if matches!(v, Param::Text(_)) { values } else { read })
                     .map_err(|e| DocumentError::Component(format!("{e} at `{prefix}`")))?,
             };
             Ok((k.clone(), v))
@@ -559,6 +618,55 @@ fn substitute(
 mod tests {
     use super::*;
     use crate::timing::resolve_chain;
+
+    /// A cord hung from a hook by the name of a point of it: inside, a formula
+    /// reads where that is.
+    #[test]
+    fn a_document_opens_before_its_places_are_known() {
+        let d = Document::from_json(
+            r##"{"version":1,"format":{"width":8,"height":8,"fps":30,"duration":4},"output":"all",
+            "components":{
+              "cord":{"params":{"to":[0,0],"look":"plain"},"presets":{"hook":{"look":"thin"}},"output":"l","nodes":{
+                "l":{"op":"path","params":{"d":"M0 0H1","position":{"expr":["$to.x / 2","$to.y"]},"color":"$look"}}}},
+              "jingle":{"params":{"src":"","from":0},"output":"a","nodes":{
+                "a":{"op":"audio","params":{"src":"$src","from":"$from"}}}},
+              "scene":{"params":{"to":[0,0],"src":"","kind":""},"output":"c","nodes":{
+                "c":{"op":"cord","params":{"to":"$to","preset":"$kind"}},
+                "j":{"op":"jingle","params":{"src":"$src"},"timing":{"offset":1}}}}},
+            "nodes":{"hook":{"op":"solid"},
+              "all":{"op":"scene","params":{"to":"hook.top","src":"hook.wav","kind":"hook"},"timing":{"in":2,"offset":2}}}}"##,
+        )
+        .unwrap();
+        // To draw it one has to know where that is.
+        let why = d.flatten().unwrap_err().to_string();
+        assert!(why.contains("`$to` is the text \"hook.top\""), "{why}");
+        // Its files and its sounds, and when they play, don't ask.
+        let flat = d.flatten_unplaced().unwrap();
+        let sound = &flat.doc.nodes["all/j/a"];
+        assert_eq!(sound.params["src"], Param::Text("hook.wav".into()));
+        assert_eq!(resolve_chain(&flat.chains["all/j/a"], 5.0), Some(2.0));
+        // A text that is no place's name reaches whatever takes it as it is.
+        let cord = &flat.doc.nodes["all/c/l"];
+        assert_eq!(cord.params["color"], Param::Text("thin".into()));
+        let texts = || flat.doc.nodes.values().flat_map(|n| n.params.values());
+        assert!(!texts().any(|p| matches!(p, Param::Text(s) if unscoped(s).is_some())));
+        // What reads the place says which.
+        assert_eq!(cord.params["position"].unplaced(), Some("hook.top"));
+        assert!(
+            [&cord.params["color"], &sound.params["src"]]
+                .iter()
+                .all(|p| p.unplaced().is_none())
+        );
+        // What needs no place opens the same either way.
+        let mut d = d;
+        d.nodes
+            .get_mut("all")
+            .unwrap()
+            .params
+            .insert("to".into(), Param::Vector(vec![3.0, 4.0]));
+        let (a, b) = (d.flatten().unwrap(), d.flatten_unplaced().unwrap());
+        assert_eq!((a.doc.nodes, a.chains), (b.doc.nodes, b.chains));
+    }
 
     #[test]
     fn a_place_can_do_without_the_inputs_it_says() {

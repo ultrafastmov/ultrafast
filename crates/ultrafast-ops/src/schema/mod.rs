@@ -527,7 +527,7 @@ pub fn check(doc: &Document) -> Vec<Issue> {
     let read;
     let doc = if doc.uses_cues() {
         // (Built-ins are only named; a document that can't flatten says why.)
-        let flat = crate::builtins::with_builtins(doc).flatten().ok();
+        let flat = crate::builtins::with_builtins(doc).flatten_unplaced().ok();
         for (node, p) in flat.into_iter().flat_map(|f| f.cue_problems) {
             out.push(Issue {
                 node,
@@ -1454,11 +1454,14 @@ mod tests {
         let mut doc = Document::from_json(
             r##"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":9},"output":"o",
             "cues":{"src":"vo.json","names":{"fire":2.0}},
+            "components":{"cord":{"params":{"to":[0,0]},"output":"l","nodes":{
+              "l":{"op":"path","params":{"d":"M0 0H1","position":{"expr":["$to.x","$to.y"]}}}}}},
             "nodes":{
+              "hung":{"op":"cord","params":{"to":"a"}},
               "a":{"op":"shape","timing":{"in":"@s1","out":"@s1.end"},
                    "params":{"opacity":{"keys":[["@s1/ember",0],["@s1/nothing",1]]}}},
               "late":{"op":"shape","timing":{"in":"@s1.end","out":"@fire"}},
-              "o":{"op":"over","inputs":["a","late"],"items":[{"id":"x"}]}}}"##,
+              "o":{"op":"over","inputs":["a","late","hung"],"items":[{"id":"x"}]}}}"##,
         )
         .unwrap();
         let words = r#"{"sections":[{"id":"s1","start":3,"end":6,"words":[
