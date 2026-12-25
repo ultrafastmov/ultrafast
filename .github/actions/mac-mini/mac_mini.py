@@ -39,7 +39,7 @@ class App:
         self.id, self.key = os.environ.get("MAC_MINI_APP", ""), os.environ.get("MAC_MINI_KEY", "")
         if not self.id or not self.key:
             end("no key here for the Mac mini, so nothing ran on a Mac. (GitHub gives none to pull requests from "
-                "outside or from Dependabot: see `test-macos-later` in ci.yml.)")
+                "outside or from Dependabot: a maintainer puts those on a branch here first.)")
         self.until = 0.0
 
     def jwt(self):
