@@ -116,7 +116,10 @@ at once should send them a few at a time (in n8n, Loop Over Items) and
 retry a `429` after its `Retry-After`. Renders stop after 10 minutes.
 Other limits: `ULTRAFAST_MAX_DURATION_S` (3 hours of output),
 `ULTRAFAST_MAX_INPUT_GB` (4 per request), `ULTRAFAST_MAX_UPLOAD_GB` (20),
-`ULTRAFAST_INPUT_CACHE_GB` (8 of cached inputs). Fetched inputs and each
+`ULTRAFAST_INPUT_CACHE_GB` (8 of cached inputs), `ULTRAFAST_KERNEL_CACHE_GB`
+(compiled kernels, in ultrafast's cache folder: 4, or 20 with those used in
+the last seven days; a number set here holds for all of them, 0 is no limit).
+Fetched inputs and each
 request's scratch, the video it renders included, go to
 `ULTRAFAST_INPUT_CACHE` (`inputs-PORT` in ultrafast's cache folder:
 `~/.cache/ultrafast` on Linux, `/cache/ultrafast` in the Docker image),

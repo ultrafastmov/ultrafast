@@ -143,7 +143,8 @@ pub struct Compiler {
 }
 
 /// Writes `data` to `path` whole (write, then rename), so a concurrent
-/// reader never sees a torn file.
+/// reader never sees a torn file. Leaves nothing behind when it can't (a full
+/// disk).
 fn write_whole(path: &Path, data: &[u8]) {
     let Some(dir) = path.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
@@ -151,8 +152,31 @@ fn write_whole(path: &Path, data: &[u8]) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp{}-{nth}", std::process::id()));
-    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    if std::fs::write(&tmp, data)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Notes on a kernel's file that it was just used (`data` is what it holds):
+/// the cache is kept within a limit, and what was used longest ago goes first
+/// (`ultrafast_gpu::keep_to_limit`, which has the same for pipelines). Many
+/// systems write down when a file was read once a day at most, or never.
+fn note_use(path: &Path, data: &[u8]) {
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+    let changed = std::fs::metadata(path).and_then(|m| m.modified());
+    if !changed.is_ok_and(|t| t.elapsed().is_ok_and(|age| age > HOUR)) {
+        return;
+    }
+    let noted = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    // (Another user's file: only its owner may set its time.)
+    if noted.is_err() {
+        write_whole(path, data);
     }
 }
 
@@ -477,6 +501,7 @@ impl Compiler {
         if let Some(p) = &cache_path
             && let Ok(code) = std::fs::read(p)
         {
+            note_use(p, &code);
             return Ok(Compiled {
                 code,
                 cached: true,

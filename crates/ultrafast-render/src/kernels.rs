@@ -398,6 +398,11 @@ fn run_job(compiler: &mut Compiler, device: &Device, target: Target, shared: &Sh
             let t1 = Instant::now();
             let lib = device.library(&out.code).map_err(|e| e.to_string())?;
             let native_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            if !out.cached
+                && let Some(cache) = ultrafast_shaderc::cache_root()
+            {
+                ultrafast_gpu::keep_to_limit(&cache.join("kernels"));
+            }
             Ok((lib, out.cached, slang_ms, native_ms))
         });
 

@@ -34,6 +34,8 @@ executable). `ultrafast-win` in `~/.local/bin` runs it from WSL.
   the timeline, keys and sound are the same as on macOS, and so is the
   control port (`ultrafast-win send '{"cmd":"pause"}'`, 127.0.0.1:7878).
 - Caches (kernels, pipelines, fonts) live in `%LOCALAPPDATA%\ultrafast`.
+  Kernels and pipelines are kept within 4 GB there, or 20 GB with those used
+  in the last seven days (`ULTRAFAST_KERNEL_CACHE_GB` sets another limit).
 
 Exports skip the CPU as on Linux: the last kernel writes NV12 into Vulkan
 memory exported as a Windows handle, CUDA imports it and NVENC encodes it,

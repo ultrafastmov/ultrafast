@@ -628,9 +628,21 @@ rasters). Two things use it:
   On Vulkan each pipeline the driver compiles is stored in a file of its own
   under `$ULTRAFAST_CACHE_DIR/pipelines/<driver UUID>` (else the user's cache
   directory), so later processes load it instead of compiling it, read only
-  what they use, and never merge concurrent writes.
+  what they use, and never merge concurrent writes. NVIDIA's driver puts the
+  same 2 MiB into nearly every pipeline's data, next to some 70 KB of its
+  own; such a block is kept once, in `blocks/`.
+  Stored kernels and pipelines are kept within 4 GB, some 250 long films'
+  worth. Those used in the last seven days stay beyond that, up to 20 GB in
+  all, so that nobody has films they work on compiled again and again.
+  `ULTRAFAST_KERNEL_CACHE_GB` sets one limit for all of them, used recently
+  or not (0: none). A process that adds to them looks at most once an hour,
+  in the background, and removes what was used longest ago, pipelines as
+  0.6.1 and older kept them (2 MB each) before all else. What is removed while
+  it is still needed is only compiled once more. Use is noted as a file's time
+  of change: when it was last read says little, as a backup reads them all.
   `$ULTRAFAST_SHARED_CACHE_DIR` adds a directory that machines with the same
-  driver share (read on a local miss, written after a compile), and
+  driver share (read on a local miss, written after a compile; nothing is
+  ever removed there), and
   `ULTRAFAST_PIPELINE_CACHE=0` turns caching off. Metal relies on the
   system's shader cache.
 - **Warm renderers**: `Renderer::release_document` drops a document's plan,

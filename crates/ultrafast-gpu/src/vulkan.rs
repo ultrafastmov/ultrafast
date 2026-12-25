@@ -18,6 +18,7 @@
 //! independent dispatches (the many small raster and group kernels of a
 //! frame) overlap on the GPU instead of draining it after every one.
 
+use crate::pipelines::{Pipelines, hash128};
 use crate::stats::Counters;
 use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, PixelFormat, TextureDesc, TransferStats};
 use ash::vk;
@@ -115,8 +116,8 @@ fn listed<T>(what: &str, f: impl Fn() -> ash::prelude::VkResult<Vec<T>>) -> Resu
 }
 
 /// Where compiled pipelines for a driver (by its pipeline-cache UUID) are
-/// kept, one file per pipeline: `$ULTRAFAST_CACHE_DIR/pipelines/<uuid>`, else
-/// under the user's cache directory. `ULTRAFAST_PIPELINE_CACHE=0` turns the
+/// kept ([`Pipelines`]): `$ULTRAFAST_CACHE_DIR/pipelines/<uuid>`, else under
+/// the user's cache directory. `ULTRAFAST_PIPELINE_CACHE=0` turns the
 /// cache off.
 fn pipeline_cache_dir(uuid: &[u8; 16]) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -152,35 +153,6 @@ fn shared_pipeline_dir(uuid: &[u8; 16]) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(dir).join("pipelines").join(hex))
 }
 
-/// Writes `data` to `path` whole (write, then rename): another process may
-/// be reading it.
-fn write_whole(path: &std::path::Path, data: &[u8]) {
-    let Some(dir) = path.parent() else { return };
-    let _ = std::fs::create_dir_all(dir);
-    // (A name of its own: another thread may be writing the same.)
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{nth}", std::process::id()));
-    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-/// A 128-bit content hash (two differently seeded SipHashes).
-fn hash128(parts: &[&[u8]]) -> u128 {
-    use std::hash::Hasher;
-    let half = |seed: u64| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        h.write_u64(seed);
-        for p in parts {
-            h.write_usize(p.len());
-            h.write(p);
-        }
-        h.finish()
-    };
-    ((half(0x9e37_79b9) as u128) << 64) | half(0x7f4a_7c15) as u128
-}
-
 /// Which bindings pipelines are made for (one list per set), for the keys of
 /// their stored binaries. A driver can use one made for other bindings no
 /// better than none at all, and would compile the pipeline in every run: the
@@ -213,21 +185,13 @@ fn cached_pipeline(
     key: u128,
     create: impl FnOnce(vk::PipelineCache) -> Result<vk::Pipeline, vk::Result>,
 ) -> Result<vk::Pipeline, vk::Result> {
-    let path = inner.cache_dir.as_ref().map(|d| d.join(format!("{key:032x}.bin")));
-    let shared = inner.shared_dir.as_ref().map(|d| d.join(format!("{key:032x}.bin")));
+    let kept = &inner.pipelines;
     // Whoever needs the same one meanwhile finds it stored.
-    let being_made = path
-        .as_ref()
+    let being_made = kept
+        .dir()
         .map(|_| inner.being_made.lock().unwrap().entry(key).or_default().clone());
     let _made = being_made.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-    let stored = path.as_ref().and_then(|p| std::fs::read(p).ok()).or_else(|| {
-        // Built before on another machine: kept locally from now on.
-        let data = std::fs::read(shared.as_ref()?).ok()?;
-        if let Some(p) = &path {
-            write_whole(p, &data);
-        }
-        Some(data)
-    });
+    let stored = kept.load(key);
     let d = &inner.device;
     let cache = match &stored {
         Some(data) => unsafe {
@@ -249,16 +213,10 @@ fn cached_pipeline(
     if result.is_ok()
         && stored.is_none()
         && cache != vk::PipelineCache::null()
-        && (path.is_some() || shared.is_some())
+        && (kept.dir().is_some() || kept.shared().is_some())
         && let Ok(data) = unsafe { d.get_pipeline_cache_data(cache) }
     {
-        if let Some(path) = &path {
-            write_whole(path, &data);
-        }
-        // Shared with the other machines off this thread.
-        if let Some(shared) = shared {
-            std::thread::spawn(move || write_whole(&shared, &data));
-        }
+        kept.store(key, data);
     }
     if cache != vk::PipelineCache::null() {
         unsafe { d.destroy_pipeline_cache(cache, None) };
@@ -400,9 +358,7 @@ struct Inner {
     /// The driver does the work on the CPU (llvmpipe, SwiftShader).
     cpu: bool,
     /// Compiled pipelines carried between processes ([`cached_pipeline`]).
-    cache_dir: Option<std::path::PathBuf>,
-    /// The same, shared between machines.
-    shared_dir: Option<std::path::PathBuf>,
+    pipelines: Arc<Pipelines>,
     /// One lock for each that was asked for: it is held while it is made.
     being_made: Mutex<std::collections::HashMap<u128, Arc<Mutex<()>>>>,
     /// Pipelines loaded from stored binaries, compiled by the driver, and
@@ -1454,6 +1410,9 @@ impl Device {
         // ignores data whose header is not its own).
         let cache_dir = pipeline_cache_dir(&props.pipeline_cache_uuid);
         let shared_dir = shared_pipeline_dir(&props.pipeline_cache_uuid);
+        if let Some(dir) = &cache_dir {
+            crate::kept::go_on(dir);
+        }
         if std::env::var_os("ULTRAFAST_GPU_INFO").is_some() {
             eprintln!(
                 "  pipeline cache: {}{}",
@@ -1505,8 +1464,7 @@ impl Device {
             traits,
             cpu,
             device,
-            cache_dir,
-            shared_dir,
+            pipelines: Arc::new(Pipelines::new(props.pipeline_cache_uuid, cache_dir, shared_dir)),
             being_made: Default::default(),
             cache_hits: Default::default(),
             cache_compiled: Default::default(),

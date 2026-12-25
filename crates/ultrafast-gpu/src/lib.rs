@@ -15,12 +15,15 @@
 ultrafast_test_cache::own!();
 
 mod host;
+mod kept;
+mod pipelines;
 mod stats;
 pub use host::{
     HostMemory, LEFT_ROOM, allow_memory, drawing, go_on, halt, halted, held_memory, host_memory, largest_drawn,
     let_go_of, look_every, may_go_on, memory_limit, mind, one_of_several, several, stop_asked, stop_one, when_limited,
     when_taken,
 };
+pub use kept::keep_to_limit;
 pub use stats::TransferStats;
 
 #[cfg(backend_metal)]
