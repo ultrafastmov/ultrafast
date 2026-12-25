@@ -24,7 +24,10 @@ use ultrafast_render::{Mode, Renderer};
 
 #[derive(Debug, Clone)]
 pub struct MatchOptions {
-    /// Most faces rendered after the shape screen.
+    /// Most faces rendered after the shape screen, those that need the least
+    /// tracking first. (A line set with some comes late: a Mac of 2026 has more
+    /// than 400 faces that need less than 0.05 em. A face takes about a
+    /// millisecond.)
     pub screen: usize,
     /// Faces whose line would need more tracking than this (in ems) to
     /// match the reference's width are screened out.
@@ -48,7 +51,7 @@ pub struct MatchOptions {
 impl Default for MatchOptions {
     fn default() -> Self {
         Self {
-            screen: 400,
+            screen: 4000,
             max_tracking: 0.35,
             refine: 3,
             font_dirs: Vec::new(),

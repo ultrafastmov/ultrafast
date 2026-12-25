@@ -953,7 +953,14 @@ fn shapes_far_larger_than_the_frame_match() {
             let diff = |(x, y): (&u8, &u8)| x.abs_diff(*y);
             let worst = a.iter().zip(&b).map(diff).max().unwrap();
             let off = a.iter().zip(&b).map(diff).filter(|d| *d > 2).count();
-            assert!(worst <= 2, "{big} px, moving: {moving}: worst {worst}, {off} off by more than 2");
+            // (At 140,000 px the turned bands reach up to 125,000 px out of
+            // the picture. That isn't cut yet, but kept in 32-bit numbers, in
+            // steps of 1/128 px there. The thin one's two edges, each up to
+            // half a step off, make three levels on an M4.)
+            assert!(
+                worst <= if big == 140_000.0 { 3 } else { 2 } && off < 40,
+                "{big} px, moving: {moving}: worst {worst}, {off} off by more than 2"
+            );
         }
     }
 }

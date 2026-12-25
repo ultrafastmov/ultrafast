@@ -210,7 +210,7 @@ line becomes a coverage map (each pixel's place between background and text
 color, in linear light); every installed or bundled face that has the
 glyphs is sized so its ink height matches and given the tracking that
 makes its width match; faces needing more than 0.35 em of tracking are
-dropped, the rest (up to `--screen`, 400) are rendered by ultrafast and scored
+dropped, the rest (up to `--screen`, 4000) are rendered by ultrafast and scored
 against the coverage. Variable faces are screened at their default weight,
 400 and 700, measured at the optical size the line's height asks for; the
 best twelve are tried at every hundred of weight, and the ones with an
@@ -231,7 +231,7 @@ Example: four lines set in Georgia Bold, Futura Medium (+2 tracking),
 Avenir Next Demi Bold and American Typewriter, exported to H.264, then
 drafted by `ocr` in Helvetica Neue: all four families and weights
 recovered, sizes within 0.1 px, baselines within 0.05 px, tracking within
-0.05 px, in under a second per line from 520 installed faces.
+0.05 px. A line takes one to two seconds on a Mac with 667 faces installed.
 
 ## 7. Background plates
 
