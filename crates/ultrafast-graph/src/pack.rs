@@ -156,6 +156,14 @@ pub struct Manifest {
     /// The headings of its parts, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// What is in a group, a line each. The list of a large pack says that
+    /// instead of the names of all its parts.
+    #[serde(default, deserialize_with = "fit", skip_serializing_if = "BTreeMap::is_empty")]
+    pub gists: BTreeMap<String, String>,
+    /// What many of its parts have in common, said once, on a page of its own
+    /// (`toys:people`) instead of on that of each part ([`About::kind`]).
+    #[serde(default, deserialize_with = "fit", skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: BTreeMap<String, Kind>,
     /// Other words that parts are looked for by, and what they are called
     /// here, words or names of parts: `"cooker": "stove range gas_ring"`.
     #[serde(default, deserialize_with = "fit", skip_serializing_if = "BTreeMap::is_empty")]
@@ -178,6 +186,39 @@ pub struct Manifest {
     /// without them is still being drawn: what it holds may change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, String>,
+}
+
+/// What the parts of a kind have in common. The page of a part leaves out what
+/// this says of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kind {
+    /// What they are, in one line.
+    #[serde(default)]
+    pub about: String,
+    /// What to know to use them, a line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// What their settings and inputs do, in the words of the parts: one that
+    /// says something else of a setting says so on its own page.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub docs: BTreeMap<String, String>,
+    /// What those settings are at first, in most of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Param>,
+    /// Which of those are inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    /// Presets and points that most of them have, and of figures their bones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bones: Vec<String>,
+    /// Which of all these names its page doesn't list (`turn_neck` is the
+    /// bone): the notes tell of them, or nobody needs to know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiet: Vec<String>,
 }
 
 /// Something that packs may have held for themselves before it had a meaning
@@ -207,6 +248,9 @@ pub struct About {
     /// The heading it goes under.
     #[serde(default)]
     pub group: String,
+    /// Which of the pack's [`Kind`]s it is.
+    #[serde(default, deserialize_with = "fit")]
+    pub kind: String,
     /// What each of its settings does.
     #[serde(default)]
     pub docs: BTreeMap<String, String>,
@@ -280,8 +324,8 @@ pub fn sha256(bytes: &[u8]) -> String {
 pub struct Pack {
     pub dir: PathBuf,
     pub manifest: Manifest,
-    /// What it says of its parts that isn't fit to be read, and why: it is as
-    /// if it weren't there.
+    /// What it says once of many parts that isn't fit to be read, and why:
+    /// it is as if it weren't there.
     pub unfit: Vec<String>,
     /// The SHA-256 of its `pack.json`, which holds that of every other file.
     digest: String,

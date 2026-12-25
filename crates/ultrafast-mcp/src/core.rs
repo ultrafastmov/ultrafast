@@ -233,7 +233,12 @@ const MAX_PICTURE_BYTES: u64 = 16 << 20;
 /// what is wrong with the names that are neither.
 pub fn ops_detail(vocab: &Value, store: &Store, want: &[&str]) -> (String, Vec<String>) {
     let all: Vec<&Value> = vocab.as_array().into_iter().flatten().collect();
-    let mut md = String::from("Params: `name`: type = default - what it does.\n");
+    // (A pack that is read in short says itself how its pages are read.)
+    let short = want.iter().all(|n| n.contains(':') && packs::is_short(store, n));
+    let mut md = match short {
+        true => String::new(),
+        false => String::from("Params: `name`: type = default - what it does.\n"),
+    };
     for op in all.iter().filter(|op| want.contains(&op["op"].as_str().unwrap_or(""))) {
         md += &op_markdown(op);
     }
@@ -844,6 +849,30 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("there is: illustrated, toys")
+        );
+        // A pack that says once what its parts have in common has a page for
+        // that, and says itself how its pages are read.
+        std::fs::write(
+            dir.join("pack.json"),
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "title": "Toys", "kinds": {"orbs": {"about": "round things"}}}"#,
+        )
+        .unwrap();
+        let store = Store::new(vec![root.clone()]);
+        let said = |ops_: Value| ops(&ops_, &store)["content"][0]["text"].as_str().unwrap().to_string();
+        let md = said(json!({ "ops": ["toys:orbs", "toys:ball"] }));
+        assert!(
+            md.contains("## toys:orbs\nround things\n") && md.contains("## toys:ball\na ball\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("`name` = what it is at first") && !md.contains("Params: "),
+            "{md}"
+        );
+        assert!(said(json!({ "pack": "toys:orbs" })).contains("## toys:orbs\n"));
+        let md = said(json!({ "ops": ["toys:ball", "solid"] }));
+        assert!(md.starts_with("Params: `name`: type = default"), "{md}");
+        assert!(
+            said(json!({ "pack": "toys" })).contains(r#"  - `ultrafast_ops {"ops": ["toys:orbs"]}`: round things"#)
         );
         let _ = std::fs::remove_dir_all(root);
     }

@@ -29,11 +29,12 @@ usage:
   ultrafast ops                                  op vocabulary (JSON): ports, params, types, defaults
   ultrafast ops --index | <op>... | --markdown   every op on one line | those ops' params | all, as Markdown
   ultrafast ops --pack illustrated               the extra ops for illustrated films, on one line each
-  ultrafast ops --pack NAME                      how to use a pack, and its parts, with pictures
+  ultrafast ops --pack NAME                      how to use a pack, and what is in it
   ultrafast ops --pack \"NAME/brass lamp, kettle\"
                                              its parts by words, the nearest first (several things at once), or
-                                             the parts of a group (NAME/GROUP)
-  ultrafast ops NAME:PART...                     the settings of parts
+                                             the parts of a group, with pictures (NAME/GROUP)
+  ultrafast ops NAME:PART...                     the settings of parts, and what many of them have in common
+                                             (NAME:KIND, where a pack's list names one)
   ultrafast pack list | add <folder|file|https address> [--replace] | remove <name@version>
                                              packs on this computer: finished drawings any document
                                              can use, as {\"op\": \"name:part\"}. Adding one checks it and

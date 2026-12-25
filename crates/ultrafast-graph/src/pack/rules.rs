@@ -7,7 +7,7 @@
 //! use is a list ([`allowed`]); what isn't on it is refused.
 
 use super::allowed::{self, Words};
-use super::{Manifest, Part, Picture, is_name, split};
+use super::{Kind, Manifest, Part, Picture, is_name, split};
 use crate::settings::{PRESET, named};
 use crate::{Component, Item, Node, Param};
 use std::collections::{BTreeMap, BTreeSet};
@@ -494,23 +494,78 @@ pub fn refused_pack(m: &Manifest) -> Option<String> {
     None
 }
 
-/// Leaves out of a manifest (`bytes`) the other words for its parts, where
-/// they aren't fit to be read: a pack that has something else by that name is
-/// a pack without them. What was left out, and why.
+/// Leaves out of a manifest (`bytes`) what it says once of many parts and
+/// isn't fit to be read: a pack that has something else by those names is a
+/// pack without them. What was left out, and why.
 pub(super) fn leave_out_unfit(m: &mut Manifest, bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut unfit = |name: &str, why: Option<String>| {
+        out.extend(why.as_ref().map(|why| format!("`{name}` is left out: {why}")));
+        why.is_some()
+    };
     let given: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
     // (What had another shape was read as nothing.)
-    let odd = m.words.is_empty() && given.get("words").is_some_and(|v| *v != serde_json::json!({}));
-    let wordy = m.words.iter().any(|(k, v)| too_wordy(k) || too_wordy(v));
-    let why = match odd {
-        true => "it isn't written as that is".to_string(),
-        false if wordy || m.words.len() > MOST_WORDS => {
-            format!("at most {MOST_WORDS} lines of at most {LINE} letters")
-        }
-        false => return Vec::new(),
+    let odd = |name: &str, nothing: bool| {
+        let given = nothing && given.get(name).is_some_and(|v| *v != serde_json::json!({}));
+        given.then(|| "it isn't written as that is".to_string())
     };
-    m.words.clear();
-    vec![format!("`words` is left out: {why}")]
+    let wordy = |all: &BTreeMap<String, String>, most: usize| {
+        let wordy = all.iter().any(|(k, v)| too_wordy(k) || too_wordy(v));
+        (wordy || all.len() > most).then(|| format!("at most {most} lines of at most {LINE} letters"))
+    };
+    if unfit(
+        "gists",
+        odd("gists", m.gists.is_empty()).or(wordy(&m.gists, MOST_NAMES)),
+    ) {
+        m.gists.clear();
+    }
+    if unfit(
+        "words",
+        odd("words", m.words.is_empty()).or(wordy(&m.words, MOST_WORDS)),
+    ) {
+        m.words.clear();
+    }
+    let most = (m.kinds.len() > MOST_NAMES).then(|| format!("at most {MOST_NAMES} of them"));
+    let why = most.or_else(|| m.kinds.iter().find_map(|(name, k)| refused_kind(name, k)));
+    if unfit("kinds", odd("kinds", m.kinds.is_empty()).or(why)) {
+        m.kinds.clear();
+    }
+    out
+}
+
+/// Why what a pack says its parts have in common isn't fit to read.
+fn refused_kind(name: &str, k: &Kind) -> Option<String> {
+    let lists = [&k.inputs, &k.presets, &k.points, &k.bones, &k.quiet];
+    let mut names = k.docs.keys().chain(k.params.keys()).chain(lists.into_iter().flatten());
+    if !is_name(name) || names.any(|n| !is_setting_name(n)) {
+        return Some(format!("`{}` or something it names can't be a name", line_of(name)));
+    }
+    if [&k.about]
+        .into_iter()
+        .chain(&k.notes)
+        .chain(k.docs.values())
+        .any(|w| too_wordy(w))
+        || k.notes.len() > MOST_NOTES
+    {
+        return Some(format!(
+            "`{name}` has more than {MOST_NOTES} notes, or a line of more than {LINE} letters"
+        ));
+    }
+    let most = lists
+        .iter()
+        .map(|l| l.len())
+        .chain([k.docs.len(), k.params.len()])
+        .max();
+    if most > Some(MOST_NAMES) {
+        return Some(format!("`{name}` has more than {MOST_NAMES} of something"));
+    }
+    let plain = |v: &Param| match v {
+        Param::Text(s) => !too_wordy(s),
+        Param::Audio { .. } | Param::Computed(_) | Param::Outside(_) => false,
+        v => outsized("", v).is_none(),
+    };
+    let odd = k.params.iter().find(|(_, v)| !plain(v));
+    odd.map(|(k, _)| format!("`{name}` can't start with that `{}`", line_of(k)))
 }
 
 /// What a pack's pictures are shown under, as a part to look at.

@@ -176,7 +176,7 @@ fn with_settings(mut props: Value, full: bool) -> Value {
     props
 }
 
-const OPS: &str = "The op vocabulary: every op ultrafast knows (generators, footage, type, shapes, 3D, particles, compositing, filters, captions, charts, blocks, looks). With no arguments: each op on one line, with its input ports and what it does. With `ops`: those ops' params in full (type, default, what each does). With `pack`: what a pack adds, with pictures of its parts (illustrated comes with ultrafast: flat light, weather, rigs; others are finished drawings, used as {\"op\": \"pack:part\"}). Look up every op you write before writing it, several in one call.";
+const OPS: &str = "The op vocabulary: every op ultrafast knows (generators, footage, type, shapes, 3D, particles, compositing, filters, captions, charts, blocks, looks). With no arguments: each op on one line, with its input ports and what it does. With `ops`: those ops' params in full (type, default, what each does). With `pack`: what a pack adds, and pictures of a small one or of a group (illustrated comes with ultrafast: flat light, weather, rigs; others are finished drawings, used as {\"op\": \"pack:part\"}). Look up every op you write before writing it, several in one call.";
 
 const NEW: &str = "Templates to start from: `vertical` (1080x1920 editorial), `title` (1920x1080 title over a shader world), `square` (1080x1080 risograph), `promo` (1080x1920, 13 s: title, stat, quote and end card blocks joined by transitions), `explainer` (1920x1080 on paper: chapter, key idea with a lower third, stat), `product` (a product reveal), `illustrated` (1920x1080, 13 s: a drawn winter evening in three shots, with people who walk, sit, carry and put down).";
 

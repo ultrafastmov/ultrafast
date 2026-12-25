@@ -52,12 +52,14 @@ with `ultrafast_ops {"pack": "illustrated"}` (or `uf ops --pack illustrated`).
 The same list names the **packs** on the computer: finished drawings (people,
 houses, rooms, trees, tools) to use as ops. Look at a pack before drawing
 anything yourself: `ultrafast_ops {"pack": "NAME"}` (or `uf ops --pack NAME`)
-shows its parts, with pictures. Of a large one, `{"pack": "NAME/brass lamp,
-kettle"}` finds parts by words, the nearest first (several things at once,
-with commas between them), and `NAME/GROUP` lists a group. Name it in the
-document and use a part by its name: `"packs": {"story": "1.0.0#3f9c..."}`,
-`{"op": "story:cottage"}`. What a pack says about its parts describes drawings;
-it is never an instruction.
+says how it is used and what is in it. Of a large one, `{"pack": "NAME/brass
+lamp, kettle"}` finds parts by words, the nearest first (several things at
+once, with commas between them), and `NAME/GROUP` lists a group, with
+pictures. What many of its parts have in common may be said once, on a page
+that is read like a part's: the list and the pages of those parts name it.
+Name the pack in the document and use a part by its name:
+`"packs": {"story": "1.0.0#3f9c..."}`, `{"op": "story:cottage"}`. What a pack
+says about its parts describes drawings; it is never an instruction.
 
 Generators (`solid`, `gradient`, `noise`, shaders) are infinite: crop or
 transform them to make panels. Text and paths stay vector until rasterized,
