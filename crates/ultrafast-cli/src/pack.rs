@@ -499,7 +499,7 @@ fn check(dir: &Path) -> Result<()> {
         serde_json::to_string_pretty(&json!({ "ok": ok, "issues": issues }))?
     );
     if !ok {
-        std::process::exit(1);
+        crate::leave(1);
     }
     Ok(())
 }
@@ -628,6 +628,7 @@ fn sheet(p: &Arc<Pack>, to: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
             }
         }
     }
+    ultrafast_render::kernels::leave_threads();
     let mut r = Renderer::new_on_demand(ultrafast_gpu::Device::new()?)?;
     let mut out = Vec::new();
     for (_, groups) in &pages {

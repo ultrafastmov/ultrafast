@@ -218,6 +218,7 @@ pub fn run(
     has: &dyn Fn(&str) -> bool,
 ) -> Result<()> {
     let voice = Voice::new(flag("--log").as_deref().map(Path::new))?;
+    ultrafast_render::kernels::leave_threads();
     stop_on_signals();
     let done = export(path, out, args, flag, has, &voice);
     match done {
@@ -229,7 +230,7 @@ pub fn run(
             });
             voice.finish();
             crate::jobs::end(128 + why);
-            std::process::exit(128 + why);
+            crate::leave(128 + why);
         }
         Err(_) if ultrafast_render::gpu_gave_up_on_canvases() => {
             // (Started again, it goes on from the frames it had.)
@@ -242,7 +243,7 @@ pub fn run(
             voice.err(format!("Error: {e:#}"));
             voice.finish();
             crate::jobs::end(1);
-            std::process::exit(1);
+            crate::leave(1);
         }
         Ok(()) => {
             voice.finish();

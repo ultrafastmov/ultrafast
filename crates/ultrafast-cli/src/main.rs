@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use ultrafast_gpu::Device;
 use ultrafast_graph::{Document, Edit, Node, Param};
+use ultrafast_render::kernels::leave_threads;
 use ultrafast_render::{Mode, Renderer};
 
 mod export;
@@ -239,7 +240,7 @@ fn version() -> String {
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
     quiet_on_closed_stdout();
     // Whether a GPU can draw large scenes in one go is found out by a process
     // of its own: its driver may crash over it.
@@ -248,10 +249,35 @@ fn main() -> Result<()> {
         c.args(["try-canvases", gpu]);
         Some(c)
     });
-    match run() {
-        Err(e) if e.is::<GaveUp>() || ultrafast_render::gpu_gave_up_on_canvases() => again(e),
-        done => done,
+    // (A panic has said what it is about.)
+    let done = match std::panic::catch_unwind(run) {
+        Ok(Err(e)) if e.is::<GaveUp>() || ultrafast_render::gpu_gave_up_on_canvases() => again(e),
+        Ok(done) => done,
+        Err(_) => leave(101),
+    };
+    match done {
+        Ok(()) => leave(0),
+        Err(e) => {
+            say(&format!("Error: {e:?}"));
+            leave(1)
+        }
     }
+}
+
+/// Ends the process, now that its work is done, and tears nothing down. What
+/// a process does as it exits (the C++ destructors of the GPU's driver and of
+/// the shader compiler) goes wrong while a thread still uses either, and it
+/// crashed after its work was done.
+pub fn leave(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    #[cfg(unix)]
+    // SAFETY: ends the process, and touches nothing.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 /// The GPU gave up on a scene it drew in one go.
@@ -289,7 +315,7 @@ fn again(why: anyhow::Error) -> Result<()> {
     }
     #[cfg(not(unix))]
     match c.status() {
-        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Ok(s) => leave(s.code().unwrap_or(1)),
         Err(_) => Err(why),
     }
 }
@@ -407,7 +433,7 @@ fn run() -> Result<()> {
             _ => flag("--out"),
         };
         let files: Vec<PathBuf> = pos.iter().skip(1).chain(&out).map(PathBuf::from).collect();
-        std::process::exit(jobs::background(&args, &files, out.as_deref().map(Path::new))?);
+        leave(jobs::background(&args, &files, out.as_deref().map(Path::new))?);
     }
     let _gpu = match gpulock::path(has("--wait")) {
         Some(path) if draws => Some(
@@ -429,9 +455,10 @@ fn run() -> Result<()> {
         })?,
         "keep-job" => jobs::keep(Path::new(pos.get(1).context("missing the job's folder")?))?,
         "try-canvases" => {
-            let code = ultrafast_render::try_canvases(pos.get(1).context("missing the GPU's name")?);
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            std::process::exit(code);
+            leave_threads();
+            leave(ultrafast_render::try_canvases(
+                pos.get(1).context("missing the GPU's name")?,
+            ));
         }
         "wait" => {
             let most = flag("--for")
@@ -439,9 +466,9 @@ fn run() -> Result<()> {
                 .transpose()
                 .context("--for takes seconds")?;
             let most = most.map_or(Ok(jobs::WAIT), std::time::Duration::try_from_secs_f64)?;
-            std::process::exit(jobs::wait(&pos[1..], most)?);
+            leave(jobs::wait(&pos[1..], most)?);
         }
-        "stop" => std::process::exit(jobs::stop(&pos[1..])?),
+        "stop" => leave(jobs::stop(&pos[1..])?),
         "jobs" => jobs::list(),
         "new" => {
             let name = pos
@@ -578,7 +605,7 @@ fn run() -> Result<()> {
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "issues": [issue] }))?
                     );
-                    std::process::exit(1);
+                    leave(1);
                 }
             };
             let mut issues: Vec<serde_json::Value> = ultrafast_render::schema::check(&doc)
@@ -637,12 +664,7 @@ fn run() -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({ "ok": errors == 0, "issues": issues }))?
             );
             if errors > 0 {
-                // A failed render can leave kernels compiling on the
-                // renderer's threads; `exit` skips drops and tears the
-                // process down under them (glibc aborts on a corrupted
-                // heap). Dropping the renderer joins those threads first.
-                drop(r);
-                std::process::exit(1);
+                leave(1);
             }
         }
         "outline" => {
@@ -1110,7 +1132,8 @@ fn run() -> Result<()> {
                 }
                 return Ok(());
             }
-            let mut r = renderer(&path)?;
+            // (One that panics over a row is made anew: see `guarded`.)
+            let mut r = on_demand(&path)?;
             let t0 = Instant::now();
             let n = jobs.len();
             for (i, (d, out)) in jobs.iter().enumerate() {
@@ -1629,9 +1652,16 @@ fn parse_times(s: &str) -> Result<Vec<f64>> {
         .collect()
 }
 
-/// A renderer for a command that renders and exits: kernels compile as
-/// its frames need them (see `Renderer::new_on_demand`).
+/// A renderer for a command that renders and exits: its compile threads are
+/// left to the end of the process.
 fn renderer(doc_path: &Path) -> Result<Renderer> {
+    leave_threads();
+    on_demand(doc_path)
+}
+
+/// A renderer whose kernels compile as its frames need them (see
+/// `Renderer::new_on_demand`).
+fn on_demand(doc_path: &Path) -> Result<Renderer> {
     let mut r = renderer_with(doc_path, Renderer::new_on_demand(Device::new()?)?)?;
     r.set_memory_wait(memory_wait());
     Ok(r)
@@ -1707,7 +1737,7 @@ fn quiet_on_closed_stdout() {
             .or_else(|| p.downcast_ref::<&str>().copied())
             .unwrap_or("");
         if msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe") {
-            std::process::exit(0);
+            leave(0);
         }
         default(info);
     }));

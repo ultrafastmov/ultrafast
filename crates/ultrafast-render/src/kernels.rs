@@ -70,12 +70,29 @@ pub struct Kernels {
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// Whether nothing is torn down any more (see [`leave_threads`]).
+static LEAVE_THREADS: AtomicBool = AtomicBool::new(false);
+
+/// For a program that draws one film and ends without tearing anything down
+/// (`_exit`): from now on compile threads are left as they are when their
+/// renderer is dropped, and go with the process. Each would end its Slang
+/// session first, some 150 MB given back in small pieces, for nothing. A
+/// program that goes on must not ask for this: it would keep the threads, and
+/// what they hold, of every renderer it drops.
+pub fn leave_threads() {
+    LEAVE_THREADS.store(true, Ordering::SeqCst);
+}
+
 impl Drop for Kernels {
     /// Ends the compile threads and waits for them: each holds the device,
     /// which must be let go here, not on a thread still running while the
     /// process exits (the GPU driver tears down under it).
     fn drop(&mut self) {
         self.shared.over.store(true, Ordering::SeqCst);
+        if LEAVE_THREADS.load(Ordering::SeqCst) {
+            std::mem::forget(self.tx.take());
+            return;
+        }
         self.tx.take();
         for w in self.workers.drain(..) {
             let _ = w.join();

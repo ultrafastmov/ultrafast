@@ -1,8 +1,11 @@
-//! `ultrafast check` on a document whose render fails exits with 1, not a
-//! crash: the render can fail while the plan's kernels are still compiling,
-//! and the process must not exit under those compile threads (the GPU
-//! driver tears down its state at exit while they still use it; glibc then
-//! aborts on a corrupted heap, or the process segfaults).
+//! `ultrafast check` ends with the code it means, not a crash, whatever its
+//! threads are at as it ends.
+//!
+//! A render can fail while the plan's kernels are still compiling, and the
+//! coming frames of an image sequence are still decoded into GPU buffers when
+//! the one frame that is checked is done. The GPU driver tears down its state
+//! as a process exits, while they still use it; glibc then aborts on a
+//! corrupted heap, or the process segfaults.
 
 use serde_json::{Map, Value, json};
 use std::process::Command;
@@ -104,6 +107,48 @@ fn check_exits_with_1_when_the_render_fails_mid_compile() {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A film of an image sequence: its coming frames are decoded ahead. They are
+/// still at it when `check` has said all is well.
+#[test]
+fn check_ends_well_while_a_sequence_is_decoded_ahead() {
+    let root = std::env::temp_dir().join(format!("ultrafast-check-sequence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // (Grain, which takes a while to decode.)
+    let mut seed = 1u32;
+    let grain = image::RgbaImage::from_fn(960, 540, |_, _| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let [r, g, b, _] = seed.to_be_bytes();
+        image::Rgba([r, g, b, 255])
+    });
+    let first = root.join("f_0000.webp");
+    grain.save(&first).unwrap();
+    for i in 1..60 {
+        std::fs::hard_link(&first, root.join(format!("f_{i:04}.webp"))).unwrap();
+    }
+    let doc = root.join("doc.json");
+    let film = json!({
+        "version": 1,
+        "format": {"width": 960, "height": 540, "fps": 30, "duration": 2.0},
+        "output": "frames",
+        "nodes": {"frames": {"op": "image", "params": {"src": "f_{frame:04}.webp"}}}
+    });
+    std::fs::write(&doc, film.to_string()).unwrap();
+    // Before the fix every other run crashed.
+    for run in 0..10 {
+        let out = Command::new(env!("CARGO_BIN_EXE_ultrafast"))
+            .args(["check"])
+            .arg(&doc)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let report: Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("run {run}: {e}: {said}"));
+        assert_eq!(report["ok"], true, "run {run}: {report}");
+        assert_eq!(out.status.code(), Some(0), "run {run}: {:?}", out.status);
     }
     let _ = std::fs::remove_dir_all(&root);
 }
