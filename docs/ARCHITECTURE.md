@@ -347,8 +347,9 @@ fewer, and films without motion blur, are as fast drawn one by one, and are.
   time only, and samples in which a layer is all but in the same place share
   it. Layers that a camera takes along as one are painted once and put where
   they are at each sample, where that is less work (`canvas/eval/plates.rs`);
-  so is a picture on a canvas (`carry.rs`). Those are read by a curve through
-  their texels, which keeps them sharp.
+  so is a picture on a canvas that goes no farther than its texture holds
+  (`carry.rs`). Those are read by a curve through their texels, which keeps
+  them sharp.
 - **On the GPU** (`shaders/canvas*.slang`, `canvas/painter.rs`): `canvas_lines`
   puts each line of an outline where it is at a sample, cuts it at the edges of
   tiles of 16 x 16 texels and hangs the pieces on those tiles. `canvas_rows`

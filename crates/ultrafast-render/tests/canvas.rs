@@ -1062,6 +1062,35 @@ fn a_moving_picture_on_a_canvas_matches() {
     assert!(worst <= 4 && off < 200, "worst {worst}, {off} off by more than 2");
 }
 
+/// A picture stretched until a frame of it is one color goes by many frames when
+/// it is stretched from another place a moment later: further than a picture of it
+/// holds. Its color is what shows, for all of the shutter.
+#[test]
+fn a_picture_stretched_to_one_color_shows() {
+    let mut nodes = json!({"sky": {"op": "shader", "params":
+        {"code": "float4 shade(float2 pos, float px) { return float4(pos.y / 180.0, 0.4, 1.0 - pos.y / 180.0, 1.0); }"}}});
+    let down =
+        |from: f64, to: f64| json!({"keys": [{"t": 0, "v": [0, from], "ease": "linear"}, {"t": 1, "v": [0, to]}]});
+    let mut layers = Vec::new();
+    for k in 0..9 {
+        let y = 18.0 * k as f64;
+        let [line, color, band] = ["line", "color", "band"].map(|v| format!("{v}{k}"));
+        nodes[&color] = json!({"op": "transform", "inputs": {"source": "sky"}, "params": {
+            "anchor": down(y, y + 12.0), "position": [0, 0], "scale": [1, 100_000]}});
+        nodes[&line] = json!({"op": "path", "params": {"color": "#ffffff",
+            "d": format!("M-20 {y}Q160 {} 340 {y}V200H-20Z", y + 9.0),
+            "position": down(0.0, 30.0)}});
+        nodes[&band] = json!({"op": "composite", "params": {"operator": "multiply"},
+            "inputs": {"fg": line, "bg": color}});
+        layers.push(band);
+    }
+    let out = pile(&mut nodes, &layers);
+    let d = doc(&nodes, &out);
+    let (worst, off, report) = both(&d, 0.5, 2);
+    assert!(report.mb_samples > 1);
+    assert!(worst <= 3 && off < 40, "worst {worst}, {off} off by more than 2");
+}
+
 /// An effect that isn't on yet shows what it is of as that is, also where the
 /// canvas over it takes a picture of every sample, and other layers are drawn
 /// in between.

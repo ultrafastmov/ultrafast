@@ -428,6 +428,7 @@ impl Renderer {
             false => canvas::stops(wants.max(fewest).max(2.0), samples),
         };
         let whole = [0.0, 0.0, self.view.w as f64, self.view.h as f64];
+        let frame = [self.view.w, self.view.h].map(i64::from);
         // (What is just outside comes in, or is spread there.)
         let more = whole[2].max(whole[3]) / 8.0;
         let about = [-more, -more, whole[2] + more, whole[3] + more];
@@ -455,7 +456,11 @@ impl Renderer {
                 _ => 1,
             };
             // (What is drawn once reads what is.)
-            kept[g] &= matches!(goes[g].0, Motion::As(..)) && from(g).all(|s| kept[s] || !moves[s] || still(goes[s]));
+            kept[g] &= match &goes[g].0 {
+                Motion::As(m, _) => in_one(m, about, plan.groups[g].kind, frame),
+                _ => false,
+            };
+            kept[g] &= from(g).all(|s| kept[s] || !moves[s] || still(goes[s]));
         }
         let moves = |s: &usize| moves[*s] && !still(goes[*s]);
         // Of a frame, how much it is of (what is around it, too).
@@ -727,6 +732,16 @@ impl Renderer {
             _ => (Motion::Own, whole),
         })
     }
+}
+
+/// Whether a picture of that kind holds all that is seen in `about` (texels) of
+/// one that goes so. What goes farther than that shows nothing there, drawn
+/// once: a gradient stretched to one color moves by many frames.
+fn in_one(goes: &Goes, about: ops::Rect, kind: GroupKind, frame: [i64; 2]) -> bool {
+    let from = goes.iter().filter_map(|m| m.inverse());
+    let all = from.fold(about, |all, back| ops::union(all, moved(&back, about)));
+    let size = [all[2] - all[0], all[3] - all[1]].map(|v| v.ceil() as i64);
+    reach::fits(size, frame, reach::most(kind, frame))
 }
 
 /// Whether `m` turns and moves only, or scales next to nothing: what is spread

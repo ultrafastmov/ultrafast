@@ -118,6 +118,14 @@ fn as_large_as_it_holds(kind: GroupKind) -> bool {
     matches!(kind, GroupKind::Raster | GroupKind::Canvas | GroupKind::Blur)
 }
 
+/// How many a group's has at most.
+pub(crate) fn most(kind: GroupKind, frame: [i64; 2]) -> i64 {
+    match as_large_as_it_holds(kind) {
+        true => nine_frames(frame),
+        false => four_frames(frame),
+    }
+}
+
 /// The sides of the largest texture for a picture of `size` texels that has no
 /// more than `most` of them: all of it, if that is so.
 fn sides([w, h]: [i64; 2], frame: [i64; 2], most: i64) -> [i64; 2] {
@@ -270,10 +278,7 @@ pub(crate) fn window(
     let frame = frame_texels(fmt, px);
     let size = |t: [i64; 4]| [t[2] - t[0], t[3] - t[1]];
     let room = source_reach(px);
-    let most = match of.is_some_and(as_large_as_it_holds) {
-        true => nine_frames(frame),
-        false => four_frames(frame),
-    };
+    let most = of.map_or(four_frames(frame), |of| most(of, frame));
     if fits(size(texels(grow(both, room, room), px)), frame, most) {
         return (both, true);
     }
