@@ -141,6 +141,10 @@ fn num(node: &Node, k: &str, d: f64) -> f64 {
         .unwrap_or(d)
 }
 
+/// What says of a transition's shader how far it is, and where the shot it goes
+/// to is.
+pub(crate) const TURNS: (&str, &str) = ("u1", "in1");
+
 /// Whether `node` is a transition's own shader.
 pub(crate) fn is_shader(node: &Node) -> bool {
     matches!(node.params.get("code"), Some(Param::Text(c)) if c == SHADER)

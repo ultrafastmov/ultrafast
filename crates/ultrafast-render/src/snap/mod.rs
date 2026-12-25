@@ -23,6 +23,7 @@ mod check;
 mod hands;
 pub(crate) mod held;
 mod places;
+pub(crate) mod size;
 mod solve;
 #[cfg(test)]
 mod tests;

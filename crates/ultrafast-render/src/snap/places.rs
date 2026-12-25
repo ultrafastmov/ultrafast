@@ -70,7 +70,7 @@ pub(crate) fn turns(m: Affine) -> Affine {
 }
 
 /// A clock without its windows.
-fn clock(t: Timing) -> Timing {
+pub(super) fn clock(t: Timing) -> Timing {
     Timing {
         in_point: None,
         out_point: None,
@@ -800,10 +800,13 @@ pub(crate) fn moments(hold: &Hold, list: &[Timing], fmt: &Format) -> Vec<When> {
 
 /// What must be open, and how faded it is, for something to be seen by one
 /// route.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Route {
     open: Vec<Vec<Timing>>,
     fades: Vec<(Param, Vec<Timing>)>,
+    /// How far (0..1) what turns one picture into another is that has it in
+    /// one of them, and whether in the second.
+    turns: Vec<(Param, Vec<Timing>, bool)>,
 }
 
 /// How faded something may be and still not be seen.
@@ -813,22 +816,55 @@ const SEEN: f64 = 0.02;
 pub(crate) type Moments<'m> = &'m dyn std::ops::Deref<Target = Vec<When>>;
 
 /// When things are seen at once: the routes of each.
+#[derive(PartialEq)]
 pub(crate) struct Shows(Vec<Vec<Route>>);
 
 impl Shows {
     /// Whether they are on screen at a moment.
     pub fn at(&self, when: When) -> bool {
-        let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
         let shows = |(p, clock): &(Param, Vec<Timing>)| {
             let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
             v.is_none_or(|v| v > SEEN)
         };
-        let seen = |r: &Route| r.open.iter().all(open) && r.fades.iter().all(shows);
+        let seen = |r: &Route| r.is_open(when) && r.fades.iter().all(shows);
         self.0.iter().all(|routes| routes.iter().any(seen))
     }
 
     fn ever(&self, when: &[When]) -> bool {
         when.iter().any(|t| self.at(*t))
+    }
+
+    /// Whether they may be on screen at a moment, however faded.
+    pub fn open(&self, when: When) -> bool {
+        self.0.iter().all(|routes| routes.iter().any(|r| r.is_open(when)))
+    }
+
+    /// How much (0..1) of them is seen at a moment, by the route of each that
+    /// shows most.
+    pub fn much(&self, when: When) -> f64 {
+        let much = |r: &Route| if r.is_open(when) { r.much(when) } else { 0.0 };
+        let of = |routes: &Vec<Route>| routes.iter().map(much).fold(0.0, f64::max);
+        self.0.iter().map(of).fold(1.0, f64::min)
+    }
+}
+
+impl Route {
+    fn is_open(&self, when: When) -> bool {
+        let open = |c: &Vec<Timing>| ultrafast_graph::resolve_chain(c, when.frame).is_some();
+        self.open.iter().all(open)
+    }
+
+    fn much(&self, when: When) -> f64 {
+        let of = |p: &Param, clock: &[Timing]| {
+            let v = p.eval(local(clock, when.t)).and_then(|v| v.first().copied());
+            v.unwrap_or(1.0).clamp(0.0, 1.0)
+        };
+        let faded: f64 = self.fades.iter().map(|(p, clock)| of(p, clock)).product();
+        let turned = self.turns.iter().map(|(p, clock, second)| match second {
+            true => of(p, clock),
+            false => 1.0 - of(p, clock),
+        });
+        faded * turned.product::<f64>()
     }
 }
 
@@ -1182,6 +1218,7 @@ impl<'a> Laid<'a> {
         let route = |path: Vec<(usize, usize)>| Route {
             open: self.open(&path),
             fades: self.fades(&path),
+            turns: self.turns(&path),
         };
         let routes = |(id, way): &(&str, usize)| match self.index.get(*id) {
             Some(&i) => self.routes(i, *way).into_iter().map(route).collect(),
@@ -1201,6 +1238,24 @@ impl<'a> Laid<'a> {
         let over = path.windows(2).filter_map(|w| of(w[0].0, Some(w[1].0)));
         let me = path.last().and_then(|(i, _)| of(*i, None));
         over.chain(me).collect()
+    }
+
+    /// How far the transitions and mixes on a route are, and whether it goes
+    /// by the second of their pictures.
+    fn turns(&self, path: &[(usize, usize)]) -> Vec<(Param, Vec<Timing>, bool)> {
+        let of = |w: &[(usize, usize)]| {
+            let (r, s) = (self.ids[w[0].0], self.ids[w[1].0]);
+            let n = &self.flat.doc.nodes[r];
+            let (by, second) = match n.op.as_str() {
+                "mix" => ("t", "b"),
+                "shader" if crate::transitions::is_shader(n) => crate::transitions::TURNS,
+                _ => return None,
+            };
+            let by = n.params.get(by).cloned().unwrap_or(Param::Number(0.5));
+            let clocks = self.flat.chains.get(r).cloned().unwrap_or_default();
+            Some((by, clocks, n.inputs.get(second) == Some(s)))
+        };
+        path.windows(2).filter_map(of).collect()
     }
 
     /// From the output down to a node, by one of its ways.

@@ -158,6 +158,14 @@ an op. Inside it, `"$name"` refers to one of its params. SVG artwork and
 Lottie animations import as components with every part editable
 (`ultrafast_import_svg`, `uf import-svg`, `uf import-lottie`).
 
+A component with a param called `scaled_by` (default 1) is told how much what
+is over it enlarges it on screen: cameras, transforms, the figure or the place
+it is given to. Its own params are not in that, nor is the size a film is made
+at: 1 is as it is drawn in a frame 1080 px on its shorter side. So a face can
+have dots for eyes across a street and whole ones in a close-up, and nobody
+has to say when: `"opacity": { "expr": "smoothstep(1.5, 2, $scaled_by)" }`. An
+instance that sets it keeps what it says.
+
 ## Assets, colour and type
 
 - Paths (footage, images, fonts, SVG, Lottie, audio, captions) are relative

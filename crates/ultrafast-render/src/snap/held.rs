@@ -8,6 +8,7 @@
 
 use super::hands;
 use super::places::{Scene, film_time, local};
+use super::size::{self, SCALED, Sizes};
 use super::solve::{Hangs, Turned};
 use super::{Kind, Mover, nodes_mut};
 use crate::specialize::{of_one, waiting};
@@ -91,10 +92,12 @@ pub(super) fn gives(doc: &Document, n: &Node) -> bool {
     ports.any(|p| n.inputs.contains_key(p))
 }
 
-/// Whether a node reads how what has it turns or mirrors it, of the settings
-/// `later` that are told: each instance of a part is turned on its own.
+/// Whether a node reads how what has it turns or mirrors it, or how large it
+/// is seen, of the settings `later` that are told: each instance of a part is
+/// told on its own.
 pub(crate) fn reads_turn(n: &Node, later: &BTreeSet<String>) -> bool {
-    let told: Vec<&str> = TOLD.into_iter().filter(|k| later.contains(*k)).collect();
+    let told = TOLD.into_iter().chain([SCALED]);
+    let told: Vec<&str> = told.filter(|k| later.contains(*k)).collect();
     !told.is_empty() && reads_told(n, &told)
 }
 
@@ -104,8 +107,9 @@ fn wearing(doc: &Document) -> impl Iterator<Item = &String> {
     all.filter(|k| k.starts_with(WEARS))
 }
 
-/// The settings figures have for things in their hands and on them: what
-/// these are isn't known until all that is held is.
+/// The settings figures have for things in their hands and on them, and parts
+/// for how large they are seen: what these are isn't known until all that is
+/// held is, and what is over them.
 pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     let words: BTreeSet<&String> = doc.components.values().filter_map(|c| c.held.as_ref()).collect();
     let all = words
@@ -123,13 +127,14 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
         .filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
         .chain(told.map(String::from))
         .chain(wearing(doc).cloned())
+        .chain(size::used_by(doc).then(|| SCALED.to_string()))
         .collect()
 }
 
-/// `doc` with what figures are given stuck to them, and those who hold things
-/// told how. `later`: the settings that say so ([`settings`]), left alone in
-/// the components that have them until now.
-pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
+/// `doc` with what figures are given stuck to them, those who hold things told
+/// how, and parts how large they are seen. `later`: the settings that say so
+/// ([`settings`]), left alone in the components that have them until now.
+pub(crate) fn told(doc: Document, later: &BTreeSet<String>, sizes: &Sizes) -> Document {
     let mut scene = Scene::of(doc);
     let (lists, spare) = given(&scene);
     if !lists.is_empty() || !spare.is_empty() {
@@ -164,13 +169,14 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
         let own = g.component.clone().filter(|c| of_one(c))?;
         let waits = scene.node(*up, at).map(|n| waiting(&n.params).cloned().collect());
         Some((
-            own,
+            (own, g.chain.clone()),
             scene.graphs[*up].component.clone(),
             at.clone(),
             waits.unwrap_or_default(),
         ))
     });
-    let copies: Vec<(String, Option<String>, NodeId, Vec<String>)> = copies.collect();
+    type Copy = ((String, Vec<Timing>), Option<String>, NodeId, Vec<String>);
+    let copies: Vec<Copy> = copies.collect();
     let mut d = scene.doc;
     for (component, name, value) in held {
         if let Some(c) = d.components.get_mut(&component) {
@@ -180,7 +186,7 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
     // Now they are known: in the copy each instance has, those around a part
     // before the part. (A formula that reads one that isn't yet has its others
     // already: one may be the name of a place.)
-    for (own, up, at, waits) in copies {
+    for ((own, clock), up, at, waits) in copies {
         let given = nodes_mut(&mut d, up.as_deref()).get(&at).map(|n| n.params.clone());
         let Some((c, given)) = d.components.get_mut(&own).zip(given) else {
             continue;
@@ -198,6 +204,10 @@ pub(crate) fn told(doc: Document, later: &BTreeSet<String>) -> Document {
         }
         if told.is_none() && waits.is_empty() && !later.iter().any(|k| values.contains_key(k)) {
             continue;
+        }
+        let own_size = values.remove(SCALED);
+        if !sizes.tell(&own, c, &values, &clock) {
+            values.extend(own_size.map(|v| (SCALED.to_string(), v)));
         }
         let with = |v: &mut Param| {
             let reads = |s: &&str| later.contains(*s) || waits.iter().any(|w| w == s);

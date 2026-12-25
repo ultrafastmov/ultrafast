@@ -516,9 +516,12 @@ impl Expander<'_> {
         if let Some(next) = ultrafast_graph::rig::with_holds(own.as_ref().unwrap_or(doc)) {
             own = Some(next);
         }
-        // So does what they are given, and how it is held says how they hold.
-        if snap::held::used_by(own.as_ref().unwrap_or(doc)) {
-            own = Some(snap::held::told(own.unwrap_or_else(|| doc.clone()), &later));
+        // So does what they are given, and how it is held says how they hold. And
+        // how large a part is seen how it is drawn.
+        let sizes = snap::size::used_by(doc).then(|| self.sizes(own.as_ref().unwrap_or(doc)));
+        if sizes.is_some() || snap::held::used_by(own.as_ref().unwrap_or(doc)) {
+            let d = own.unwrap_or_else(|| doc.clone());
+            own = Some(snap::held::told(d, &later, &sizes.unwrap_or_default()));
         }
         // What nothing of ever shows costs nothing from here on.
         if unseen::used_by(own.as_ref().unwrap_or(doc)) {
@@ -561,6 +564,36 @@ impl Expander<'_> {
             own = Some(next);
             holds = Some(h);
         }
+        let mut f = self.spread(own.as_ref().unwrap_or(doc))?;
+        if let Some(h) = &mut holds {
+            snap::attach(&mut f, h);
+            let bad = h.problems.iter().filter(|p| p.error);
+            let bad = bad.map(|p| p.clone().plain()).map(|p| (p.node, p.message));
+            self.report(bad.collect());
+        }
+        Ok((f, holds))
+    }
+
+    /// How large the parts of a document are seen that are to be told so: what
+    /// is wrong with it is said when all of it is laid out.
+    fn sizes(&mut self, doc: &Document) -> snap::size::Sizes {
+        let doc = snap::size::around(doc.clone());
+        let mut around = Expander {
+            device: self.device,
+            base_dir: self.base_dir,
+            fonts: self.fonts,
+            kept: self.kept,
+            diagnostics: &mut Vec::new(),
+            inspect: false,
+        };
+        let flat = around.spread(&doc);
+        flat.map(|f| snap::size::Sizes::of(doc, &f)).unwrap_or_default()
+    }
+
+    /// A document with every node turned into what it stands for and every
+    /// component expanded.
+    fn spread(&mut self, doc: &Document) -> Result<ultrafast_graph::Flat, RenderError> {
+        let mut own = None;
         for pass in PASSES {
             let d = own.as_ref().unwrap_or(doc);
             if (pass.used_by)(d) {
@@ -581,13 +614,7 @@ impl Expander<'_> {
         }
         self.report_cues(std::mem::take(&mut f.cue_problems));
         self.bake_audio_drivers(&mut f.doc);
-        if let Some(h) = &mut holds {
-            snap::attach(&mut f, h);
-            let bad = h.problems.iter().filter(|p| p.error);
-            let bad = bad.map(|p| p.clone().plain()).map(|p| (p.node, p.message));
-            self.report(bad.collect());
-        }
-        Ok((f, holds))
+        Ok(f)
     }
 
     fn diagnose(&mut self, node: &str, message: String) {
