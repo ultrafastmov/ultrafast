@@ -116,7 +116,7 @@ One line each. `at` is the moment that counts; the body gets there by then
 |---|---|---|
 | `{"do": "sit", "at": 2, "until": 6, "to": "stool.top"}` | touches the seat | the top of the seat, a thigh behind its feet (without `at`: sits from the start; `at: 0` sits down at 0, settling as it lands) |
 | `{"do": "pick_up", "at": 1.1, "what": "log.grip"}` | has it | where the thing lies |
-| `{"do": "bring", "at": 2, "until": 5, "to": "mouth"}` | it is there | a point, of itself or of another; `by` names the point of what it has that goes there (`"by": "tip"`), `turn` is how far it is turned there from upright (degrees; left out, as such a thing is used), `shift` keeps it px off, by a formula if it stirs or saws there (`["26 * cos(t * 6)", "6 * sin(t * 6)"]`), `along` 0..1 is where on a line it goes (a table's top) |
+| `{"do": "bring", "at": 2, "until": 5, "to": "mouth"}` | it is there | a point, of itself or of another; `by` names the point of what it has that goes there (`"by": "tip"`), `turn` is how far it is turned there from upright (degrees; left out, as such a thing is used), `shift` keeps it px off, by a formula if it stirs or saws there (`{"expr": ["26 * cos(t * 6)", "6 * sin(t * 6)"]}`), `along` 0..1 is where on a line it goes (a table's top) |
 | `{"do": "put_down", "at": 4, "to": "table.top"}` | lets go | where the hand leaves it |
 | `{"do": "throw", "at": 3, "to": [1100, 560], "lands": 3.6}` | leaves the hand | where it lands; `how: "under"` tosses it |
 | `{"do": "startle", "at": 2, "to": [900, 800]}` | off the ground | what startles it; `size` 0.2 only flinches, 1 jumps back and stays there |

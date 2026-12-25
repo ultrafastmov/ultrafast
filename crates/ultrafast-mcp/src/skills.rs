@@ -462,6 +462,41 @@ mod tests {
         }
     }
 
+    /// The lists of formulas in `text` that stand alone, not in an `expr`: no
+    /// param takes one.
+    fn bare_formulas(text: &str) -> Vec<&str> {
+        let is_formula = |s: &str| {
+            s.contains(['*', '+', '/', '('])
+                && s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                    .any(|w| w == "t")
+        };
+        let mut out = Vec::new();
+        for (at, _) in text.match_indices('[') {
+            let mut list = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Vec<Value>>();
+            let Some(Ok(items)) = list.next() else { continue };
+            let formula = items.iter().any(|i| i.as_str().is_some_and(is_formula));
+            if formula && !text[..at].trim_end().ends_with("\"expr\":") {
+                out.push(&text[at..at + list.byte_offset()]);
+            }
+        }
+        out
+    }
+
+    /// (`shift` was explained with one, which `check` then refused.)
+    #[test]
+    fn formulas_are_shown_the_way_a_param_takes_them() {
+        assert_eq!(
+            bare_formulas(r#"[1, 2] ["t", "a/b"] {"expr": ["8 * t", "0"]}"#),
+            [""; 0]
+        );
+        assert_eq!(bare_formulas(r#"(`["8 * t", 0]` moves)"#), [r#"["8 * t", 0]"#]);
+        let vocabulary = serde_json::to_string(&ultrafast_render::schema::vocabulary()).unwrap();
+        let ops = vocabulary.replace("\\\"", "\"");
+        for (name, text) in FILES.iter().copied().chain([("the ops", ops.as_str())]) {
+            assert_eq!(bare_formulas(text), [""; 0], "{name}");
+        }
+    }
+
     #[test]
     fn frontmatter_reads_the_yaml_skills_use() {
         let fm = frontmatter(

@@ -288,7 +288,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "shift",
                 "vec2",
                 "[0,0]",
-                "a pose: px the whole figure moves. bring: px it stays off the place, so a formula keeps it moving there (`[\"26 * cos(t * 6)\", \"6 * sin(t * 6)\"]` stirs)",
+                "a pose: px the whole figure moves. bring: px it stays off the place, so a formula keeps it moving there (`{\"expr\": [\"26 * cos(t * 6)\", \"6 * sin(t * 6)\"]}` stirs)",
             ),
             (
                 "leans",
