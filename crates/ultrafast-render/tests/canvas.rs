@@ -1091,6 +1091,33 @@ fn a_picture_stretched_to_one_color_shows() {
     assert!(worst <= 3 && off < 40, "worst {worst}, {off} off by more than 2");
 }
 
+/// What is displaced and then moved twice is drawn before the second move, at a
+/// size that may be many frames when that shows it small. All of it is there.
+#[test]
+fn a_large_scene_shown_small_is_whole() {
+    let larger = 5.0;
+    let mut d = Dice(67);
+    let mut nodes = json!({"map": {"op": "gradient", "params": {"a": "#bcbcbc", "b": "#404040"}}});
+    let mut layers = Vec::new();
+    for i in 0..13 {
+        let (x, y) = (d.of(0.0, 320.0 * larger), d.of(0.0, 180.0 * larger));
+        let d = polygon(&mut d, 6, x, y, 60.0 * larger);
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": {"d": d, "color": format!("#{:02x}80c0", 18 * i)}});
+        layers.push(id);
+    }
+    let scene = pile(&mut nodes, &layers);
+    nodes["ripple"] = json!({"op": "displace", "inputs": {"source": scene, "map": "map"},
+        "params": {"amount": [10.0 * larger, 0]}});
+    for (id, source, scale) in [("placed", "ripple", 1.0), ("small", "placed", 1.0 / larger)] {
+        nodes[id] = json!({"op": "transform", "inputs": {"source": source},
+            "params": {"anchor": [0, 0], "position": [0, 0], "scale": scale}});
+    }
+    let (worst, off, report) = both(&doc(&nodes, "small"), 0.5, 8);
+    assert!(!report.by_layer);
+    assert!(worst <= 40 && off < 400, "worst {worst}, {off} off by more than 8");
+}
+
 /// An effect that isn't on yet shows what it is of as that is, also where the
 /// canvas over it takes a picture of every sample, and other layers are drawn
 /// in between.

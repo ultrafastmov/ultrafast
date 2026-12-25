@@ -42,6 +42,11 @@ pub(crate) struct Canvases {
 /// most.
 const COPIES: u64 = 1 << 30;
 
+/// Texels that a canvas of its own may always have, however small the frame is:
+/// 64 MiB of them. (What is displaced is drawn at its own size: a small picture
+/// of a large scene reads all of that.)
+const ALWAYS: i64 = 1 << 23;
+
 /// How many times large soft shapes may be drawn half as fine as they should,
 /// when a sample alone has too many of them.
 const COARSE: i32 = 6;
@@ -479,8 +484,8 @@ impl Renderer {
                             let frame = [self.view.w, self.view.h].map(i64::from);
                             let r = [x, y, x + w, y + h];
                             // (More than a texture takes: what is nearest to the frame.)
-                            let [x0, y0, x1, y1] =
-                                reach::held(r, [0, 0, frame[0], frame[1]], reach::nine_frames(frame));
+                            let most = reach::nine_frames(frame).max(ALWAYS);
+                            let [x0, y0, x1, y1] = reach::held(r, [0, 0, frame[0], frame[1]], most);
                             Area {
                                 origin: [x0, y0],
                                 size: [(x1 - x0) as u32, (y1 - y0) as u32],
