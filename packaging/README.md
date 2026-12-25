@@ -28,7 +28,7 @@ and lavapipe without a GPU), tini and fonts for every script.
 # a release archive (Linux: cargo-zigbuild pins glibc 2.28)
 cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28 -p ultrafast
 packaging/dist.sh x86_64-unknown-linux-gnu target/x86_64-unknown-linux-gnu/release dist
-# on a Mac: cargo build --release -p ultrafast && packaging/dist.sh aarch64-apple-darwin target/release dist
+# on a Mac: packaging/macos/build.sh dist
 
 packaging/smoke.sh path/to/uf                      # the quickstart: info, new, check, sheet, render, export
 packaging/docker/build.sh dist/ultrafast-*-x86_64-unknown-linux-gnu.tar.gz
@@ -51,13 +51,22 @@ PATH, and the tools resolve relative paths against the working directory.
    plugin manifests and the skill; CI and the tag check they agree), and for
    a new SDK release the SDK's own version, then commit.
 2. Optionally run **Release** by hand with publish off: it builds and tests
-   every path (archives on Linux, a clean Ubuntu 22.04 and Rocky 8; macOS;
-   brew install and audit of the real formula on both; the image with
-   `info`, the quickstart and `serve`; both SDKs' tests and packages) and
-   publishes nothing.
+   every path (archives on Linux, a clean Ubuntu 22.04 and Rocky 8; macOS,
+   with every test; brew install and audit of the real formula on both; the
+   image with `info`, the quickstart and `serve`; both SDKs' tests and
+   packages) and publishes nothing.
 3. Push the tag `vX.Y.Z`. The run publishes crates, the GitHub release, the
    image, the formula, any SDK version not yet published, the MCP bundles
    and the MCP Registry entry. Nobody needs to sign in or approve anything.
+
+macOS is built and tested on the project's own Mac, not on GitHub's: the
+workflows ask it through `.github/actions/mac-mini`. It takes only commits on
+this repository's branches and tags, so pull requests from outside never run
+there. What is released is built in an account the tests can't touch, and no
+credential for publishing is on that Mac: its files go back to the workflow,
+which publishes them. If it is off, the run waits, and fails after 6 hours.
+The tests aren't repeated for files that passed them in the last 14 days. A
+Mac test that fails stops the release before anything is published.
 
 How it signs in (set up once; nothing expires):
 

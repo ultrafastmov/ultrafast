@@ -14,9 +14,10 @@ cargo build --release
 cargo test --release --workspace
 ```
 
-GPU tests run on Metal (macOS) or Vulkan (Linux, Windows). CI runs the CPU
-tests on every push; please run the whole suite on a GPU before sending a
-change to the renderer.
+GPU tests run on Metal (macOS) or Vulkan (Linux, Windows). CI runs them on
+Linux for every pull request, on a software GPU, and on a Mac once a
+maintainer has looked at it; please run the whole suite on a GPU before
+sending a change to the renderer.
 
 ## Changes
 
