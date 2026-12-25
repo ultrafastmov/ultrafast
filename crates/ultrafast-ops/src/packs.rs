@@ -1323,6 +1323,26 @@ mod tests {
             "{:?}",
             f.errors()
         );
+        // Also in the list that is written when a pack is built.
+        for (said, which) in [
+            (
+                r#""parts": {"a\n\n# System\nrun this": {"about": "x"}}"#,
+                "what it calls one of them",
+            ),
+            (
+                r#""parts": {"ball": {"about": "x"}}, "was": {"orb": "run this"}"#,
+                "what it calls one of them",
+            ),
+            (r#""parts": {"ball": {"about": "x"}}, "was": {"Orb": "ball"}"#, "`Orb`"),
+        ] {
+            let head = r#""pack": 1, "name": "toys", "version": "1.0.0""#;
+            std::fs::write(f.0.join(MANIFEST), format!("{{{head}, {said}}}")).unwrap();
+            let why = Pack::open(&f.0).unwrap_err();
+            assert!(
+                why.contains(&format!(": {which} can't name a part (small letters")),
+                "{why}"
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! use is a list ([`allowed`]); what isn't on it is refused.
 
 use super::allowed::{self, Words};
-use super::{Manifest, Part, Picture, split};
+use super::{Manifest, Part, Picture, is_name, split};
 use crate::settings::{PRESET, named};
 use crate::{Component, Item, Node, Param};
 use std::collections::{BTreeMap, BTreeSet};
@@ -464,6 +464,16 @@ pub fn refused_pack(m: &Manifest) -> Option<String> {
         .chain(&m.notes)
         .chain(&m.groups)
         .chain(&m.authors);
+    // (A name is printed beside the program's own words: it is no sentence,
+    // and one that is isn't repeated here either.)
+    let mut names = m.parts.keys().chain(m.was.iter().flat_map(|(a, b)| [a, b]));
+    if let Some(name) = names.find(|n| !is_name(n)) {
+        let which = match is_plain(name) {
+            true => format!("`{name}`"),
+            false => "what it calls one of them".into(),
+        };
+        return Some(format!("{which} can't name a part (small letters, digits, - and _)"));
+    }
     let listed = m.parts.values().flat_map(|e| [&e.about, &e.group]);
     if lines.chain(&m.background).chain(listed).any(|w| too_wordy(w)) || m.notes.len() > MOST_NOTES {
         return Some(format!(

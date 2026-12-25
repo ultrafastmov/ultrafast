@@ -281,15 +281,21 @@ pub fn pack_text(
         return Err(format!("no pack `{name}` (there is: {})", all.join(", ")));
     }
     let pack = store.find(plain, version)?;
+    // (What is asked for may be a command that is run: a group with more in
+    // its name than words is not written into one.)
+    let harmless = |c: char| c.is_alphanumeric() || " ,:;.&()+-_/'".contains(c);
     let command = tool == "uf ops";
     let ask = packs::Ask {
         part: &|part| match command {
             true => format!("uf ops {plain}:{part}"),
             false => format!(r#"{tool} {{"ops": ["{plain}:{part}"]}}"#),
         },
-        group: &|group| match command {
-            true => format!(r#"uf ops --pack "{spec}/{group}""#),
-            false => format!(r#"{tool} {{"pack": "{spec}/{group}"}}"#),
+        group: &|group| {
+            let group = if group.chars().all(harmless) { group } else { "GROUP" };
+            match command {
+                true => format!(r#"uf ops --pack "{spec}/{group}""#),
+                false => format!(r#"{tool} {{"pack": "{spec}/{group}"}}"#),
+            }
         },
     };
     packs::list(&pack, groups, &ask)
@@ -823,6 +829,39 @@ mod tests {
                 .unwrap()
                 .contains("there is: illustrated, toys")
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A group's name is written into a command only when there is nothing in
+    /// it but words.
+    #[test]
+    fn a_groups_name_is_no_command() {
+        let root = std::env::temp_dir().join(format!("ultrafast-mcp-group-{}", std::process::id()));
+        let dir = root.join("toys/1.0.0");
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::write(
+            dir.join("pack.json"),
+            r#"{"pack": 1, "name": "toys", "version": "1.0.0", "groups": ["Balls"]}"#,
+        )
+        .unwrap();
+        let vocab = ultrafast_render::schema::vocabulary();
+        for (group, asked) in [
+            ("Lamps & co", "Lamps & co"),
+            ("Lamps$(touch x)", "GROUP"),
+            ("Lamps`touch x`", "GROUP"),
+            (r#"a\" ; ls"#, "GROUP"),
+        ] {
+            // (More parts than are listed at once: the list says how to ask
+            // for the next group.)
+            for i in 0..62 {
+                let group = if i < 31 { "Balls" } else { group };
+                let part = r#"{"about": "a toy", "group": "ONE", "bounds": [0, 0, 9, 9], "nodes": {"n": {"op": "shape"}}, "output": "n"}"#;
+                std::fs::write(dir.join(format!("parts/toy{i}.json")), part.replace("ONE", group)).unwrap();
+            }
+            let store = Store::new(vec![root.clone()]);
+            let (md, _) = pack_text(&vocab, &store, "toys", "uf ops", "uf ops").unwrap();
+            assert!(md.contains(&format!("`uf ops --pack \"toys/{asked}\"`")), "{md}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
