@@ -10,7 +10,7 @@
 //!
 //! Particles that carry a picture are told the part of it that each shows.
 
-use crate::particles::{Emitter, Particles, hash};
+use crate::particles::{self, Emitter, Particles, hash};
 use crate::{RenderError, geom, ops};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -427,7 +427,8 @@ pub(crate) fn attach(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> V
             }
             None => {
                 let above = readers.get_or_insert_with(|| readers_of(&flat.doc));
-                let ways = ways_up(flat, above, &id);
+                let (ways, all) = ways_up(flat, above, &id);
+                let ways = (ways, all && only_moved(flat, above, &id));
                 stamped(flat, &at, &id, n, &source, ways, fonts, base)
             }
         }
@@ -633,8 +634,9 @@ fn readers_of(doc: &Document) -> HashMap<NodeId, Vec<NodeId>> {
     readers
 }
 
-/// Every way from `id` to the output, as the transforms on it.
-fn ways_up(flat: &Flat, readers: &HashMap<NodeId, Vec<NodeId>>, id: &str) -> Vec<Way> {
+/// Every way from `id` to the output, as the transforms on it, and whether these
+/// are all of them.
+fn ways_up(flat: &Flat, readers: &HashMap<NodeId, Vec<NodeId>>, id: &str) -> (Vec<Way>, bool) {
     let mut out = Vec::new();
     let mut stack: Vec<(&str, Way)> = vec![(id, Vec::new())];
     let mut steps = 0;
@@ -642,7 +644,7 @@ fn ways_up(flat: &Flat, readers: &HashMap<NodeId, Vec<NodeId>>, id: &str) -> Vec
         steps += 1;
         // (A layer read in very many places: the first of them say enough.)
         if steps > 4000 || out.len() >= 32 {
-            break;
+            return (out, false);
         }
         if at == flat.doc.output {
             out.push(way.clone());
@@ -657,10 +659,87 @@ fn ways_up(flat: &Flat, readers: &HashMap<NodeId, Vec<NodeId>>, id: &str) -> Vec
             stack.push((r, way));
         }
     }
-    out
+    (out, true)
 }
 
-/// The sheet `at` is stamped from, and `at` as the node that stamps it.
+/// Whether nothing but transforms puts what `id` shows elsewhere on its way to
+/// the output.
+fn only_moved(flat: &Flat, readers: &HashMap<NodeId, Vec<NodeId>>, id: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![id];
+    while let Some(at) = todo.pop() {
+        for r in readers.get(at).into_iter().flatten() {
+            if !seen.insert(r) {
+                continue;
+            }
+            let there = matches!(
+                flat.doc.nodes[r].op.as_str(),
+                "transform"
+                    | "over"
+                    | "blend"
+                    | "composite"
+                    | "mix"
+                    | "mask"
+                    | "opacity"
+                    | "crop"
+                    | "toon"
+                    | "relight"
+                    | "adjust"
+                    | "levels"
+                    | "color_matrix"
+                    | "tint"
+                    | "lut"
+                    | "invert"
+                    | "threshold"
+                    | "blur"
+            );
+            if !there {
+                return false;
+            }
+            todo.push(r);
+        }
+    }
+    true
+}
+
+/// Whether some copy of `n` shows what its source has at `r`: on the frame or a
+/// frame's size around it, as it is looked at now and then only.
+fn shows(n: &Node, mine: &[Timing], ways: &[Way], fmt: &Format, r: ops::Rect) -> bool {
+    let (w, h) = (fmt.width as f64, fmt.height as f64);
+    let looks = (2.0 * fmt.duration).clamp(8.0, 60.0) as u32;
+    (0..=looks).any(|i| {
+        let t = fmt.duration * f64::from(i) / f64::from(looks);
+        let Some(lt) = ultrafast_graph::resolve_chain(mine, t) else {
+            return false;
+        };
+        let Ok(copies) = places(n, lt) else {
+            return true;
+        };
+        let anchor = R { node: n, t: lt }.two("anchor", [0.0; 2]);
+        ways.iter().any(|way| {
+            let there = way.iter().filter_map(|(n, chain)| {
+                let t = ultrafast_graph::resolve_chain(chain, t)?;
+                Some(ops::transform_affine(n, fmt, t))
+            });
+            let there = there.fold(ops::Affine::IDENTITY, |m, next| next.mul(m));
+            copies.iter().any(|p| {
+                let m = there
+                    .mul(ops::Affine::translate(p.at[0], p.at[1]))
+                    .mul(ops::Affine::rotate(p.turn))
+                    .mul(ops::Affine::scale(if p.flip { -p.scale } else { p.scale }, p.scale))
+                    .mul(ops::Affine::translate(-anchor[0], -anchor[1]));
+                let b = [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])]
+                    .map(|(x, y)| m.apply(x, y))
+                    .iter()
+                    .fold(ops::EMPTY, |b, &(x, y)| ops::union(b, [x, y, x, y]));
+                b[0] < 2.0 * w && b[1] < 2.0 * h && b[2] > -w && b[3] > -h
+            })
+        })
+    })
+}
+
+/// The sheet `at` is stamped from, and `at` as the node that stamps it. `ways`:
+/// how that gets to the output, and whether that is all that moves it.
 #[allow(clippy::too_many_arguments)]
 fn stamped(
     flat: &mut Flat,
@@ -668,7 +747,7 @@ fn stamped(
     id: &str,
     mut n: Node,
     source: &str,
-    ways: Vec<Way>,
+    (ways, plain): (Vec<Way>, bool),
     fonts: &mut geom::Fonts,
     base: &Path,
 ) {
@@ -691,7 +770,17 @@ fn stamped(
     let area = match r.v("box").as_deref() {
         Some([x, y, w, h, ..]) => [*x, *y, *w, *h],
         _ => {
-            let b = fills(flat, source, &mine, fonts, base);
+            let mut all = spots(flat, source, &mine, fonts, base);
+            // (A sheet that held what is a long way off as well would be a blur.)
+            if all.len() > 1 && plain {
+                let near: Spots = all
+                    .iter()
+                    .copied()
+                    .filter(|r| shows(&n, &mine, &ways, &fmt, *r))
+                    .collect();
+                all = if near.is_empty() { all } else { near };
+            }
+            let b = roomy(around(&all, &fmt));
             [b[0], b[1], b[2] - b[0], b[3] - b[1]]
         }
     };
@@ -866,14 +955,62 @@ fn later(flat: &mut Flat, source: &str, mine: &[Timing], ahead: f64, name: &str)
 /// The part of the plane `source` fills, over its first while, and a little
 /// room around it.
 pub(crate) fn fills(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
-    let all = drawn(flat, source, mine, fonts, base);
+    roomy(drawn(flat, source, mine, fonts, base))
+}
+
+fn roomy(all: ops::Rect) -> ops::Rect {
     [all[0] - 1.0, all[1] - 1.0, all[2] + 1.0, all[3] + 1.0]
 }
 
 /// The same without the room.
 fn drawn(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> ops::Rect {
+    around(&spots(flat, source, mine, fonts, base), &flat.doc.format)
+}
+
+/// All of `spots`: what has no end is cut to the frame, and so is nothing.
+fn around(spots: &[ops::Rect], fmt: &Format) -> ops::Rect {
+    let frame = [0.0, 0.0, fmt.width as f64, fmt.height as f64];
+    let all = spots.iter().copied().fold(ops::EMPTY, ops::union);
+    if all[0] > all[2] || all[1] > all[3] {
+        return frame;
+    }
+    std::array::from_fn(|k| if all[k].abs() >= 1e8 { frame[k] } else { all[k] })
+}
+
+/// Where a layer shows anything: boxes far apart from one another. (What a
+/// drawing leaves out is often put a long way off.)
+type Spots = Vec<ops::Rect>;
+
+/// Puts `r` in too, in one with what is near it.
+fn put(spots: &mut Spots, mut r: ops::Rect, fmt: &Format) {
+    if r[0] > r[2] || r[1] > r[3] {
+        return;
+    }
+    // (Nearer than either is large, or the frame.)
+    let long = |r: &ops::Rect| (r[2] - r[0]).max(r[3] - r[1]);
+    let near = |a: &ops::Rect, b: &ops::Rect| {
+        let room = long(a).max(long(b)).max(fmt.width.max(fmt.height) as f64);
+        (0..2).all(|k| a[k] - room <= b[k + 2] && b[k] - room <= a[k + 2])
+    };
+    while let Some(k) = spots.iter().position(|s| near(s, &r)) {
+        r = ops::union(r, spots.swap_remove(k));
+    }
+    spots.push(r);
+    while spots.len() > 4 {
+        let last = spots.pop().expect("a spot");
+        let first = &mut spots[0];
+        *first = ops::union(*first, last);
+    }
+}
+
+fn join(mut a: Spots, b: &[ops::Rect], fmt: &Format) -> Spots {
+    b.iter().for_each(|r| put(&mut a, *r, fmt));
+    a
+}
+
+/// Where `source` shows anything over its first while.
+fn spots(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> Spots {
     let doc = &flat.doc;
-    let frame = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
     // From when it is on screen.
     let start: f64 = mine
         .iter()
@@ -887,60 +1024,55 @@ fn drawn(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, ba
         })
         .2;
     let span = doc.format.duration.clamp(0.1, 8.0);
-    let mut all = ops::EMPTY;
+    let mut all = Spots::new();
     for i in 0..MEASURED {
         let t = start + span * i as f64 / MEASURED as f64;
         let mut known = HashMap::new();
-        all = ops::union(all, filled(flat, source, t, fonts, base, &mut known));
+        all = join(all, &filled(flat, source, t, fonts, base, &mut known), &doc.format);
     }
-    if all[0] > all[2] || all[1] > all[3] {
-        return frame;
-    }
-    // What has no end is cut to the frame.
-    let cut = |v: f64, f: f64| if v.abs() >= 1e8 { f } else { v };
-    [
-        cut(all[0], frame[0]),
-        cut(all[1], frame[1]),
-        cut(all[2], frame[2]),
-        cut(all[3], frame[3]),
-    ]
+    all
 }
 
+/// Where `id` shows anything at `t`.
 fn filled(
     flat: &Flat,
     id: &str,
     t: f64,
     fonts: &mut geom::Fonts,
     base: &Path,
-    known: &mut HashMap<NodeId, ops::Rect>,
-) -> ops::Rect {
+    known: &mut HashMap<NodeId, Spots>,
+) -> Spots {
     if let Some(r) = known.get(id) {
-        return *r;
+        return r.clone();
     }
-    known.insert(id.to_string(), ops::EMPTY);
+    known.insert(id.to_string(), Spots::new());
     let Some(n) = flat.doc.nodes.get(id) else {
-        return ops::EMPTY;
+        return Spots::new();
     };
     // (A light, which isn't drawn itself, shows on what is there.)
     if let ("toon", Some(on)) = (n.op.as_str(), n.inputs.get("source")) {
         let r = filled(flat, on, t, fonts, base, known);
-        known.insert(id.to_string(), r);
+        known.insert(id.to_string(), r.clone());
         return r;
     }
     let fmt = &flat.doc.format;
     let Ok(def) = ops::resolve(id, n) else {
-        return ops::UNBOUNDED;
+        return vec![ops::UNBOUNDED];
     };
     let Ok(ports) = ops::connected_ports(def, id, n) else {
-        return ops::UNBOUNDED;
+        return vec![ops::UNBOUNDED];
     };
-    let ins: Vec<ops::Rect> = ports
+    let mut ins: Vec<Spots> = ports
         .iter()
         .map(|p| filled(flat, &n.inputs[p], t, fonts, base, known))
         .collect();
+    let grown = |of: Option<&Spots>, x: f64, y: f64| -> Spots {
+        let of = of.into_iter().flatten();
+        of.map(|b| [b[0] - x, b[1] - y, b[2] + x, b[3] + y]).collect()
+    };
     let chain = flat.chains.get(id).map_or(&[][..], Vec::as_slice);
     let r = match ultrafast_graph::resolve_chain(chain, t) {
-        None => ops::passthrough(def, ins.len()).map_or(ops::EMPTY, |k| ins[k]),
+        None => ops::passthrough(def, ins.len()).map_or_else(Spots::new, |k| ins.swap_remove(k)),
         Some(lt) => match n.op.as_str() {
             "path" | "text" => {
                 let g = match n.op.as_str() {
@@ -948,13 +1080,25 @@ fn filled(
                     _ => geom::text_node(id, n, fmt, lt, ops::Affine::IDENTITY, fonts, base),
                 };
                 match g {
-                    Ok(g) if !g.is_empty() && g.bounds[0] <= g.bounds[2] => g.bounds.map(|v| v as f64),
-                    _ => ops::EMPTY,
+                    Ok(g) if !g.is_empty() && g.bounds[0] <= g.bounds[2] => vec![g.bounds.map(|v| v as f64)],
+                    _ => Spots::new(),
                 }
             }
-            "instances" => evaluate(id, n, fmt, lt, t).map_or(ops::EMPTY, |(p, _)| p.bounds),
+            "instances" => evaluate(id, n, fmt, lt, t).map_or_else(|_| Spots::new(), |(p, _)| vec![p.bounds]),
+            "particles" => flown(id, n, lt).into_iter().collect(),
             // (An empty layer has no end, and nothing in it.)
-            "solid" if n.params == crate::looks::clear().params => ops::EMPTY,
+            "solid" if n.params == crate::looks::clear().params => Spots::new(),
+            // (A glow ends where it is clear.)
+            "gradient" => {
+                let mut v = Vec::with_capacity(def.params);
+                let read = ops::pack(def, id, n, fmt, lt, None, &mut v);
+                vec![read.map_or(ops::UNBOUNDED, |()| ops::shown(def, &v))]
+            }
+            // (Its map moves a point so far at most.)
+            "displace" => {
+                let [x, y] = R { node: n, t: lt }.two("amount", [20.0; 2]);
+                grown(ins.first(), x.abs(), y.abs())
+            }
             "blur" => {
                 let radius = n.params.get("radius").and_then(|p| p.eval(lt)).map_or(8.0, |v| v[0]);
                 // (A path's soft edge grows with the path's own scale.)
@@ -963,16 +1107,52 @@ fn filled(
                     a.hypot(b).max(c.hypot(d))
                 });
                 let far = 3.0 * radius * stretch;
-                match ins.first() {
-                    Some(b) if b[0] <= b[2] => [b[0] - far, b[1] - far, b[2] + far, b[3] + far],
-                    _ => ops::EMPTY,
-                }
+                grown(ins.first(), far, far)
             }
-            _ => ops::bounds(def, n, fmt, lt, &ins, None),
+            "over" | "blend" | "mix" => ins.into_iter().fold(Spots::new(), |all, r| join(all, &r, fmt)),
+            "composite" if matches!(ops::text(n, "operator"), None | Some("over" | "plus")) => {
+                ins.into_iter().fold(Spots::new(), |all, r| join(all, &r, fmt))
+            }
+            // Of each of its inputs' with each of the other's.
+            _ => {
+                ins.iter_mut().filter(|r| r.is_empty()).for_each(|r| r.push(ops::EMPTY));
+                let none = vec![ops::EMPTY];
+                let (a, b) = (ins.first().unwrap_or(&none), ins.get(1).unwrap_or(&none));
+                let mut all = Spots::new();
+                for (a, b) in a.iter().flat_map(|a| b.iter().map(move |b| (*a, *b))) {
+                    let two = [a, b];
+                    put(
+                        &mut all,
+                        ops::bounds(def, n, fmt, lt, &two[..ins.len().min(2)], None),
+                        fmt,
+                    );
+                }
+                all
+            }
         },
     };
-    known.insert(id.to_string(), r);
+    let r: Spots = r.into_iter().filter(|r| r[0] <= r[2] && r[1] <= r[3]).collect();
+    known.insert(id.to_string(), r.clone());
     r
+}
+
+/// Where particles fly until they are looked at again. (None: nowhere.)
+fn flown(id: &str, n: &Node, lt: f64) -> Option<ops::Rect> {
+    // (More often than the rest: one may live for a moment only.)
+    const LOOKS: u32 = 4;
+    const STEP: f64 = 8.0 / (MEASURED as f64 * LOOKS as f64);
+    let at = |k: u32| particles::evaluate(id, n, lt + f64::from(k) * STEP).ok();
+    let there = (0..LOOKS).filter_map(at).filter(|p| p.count > 0).map(|p| {
+        // (As far as the fastest gets, back and forth.)
+        let fast = p
+            .data
+            .chunks_exact(12)
+            .fold([0.0f32; 2], |v, one| [v[0].max(one[8].abs()), v[1].max(one[9].abs())]);
+        let [x, y] = fast.map(|v| f64::from(v) * STEP);
+        let b = p.bounds;
+        [b[0] - x, b[1] - y, b[2] + x, b[3] + y]
+    });
+    there.reduce(ops::union)
 }
 
 #[cfg(test)]

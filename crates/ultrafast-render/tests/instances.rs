@@ -64,24 +64,82 @@ fn copies_are_the_layer_itself() {
     assert_eq!(at(&a, 60, 100)[0], 0xd0);
 }
 
-/// So are those of a layer with a light of its own: all of it is copied, not only
-/// what of it is on the frame where it is drawn.
+/// So are those of layers that only the frame would seem to end: all of them is
+/// copied, not only what of it is on the frame where it is drawn.
 #[test]
-fn copies_of_a_lit_layer_are_the_layer_itself() {
+fn copies_of_what_spreads_are_the_layer_itself() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
-    let lit = with(figure(), json!({"lit": {"op": "toon", "inputs": {"source": "man"}}}));
-    let copies = with(
-        lit.clone(),
-        json!({"o": {"op": "instances", "inputs": {"source": "lit"}, "params": {"points": [60, 120, 200, 160], "scale": 1.5}}}),
+    let layers = [
+        (
+            "a light of its own",
+            json!({"one": {"op": "toon", "inputs": {"source": "man"}}}),
+        ),
+        (
+            "a glow",
+            json!({"halo": {"op": "gradient", "params": {"kind": "radial", "center": [0, -30], "radius": 36,
+                "stops": "0:#ffe0a0, 0.7:#ffe0a0, 1:#ffe0a000"}},
+                "one": {"op": "over", "inputs": ["halo", "man"]}}),
+        ),
+        (
+            "sparks",
+            json!({"dots": {"op": "particles", "params": {"position": [-5, -30], "rate": 40, "life": [1, 1], "speed": [10, 30],
+                "spread": 360, "gravity": [0, 0], "size": [12, 12], "fade_in": 0, "fade_out": 0, "color_start": "#40ff60"}},
+                "one": {"op": "over", "inputs": ["man", "dots"]}}),
+        ),
+        (
+            "a shifted figure",
+            json!({"map": {"op": "solid", "params": {"color": "#00ff00"}},
+                "one": {"op": "displace", "inputs": {"source": "man", "map": "map"}, "params": {"amount": [16, 12]}}}),
+        ),
+    ];
+    for (what, layer) in layers {
+        let one = with(figure(), layer);
+        let copies = with(
+            one.clone(),
+            json!({"o": {"op": "instances", "inputs": {"source": "one"}, "params": {"points": [60, 120, 200, 160], "scale": 1.5}}}),
+        );
+        let put = |x: i32, y: i32| json!({"op": "transform", "inputs": {"source": "one"}, "params": {"anchor": [0, 0], "position": [x, y], "scale": 1.5}});
+        let by_hand = with(
+            one,
+            json!({"a": put(60, 120), "b": put(200, 160), "o": {"op": "over", "inputs": ["a", "b"]}}),
+        );
+        let (a, b) = (draw(&mut r, copies, 1.5), draw(&mut r, by_hand, 1.5));
+        let shows = b.chunks_exact(4).filter(|p| p[3] > 128).count();
+        assert!(shows > 4000, "{what}: {shows} px show");
+        assert!(off(&a, &b) < 0.006, "{what}: {}", off(&a, &b));
+    }
+}
+
+/// What a drawing puts a long way off, as it is not to be seen, takes nothing of
+/// the sheet its copies are stamped from; what one of them shows does.
+#[test]
+fn what_is_far_away_does_not_blur_the_copies() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let put = |of: &str, x: i32, y: i32, scale: f64| json!({"op": "transform", "inputs": {"source": of}, "params": {"anchor": [0, 0], "position": [x, y], "scale": scale}});
+    let one = with(
+        figure(),
+        json!({"hat": {"op": "path", "params": {"d": "M-10 -70h20v20h-20Z", "color": "#20c040"}},
+            "away": put("hat", 0, 40000, 1.0), "one": {"op": "over", "inputs": ["man", "away"]}}),
     );
-    let put = |x: i32, y: i32| json!({"op": "transform", "inputs": {"source": "lit"}, "params": {"anchor": [0, 0], "position": [x, y], "scale": 1.5}});
+    let copies = |points: Value| {
+        with(
+            one.clone(),
+            json!({"o": {"op": "instances", "inputs": {"source": "one"}, "params": {"points": points, "scale": 1.5}}}),
+        )
+    };
     let by_hand = with(
-        lit,
-        json!({"a": put(60, 120), "b": put(200, 160), "o": {"op": "over", "inputs": ["a", "b"]}}),
+        one.clone(),
+        json!({"a": put("one", 60, 120, 1.5), "b": put("one", 200, 160, 1.5), "o": {"op": "over", "inputs": ["a", "b"]}}),
     );
-    let (a, b) = (draw(&mut r, copies, 0.0), draw(&mut r, by_hand, 0.0));
+    let (a, b) = (
+        draw(&mut r, copies(json!([60, 120, 200, 160])), 0.0),
+        draw(&mut r, by_hand, 0.0),
+    );
     assert!(off(&a, &b) < 0.004, "{}", off(&a, &b));
-    assert!(at(&a, 60, 100)[0] > 0x90);
+    // (Another copy shows the hat: all of them have it, if not as sharp.)
+    let c = draw(&mut r, copies(json!([60, 120, 200, 160 - 60000])), 0.0);
+    let green = c.chunks_exact(4).filter(|p| p[1] > p[0] && p[3] > 0).count();
+    assert!(green > 100, "{green}");
 }
 
 /// A crowd of crowds beside another crowd of the same figure, seen closer.
