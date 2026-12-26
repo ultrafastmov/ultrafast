@@ -999,14 +999,27 @@ impl Scene {
                 samples,
                 steps,
             };
-            if n >= th || rows.iter().all(|&r| fits(cut.needs(r).bytes())) {
+            let words: Option<Vec<usize>> = (rows.iter())
+                .map(|&r| {
+                    let (band, words) = cut.needs(r);
+                    (n >= th || fits(band.bytes())).then_some(words)
+                })
+                .collect();
+            if let Some(words) = words {
+                // (The scene's numbers are there once, after all bands.)
+                let floats: usize = words.iter().sum();
                 let mut out = Packed {
+                    words: Vec::with_capacity((floats + self.words.len()).next_multiple_of(4)),
                     area: Some(area),
                     ..Default::default()
                 };
-                for r in rows {
-                    cut.band(r, &mut out);
+                for (r, words) in rows.into_iter().zip(words) {
+                    let end = out.words.len() + words;
+                    cut.band(r, floats, &mut out);
+                    debug_assert!(out.words.len() <= end && end < out.words.len() + 64);
+                    out.words.resize(end, 0);
                 }
+                out.words.extend_from_slice(&self.words);
                 return out;
             }
             n *= 2;
@@ -1097,12 +1110,18 @@ impl Cutting<'_> {
         b.entries = b.zeros + (PAINTERS * tiles) as u64 * 4;
     }
 
-    /// What rows `r` need, in bytes.
-    fn needs(&self, r: (i64, i64)) -> Band {
+    /// What rows `r` need, in bytes, and how many words their data is.
+    fn needs(&self, r: (i64, i64)) -> (Band, usize) {
+        let s = self.scene;
+        let mut words = HEADER + s.scopes.len() * SCOPE + s.cuts.len() + s.softs.len() + s.copies.len();
+        if self.steps {
+            words += 2 * (r.1 - r.0) as usize;
+        }
         let (mut entries, mut pieces, mut edges, mut count) = (0u64, 0u64, 0u64, 0u64);
         for (k, i) in self.all.iter().enumerate() {
             let Some(t) = self.part(k, r) else { continue };
-            count += (k < self.scene.items.len()) as u64;
+            count += (k < s.items.len()) as u64;
+            words += ITEM + (t[3] - t[1]) as usize;
             if i.parts.is_empty() {
                 continue;
             }
@@ -1112,6 +1131,7 @@ impl Cutting<'_> {
             self.blocks(k, t, |_, _, _, room, through| {
                 pieces += n * room as u64;
                 there += through;
+                words += BLOCK_WORDS;
             });
             entries += n * tiles;
             edges += n * there.min(tiles);
@@ -1125,14 +1145,15 @@ impl Cutting<'_> {
             ..Default::default()
         };
         self.stepped(r, &mut b);
-        b
+        // (A buffer is read from a multiple of 256 bytes on.)
+        (b, words.next_multiple_of(64))
     }
 
-    /// The data of rows `r`, put at the end of `out`.
-    fn band(&self, r: (i64, i64), out: &mut Packed) {
+    /// The data of rows `r`, put at the end of `out`. The scene's numbers will be at
+    /// `floats` there.
+    fn band(&self, r: (i64, i64), floats: usize, out: &mut Packed) {
         let s = self.scene;
         let data = &mut out.words;
-        data.resize(data.len().next_multiple_of(64), 0);
         let base = data.len();
         let here: Vec<(usize, [i64; 4])> = (0..self.all.len())
             .filter_map(|k| Some((k, self.part(k, r)?)))
@@ -1146,14 +1167,13 @@ impl Cutting<'_> {
         let n = here.len();
         let at_items = HEADER;
         let at_scopes = at_items + n * ITEM;
-        let at_floats = at_scopes + s.scopes.len() * SCOPE;
-        let at_table = at_floats + s.words.len();
+        let at_table = at_scopes + s.scopes.len() * SCOPE;
+        let at_floats = floats - base;
         let at_softs = at_table + s.cuts.len();
         let at_blocks = at_softs + s.softs.len() + s.copies.len();
         let area = |t: &[i64; 4]| ((t[2] - t[0]) * (t[3] - t[1])) as u64;
         let mut entries = 0u64;
         data.resize(base + at_blocks, 0);
-        data[base + at_floats..base + at_table].copy_from_slice(&s.words);
         let float = |d: Data| (at_floats as u32 + d.at, d.step);
         // (Items of the run that moves, whole scopes at once: where theirs
         // start and end among those here.)
