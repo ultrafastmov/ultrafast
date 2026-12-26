@@ -91,7 +91,7 @@ const MOST_SCOPES: usize = 31;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Which {
     None,
-    /// Those of films with motion blur and more than a few paths.
+    /// Those of films with more than a few paths.
     Heavy,
     All,
 }
@@ -110,17 +110,10 @@ fn which() -> Which {
 
 static ALL: AtomicBool = AtomicBool::new(false);
 
-/// Draws whatever can be on canvases from here on: films without motion blur
-/// and small ones, too. For live views of large scenes, and for testing.
+/// Draws whatever can be on canvases from here on: small films, too. For live
+/// views, and for testing.
 pub fn draw_all_on_canvases() {
     ALL.store(true, Relaxed);
-}
-
-/// Whether motion blur draws the layers of `doc` again and again. So it would those of
-/// a draft, which goes without: that is drawn as the film will be, and in far less time
-/// than layer by layer.
-fn blurs(doc: &Document) -> bool {
-    doc.blur_left_out || doc.format.motion_blur.is_some_and(|m| m.samples > 1)
 }
 
 /// Whether `doc` is worth canvases, as far as it is written (or laid out).
@@ -128,7 +121,6 @@ fn worth(doc: &Document) -> bool {
     let fewest = match which() {
         Which::None => return false,
         _ if check::never() => return false,
-        Which::Heavy if !blurs(doc) => return false,
         Which::Heavy => FEWEST,
         Which::All => MIN_PATHS,
     };

@@ -109,9 +109,10 @@ fn a_film_that_takes_too_much_ends_alone() {
     }
     let most = held();
     assert!(most < MB * 3 / 4, "{most} MiB for an ordinary film");
-    // One that would take 10 GB, or more: it alone fails, also when it is only
-    // checked, and others are drawn.
-    let large = shapes(300, 1920, 1080);
+    // One that would take twice what there is, or more: it alone fails, also
+    // when it is only checked, and others are drawn. (With a few more shapes it
+    // would be drawn in one go, and take little.)
+    let large = shapes(120, 3840, 2160);
     for path in ["/v1/frame", "/v1/check", "/v1/frame"] {
         std::thread::scope(|s| {
             let first = s.spawn(|| ask(port, "POST", path, &large).expect("an answer"));

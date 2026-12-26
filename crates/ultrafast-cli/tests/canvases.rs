@@ -146,27 +146,27 @@ fn a_command_starts_again_when_the_gpu_gives_up() {
     assert_eq!(frames(&s.path("film.mp4")).len(), 30);
 }
 
-/// A draft has no motion blur, and is drawn as the film it is of: in one go if that
-/// is. (One of a film that has none itself is drawn as that is, too.)
+/// Motion blur has nothing to do with it: a draft, which has none, is drawn in one
+/// go as its film is, and so is a film that has none itself.
 #[test]
-fn a_draft_is_drawn_as_its_film() {
+fn films_without_motion_blur_are_drawn_in_one_go() {
     let s = Scratch::new("draft");
     s.film(&many());
     frame(&s, "one.png", &[]);
     if note(&s).is_empty() {
         return;
     }
-    let draft = || {
-        let args = ["export", "film.json", "draft/", "--quality", "draft", "--to", "0.1"];
+    let export = |quality: &str| {
+        let args = ["export", "film.json", "out/", "--quality", quality, "--to", "0.1"];
         let mut c = s.uf(&args);
         c.env("ULTRAFAST_DEBUG_CANVAS", "1");
         said(c)
     };
-    let of_blurred = draft();
-    assert!(of_blurred.contains("canvas g"), "{of_blurred}");
+    let draft = export("draft");
+    assert!(draft.contains("canvas g"), "{draft}");
     let mut film = many();
     film["format"].as_object_mut().unwrap().remove("motion_blur");
     s.film(&film);
-    let of_sharp = draft();
-    assert!(!of_sharp.contains("canvas g"), "{of_sharp}");
+    let sharp = export("standard");
+    assert!(sharp.contains("canvas g"), "{sharp}");
 }

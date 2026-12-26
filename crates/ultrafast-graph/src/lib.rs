@@ -734,10 +734,6 @@ pub struct Document {
     /// that meets glass (0: no more than the rest). None: 16 for glass.
     #[serde(skip)]
     pub raymarch_samples: Option<(u32, u32)>,
-    /// The film has motion blur, but not here: a draft goes without (see
-    /// [`Document::with_blur`]). Never read from the film.
-    #[serde(skip)]
-    pub blur_left_out: bool,
 }
 
 /// Writes a document as it was read: without what it has from packs.
@@ -1145,7 +1141,6 @@ impl Document {
             unread: Vec::new(),
             short_keys: false,
             raymarch_samples: None,
-            blur_left_out: false,
         }
     }
 
@@ -1171,7 +1166,6 @@ impl Document {
             unread: self.unread.clone(),
             short_keys: self.short_keys,
             raymarch_samples: self.raymarch_samples,
-            blur_left_out: self.blur_left_out,
             nodes,
             components,
         }
@@ -1211,7 +1205,6 @@ impl Document {
     /// quality level gives it.
     pub fn with_blur(&self, mb: Option<MotionBlur>) -> Document {
         let mut d = self.fork();
-        d.blur_left_out |= mb.is_none() && self.format.motion_blur.is_some_and(|m| m.samples > 1);
         d.format.motion_blur = mb;
         d
     }
