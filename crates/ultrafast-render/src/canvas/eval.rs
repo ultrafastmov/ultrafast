@@ -267,6 +267,9 @@ fn density(sigma: f64, stretch: f64) -> Option<(f64, f64)> {
 pub(crate) struct Seen {
     /// All that reads it while the shutter is open does so in here (texels).
     pub on: [f64; 4],
+    /// Nothing outside this is drawn: that, and what a picture that is kept may
+    /// be read of at another frame.
+    pub drawn: [f64; 4],
     /// How many times larger than it is drawn the frame shows it.
     pub larger: f64,
     /// How far (texels of the frame) what is blurred goes at least.
@@ -282,10 +285,13 @@ impl Seen {
     }
 
     /// The part of `b` that is seen, or is no farther out of that than `more`.
-    fn near(&self, b: [f64; 4], [x, y]: [f64; 2]) -> Option<[f64; 4]> {
-        let [x0, y0, x1, y1] = self.on;
-        let b = [b[0].max(x0 - x), b[1].max(y0 - y), b[2].min(x1 + x), b[3].min(y1 + y)];
-        (b[0] < b[2] && b[1] < b[3]).then_some(b)
+    fn near(&self, b: [f64; 4], more: [f64; 2]) -> Option<[f64; 4]> {
+        part_near(b, self.on, more)
+    }
+
+    /// Whether any of `b` is drawn, or is no farther out of that than `more`.
+    fn draws(&self, b: [f64; 4], more: [f64; 2]) -> bool {
+        part_near(b, self.drawn, more).is_some()
     }
 
     /// How many times as far as what is seen that is which goes `far` (texels)
@@ -303,6 +309,12 @@ impl Seen {
     fn stops(&self, spans: f64, samples: usize) -> usize {
         paint::stops(spans.max(self.fewest as f64), samples)
     }
+}
+
+/// The part of `b` that is in `on`, or no farther out of it than `more`.
+fn part_near(b: [f64; 4], [x0, y0, x1, y1]: [f64; 4], [x, y]: [f64; 2]) -> Option<[f64; 4]> {
+    let b = [b[0].max(x0 - x), b[1].max(y0 - y), b[2].min(x1 + x), b[3].min(y1 + y)];
+    (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
 /// How a canvas reads one of its pictures.
@@ -549,6 +561,11 @@ impl Look {
     /// The frame's time.
     pub fn time(&self) -> f64 {
         self.at[1]
+    }
+
+    /// How many layers it has.
+    pub fn layers_shown(&self) -> usize {
+        self.shown().count()
     }
 
     /// Whether any of it moves enough to be blurred.
@@ -2095,7 +2112,7 @@ impl Look {
         let rim = x.soft.map_or(0.0, |s| 6.0 * texel(s));
         // (Smooth as it goes, it may be a little out of the way between these.)
         let bend = |k: usize| 0.25 * ((all[k + 2] - all[k]) - (b[1][k + 2] - b[1][k])).max(0.0);
-        self.seen.near(all, [0, 1].map(|k| 2.0 + rim + bend(k))).is_some()
+        self.seen.draws(all, [0, 1].map(|k| 2.0 + rim + bend(k)))
     }
 
     /// Where a thing is at the shutter's start, its middle and end; none when

@@ -1020,6 +1020,80 @@ fn a_canvas_does_not_depend_on_the_frames_before() {
     assert_eq!(alone, after);
 }
 
+/// Squares all over ten frames and more, `wide` times two px.
+fn all_over(nodes: &mut Value, seed: u64, n: usize, wide: f64) -> String {
+    let mut d = Dice(seed);
+    let mut layers = Vec::new();
+    for i in 0..n {
+        let at = [d.of(0.0, 1000.0), d.of(0.0, 600.0)];
+        let id = format!("p{i}");
+        nodes[&id] = json!({"op": "path", "params": {"color": color(&mut d), "position": at,
+            "d": format!("M{0} {0}L{wide} {0}L{wide} {wide}L{0} {wide}Z", -wide)}});
+        layers.push(id);
+    }
+    pile(nodes, &layers)
+}
+
+/// A scene that holds still is drawn once, for as long as the camera reads the
+/// same texture of it: what was past the edge of what it read at first is there as
+/// it comes to it. (This one looks through a swirl, so it isn't in the scene, and
+/// backs away from the upper left corner: only the right and the lower edge go on.)
+#[test]
+fn a_still_scene_has_what_a_camera_comes_to() {
+    let mut nodes = json!({});
+    let out = all_over(&mut nodes, 5, 220, 3.0);
+    nodes["swirl"] = json!({"op": "twirl", "inputs": {"source": out}, "params": {"radius": 40, "angle": 60}});
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": "swirl"}, "params": {"anchor": [0, 0], "position": [0, 0],
+        "scale": {"keys": [{"t": 0, "v": [1.0], "ease": "linear"}, {"t": 1, "v": [0.6]}]}}});
+    let film = doc(&nodes, "cam");
+    let mut sharp = film.clone();
+    sharp.format.motion_blur = None;
+    for (d, blurred) in [(film, true), (sharp, false)] {
+        let mut export = renderer(true);
+        let mut kept = 0;
+        for k in 0..24 {
+            let t = 0.1 + k as f64 / 30.0;
+            let (drawn, report) = export.render_rgba8(&d, t).unwrap();
+            assert!(canvases(&export) > 0 && (report.mb_samples > 1) == blurred);
+            kept += report.groups_cached;
+            let (alone, _) = renderer(true).render_rgba8(&d, t).unwrap();
+            let off = drawn.iter().zip(&alone).filter(|(a, b)| a != b).count();
+            assert_eq!(off, 0, "frame at {t}, blurred: {blurred}");
+        }
+        assert!(kept > 6, "drawn anew at nearly every frame, blurred: {blurred}");
+    }
+}
+
+/// What is nowhere near the frame is left out of a canvas, without motion blur
+/// (drafts, single frames) as with it: that takes no part of what drawing it
+/// takes, which no picture shows.
+#[test]
+fn what_is_off_the_frame_is_left_out() {
+    let mut nodes = json!({});
+    let out = all_over(&mut nodes, 7, 300, 4.0);
+    // (It moves on, so it is another picture at every frame.)
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": out}, "params": {
+        "position": {"keys": [{"t": 0, "v": [160, 90], "ease": "linear"}, {"t": 1, "v": [-140, 0]}]}}});
+    let film = doc(&nodes, "cam");
+    let mut sharp = film.clone();
+    sharp.format.motion_blur = None;
+    let layers = |d: &Document| {
+        let mut r = renderer(true);
+        let (picture, _) = r.render_rgba8(d, 0.5).unwrap();
+        (r.canvas_layers(), picture)
+    };
+    // (A tenth of them is on it.)
+    let (n, _) = layers(&film);
+    assert!((10..60).contains(&n), "{n} layers");
+    let (worst, off, _) = both(&film, 0.5, 1);
+    assert!(worst <= 2 && off < 60, "worst {worst}, {off} off by more than 1");
+    let (n, picture) = layers(&sharp);
+    assert!((10..60).contains(&n), "{n} layers without blur");
+    let (one_by_one, _) = renderer(false).render_rgba8(&sharp, 0.5).unwrap();
+    let worst = picture.iter().zip(&one_by_one).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(worst <= Some(2), "without blur: worst {worst:?}");
+}
+
 /// Blurred shapes are drawn several at once, then kept from frame to frame side
 /// by side in one picture, which is larger the more of them there were: a frame
 /// is the same to the last bit wherever they were drawn and are kept, so that

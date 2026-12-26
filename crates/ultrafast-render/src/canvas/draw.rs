@@ -16,6 +16,13 @@ struct When {
     doc: (u64, u64),
 }
 
+impl When {
+    /// Its shutter is open for no time.
+    fn still(&self) -> bool {
+        self.at[0] == self.at[2]
+    }
+}
+
 /// The canvases of the document that was laid out last, what they show at the
 /// frame being drawn, and what draws them.
 #[derive(Default)]
@@ -143,34 +150,41 @@ impl Canvases {
         px: f64,
         carried: &Carried,
     ) -> reach::Reach {
-        self.reads.needs(plan, doc, &self.list, times, frame_t, px, carried)
+        // (Of a frame that holds still it was asked before what shows.)
+        let still = |w: &When| w.still() && times == [w.at[1]] && w.at[1] == frame_t && w.view.px as f64 == px;
+        match &self.read {
+            Some(r) if self.when.as_ref().is_some_and(still) && !carried.any() => r.clone(),
+            _ => self.reads.needs(plan, doc, &self.list, times, frame_t, px, carried),
+        }
     }
 
     /// How canvas group `g` shows at the frame: where it is read while the
     /// shutter is open, and how much larger the frame shows it.
     fn seen(&mut self, plan: &Plan, doc: &Document, g: usize, when: When) -> Seen {
-        let [start, t, end] = when.at;
-        let all = [f64::MIN, f64::MIN, f64::MAX, f64::MAX];
-        let fewest = doc.format.motion_blur.map_or(1, |m| m.samples);
-        if start == end {
-            return Seen {
-                on: all,
-                larger: 1.0,
-                least: f64::MIN_POSITIVE,
-                fewest,
-            };
-        }
         let px = when.view.px as f64;
+        let t = when.at[1];
         if self.read.is_none() {
-            self.read = Some(self.needs(plan, doc, &when.at, t, px, &Carried::default()));
+            let times = if when.still() { &when.at[1..2] } else { &when.at[..] };
+            let none = Carried::default();
+            self.read = Some(self.reads.needs(plan, doc, &self.list, times, t, px, &none));
         }
         let read = self.read.as_ref().expect("found above");
-        let frame = [0.0, 0.0, when.view.w as f64, when.view.h as f64];
+        let on = match read.region(g) {
+            Some(r) => r.map(|v| v / px),
+            None => [0.0, 0.0, when.view.w as f64, when.view.h as f64],
+        };
+        // (Its texture is up to a step larger, and one that holds still is kept for
+        // as long as that is the same one.)
+        let more = match plan.groups[g].is_static {
+            true => f64::from(RASTER_BUCKET) + 1.0,
+            false => 0.0,
+        };
         Seen {
-            on: read.region(g).map_or(frame, |r| r.map(|v| v / px)),
-            larger: read.larger(g),
-            least: eval::SEEN,
-            fewest,
+            on,
+            drawn: [on[0] - more, on[1] - more, on[2] + more, on[3] + more],
+            larger: if when.still() { 1.0 } else { read.larger(g) },
+            least: if when.still() { f64::MIN_POSITIVE } else { eval::SEEN },
+            fewest: doc.format.motion_blur.map_or(1, |m| m.samples),
         }
     }
 
@@ -202,6 +216,11 @@ impl Canvases {
 
     fn look_of(&self, plan: &Plan, g: usize) -> Option<&Arc<Look>> {
         self.looks.get(&plan.groups[g].canvas.as_ref()?.node)
+    }
+
+    /// How many layers all that were looked at for the frame are made of.
+    pub fn layers(&self) -> usize {
+        self.looks.values().map(|l| l.layers_shown()).sum()
     }
 
     /// How many layers of canvas group `g` are blurred, as far as it was looked

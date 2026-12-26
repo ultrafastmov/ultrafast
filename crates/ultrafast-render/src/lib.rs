@@ -4457,6 +4457,12 @@ impl Renderer {
         [tiles.iter().sum::<u32>() - rest, rest]
     }
 
+    /// How many layers the canvases of the last frame were made of: those that
+    /// nobody could see in it are left out.
+    pub fn canvas_layers(&self) -> usize {
+        self.canvases.layers()
+    }
+
     /// Whether the layers of a canvas that go as one are drawn once and moved
     /// even where that saves little (default: no): so they are in small frames,
     /// too, to check that nobody could tell.

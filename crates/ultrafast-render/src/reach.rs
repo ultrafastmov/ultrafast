@@ -448,7 +448,7 @@ fn elsewhere(kind: GroupKind, ask: Need, core: Need, still: Need, fmt: &Format, 
 }
 
 /// What is read of each group at a frame.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Reach {
     /// The rect (frame px) its output may be read in, or `None` when it may
     /// be read anywhere or is not read.
