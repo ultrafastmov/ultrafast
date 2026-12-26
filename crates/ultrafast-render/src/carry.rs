@@ -16,6 +16,23 @@ use ultrafast_ops::ops::Form;
 /// The shutter's start, the frame's own time and the shutter's end.
 pub(crate) type Three = [f64; 3];
 
+/// Whether something is the same at each of these.
+pub(crate) fn same<T: PartialEq>([a, m, b]: &[T; 3]) -> bool {
+    a == m && m == b
+}
+
+/// What `of` comes to at each of these, worked out once where they are one: the
+/// shutter is open for no time when nothing is to be blurred.
+pub(crate) fn at_each<T: Clone>(t: Three, of: impl Fn(f64) -> T) -> [T; 3] {
+    match same(&t) {
+        true => {
+            let one = of(t[1]);
+            [one.clone(), one.clone(), one]
+        }
+        false => t.map(of),
+    }
+}
+
 /// Where something is at each of these that is somewhere (texels of the frame)
 /// at the frame's time.
 pub(crate) type Goes = [ops::Affine; 3];
@@ -84,7 +101,7 @@ fn gone(goes: &Goes, p: (f64, f64)) -> f64 {
 /// Where `goes` puts something `s` of the way from the frame's time to the
 /// shutter's end (-1: at its start): on a curve through the three places.
 pub(crate) fn along(goes: &Goes, s: f64) -> ops::Affine {
-    if goes[0] == goes[1] && goes[1] == goes[2] {
+    if same(goes) {
         return goes[1];
     }
     let [a, m, b] = [s * (s - 1.0) / 2.0, 1.0 - s * s, s * (s + 1.0) / 2.0];
@@ -130,7 +147,7 @@ pub(crate) enum Motion {
 impl Motion {
     /// That of what `at` puts somewhere (from any space of its own).
     pub fn of(at: &Goes) -> Motion {
-        if at[0] == at[1] && at[1] == at[2] {
+        if same(at) {
             return Motion::Still;
         }
         match at[1].inverse() {

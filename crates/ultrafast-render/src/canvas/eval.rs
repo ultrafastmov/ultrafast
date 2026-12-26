@@ -5,7 +5,7 @@
 use super::cuts::{self, Cut};
 use super::paint::{self, Data, Item, Lit, Part, Scene, What};
 use super::*;
-use crate::carry::{self, Carry, Goes, Going, Motion};
+use crate::carry::{self, Carry, Goes, Going, Motion, at_each, same};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -73,7 +73,7 @@ fn turns_at([a, m, b]: [f32; 3]) -> bool {
 /// all it is at these: an expression may turn many times while the shutter is
 /// open. (All else is taken to go from one to the next.)
 pub fn strays(p: &Param, t: Three) -> bool {
-    if !p.is_animated() || matches!(p, Param::Animated { .. }) {
+    if !p.is_animated() || matches!(p, Param::Animated { .. }) || same(&t) {
         return false;
     }
     let at = |t: f64| {
@@ -1001,8 +1001,10 @@ impl Walk<'_> {
         }
         let (chain, at) = (self.look.chain(clock), self.look.at);
         let v = on_clock(chain, at[1], at[1]).map(|m| {
-            let of = |t: f64| on_clock(chain, t, at[1]).unwrap_or(m);
-            [of(at[0]), m, of(at[2])]
+            at_each(at, |t| match t == at[1] {
+                true => m,
+                false => on_clock(chain, t, at[1]).unwrap_or(m),
+            })
         });
         self.clocks[clock as usize] = Some(v);
         v
@@ -1187,7 +1189,8 @@ impl Walk<'_> {
     ) -> Result<(), RenderError> {
         let f = &self.c.fades[fade as usize];
         let k = f.at(t[1]);
-        let u = match f.0.changes() && (jumps(f.at(t[0]), k, f.at(t[2])) || f.strays(t)) {
+        let varies = f.0.changes() && !same(&t);
+        let u = match varies && (jumps(f.at(t[0]), k, f.at(t[2])) || f.strays(t)) {
             false if k == 0.0 => {
                 self.endless(i, end, u.way);
                 return self.hidden(i, end, u);
@@ -1331,7 +1334,7 @@ impl Walk<'_> {
             each |= self.look.seen.blurs(self.look.crop_goes(u.way, &rect));
             self.look.crops.push((u.way, rect));
         }
-        if op.changes {
+        if op.changes && !same(&t) {
             let (a, b) = (self.look.params(what, t[0])?, self.look.params(what, t[2])?);
             let cuts = op.edges && (a != now || b != now);
             if cuts || (0..now.len()).any(|k| jumps(a[k], now[k], b[k])) || op.strays(t) {
@@ -1372,7 +1375,7 @@ impl Walk<'_> {
         let outer = self.look.ways[parent as usize];
         let own = match changes {
             false => [m.still; 3],
-            true => t.map(|t| m.what.at(t)),
+            true => at_each(t, |t| m.what.at(t)),
         };
         let at = match changes || outer.changes {
             false => [outer.at[1].mul(own[1]); 3],
@@ -1400,7 +1403,7 @@ impl Walk<'_> {
             .any(|&(what, clock)| self.on(clock).is_some() && self.c.moves[what as usize].changes);
         let outer = self.look.ways[parent as usize];
         let own = match changes {
-            true => self.look.at.map(|t| self.look.undone(back, t)),
+            true => at_each(self.look.at, |t| self.look.undone(back, t)),
             false => [self.look.undone(back, self.look.at[1]); 3],
         };
         let at = match changes || outer.changes {
@@ -1490,15 +1493,15 @@ impl Walk<'_> {
         let way = &self.look.ways[u.way as usize];
         let own = match (&s.still, &s.place) {
             (Some(m), _) => [*m; 3],
-            (None, Some(p)) => t.map(|t| p.at(t)),
+            (None, Some(p)) => at_each(t, |t| p.at(t)),
             (None, None) => [ops::Affine::IDENTITY; 3],
         };
         let other = |v: &dyn Fn(usize, usize) -> bool| s.moves && (v(0, 1) || v(1, 2));
-        let key = |k: usize| geom::outline_key(&s.outline.node, t[k]);
+        let key = |t: f64| geom::outline_key(&s.outline.node, t);
         let keys = match (s.outline.still, s.moves) {
             (true, _) => [0; 3],
-            (_, true) => [key(0), key(1), key(2)],
-            (_, false) => [key(1); 3],
+            (_, true) => at_each(t, key),
+            (_, false) => [key(t[1]); 3],
         };
         let morphs = other(&|a, b| keys[a] != keys[b]);
         let at = std::array::from_fn(|k| way.at[k].mul(own[k]));
@@ -2122,7 +2125,10 @@ impl Look {
         Some(match (x.what, &x.cut) {
             (Leaf::Shape(_) | Leaf::Soft(_), Some(c)) => {
                 let own = if x.morphs { x.far?[0] } else { 0.0 };
-                [0, 1, 2].map(|k| boxed(x, c, own, k))
+                match same(&x.at) {
+                    true => [boxed(x, c, own, 1); 3],
+                    false => [0, 1, 2].map(|k| boxed(x, c, own, k)),
+                }
             }
             (Leaf::Pin(k), _) => {
                 let p = &self.canvas.pins[k as usize];
@@ -2297,10 +2303,12 @@ impl Look {
     /// Whether what `at` puts somewhere may be seen to go during the shutter,
     /// wherever on the frame it is.
     fn drifts(&self, at: &[ops::Affine; 3]) -> bool {
+        if same(at) {
+            return false;
+        }
         // (What can't be measured, at zero scale, moves if it changes.)
         let known = at[0].inverse().is_some() && at[1].inverse().is_some();
-        let all = self.seen.on;
-        !known && (at[0] != at[1] || at[1] != at[2]) || self.seen.blurs(self.goes(at, all))
+        !known || self.seen.blurs(self.goes(at, self.seen.on))
     }
 
     /// How far (texels) something goes during the shutter, like [`Look::goes`],
@@ -2577,7 +2585,7 @@ impl Look {
                 let m = &self.moved_by(way.what).what;
                 let own = self.at.map(|t| m.at(self.local(way.clock, t)));
                 // (What cannot be measured, at zero scale, moves if it changes.)
-                if own[0] == own[1] && own[1] == own[2] {
+                if same(&own) {
                     continue;
                 }
                 for (a, b) in [(0, 2), (0, 1), (1, 2)] {
