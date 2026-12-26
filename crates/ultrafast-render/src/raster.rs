@@ -357,7 +357,6 @@ impl Renderer {
     /// The part of `geo` (built in texels `px` frame px wide; and `past`
     /// texels around it) that something reads.
     fn raster_wanted(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64, px: f32) -> Option<[i64; 4]> {
-        let w = self.read_of(need, px);
         let b = match past as f32 {
             p if p > 0.0 => [
                 geo.bounds[0] - p,
@@ -370,13 +369,28 @@ impl Renderer {
         if geo.is_empty() || b[0] > b[2] {
             return None;
         }
-        let r = [
-            (b[0].floor() as i64 - 1).max(w[0]),
-            (b[1].floor() as i64 - 1).max(w[1]),
-            (b[2].ceil() as i64 + 2).min(w[2]),
-            (b[3].ceil() as i64 + 2).min(w[3]),
+        let of = [
+            b[0].floor() as i64 - 1,
+            b[1].floor() as i64 - 1,
+            b[2].ceil() as i64 + 2,
+            b[3].ceil() as i64 + 2,
         ];
+        self.wanted(of, need, px)
+    }
+
+    /// The part of `of` (texels `px` frame px wide) that is read, if any is.
+    pub(crate) fn wanted(&self, of: [i64; 4], need: Option<ops::Rect>, px: f32) -> Option<[i64; 4]> {
+        let r = meet(of, self.read_of(need, px));
         (r[0] < r[2] && r[1] < r[3]).then_some(r)
+    }
+
+    /// As much of `r` (texels `px` frame px wide) as a texture holds (see
+    /// [`reach::nine_frames`]): what is nearest to the frame.
+    pub(crate) fn held(&self, r: [i64; 4], px: f32) -> [i64; 4] {
+        let k = self.view.px as f64 / px as f64;
+        let [w, h] = [self.view.w, self.view.h].map(|v| ((v as f64 * k).round() as i64).max(1));
+        let most = reach::nine_frames([self.view.w, self.view.h].map(i64::from));
+        reach::held(r, [0, 0, w, h], most)
     }
 
     /// The region (in texels `px` frame px wide) a raster group draws: the
@@ -390,13 +404,8 @@ impl Renderer {
     /// all there is of them. `past`: texels around the geometry that are drawn
     /// too (a limb's light is cut by its other parts).
     pub(crate) fn raster_region(&self, geo: &geom::Geometry, need: Option<ops::Rect>, past: f64, px: f32) -> [i64; 4] {
-        let Some(r) = self.raster_wanted(geo, need, past, px) else {
-            return [0, 0, 1, 1];
-        };
-        let k = self.view.px as f64 / px as f64;
-        let [w, h] = [self.view.w, self.view.h].map(|v| ((v as f64 * k).round() as i64).max(1));
-        let most = reach::nine_frames([self.view.w, self.view.h].map(i64::from));
-        reach::held(r, [0, 0, w, h], most)
+        let r = self.raster_wanted(geo, need, past, px);
+        r.map_or([0, 0, 1, 1], |r| self.held(r, px))
     }
 
     /// A texture for a raster `rw` x `rh` texels big: `prev`'s if it is of the

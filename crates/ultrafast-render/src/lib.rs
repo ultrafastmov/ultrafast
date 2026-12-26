@@ -5260,7 +5260,7 @@ impl Renderer {
                 GroupKind::Particles => {
                     let prev = raster[gi].take();
                     let sprite = inputs.first().cloned();
-                    let placed = self.encode_particles(plan, g, sprite, prev, doc, t, list)?;
+                    let placed = self.encode_particles(plan, g, sprite, prev, need, doc, t, list)?;
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
                     report.kernels_run += 1;
@@ -5614,7 +5614,12 @@ impl Renderer {
                 || crosses
                 || !matches!(
                     g.kind,
-                    GroupKind::Raster | GroupKind::Blur | GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas
+                    GroupKind::Raster
+                        | GroupKind::Blur
+                        | GroupKind::Fused
+                        | GroupKind::Stack
+                        | GroupKind::Canvas
+                        | GroupKind::Particles
                 )
             {
                 continue;

@@ -265,3 +265,86 @@ fn a_world_two_cameras_share_is_drawn_through_each() {
         "{seen:?}"
     );
 }
+
+/// A tuft of two paths, so that copies of it are stamped (one still path would
+/// be merged into a single drawing).
+fn tuft() -> Value {
+    json!({
+        "leaf": {"op": "path", "params": {"d": "M 0 0 Q -14 -20 0 -40 Q 14 -20 0 0 Z", "color": "#60a050"}},
+        "stem": {"op": "path", "params": {"d": "M -2 0 L 0 -36 L 2 0 Z", "color": "#e0f0a0"}},
+        "tuft": {"op": "over", "inputs": {"fg": "stem", "bg": "leaf"}},
+    })
+}
+
+/// The GPU memory layer `node` took for a frame.
+fn took(r: &Renderer, node: &str) -> u64 {
+    let of = |(what, bytes): (String, u64)| what.contains(node).then_some(bytes);
+    r.memory_by_layer().into_iter().filter_map(of).sum()
+}
+
+/// Copies and particles are drawn as far as they are read, too: the same frame
+/// for far less memory.
+#[test]
+fn copies_are_drawn_as_far_as_they_are_read() {
+    let mut nodes = tuft();
+    nodes["field"] = json!({"op": "instances", "inputs": {"source": "tuft"}, "params": {
+        "scatter": [-600, -300, 1500, 800], "count": 900, "rotation": [-30, 30], "seed": 3}});
+    nodes["snow"] = json!({"op": "particles", "params": {"seed": 2, "rate": 900, "life": [3, 3], "position": [160, 90],
+        "emitter_size": [1800, 900], "speed": [5, 20], "gravity": [0, 30], "size": [5, 5]}});
+    nodes["both"] = json!({"op": "over", "inputs": {"fg": "snow", "bg": "field"}});
+    nodes["hole"] =
+        json!({"op": "path", "params": {"kind": "circle", "center": [150, 80], "radius": 90, "color": "#ffffff"}});
+    nodes["cut"] = json!({"op": "mask", "inputs": {"source": "both", "matte": "hole"}});
+    nodes["soft"] = json!({"op": "blur", "inputs": {"source": "field"}, "params": {"radius": 9}});
+    nodes["lit"] = json!({"op": "blend", "inputs": {"fg": "soft", "bg": "bg"}, "params": {"mode": "add"}});
+    nodes["camera"] = json!({"op": "transform", "inputs": {"source": "cut"}, "params": {
+        "position": {"keys": [{"t": 0, "v": [0, 0]}, {"t": 1, "v": [60, -20]}]}}});
+    nodes["out"] = json!({"op": "over", "inputs": {"fg": "camera", "bg": "lit"}});
+    for mb in [false, true] {
+        let d = doc(nodes.clone(), "out", mb);
+        let mut near = Renderer::new(Device::new().unwrap()).unwrap();
+        let mut wide = Renderer::new(Device::new().unwrap()).unwrap();
+        wide.set_raster_reach(false);
+        for t in [0.5, 0.9, 1.6, 0.5] {
+            let (a, _) = near.render_rgba8(&d, t).unwrap();
+            let (b, _) = wide.render_rgba8(&d, t).unwrap();
+            let worst = difference(&a, &b);
+            assert!(worst <= 1, "motion blur {mb}, {t} s: frames differ by {worst}");
+            for node in ["field", "snow"] {
+                let (few, many) = (took(&near, node), took(&wide, node));
+                assert!(
+                    few > 0 && few * 3 < many,
+                    "{node}, motion blur {mb}, {t} s: took {few} bytes of {many}"
+                );
+            }
+        }
+    }
+}
+
+/// And wherever that is: a camera that shows what lies far from the frame, over
+/// what it can't be drawn through, finds them there.
+#[test]
+fn a_camera_finds_copies_far_from_the_frame() {
+    let film = |x: f64, soft: bool| {
+        let mut nodes = tuft();
+        let at: Vec<f64> = (0..5).flat_map(|k| [x + 40.0 + 60.0 * k as f64, 120.0]).collect();
+        nodes["row"] = json!({"op": "instances", "inputs": {"source": "tuft"}, "params": {"points": at}});
+        nodes["soft"] = json!({"op": "blur", "inputs": {"source": "row"}, "params": {"radius": 4}});
+        nodes["tint"] = json!({"op": "shader", "inputs": {"in0": if soft { "soft" } else { "row" }}, "params": {
+            "code": "float4 shade(float2 pos, float px) { return input(0, pos).bgra; }"}});
+        nodes["camera"] = json!({"op": "transform", "inputs": {"source": "tint"}, "params": {"position": [-x, 0]}});
+        nodes["out"] = json!({"op": "over", "inputs": {"fg": "camera", "bg": "bg"}});
+        doc(nodes, "out", false)
+    };
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    for soft in [false, true] {
+        let (here, _) = r.render_rgba8(&film(0.0, soft), 0.0).unwrap();
+        let shown = here.chunks_exact(4).filter(|p| p[..] != here[..4]).count();
+        assert!(shown > 2000, "{shown} pixels shown");
+        for x in [900.0, 5000.0] {
+            let (there, _) = r.render_rgba8(&film(x, soft), 0.0).unwrap();
+            let worst = difference(&here, &there);
+            assert!(worst <= 1, "{x} px away, soft {soft}: differs by {worst}");
+        }
+    }
+}
