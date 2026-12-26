@@ -719,7 +719,7 @@ fn pens(told: bool) -> Json {
     let slot = items.iter().position(|i| i["id"] == "in_near").unwrap();
     items[slot]["slot"] = json!("grip_near hand_near pen_near");
     parts["pen"] = json!({"output": "c", "nodes": {"c": art()}, "held": "pen",
-        "points": {"grip": {"at": [0, -10], "angle": -90}, "tip": [0, 0], "foot": [0, 0]}});
+        "points": {"grip": {"at": [0, -10], "angle": 90}, "tip": [0, 0], "foot": [0, 0]}});
     parts
 }
 
@@ -1330,6 +1330,49 @@ fn a_figure_points_a_tool_it_has() {
         }
         let cup = way("cup1/c", [0.0, 0.0], [10.0, 0.0], 2.0);
         assert!(cup.abs() < 1e-6, "{cup}");
+    }
+}
+
+/// A pen is pointed by its tip, whatever its holder's arm does, and is never
+/// had the other way round.
+#[test]
+fn a_figure_points_a_pen_it_has() {
+    for (side, picks_up) in [(1.0, false), (-1.0, false), (1.0, true)] {
+        let mut nodes = json!({
+            "it": {"op": "pen"}, "out": {"op": "over", "inputs": ["man"]},
+            "man": {"op": "person", "params": {"position": [900, 900], "flip": side < 0.0,
+                "aim_near": {"expr": ["58 + 25 * sin(t * 2)", "step(0.5, t)"]},
+                "turn_arm": {"expr": "-40 + 15 * sin(t * 2)"}}},
+        });
+        if picks_up {
+            nodes["put"] = json!({"op": "transform", "inputs": {"source": "it"},
+                "params": {"anchor": [0, 0], "position": [980, 710], "rotation": 90}});
+            nodes["man"]["items"] = json!([{"do": "pick_up", "what": "put", "at": 1}]);
+            nodes["out"]["inputs"] = json!(["man", "put"]);
+        } else {
+            nodes["man"]["inputs"] = json!({"holds": "it"});
+        }
+        let flat = laid(&film(nodes, pens(true)));
+        // (Before its hand has it nobody points it.)
+        let way = |t: f64| {
+            let by = if !picks_up {
+                ""
+            } else if t < 1.0 {
+                "put/__held"
+            } else {
+                "man/figure"
+            };
+            let [grip, tip] = [[0.0, -10.0], [0.0, 0.0]].map(|p| lands_by(&flat, "it/c", by, p, t));
+            (tip[1] - grip[1]).atan2(side * (tip[0] - grip[0])).to_degrees()
+        };
+        for t in [1.7, 2.2, 3.1, 4.4, 5.9] {
+            let (is, told) = (way(t), 58.0 + 25.0 * (t * 2.0_f64).sin());
+            assert!((is - told).abs() < 1e-6, "{side} {picks_up}: {is} for {told} at {t}");
+        }
+        for k in 36..350 {
+            let step = (way((k + 1) as f64 / 60.0) - way(k as f64 / 60.0) + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(step.abs() < 30.0, "{side} {picks_up}: {step} degrees at frame {k}");
+        }
     }
 }
 

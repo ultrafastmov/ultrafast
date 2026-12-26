@@ -210,8 +210,8 @@ struct Brought {
     /// How what is flat is turned there, by its setting `side`, when that is
     /// not how the hand has it.
     side: Option<f64>,
-    /// Nowhere, that: the figure points it (`tips` is [`AIM`] then), and its
-    /// thumb goes this way along it as it is drawn.
+    /// Nowhere, that: the figure points it (`tips` is [`AIM`] then), and what it
+    /// points of it goes this way as it is drawn.
     aimed: Option<f64>,
 }
 
@@ -232,8 +232,8 @@ impl Brought {
     /// there.
     fn tips(&self, t: f64) -> f64 {
         let most = self.tips.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
-        if let Some(thumb) = self.aimed {
-            return most - thumb;
+        if let Some(drawn) = self.aimed {
+            return most - drawn;
         }
         if !self.upright {
             return most;
@@ -795,23 +795,20 @@ impl Hands {
             let from = from.max(a.min(b));
             (from, until.min(a.max(b)).max(from))
         };
-        let aimed = mine
-            .iter()
-            .filter(|(_, h)| h.turns && !h.always)
-            .filter_map(|(kept, h)| {
-                Some(Brought {
-                    at: h.from,
-                    until: h.until,
-                    before: 0.0,
-                    after: 0.0,
-                    over: kept.over(usual(aim?, &own, seen(h))),
-                    upright: false,
-                    tips: aim?.clone(),
-                    shift: None,
-                    side: None,
-                    aimed: Some(kept.thumb),
-                })
-            });
+        let aimed = mine.iter().filter(|(_, h)| !h.always).filter_map(|(kept, h)| {
+            Some(Brought {
+                at: h.from,
+                until: h.until,
+                before: 0.0,
+                after: 0.0,
+                over: kept.over(usual(aim?, &own, seen(h))),
+                upright: false,
+                tips: aim?.clone(),
+                shift: None,
+                side: None,
+                aimed: Some(kept.thumb + used::aside(&kept.word)),
+            })
+        });
         let all: Vec<Brought> = aimed.chain(all).collect();
         let has: Vec<Has> = mine.into_iter().map(|(_, h)| h).collect();
         let Some(top) = rig.bone(hand).and_then(|b| rig.limb(b)) else {
