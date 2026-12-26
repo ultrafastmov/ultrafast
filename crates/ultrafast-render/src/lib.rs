@@ -3611,7 +3611,7 @@ impl Renderer {
                 .collect();
             let acc = self.mb_acc[g].take();
             match self.blur_stack(active, g, doc, times, &own, list, report, installed) {
-                Err(RenderError::TooMuchAtOnce(..)) => late[g] = acc.is_some(),
+                Err(RenderError::TooMuchAtOnce(..)) if acc.is_some() => late[g] = true,
                 drawn => drawn?,
             }
         }
