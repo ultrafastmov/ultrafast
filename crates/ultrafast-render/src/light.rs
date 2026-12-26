@@ -775,7 +775,7 @@ impl Renderer {
                 &[],
                 &p,
                 Bindings {
-                    buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(f32_bytes(&segments))],
+                    buffers: &[acc.bind(), BufferBinding::Data(f32_bytes(&segments))],
                     grid: Some((n as u32, 1)),
                     threadgroup: Some((64, 1)),
                     ..Default::default()
@@ -807,7 +807,7 @@ impl Renderer {
                 &[],
                 &p,
                 Bindings {
-                    buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(&[0u8; 32])],
+                    buffers: &[acc.bind(), BufferBinding::Data(&[0u8; 32])],
                     grid: Some((256, rh as u32)),
                     threadgroup: Some((256, 1)),
                     ..Default::default()
@@ -842,7 +842,7 @@ impl Renderer {
             &[],
             &p,
             Bindings {
-                buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(&[0u8; 32])],
+                buffers: &[acc.bind(), BufferBinding::Data(&[0u8; 32])],
                 grid: Some((tex.desc().width, tex.desc().height)),
                 threadgroup: Some((8, 8)),
                 ..Default::default()

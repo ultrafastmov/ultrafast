@@ -537,6 +537,7 @@ impl Renderer {
             placeholder: &self.placeholder,
             frame: self.frame_no,
             turn: 0,
+            apart: self.pool.apart,
             copies: COPIES,
         };
         let px = self.view.px as f64;
@@ -818,6 +819,7 @@ impl Renderer {
             placeholder: &self.placeholder,
             frame: self.frame_no,
             turn: 0,
+            apart: self.pool.apart,
             copies: COPIES,
         };
         let always = c.plates_always;

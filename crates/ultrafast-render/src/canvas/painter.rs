@@ -391,9 +391,21 @@ pub(super) struct Gpu<'a> {
     pub turn: usize,
     /// Bytes of pictures a scene may copy.
     pub copies: u64,
+    /// Bytes what runs side by side may work in ([`Renderer::set_apart`]).
+    pub apart: u64,
 }
 
 impl Gpu<'_> {
+    /// Places on a bench for so many bytes each.
+    fn places<const N: usize>(
+        &self,
+        bench: &mut Bench,
+        bytes: [u64; N],
+        list: &mut CommandList,
+    ) -> Result<[Place; N], GpuError> {
+        bench.places(self.device, self.frame, self.apart as usize, bytes, list)
+    }
+
     fn tool(&self, name: &str, code: &str) -> Result<Kernel, RenderError> {
         let most = super::check::THREADS;
         let tool = self.kernels.tool(name, code).and_then(|k| match k.most_threads() {
@@ -463,6 +475,7 @@ fn place(
     unit: usize,
     least: usize,
     things: &[Thing],
+    list: &mut CommandList,
 ) -> Result<Vec<(usize, bool)>, RenderError> {
     let mut fresh = true;
     let turn = (gpu.frame, gpu.turn);
@@ -471,6 +484,7 @@ fn place(
         if s.turn != turn {
             (s.turn, s.loose) = (turn, s.room);
             s.loose_at.clear();
+            list.again(&s.buf);
         }
         let mut seen = std::collections::HashSet::new();
         let new = |t: &&Thing| !s.at.contains_key(&t.id) && !s.loose_at.contains_key(&t.id) && seen.insert(t.id);
@@ -639,8 +653,12 @@ fn spread(
     format: PixelFormat,
     (least, most): (usize, u32),
     things: &[Flat],
+    list: &mut CommandList,
 ) -> Result<Vec<([u32; 2], bool)>, RenderError> {
     let turn = (gpu.frame, gpu.turn);
+    if let Some(a) = atlas.as_ref().filter(|a| a.turn != turn) {
+        list.again_in(&a.tex);
+    }
     if let Some(found) = atlas.as_mut().and_then(|a| a.take(things, turn)) {
         return Ok(found);
     }
@@ -710,11 +728,12 @@ pub(crate) struct Ready {
     lines: Buffer,
     /// Its soft pictures: those with colors of their own, the others.
     pub softs: [Texture; 2],
-    copied: Option<Buffer>,
-    /// Pictures to copy there as it is drawn, and where to.
+    /// Pictures to copy as it is drawn, where to among the others, and how many
+    /// texels all have.
     copies: Vec<(paint::Copied, usize)>,
-    /// It goes into a buffer, to be blurred.
-    soft: bool,
+    copied: usize,
+    /// Where it goes instead of a picture, to be blurred.
+    sharp: Option<Place>,
     /// Which of the painters that go by steps it may take ([`takes`]).
     draws: u32,
     /// Which of [`LEVELS`] its scopes need.
@@ -744,32 +763,12 @@ pub(crate) struct Painter {
     /// Soft pictures: those with colors of their own, those that are one number
     /// a texel.
     softs: [Option<Atlas>; 2],
-    copied: Option<Shelf>,
-    entries: Option<Buffer>,
-    pieces: Option<Buffer>,
-    marks: Option<Buffer>,
-    steps: Option<Buffer>,
-    masks: Option<Buffer>,
-    /// Where soft pictures are drawn before they are blurred.
-    sharp: Option<Buffer>,
-    /// How many pictures were copied.
-    copies: u64,
+    /// Where runs work, and what stays there for all of a scene's: the pictures
+    /// it copies, soft ones before they are blurred.
+    bench: Bench,
+    aside: Bench,
     /// The frame's data, how much of it is this frame's, which frame that is.
     data: Option<(Buffer, usize, u64)>,
-}
-
-/// `buf` with room for `bytes`.
-fn room(gpu: &Gpu, buf: &mut Option<Buffer>, bytes: u64) -> Result<Buffer, GpuError> {
-    let bytes = bytes.max(256) as usize;
-    if buf.as_ref().is_none_or(|b| b.len() < bytes) {
-        // (The old one goes first: both at once may not fit.)
-        *buf = None;
-        // With some to spare, in no more than a kernel can read.
-        let spare = (bytes + bytes / 4).next_multiple_of(1 << 16);
-        let size = spare.min(gpu.device.max_buffer() as usize).max(bytes);
-        *buf = Some(gpu.device.create_private_buffer(size)?);
-    }
-    Ok(buf.clone().expect("made"))
 }
 
 impl Painter {
@@ -806,23 +805,11 @@ impl Painter {
 
     /// GPU bytes held between frames.
     pub fn bytes(&self) -> u64 {
-        let of = |b: &Option<Buffer>| b.as_ref().map_or(0, |b| b.len() as u64);
-        let shelf = |s: &Option<Shelf>| s.as_ref().map_or(0, |s| s.buf.len() as u64);
-        self.working()
-            + shelf(&self.lines)
-            + shelf(&self.copied)
+        self.bench.bytes()
+            + self.aside.bytes()
+            + self.lines.as_ref().map_or(0, |s| s.buf.len() as u64)
             + self.softs.iter().flatten().map(|a| bytes_of(&a.tex)).sum::<u64>()
-            + of(&self.sharp)
             + self.data.as_ref().map_or(0, |d| d.0.len() as u64)
-    }
-
-    /// Those that each run uses anew.
-    fn working(&self) -> u64 {
-        let of = |b: &Option<Buffer>| b.as_ref().map_or(0, |b| b.len() as u64);
-        [&self.entries, &self.pieces, &self.marks, &self.steps, &self.masks]
-            .map(of)
-            .iter()
-            .sum()
     }
 
     /// Whether a run may have buffers of so many bytes: the largest of them, and
@@ -831,7 +818,7 @@ impl Painter {
         let (largest, most) = (gpu.largest(), self.scratch.unwrap_or(SCRATCH));
         // (Asked only where it matters: a driver may take longer to say what is
         // left than a small canvas takes to be laid out.)
-        let left = LazyCell::new(|| (gpu.device.memory_state().free() + self.working()) / 3);
+        let left = LazyCell::new(|| (gpu.device.memory_state().free() + self.bench.bytes()) / 3);
         move |(one, all)| one <= largest && all <= most && (all <= LEAST_SCRATCH || all <= *left)
     }
 
@@ -847,7 +834,7 @@ impl Painter {
         let needs = packed.bands.iter().map(|b| b.bytes().0).max().unwrap_or(0);
         too_much(needs.max(packed.words.len() as u64 * 4), gpu.largest())?;
         let softs = self.softs(gpu, scene, list)?;
-        let copied = self.copied(gpu, scene)?;
+        let (copies, copied) = copied(gpu, scene)?;
         let lines = self.lines(gpu, scene, list)?;
         for t in packed.tables() {
             for (k, (at, _)) in lines.iter().enumerate() {
@@ -856,7 +843,7 @@ impl Painter {
             for (k, [x, y]) in softs.iter().enumerate() {
                 packed.words[t + lines.len() + k] = x | y << 16;
             }
-            for (k, at) in copied.iter().enumerate() {
+            for (k, (_, at)) in copies.iter().enumerate() {
                 packed.words[t + lines.len() + softs.len() + k] = *at as u32;
             }
         }
@@ -875,9 +862,9 @@ impl Painter {
             bands: packed.bands,
             lines: self.lines.as_ref().expect("placed").buf.clone(),
             softs,
-            copied: self.copied.as_ref().map(|s| s.buf.clone()),
-            copies: scene.copies.iter().copied().zip(copied).collect(),
-            soft: false,
+            copies,
+            copied,
+            sharp: None,
             draws,
             deep: (scene.depth as usize >= LEVELS[0]) as usize,
             area,
@@ -897,8 +884,16 @@ impl Painter {
         out: &Texture,
         list: &mut CommandList,
     ) -> Result<(), RenderError> {
-        for (c, at) in &ready.copies {
-            let (from, to) = (&inputs[c.input], ready.copied.as_ref().expect("room for it"));
+        let copied = match ready.copies.is_empty() {
+            true => None,
+            false => {
+                let bytes = [ready.copied as u64 * 8];
+                let [place] = gpu.places(&mut self.aside, bytes, list)?;
+                Some(place)
+            }
+        };
+        for (n, (c, at)) in ready.copies.iter().enumerate() {
+            let (from, to) = (&inputs[c.input], copied.as_ref().expect("room for them"));
             let copy = gpu.tool("canvas_copy", COPY)?;
             let mut p = head.to_vec();
             p.extend(c.origin.map(|v| v as f32));
@@ -907,13 +902,10 @@ impl Painter {
             p.extend([from.origin[0], from.origin[1], from.scale]);
             let none = [0u8; 16];
             let b = Bindings {
-                buffers: &[
-                    BufferBinding::Data(&none),
-                    BufferBinding::Data(&none),
-                    BufferBinding::Buffer(to),
-                ],
+                buffers: &[BufferBinding::Data(&none), BufferBinding::Data(&none), to.bind()],
                 grid: Some((c.size[0], c.size[1])),
                 threadgroup: Some((16, 16)),
+                beside: n > 0,
                 ..Default::default()
             };
             list.dispatch_ex(&copy, gpu.placeholder, &[&from.tex], &p, b);
@@ -926,7 +918,7 @@ impl Painter {
         for band in &ready.bands {
             let mut p = hdr.clone();
             p.push((band.first_row as i64 * TILE) as f32);
-            if ready.soft {
+            if ready.sharp.is_some() {
                 p.extend(ready.area.size.map(|v| v as f32));
             }
             p.resize(16, 0.0);
@@ -937,7 +929,7 @@ impl Painter {
                 }
             }
             p.extend(tex.iter().flat_map(|t| across_down(t).map(|v| v as f32)));
-            self.band(gpu, ready, band, count, &hdr, &p, &tex, out, list)?;
+            self.band(gpu, ready, copied.as_ref(), band, count, &hdr, &p, &tex, out, list)?;
         }
         Ok(())
     }
@@ -965,6 +957,7 @@ impl Painter {
         &mut self,
         gpu: &Gpu,
         ready: &Ready,
+        copied: Option<&Place>,
         band: &paint::Band,
         count: usize,
         hdr: &[f32],
@@ -989,46 +982,25 @@ impl Painter {
         }
         painters.push((
             DRAWS.len(),
-            match ready.soft {
+            match ready.sharp.is_some() {
                 true => known("canvas_sharp", &|| SHARP.clone())?,
                 false => known(BY_TEXEL_NAMES[stepped as usize][ready.deep], &|| {
                     by_texel(stepped, ready.deep)
                 })?,
             },
         ));
-        let entries = room(gpu, &mut self.entries, band.entries)?;
-        let pieces = room(gpu, &mut self.pieces, band.pieces)?;
-        let marks = room(gpu, &mut self.marks, band.marks)?;
-        if band.zeros > 0 {
-            list.clear_buffer_range(&entries, 0, band.zeros as usize);
-        }
-        list.clear_buffer_range(&marks, 0, band.marks as usize);
+        let bytes = [band.entries, band.pieces, band.marks, band.steps, band.masks];
+        let places = gpu.places(&mut self.bench, bytes, list)?;
+        places[0].clear(band.zeros, list);
+        places[2].clear(band.marks, list);
+        let [entries, pieces, marks, steps, masks] = places.each_ref().map(Place::bind);
         // (Every binding a kernel names is there, whether it reads it or
         // not.)
-        let sharp = match ready.soft {
-            true => self.sharp.clone().expect("made"),
-            false => ready.lines.clone(),
-        };
-        let copied = ready.copied.clone().unwrap_or_else(|| ready.lines.clone());
-        let steps = match stepped {
-            true => room(gpu, &mut self.steps, band.steps)?,
-            false => ready.lines.clone(),
-        };
-        let masks = match stepped {
-            true => room(gpu, &mut self.masks, band.masks)?,
-            false => ready.lines.clone(),
-        };
-        let buffers = [
-            BufferBinding::Buffer(&entries),
-            BufferBinding::Buffer(&ready.lines),
-            BufferBinding::Buffer(&pieces),
-            BufferBinding::Buffer(&marks),
-            BufferBinding::From(&ready.data, ready.at + band.at * 4),
-            BufferBinding::Buffer(&copied),
-            BufferBinding::Buffer(&sharp),
-            BufferBinding::Buffer(&steps),
-            BufferBinding::Buffer(&masks),
-        ];
+        let lines = BufferBinding::Read(&ready.lines, 0);
+        let sharp = ready.sharp.as_ref().map_or(lines, Place::bind);
+        let copied = copied.map_or(lines, Place::bind);
+        let data = BufferBinding::Read(&ready.data, ready.at + band.at * 4);
+        let buffers = [entries, lines, pieces, marks, data, copied, sharp, steps, masks];
         let bind = |grid: (u32, u32), group: (u32, u32), n: usize| Bindings {
             buffers: &buffers[..n],
             grid: Some(grid),
@@ -1063,7 +1035,7 @@ impl Painter {
             let grid = (tiles[0].div_ceil(slots as u32) * 32, tiles[1]);
             list.dispatch_ex(&tool, gpu.placeholder, tex, &p, bind(grid, (32, 1), 9));
             let tool = gpu.tool("canvas_masks", &MASKS)?;
-            let counted = Some((&entries, band.groups + paint::PAINTERS * runs * 12));
+            let counted = places[0].counted(band.groups + paint::PAINTERS * runs * 12);
             list.dispatch_ex(
                 &tool,
                 gpu.placeholder,
@@ -1076,13 +1048,7 @@ impl Painter {
             );
             if let Some(count) = &self.count {
                 // (In place of the pieces.)
-                let buffers = [
-                    BufferBinding::Buffer(&entries),
-                    BufferBinding::Buffer(&ready.lines),
-                    BufferBinding::Buffer(count),
-                    BufferBinding::Buffer(&marks),
-                    BufferBinding::From(&ready.data, ready.at + band.at * 4),
-                ];
+                let buffers = [entries, lines, BufferBinding::Buffer(count), marks, data];
                 let b = Bindings {
                     buffers: &buffers,
                     grid: Some((1, 1)),
@@ -1115,7 +1081,7 @@ impl Painter {
                 let mut p = paint.to_vec();
                 p[9] = (run * paint::RUN) as f32;
                 let b = Bindings {
-                    counted: Some((&entries, band.groups + (k * runs + run) * 12)),
+                    counted: places[0].counted(band.groups + (k * runs + run) * 12),
                     beside: (n, run) != (0, 0),
                     more: &softs,
                     ..bind(grid, group, bound)
@@ -1137,7 +1103,7 @@ impl Painter {
                 keep: c.still,
             })
             .collect();
-        let at = place(&mut self.lines, gpu, 16, self.least.unwrap_or(LINES), &things)?;
+        let at = place(&mut self.lines, gpu, 16, self.least.unwrap_or(LINES), &things, list)?;
         let mut put: Vec<(usize, &Arc<Cut>)> = at
             .iter()
             .zip(&scene.cuts)
@@ -1168,7 +1134,8 @@ impl Painter {
         Ok(at)
     }
 
-    /// Copies `data` into `buf` from its float4 number `at` on.
+    /// Copies `data` into `buf` from its float4 number `at` on, where nothing
+    /// was since its places were given out.
     fn put(
         &self,
         gpu: &Gpu,
@@ -1196,7 +1163,7 @@ impl Painter {
                     buffers: &[
                         BufferBinding::Data(&[0; 16]),
                         BufferBinding::Data(bytes),
-                        BufferBinding::Buffer(buf),
+                        BufferBinding::New(buf),
                     ],
                     grid: Some((part.len() as u32, 1)),
                     threadgroup: Some((64, 1)),
@@ -1213,7 +1180,11 @@ impl Painter {
         let bytes = (data.len() * 4).next_multiple_of(256);
         let used = match &self.data {
             Some((_, used, frame)) if *frame == gpu.frame => *used,
-            _ => 0,
+            Some((buf, ..)) => {
+                list.again(buf);
+                0
+            }
+            None => 0,
         };
         // (Data put there earlier in the frame stays in the old buffer, which
         // the list keeps.)
@@ -1235,29 +1206,6 @@ impl Painter {
         let quads = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<[f32; 4]>(), data.len() / 4) };
         self.put(gpu, &buf, at / 16, quads, list)?;
         Ok((buf, at))
-    }
-
-    /// Where the pictures are that a scene copies (their first texels).
-    fn copied(&mut self, gpu: &Gpu, scene: &Scene) -> Result<Vec<usize>, RenderError> {
-        if scene.copies.is_empty() {
-            return Ok(Vec::new());
-        }
-        let first = self.copies;
-        self.copies += scene.copies.len() as u64;
-        let texels = |c: &paint::Copied| c.size[0] as u64 * c.size[1] as u64;
-        too_much(scene.copies.iter().map(|c| texels(c) * 8).sum(), gpu.copies)?;
-        let things: Vec<Thing> = scene
-            .copies
-            .iter()
-            .zip(first..)
-            .map(|(c, n)| Thing {
-                id: n,
-                len: (c.size[0] * c.size[1]) as usize,
-                keep: false,
-            })
-            .collect();
-        let at = place(&mut self.copied, gpu, 8, self.least.unwrap_or(TEXELS), &things)?;
-        Ok(at.into_iter().map(|(at, _)| at).collect())
     }
 
     /// Where a scene's soft pictures are, drawn now if they were not.
@@ -1283,7 +1231,7 @@ impl Painter {
             };
             let things: Vec<Flat> = these.iter().map(flat).collect();
             let room = (self.least.unwrap_or(TEXELS), self.widest.unwrap_or(Atlas::MOST));
-            let at = spread(&mut self.softs[one], gpu, format, room, &things)?;
+            let at = spread(&mut self.softs[one], gpu, format, room, &things, list)?;
             // (What lies beside a picture counts for nothing where its outermost
             // texels are read, as long as it is a number.)
             if let Some(a) = self.softs[one].as_mut().filter(|a| a.fresh) {
@@ -1329,7 +1277,6 @@ impl Painter {
     ) -> Result<(), RenderError> {
         let texels = size.map(|v| v * TILE as u32);
         let bytes = texels[0] as u64 * texels[1] as u64 * 8;
-        room(gpu, &mut self.sharp, bytes)?;
         // Drawn side by side, white.
         let mut all = Scene::new(1);
         for ((k, _), spot) in these.iter().zip(spots) {
@@ -1385,7 +1332,8 @@ impl Painter {
         };
         let packed = all.pack(area, 1, &self.fits(gpu), false);
         let mut ready = self.ready(gpu, &all, packed, list)?;
-        ready.soft = true;
+        let [sharp] = gpu.places(&mut self.aside, [bytes], list)?;
+        ready.sharp = Some(sharp.clone());
         let head = [0.0, 1.0, texels[0] as f32, texels[1] as f32];
         self.draw(gpu, &ready, head, (0, 1), &[], gpu.placeholder, list)?;
         // Then blurred, along one direction and the other.
@@ -1403,31 +1351,38 @@ impl Painter {
         }
         let (data, at) = self.data(gpu, data, list)?;
         let blur = gpu.tool("canvas_blur", BLUR)?;
-        let pieces = room(gpu, &mut self.pieces, bytes)?;
+        let [half] = gpu.places(&mut self.bench, [bytes], list)?;
         let one = scene.softs[these[0].0].single() as usize;
         let kept = self.softs[one].as_ref().expect("placed").tex.clone();
-        let sharp = self.sharp.clone().expect("made");
-        let buffers = [
-            BufferBinding::Buffer(&ready.lines),
-            BufferBinding::Buffer(&ready.lines),
-            BufferBinding::Buffer(&pieces),
-            BufferBinding::Buffer(&ready.lines),
-            BufferBinding::From(&data, at),
-            BufferBinding::Buffer(&ready.lines),
-            BufferBinding::Buffer(&sharp),
-        ];
+        let lines = BufferBinding::Read(&ready.lines, 0);
+        let data = BufferBinding::Read(&data, at);
+        let buffers = [lines, lines, half.bind(), lines, data, lines, sharp.bind()];
         for (pass, to) in [(0.0, gpu.placeholder), (1.0, &kept)] {
             let p = [&head[..], &[pass, size[0] as f32, size[1] as f32]].concat();
             let b = Bindings {
                 buffers: &buffers,
                 grid: Some((texels[0], texels[1])),
                 threadgroup: Some((TILE as u32, TILE as u32)),
+                new: true,
                 ..Default::default()
             };
             list.dispatch_ex(&blur, to, &[], &p, b);
         }
         Ok(())
     }
+}
+
+/// The pictures a scene copies, side by side: where each starts, and how many
+/// texels all have.
+fn copied(gpu: &Gpu, scene: &Scene) -> Result<(Vec<(paint::Copied, usize)>, usize), RenderError> {
+    let texels = |c: &paint::Copied| c.size[0] as u64 * c.size[1] as u64;
+    too_much(scene.copies.iter().map(|c| texels(c) * 8).sum(), gpu.copies)?;
+    let mut all = 0;
+    let at = scene.copies.iter().map(|c| {
+        all += texels(c) as usize;
+        (*c, all - texels(c) as usize)
+    });
+    Ok((at.collect(), all))
 }
 
 /// Lays soft pictures (tallest first) in rows, as many as one picture takes:

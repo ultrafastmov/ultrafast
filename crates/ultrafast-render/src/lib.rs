@@ -24,6 +24,7 @@
 ultrafast_test_cache::own!();
 
 pub mod autofaces;
+mod bench;
 pub mod blocks;
 mod camera2d;
 mod canvas;
@@ -78,6 +79,7 @@ pub use ultrafast_framing::follow;
 pub use ultrafast_geom::{fontfetch, geom, lru, markup};
 pub use ultrafast_ops::{builtins, ops, schema};
 
+use bench::Bench;
 pub use canvas::{draw_all_on_canvases, gpu_gave_up_on_canvases, try_canvases, try_canvases_with};
 use draw3d::scene_key;
 pub(crate) use expand::needs_flat;
@@ -88,7 +90,7 @@ pub use layouts::Layouts;
 use layouts::{Laid, Shots};
 use ops::ResourceInfo;
 use plan::{GroupKind, Plan, TexSource};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -378,8 +380,17 @@ struct Placed {
     scale: f32,
 }
 
+/// Textures of one size that nothing uses any more, those given back longest
+/// ago first.
+#[derive(Default)]
+struct Free {
+    all: VecDeque<Texture>,
+    /// The last so many of them were used in the frame that is being recorded.
+    warm: usize,
+}
+
 struct TexturePool {
-    free: HashMap<TextureDesc, Vec<Texture>>,
+    free: HashMap<TextureDesc, Free>,
     max_free_per_desc: usize,
     /// Bytes held in free lists, and the most they may hold: raster
     /// textures come in many sizes, so a per-size count alone is unbounded.
@@ -408,6 +419,12 @@ struct TexturePool {
     /// the rest of the frame uses it again (motion blur draws the same
     /// layers once a sample).
     in_frame: bool,
+    /// What this frame may take where what is drawn side by side needs memory
+    /// of its own ([`Renderer::set_apart`]). Here: what is drawn into a texture
+    /// that the frame used before waits until that is done, so as long as those
+    /// that lie here ([`Free::warm`]) come to no more bytes, it gets a new one.
+    apart: u64,
+    warm_bytes: u64,
 }
 
 fn tex_bytes(d: TextureDesc) -> u64 {
@@ -418,9 +435,22 @@ impl TexturePool {
     fn lease(&mut self, device: &Device, desc: TextureDesc) -> Result<Texture, GpuError> {
         self.clock += 1;
         self.last_used.insert(desc, self.clock);
-        match self.free.get_mut(&desc).and_then(Vec::pop) {
+        let bytes = tex_bytes(desc);
+        let found = self.free.get_mut(&desc);
+        let warm = found.as_ref().is_some_and(|f| f.warm > 0 && f.warm == f.all.len());
+        if warm
+            && self.warm_bytes + bytes <= self.apart
+            && let Ok(t) = device.create_texture(desc)
+        {
+            return Ok(t);
+        }
+        match found.and_then(|f| {
+            f.warm -= warm as usize;
+            f.all.pop_front()
+        }) {
             Some(t) => {
-                self.free_bytes -= tex_bytes(desc);
+                self.free_bytes -= bytes;
+                self.warm_bytes -= if warm { bytes } else { 0 };
                 self.from_layers.remove(&t.id());
                 Ok(t)
             }
@@ -449,13 +479,18 @@ impl TexturePool {
         self.free.clear();
         self.last_used.clear();
         self.free_bytes = 0;
+        self.warm_bytes = 0;
     }
 
     fn give_back(&mut self, tex: Texture) {
         let desc = tex.desc();
         let bytes = tex_bytes(desc);
         if !self.in_frame
-            && (bytes > self.max_free_bytes || self.free.get(&desc).is_some_and(|l| l.len() >= self.max_free_per_desc))
+            && (bytes > self.max_free_bytes
+                || self
+                    .free
+                    .get(&desc)
+                    .is_some_and(|f| f.all.len() >= self.max_free_per_desc))
         {
             return;
         }
@@ -464,8 +499,13 @@ impl TexturePool {
         if !self.in_frame && !self.make_room(bytes, Some(desc)) {
             return;
         }
-        self.free.entry(desc).or_default().push(tex);
+        let f = self.free.entry(desc).or_default();
+        f.all.push_back(tex);
         self.free_bytes += bytes;
+        if self.in_frame {
+            f.warm += 1;
+            self.warm_bytes += bytes;
+        }
     }
 
     /// Drops the sizes asked for least recently (but `keep`) until `bytes`
@@ -475,14 +515,14 @@ impl TexturePool {
             let Some(old) = self
                 .free
                 .iter()
-                .filter(|(d, l)| !l.is_empty() && Some(**d) != keep)
+                .filter(|(d, f)| !f.all.is_empty() && Some(**d) != keep)
                 .min_by_key(|(d, _)| self.last_used.get(*d).copied().unwrap_or(0))
                 .map(|(d, _)| *d)
             else {
                 return false;
             };
-            let list = self.free.get_mut(&old).unwrap();
-            while self.free_bytes + bytes > self.max_free_bytes && list.pop().is_some() {
+            let list = &mut self.free.get_mut(&old).unwrap().all;
+            while self.free_bytes + bytes > self.max_free_bytes && list.pop_back().is_some() {
                 self.free_bytes -= tex_bytes(old);
             }
             if list.is_empty() {
@@ -496,9 +536,11 @@ impl TexturePool {
     /// The frame is recorded: back to the limits, the sizes used last kept.
     fn trim(&mut self) {
         self.in_frame = false;
-        for list in self.free.values_mut() {
-            while list.len() > self.max_free_per_desc {
-                let t = list.pop().unwrap();
+        self.warm_bytes = 0;
+        for f in self.free.values_mut() {
+            f.warm = 0;
+            while f.all.len() > self.max_free_per_desc {
+                let t = f.all.pop_back().unwrap();
                 self.free_bytes -= tex_bytes(t.desc());
             }
         }
@@ -506,8 +548,8 @@ impl TexturePool {
         let mut again = 0;
         let stale = |t: &Texture| self.from_layers.contains(&t.id()) && !early.contains(&t.id());
         let mut gone = Vec::new();
-        for list in self.free.values_mut() {
-            list.retain(|t| match stale(t) {
+        for f in self.free.values_mut() {
+            f.all.retain(|t| match stale(t) {
                 true => {
                     gone.push(t.id());
                     self.free_bytes -= tex_bytes(t.desc());
@@ -524,7 +566,7 @@ impl TexturePool {
         for id in gone {
             self.from_layers.remove(&id);
         }
-        self.free.retain(|_, l| !l.is_empty());
+        self.free.retain(|_, f| !f.all.is_empty());
         let most = self.max_free_bytes;
         self.max_free_bytes = most + again;
         self.make_room(0, None);
@@ -988,7 +1030,10 @@ pub struct Renderer {
     made: u64,
     cuts: u64,
     bounds: HashMap<NodeId, [f32; 4]>,
-    acc: Option<Buffer>,
+    /// Where the coverage of single shapes is added up.
+    acc: Bench,
+    /// See [`Renderer::set_apart`].
+    apart: u64,
     videos: HashMap<NodeId, VideoState>,
     /// The document laid out.
     laid: Option<((u64, u64), Arc<Laid>)>,
@@ -1015,7 +1060,7 @@ pub struct Renderer {
         Texture,
     )>,
     /// Decoded video frames referenced by in-flight GPU work, by frame number.
-    retained: std::collections::VecDeque<(u64, Arc<ultrafast_media::VideoFrame>)>,
+    retained: VecDeque<(u64, Arc<ultrafast_media::VideoFrame>)>,
     /// Seconds spent waiting for decoded video frames, and for images an
     /// exact render needs (decode and upload).
     media_wait: f64,
@@ -1135,6 +1180,8 @@ struct VideoState {
 /// Raster output textures are allocated in steps of this many pixels so
 /// small changes in bounds reuse the same texture.
 const RASTER_BUCKET: u32 = 64;
+/// See [`Renderer::set_apart`].
+const APART: u64 = 32 << 20;
 /// Motion blur samples a composite reading at least this many moving
 /// layers instead of averaging each.
 const MB_SAMPLE_COMPOSITE: usize = 8;
@@ -1253,6 +1300,8 @@ impl Renderer {
                 early: Default::default(),
                 from_layers: Default::default(),
                 in_frame: false,
+                apart: 0,
+                warm_bytes: 0,
             },
             images: ImageCache::new(),
             placeholder,
@@ -1278,7 +1327,8 @@ impl Renderer {
             made: 0,
             cuts: 0,
             bounds: HashMap::new(),
-            acc: None,
+            acc: Bench::default(),
+            apart: 0,
             videos: HashMap::new(),
             laid: None,
             layouts: None,
@@ -1290,7 +1340,7 @@ impl Renderer {
             glyph_atlas: None,
             diff_buf: None,
             sprites: None,
-            retained: std::collections::VecDeque::new(),
+            retained: VecDeque::new(),
             media_wait: 0.0,
             media_pending: 0,
             image_wait: 0.0,
@@ -1360,9 +1410,20 @@ impl Renderer {
             &[0.0, 0.0, 1.0, 1.0],
         );
         list.submit().wait()?;
+        r.placeholder.stand_in();
+        r.apart = if r.device.overlaps() { APART } else { 0 };
         let device = r.device.clone();
         r.images.set_device(&device);
         Ok(r)
+    }
+
+    /// Bytes it may take, in each of the places where what is drawn side by side
+    /// needs memory of its own (textures, buffers that kernels work in), so
+    /// that one needn't wait for another that used the same before. As many as
+    /// usual where the GPU does such work at the same time, else none: then it
+    /// only takes more.
+    pub fn set_apart(&mut self, bytes: u64) {
+        self.apart = bytes;
     }
 
     /// Bytes resident group slots and kept raster textures may use before
@@ -1376,6 +1437,7 @@ impl Renderer {
     /// reuses), so a frame's peak is what it needs, not what there was room
     /// to keep.
     pub fn set_frugal(&mut self) {
+        self.apart = 0;
         self.slot_budget = 0;
         self.pool.max_free_bytes = 1 << 30;
     }
@@ -1494,7 +1556,7 @@ impl Renderer {
         self.geometry.clear();
         self.built.clear();
         self.bounds.clear();
-        self.acc = None;
+        self.acc = Bench::default();
         self.videos.clear();
         self.laid = None;
         self.window = None;
@@ -2433,6 +2495,8 @@ impl Renderer {
             self.pool.clear();
             self.device.reclaim();
         }
+        // (Less of what only makes it faster where little is left.)
+        self.pool.apart = self.apart.min(m.free() / 16);
         let mut list = self.device.begin()?;
         // (Its document holds still while it is drawn.)
         self.keys.begin();
@@ -2582,7 +2646,7 @@ impl Renderer {
             a.alias.fill(None);
         }
         self.accum = None;
-        self.acc = None;
+        self.acc = Bench::default();
         self.stacks.release();
         self.canvases.release();
         self.pool.clear();
@@ -2859,7 +2923,7 @@ impl Renderer {
             self.pool.free_bytes >> 20,
             self.stacks.bytes() >> 20,
             self.canvases.painter.bytes() >> 20,
-            self.acc.as_ref().map_or(0, |b| b.len()) >> 20,
+            self.acc.bytes() >> 20,
             self.sims.len(),
             self.images.bytes() >> 20,
             self.device.memory_allocated().0 >> 20,

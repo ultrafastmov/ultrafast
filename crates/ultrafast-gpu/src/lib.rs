@@ -18,6 +18,7 @@ mod host;
 mod kept;
 mod pipelines;
 mod stats;
+mod steps;
 pub use host::{
     HostMemory, LEFT_ROOM, allow_memory, drawing, go_on, halt, halted, held_memory, host_memory, largest_drawn,
     let_go_of, look_every, may_go_on, memory_limit, mind, one_of_several, several, stop_asked, stop_one, when_limited,
@@ -52,6 +53,29 @@ pub use vulkan::{
 };
 #[cfg(all(backend_vulkan, windows))]
 pub use vulkan::{Drawable, Surface};
+
+/// When the commands of a list run that need nothing of each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Order {
+    /// Side by side.
+    #[default]
+    Together,
+    /// The same, but recorded the last one first.
+    Backwards,
+    /// One after the other, as they come.
+    InTurn,
+}
+
+impl Order {
+    /// What `ULTRAFAST_ORDER` says: `backwards`, `in-turn`.
+    fn asked() -> Order {
+        match std::env::var("ULTRAFAST_ORDER").as_deref() {
+            Ok("backwards") => Order::Backwards,
+            Ok("in-turn") => Order::InTurn,
+            _ => Order::Together,
+        }
+    }
+}
 
 /// How a draw pipeline combines fragments with the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

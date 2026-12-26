@@ -4,7 +4,7 @@
 ultrafast_test_cache::own!();
 
 use serde_json::{Value, json};
-use ultrafast_gpu::Device;
+use ultrafast_gpu::{Device, Order};
 use ultrafast_graph::{Document, Edit, Node, NodeId, Param, resolve_chain_at};
 use ultrafast_ops::ops::{Affine, Transform};
 use ultrafast_render::plan::GroupKind;
@@ -1009,15 +1009,12 @@ fn glows_are_whole() {
     }
 }
 
-/// Blurred shapes that are too many to be kept at once are drawn a blur step at
-/// a time, and coarser where a step alone has too many.
-#[test]
-fn blurred_shapes_too_many_for_one_go_match() {
+/// Blurred lines, each of another width at every blur step.
+fn widening() -> Document {
     let mut nodes = json!({});
     let mut layers = Vec::new();
     let mut dice = Dice(59);
     for i in 0..12 {
-        // (Another outline at every step.)
         let (y, wide) = (14 + 13 * i, 200 + 30 * i);
         let color = color(&mut dice);
         nodes[&format!("p{i}")] = json!({"op": "path", "params": {
@@ -1028,7 +1025,14 @@ fn blurred_shapes_too_many_for_one_go_match() {
         layers.push(id);
     }
     let out = pile(&mut nodes, &layers);
-    let d = doc(&nodes, &out);
+    doc(&nodes, &out)
+}
+
+/// Blurred shapes that are too many to be kept at once are drawn a blur step at
+/// a time, and coarser where a step alone has too many.
+#[test]
+fn blurred_shapes_too_many_for_one_go_match() {
+    let d = widening();
     let (a, report) = renderer(true).render_rgba8(&d, 0.2).unwrap();
     assert!(report.mb_samples > 3, "{} blur steps", report.mb_samples);
     // Texels wide and tall that all of them have room in, those of one step
@@ -1267,6 +1271,72 @@ fn what_holds_still_is_what_it_would_be() {
             let t = k as f64 / 30.0;
             let (after, _) = export.render_rgba8(d, t).unwrap();
             assert!(after == renderer(true).render_rgba8(d, t).unwrap().0, "frame {k}");
+        }
+    }
+}
+
+/// Solids that turn, each in a picture of its own, over shapes; every third
+/// is blurred.
+fn solids(n: usize) -> Document {
+    let mut d = Dice(29);
+    let mut nodes = json!({"eye": {"op": "camera", "params": {"view": "isometric", "height": 10}},
+        "sun": {"op": "light", "params": {"direction": [-0.3, 1, 0.5]}}});
+    let mut layers = Vec::new();
+    for i in 0..n {
+        let (block, solid, soft, shape) = (
+            format!("block{i}"),
+            format!("solid{i}"),
+            format!("soft{i}"),
+            format!("shape{i}"),
+        );
+        let at = [d.of(-6.0, 6.0), d.of(-4.0, 1.0), d.of(-2.0, 2.0)];
+        let turn =
+            json!({"keys": [{"t": 0, "v": [0, 0, 0], "ease": "linear"}, {"t": 1, "v": [0, d.of(20.0, 300.0), 0]}]});
+        nodes[&block] = json!({"op": "mesh", "params": {"primitive": "cube", "scale": d.of(1.0, 3.0), "position": at,
+            "rotation": turn, "color": color(&mut d)}});
+        nodes[&solid] = json!({"op": "render3d", "params": {"shadows": i % 2 == 0},
+            "inputs": {"camera": "eye", "sun": "sun", "block": block}});
+        nodes[&soft] = json!({"op": "blur", "inputs": {"source": solid}, "params": {"radius": 3}});
+        let (x, y) = (d.of(0.0, W as f64), d.of(0.0, H as f64));
+        nodes[&shape] = json!({"op": "path", "params": {"color": color(&mut d), "d": polygon(&mut d, 5, x, y, 40.0)}});
+        layers.extend([shape, if i % 3 == 2 { soft } else { solid }]);
+    }
+    let out = pile(&mut nodes, &layers);
+    doc(&nodes, &out)
+}
+
+/// The GPU draws side by side what needs nothing of each other. A picture says
+/// nothing of that, nor of how much memory it had to do so.
+#[test]
+fn nobody_can_tell_what_was_drawn_side_by_side() {
+    let scenes = [
+        polygons(3, 60, true),
+        glows(0.0),
+        full_of_pictures(12),
+        solids(9),
+        random(103),
+        random(QUADS + 21),
+        // (Drawn a blur step at a time, each where the one before it was.)
+        widening(),
+    ];
+    for (k, d) in scenes.iter().enumerate() {
+        for whole in [true, false] {
+            let film = |order: Order, apart: u64| {
+                let mut r = renderer(whole);
+                r.device().set_order(order);
+                r.set_apart(apart);
+                r.set_canvas_softs(if k == 6 { 768 } else { 16384 });
+                [0.5, 1.2, 0.53].map(|t| r.render_rgba8(d, t).unwrap().0)
+            };
+            let in_turn = film(Order::InTurn, 0);
+            for (order, apart) in [
+                (Order::Together, 0),
+                (Order::Backwards, 200 << 10),
+                (Order::Backwards, 32 << 20),
+            ] {
+                let same = film(order, apart) == in_turn;
+                assert!(same, "scene {k} (canvases: {whole}), {order:?}, {apart} bytes apart");
+            }
         }
     }
 }

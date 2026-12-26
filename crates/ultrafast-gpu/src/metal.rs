@@ -160,6 +160,11 @@ impl Texture {
         Arc::as_ptr(&self.raw) as usize
     }
 
+    /// From here on it only stands in where a kernel has no picture to read or
+    /// to draw in: nothing is written to it any more. (Commands run one after
+    /// the other here, whatever they name.)
+    pub fn stand_in(&self) {}
+
     pub fn raw(&self) -> &ProtocolObject<dyn MTLTexture> {
         &self.raw
     }
@@ -271,6 +276,15 @@ impl Device {
     fn own(&self) -> bool {
         let name = self.name();
         name.starts_with("Apple M") || name.starts_with("Apple A")
+    }
+
+    /// How lists go from here on (one command after the other here, always).
+    pub fn set_order(&self, _: crate::Order) {}
+
+    /// Whether it works on commands that don't need each other at the same
+    /// time: they run one after the other here.
+    pub fn overlaps(&self) -> bool {
+        false
     }
 
     /// Metal always runs on the GPU.
@@ -921,11 +935,33 @@ impl Drop for CommandList {
 
 /// A storage buffer binding: a persistent buffer, or bytes copied into the
 /// frame's arena (per-frame data such as dynamic geometry).
+#[derive(Clone, Copy)]
 pub enum BufferBinding<'a> {
+    /// All of a buffer, to read and to write.
     Buffer(&'a Buffer),
-    /// A buffer from a byte on (a multiple of 256).
+    /// The same from a byte on (a multiple of 256).
     From(&'a Buffer, usize),
+    /// The same, and nothing is written there.
+    Read(&'a Buffer, usize),
+    /// Only so many bytes from a byte on (a multiple of 256), to read and to
+    /// write. Two parts of a buffer that commands use are one and the same,
+    /// or have nothing in common.
+    Part(&'a Buffer, usize, usize),
+    /// All of a buffer, to write only where nothing was read or written since
+    /// its places were given out ([`CommandList::again`]).
+    New(&'a Buffer),
     Data(&'a [u8]),
+}
+
+impl BufferBinding<'_> {
+    /// The buffer, and where it starts there.
+    fn of(&self) -> Option<(&Buffer, usize)> {
+        match self {
+            BufferBinding::Buffer(b) | BufferBinding::New(b) => Some((b, 0)),
+            BufferBinding::From(b, at) | BufferBinding::Read(b, at) | BufferBinding::Part(b, at, _) => Some((b, *at)),
+            BufferBinding::Data(_) => None,
+        }
+    }
 }
 
 /// Extra bindings for kernels that need more than textures and params.
@@ -949,6 +985,9 @@ pub struct Bindings<'a> {
     /// in other places): it need not wait for them. (They run one after the
     /// other here all the same.)
     pub beside: bool,
+    /// It draws in `out` only where nothing was read or written since its
+    /// places were given out ([`CommandList::again_in`]).
+    pub new: bool,
 }
 
 impl CommandList {
@@ -970,17 +1009,13 @@ impl CommandList {
             self.enc.setSamplerState_atIndex(Some(&self.device.inner.sampler), 0);
         }
         for (i, binding) in b.buffers.iter().enumerate() {
-            match binding {
-                BufferBinding::Buffer(buf) => unsafe { self.enc.setBuffer_offset_atIndex(Some(&buf.raw), 0, i + 1) },
-                BufferBinding::From(buf, offset) => unsafe {
-                    self.enc.setBuffer_offset_atIndex(Some(&buf.raw), *offset, i + 1)
-                },
-                BufferBinding::Data(data) => {
-                    let offset = self.arena_write(data);
-                    unsafe { self.enc.setBuffer_offset_atIndex(Some(&self.arena), offset, i + 1) };
-                    Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
-                    Counters::add(&self.device.inner.counters.uploads, 1);
-                }
+            if let Some((buf, offset)) = binding.of() {
+                unsafe { self.enc.setBuffer_offset_atIndex(Some(&buf.raw), offset, i + 1) };
+            } else if let BufferBinding::Data(data) = binding {
+                let offset = self.arena_write(data);
+                unsafe { self.enc.setBuffer_offset_atIndex(Some(&self.arena), offset, i + 1) };
+                Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
+                Counters::add(&self.device.inner.counters.uploads, 1);
             }
         }
         // Params go into the frame's arena: no allocation, one write into
@@ -1066,6 +1101,20 @@ impl CommandList {
         offset
     }
 
+    /// The places of a buffer are given out anew: what is written or read
+    /// there from here on waits for all that used any of it so far (as every
+    /// command does here).
+    pub fn again(&mut self, _: &Buffer) {}
+
+    /// The same for the places of a picture.
+    pub fn again_in(&mut self, _: &Texture) {}
+
+    /// [`CommandList::clear_buffer_range`] where a part of it starts that
+    /// commands use as one ([`BufferBinding::Part`]).
+    pub fn clear_part(&mut self, buf: &Buffer, offset: usize, len: usize) {
+        self.clear_buffer_range(buf, offset, len);
+    }
+
     /// Zeroes `len` bytes of a buffer starting at `offset` (GPU side).
     pub fn clear_buffer_range(&mut self, buf: &Buffer, offset: usize, len: usize) {
         let len = len.min(buf.len.saturating_sub(offset));
@@ -1138,13 +1187,15 @@ impl CommandList {
             Counters::add(&self.device.inner.counters.uniform_bytes, bytes.len() as u64);
             // Vertices: a persistent buffer, or per-frame data in the arena.
             let (vbuf, voff) = match &d.vertices {
-                BufferBinding::Buffer(b) => ((*b.raw).clone(), 0),
-                BufferBinding::From(b, offset) => ((*b.raw).clone(), *offset),
                 BufferBinding::Data(data) => {
                     let o = self.arena_write(data);
                     Counters::add(&self.device.inner.counters.uploads, 1);
                     Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
                     (self.arena.clone(), o)
+                }
+                kept => {
+                    let (b, at) = kept.of().expect("a buffer");
+                    ((*b.raw).clone(), at)
                 }
             };
             unsafe {

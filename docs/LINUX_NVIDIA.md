@@ -43,6 +43,6 @@ JSON-lines socket exactly as on macOS.
   is NVENC fed from Vulkan images imported into CUDA, with no readback.
 - This path runs on macOS too with `--features vulkan` (MoltenVK), which is
   how it is tested.
-- Every dispatch is followed by a full compute/transfer barrier; finer
-  barriers are an optimization for later.
+- Commands that need nothing of each other run side by side, with one barrier
+  between two steps of a frame (see Command lists in ARCHITECTURE.md).
 - `ULTRAFAST_VULKAN_LIB` overrides the Vulkan loader path.

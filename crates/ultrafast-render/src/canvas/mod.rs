@@ -33,6 +33,7 @@ use eval::Look;
 use painter::Painter;
 
 use super::*;
+use crate::bench::Place;
 use crate::carry::Three;
 use cuts::Cut;
 use kernels::Kernels as KernelCache;

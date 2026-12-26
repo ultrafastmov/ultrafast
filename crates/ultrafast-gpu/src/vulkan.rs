@@ -11,23 +11,24 @@
 //! | 18      | params storage buffer (arena)    | buffer(0)        |
 //! | 19..    | extra storage buffers (B1..B9)   | buffer(1..)      |
 //!
-//! Images live in GENERAL layout for their whole life. Command lists track
-//! what each command reads and writes and put a memory barrier only before a
-//! command that reads or overwrites something an earlier one wrote since the
-//! last barrier (or writes what one read), as Metal's hazard tracking does:
-//! independent dispatches (the many small raster and group kernels of a
-//! frame) overlap on the GPU instead of draining it after every one.
+//! Images live in GENERAL layout for their whole life. Command lists know what
+//! each command reads and writes, and give each a step ([`Steps`]): after all
+//! that wrote what it reads, and all that used what it writes. The GPU gets
+//! them step by step, with a memory barrier between two: independent ones (the
+//! many small pictures of a frame) overlap there, wherever in the list they
+//! are, instead of draining it one after the other.
 
 use crate::pipelines::{Pipelines, hash128};
 use crate::stats::Counters;
-use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, PixelFormat, TextureDesc, TransferStats};
+use crate::steps::{Steps, Use};
+use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, Order, PixelFormat, TextureDesc, TransferStats};
 use ash::vk;
 use ash::vk::Handle;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationError, MemoryLocation};
 use std::ffi::{CStr, CString};
 use std::mem::ManuallyDrop;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
@@ -65,9 +66,10 @@ const EXTRA_BUFFERS: u32 = 9;
 /// Textures a kernel may read besides its inputs.
 const EXTRA_INPUTS: u32 = 2;
 const BINDING_EXTRA_INPUTS: u32 = BINDING_PARAMS + EXTRA_BUFFERS + 1;
-/// Commands recorded before the GPU gets them. It starts on a long frame
-/// while the rest is being recorded; and handing over a very long one at
-/// once, the driver waits until the GPU has worked through most of it.
+/// Commands put in order and recorded at once, before the GPU gets them. It
+/// starts on a long frame while the rest is being prepared; and handing over a
+/// very long one at once, the driver waits until the GPU has worked through
+/// most of it.
 const PIECE: usize = 1024;
 /// The same for a driver that runs on the CPU: it keeps what each command
 /// needs until it has run them all.
@@ -238,11 +240,11 @@ struct RawBuffer {
 
 /// Memory a driver that runs on the CPU set aside for something: it takes it
 /// only when that is drawn in for the first time.
-struct Untouched(std::sync::atomic::AtomicBool);
+struct Untouched(AtomicBool);
 
 impl Untouched {
     fn new(so: bool) -> Untouched {
-        Untouched(std::sync::atomic::AtomicBool::new(so))
+        Untouched(AtomicBool::new(so))
     }
 
     /// Whether it still is, and from now on no longer.
@@ -414,6 +416,8 @@ struct Lane {
     /// recorded at the front of this lane's next command list instead of
     /// a submit-and-wait of its own per texture.
     pending: Mutex<Vec<Pending>>,
+    /// See [`Device::set_order`].
+    order: Mutex<Order>,
     inner: Arc<Inner>,
 }
 
@@ -438,8 +442,14 @@ impl Lane {
     /// and hand them back ([`Lane::restore`]) if it never executes.
     fn flush(&self, cb: vk::CommandBuffer) -> Vec<Pending> {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        self.set_up(cb, &pending);
+        pending
+    }
+
+    /// Records these into `cb`, followed by a barrier.
+    fn set_up(&self, cb: vk::CommandBuffer, pending: &[Pending]) {
         if pending.is_empty() {
-            return Vec::new();
+            return;
         }
         let d = &self.inner.device;
         let inits: Vec<vk::ImageMemoryBarrier> = pending
@@ -470,7 +480,7 @@ impl Lane {
                     &inits,
                 );
             }
-            for p in &pending {
+            for p in pending {
                 if let Pending::Upload(t, b) = p {
                     let region = [buffer_image_region(t.desc.width, t.desc.height)];
                     d.cmd_copy_buffer_to_image(cb, b.raw.buffer, t.image, vk::ImageLayout::GENERAL, &region);
@@ -478,7 +488,6 @@ impl Lane {
             }
         }
         self.inner.full_barrier(cb);
-        pending
     }
 
     /// Takes back setup whose command buffer never executed: the next
@@ -532,6 +541,7 @@ impl Lane {
             draws,
             ring: Mutex::new((0, Vec::new())),
             pending: Mutex::new(Vec::new()),
+            order: Mutex::new(Order::asked()),
             inner: inner.clone(),
         };
         for _ in 0..FRAMES_IN_FLIGHT {
@@ -572,6 +582,8 @@ struct TexInner {
     /// A window image: the swapchain owns it (only the view is ours).
     swapchain: bool,
     untouched: Untouched,
+    /// See [`Texture::stand_in`].
+    stands_in: AtomicBool,
 }
 
 impl TexInner {
@@ -609,6 +621,19 @@ impl Texture {
     /// Identity for caching: two handles to the same GPU texture compare equal.
     pub fn id(&self) -> usize {
         Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// From here on it only stands in where a kernel has no picture to read or
+    /// to draw in: nothing is written to it any more, and commands that name
+    /// it don't wait for each other.
+    pub fn stand_in(&self) {
+        self.inner.stands_in.store(true, Ordering::Relaxed);
+    }
+
+    /// All of it, if commands wait for each other's use of it.
+    fn whole(&self) -> Option<Use> {
+        let free = self.inner.stands_in.load(Ordering::Relaxed);
+        (!free).then(|| Use::All(self.inner.image.as_raw()))
     }
 
     /// It is filled with what it shows, at once.
@@ -1503,6 +1528,18 @@ impl Device {
         self.inner.cpu
     }
 
+    /// How the lists of this handle and its clones go from here on: for tests,
+    /// since nothing they draw may show it.
+    pub fn set_order(&self, order: Order) {
+        *self.lane.order.lock().unwrap() = order;
+    }
+
+    /// Whether it works on commands that don't need each other at the same
+    /// time.
+    pub fn overlaps(&self) -> bool {
+        !self.inner.cpu && *self.lane.order.lock().unwrap() != Order::InTurn
+    }
+
     /// What large kernels can count on.
     pub fn traits(&self) -> crate::Traits {
         self.inner.traits.clone()
@@ -1739,6 +1776,7 @@ impl Device {
                 device: self.inner.clone(),
                 swapchain: false,
                 untouched: Untouched::new(true),
+                stands_in: AtomicBool::new(false),
             });
             // Images stay in GENERAL for their whole life; the transition is
             // recorded ahead of this lane's next command.
@@ -2021,8 +2059,15 @@ impl Device {
             arena_len: arena.2,
             arena_used: 0,
             overflow: None,
-            written: Default::default(),
-            read: Default::default(),
+            steps: Default::default(),
+            queued: Vec::new(),
+            images: Vec::new(),
+            buffers: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            new: Vec::new(),
+            busy: false,
+            order: *self.lane.order.lock().unwrap(),
             queries,
             commands: 0,
             handed: 0,
@@ -2375,6 +2420,7 @@ impl Device {
                     device: self.inner.clone(),
                     swapchain: false,
                     untouched: Untouched::new(true),
+                    stands_in: AtomicBool::new(false),
                 }),
             })
         }
@@ -2480,11 +2526,34 @@ impl Library {
 
 /// A storage buffer binding: a persistent buffer, or bytes copied into the
 /// frame's arena (per-frame data such as dynamic geometry).
+#[derive(Clone, Copy)]
 pub enum BufferBinding<'a> {
+    /// All of a buffer, to read and to write.
     Buffer(&'a Buffer),
-    /// A buffer from a byte on (a multiple of 256).
+    /// The same from a byte on (a multiple of 256).
     From(&'a Buffer, usize),
+    /// The same, and nothing is written there.
+    Read(&'a Buffer, usize),
+    /// Only so many bytes from a byte on (a multiple of 256), to read and to
+    /// write. Two parts of a buffer that commands use are one and the same,
+    /// or have nothing in common.
+    Part(&'a Buffer, usize, usize),
+    /// All of a buffer, to write only where nothing was read or written since
+    /// its places were given out ([`CommandList::again`]).
+    New(&'a Buffer),
     Data(&'a [u8]),
+}
+
+impl BufferBinding<'_> {
+    /// The buffer, and where it starts and how long it is there.
+    fn of(&self) -> Option<(&Buffer, u64, u64)> {
+        match self {
+            BufferBinding::Buffer(b) | BufferBinding::New(b) => Some((b, 0, vk::WHOLE_SIZE)),
+            BufferBinding::From(b, at) | BufferBinding::Read(b, at) => Some((b, *at as u64, vk::WHOLE_SIZE)),
+            BufferBinding::Part(b, at, len) => Some((b, *at as u64, *len as u64)),
+            BufferBinding::Data(_) => None,
+        }
+    }
 }
 
 /// Extra bindings for kernels that need more than textures and params.
@@ -2504,6 +2573,9 @@ pub struct Bindings<'a> {
     /// were beside one another, write (all they share is only read, or written
     /// in other places): it need not wait for them.
     pub beside: bool,
+    /// It draws in `out` only where nothing was read or written since its
+    /// places were given out ([`CommandList::again_in`]).
+    pub new: bool,
 }
 
 /// A turn two queues take: a timeline, and how far it has to be.
@@ -2529,9 +2601,20 @@ pub struct CommandList {
     /// Where per-frame data goes once the arena is full (a frame drawing
     /// a lot of geometry): a buffer of its own, kept until the frame is done.
     overflow: Option<(Arc<BufInner>, usize)>,
-    /// Resources written and read since the last barrier (raw handles).
-    written: std::collections::HashSet<u64>,
-    read: std::collections::HashSet<u64>,
+    /// Which commands wait for which, and those that aren't recorded yet.
+    steps: Steps,
+    queued: Vec<Queued>,
+    /// What the pictures and buffers of those are bound as.
+    images: Vec<vk::DescriptorImageInfo>,
+    buffers: Vec<vk::DescriptorBufferInfo>,
+    /// What the next one reads and writes.
+    reads: Vec<Use>,
+    writes: Vec<Use>,
+    /// Texture setup to be recorded before them.
+    new: Vec<Pending>,
+    /// Something was recorded since the last barrier.
+    busy: bool,
+    order: Order,
     queries: vk::QueryPool,
     /// Commands recorded since the GPU was last handed some, how many pieces
     /// it was handed, and how many of them had their time taken.
@@ -2561,6 +2644,63 @@ pub struct CommandList {
     /// Window images already made writable in this list.
     #[cfg(windows)]
     ready: std::collections::HashSet<u64>,
+}
+
+/// A command that isn't recorded yet: others may run before it.
+struct Queued {
+    step: u32,
+    /// What it draws in for the first time, in bytes.
+    fresh: u64,
+    what: What,
+}
+
+/// (Where its pictures and buffers are in the list's: `images` and `buffers`
+/// from there on.)
+enum What {
+    Dispatch {
+        pipeline: vk::Pipeline,
+        images: usize,
+        /// How many pictures it reads: its inputs, and the others.
+        inputs: u32,
+        more: u32,
+        /// Its params, and so many buffers.
+        buffers: usize,
+        extra: u32,
+        groups: Groups,
+    },
+    Clear {
+        buffer: vk::Buffer,
+        at: u64,
+        len: u64,
+    },
+    Copy {
+        from: vk::Image,
+        to: vk::Image,
+        size: [u32; 2],
+    },
+    Pass {
+        resolve: vk::ImageView,
+        color: Option<vk::ImageView>,
+        depth: Option<vk::ImageView>,
+        clear: [f32; 4],
+        size: [u32; 2],
+        draws: Vec<Drawn>,
+    },
+}
+
+/// How many threadgroups run: so many, or what a buffer says from a byte on.
+enum Groups {
+    Of(u32, u32),
+    Counted(vk::Buffer, u64),
+}
+
+/// A draw of a pass: its four pictures, and its params and vertices.
+struct Drawn {
+    pipeline: vk::Pipeline,
+    images: usize,
+    buffers: usize,
+    indices: vk::Buffer,
+    count: u32,
 }
 
 /// For a command buffer that is submitted once.
@@ -2609,6 +2749,176 @@ unsafe fn submit(
     unsafe { d.queue_submit(*q, &[info], fence) }
 }
 
+fn bound((buffer, at, len): (vk::Buffer, u64, u64)) -> vk::DescriptorBufferInfo {
+    vk::DescriptorBufferInfo::default().buffer(buffer).offset(at).range(len)
+}
+
+/// Which of `all` it is, added if it is a new one.
+fn number_of(one: vk::Pipeline, all: &mut Vec<vk::Pipeline>) -> usize {
+    all.iter().position(|p| *p == one).unwrap_or_else(|| {
+        all.push(one);
+        all.len() - 1
+    })
+}
+
+/// A write of one descriptor.
+fn put<'a>(binding: u32, kind: vk::DescriptorType) -> vk::WriteDescriptorSet<'a> {
+    vk::WriteDescriptorSet::default()
+        .dst_binding(binding)
+        .descriptor_type(kind)
+}
+
+impl Inner {
+    /// Records a command that waited.
+    unsafe fn record(
+        &self,
+        cb: vk::CommandBuffer,
+        what: &What,
+        all_images: &[vk::DescriptorImageInfo],
+        all_buffers: &[vk::DescriptorBufferInfo],
+    ) {
+        use std::slice::from_ref;
+        let d = &self.device;
+        let sampler = vk::DescriptorImageInfo::default().sampler(self.sampler);
+        let read = |binding: u32, i: usize| {
+            let kind = vk::DescriptorType::SAMPLED_IMAGE;
+            put(binding, kind).image_info(from_ref(&all_images[i]))
+        };
+        let buffer = |binding: u32, i: usize| {
+            let kind = vk::DescriptorType::STORAGE_BUFFER;
+            put(binding, kind).buffer_info(from_ref(&all_buffers[i]))
+        };
+        let sampled = |binding: u32| put(binding, vk::DescriptorType::SAMPLER).image_info(from_ref(&sampler));
+        match what {
+            What::Dispatch {
+                pipeline,
+                images,
+                inputs,
+                more,
+                buffers,
+                extra,
+                groups,
+            } => {
+                let mut writes = Vec::with_capacity(4 + (inputs + more + extra) as usize);
+                let out = put(0, vk::DescriptorType::STORAGE_IMAGE);
+                writes.push(out.image_info(from_ref(&all_images[*images])));
+                for k in 0..*inputs {
+                    writes.push(read(1 + k, images + 1 + k as usize));
+                }
+                for k in 0..*more {
+                    writes.push(read(BINDING_EXTRA_INPUTS + k, images + 1 + (inputs + k) as usize));
+                }
+                writes.push(sampled(BINDING_SAMPLER));
+                for k in 0..=*extra {
+                    writes.push(buffer(BINDING_PARAMS + k, buffers + k as usize));
+                }
+                let point = vk::PipelineBindPoint::COMPUTE;
+                unsafe {
+                    d.cmd_bind_pipeline(cb, point, *pipeline);
+                    self.push
+                        .cmd_push_descriptor_set(cb, point, self.pipeline_layout, 0, &writes);
+                    match *groups {
+                        Groups::Of(x, y) => d.cmd_dispatch(cb, x, y, 1),
+                        Groups::Counted(buffer, at) => d.cmd_dispatch_indirect(cb, buffer, at),
+                    }
+                }
+            }
+            What::Clear { buffer, at, len } => unsafe { d.cmd_fill_buffer(cb, *buffer, *at, *len, 0) },
+            What::Copy { from, to, size } => {
+                let layers = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1);
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(vk::Extent3D {
+                        width: size[0],
+                        height: size[1],
+                        depth: 1,
+                    })];
+                let layout = vk::ImageLayout::GENERAL;
+                unsafe { d.cmd_copy_image(cb, *from, layout, *to, layout, &region) };
+            }
+            What::Pass {
+                resolve,
+                color,
+                depth,
+                clear,
+                size: [w, h],
+                draws,
+            } => {
+                let clear = vk::ClearValue {
+                    color: vk::ClearColorValue { float32: *clear },
+                };
+                let drawn = vk::RenderingAttachmentInfo::default()
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(clear);
+                let colors = [match color {
+                    Some(msaa) => drawn
+                        .image_view(*msaa)
+                        .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                        .resolve_image_view(*resolve)
+                        .resolve_image_layout(vk::ImageLayout::GENERAL),
+                    None => drawn.image_view(*resolve),
+                }];
+                let deep = vk::RenderingAttachmentInfo::default()
+                    .image_view(depth.unwrap_or(vk::ImageView::null()))
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
+                    });
+                let area = vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D { width: *w, height: *h },
+                };
+                let mut info = vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&colors);
+                if depth.is_some() {
+                    info = info.depth_attachment(&deep);
+                }
+                unsafe {
+                    d.cmd_begin_rendering(cb, &info);
+                    // Negative height flips y so clip space matches Metal (y up).
+                    let vp = vk::Viewport {
+                        x: 0.0,
+                        y: *h as f32,
+                        width: *w as f32,
+                        height: -(*h as f32),
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    };
+                    d.cmd_set_viewport(cb, 0, &[vp]);
+                    d.cmd_set_scissor(cb, 0, &[area]);
+                    let point = vk::PipelineBindPoint::GRAPHICS;
+                    for draw in draws {
+                        let writes = [
+                            buffer(0, draw.buffers),
+                            buffer(1, draw.buffers + 1),
+                            read(2, draw.images),
+                            sampled(3),
+                            read(4, draw.images + 1),
+                            read(5, draw.images + 2),
+                            read(6, draw.images + 3),
+                        ];
+                        d.cmd_bind_pipeline(cb, point, draw.pipeline);
+                        self.push
+                            .cmd_push_descriptor_set(cb, point, self.draw_layout, 0, &writes);
+                        d.cmd_bind_index_buffer(cb, draw.indices, 0, vk::IndexType::UINT32);
+                        d.cmd_draw_indexed(cb, draw.count, 1, 0, 0, 0);
+                    }
+                    d.cmd_end_rendering(cb);
+                }
+            }
+        }
+    }
+}
+
 impl CommandList {
     /// Looks whether there is room for what the next command draws in for the
     /// first time, and whether to go on.
@@ -2634,22 +2944,6 @@ impl CommandList {
 
     fn fresh_buffer(&self, b: &Buffer) -> u64 {
         self.first_drawn_in(b.inner.raw.len as u64, &b.inner.raw.untouched)
-    }
-
-    /// Puts a barrier before the next command if it reads or overwrites
-    /// something written since the last barrier, or writes something read
-    /// since then; then records its accesses.
-    fn hazard(&mut self, reads: &[u64], writes: &[u64]) {
-        let conflict = reads.iter().chain(writes).any(|r| self.written.contains(r))
-            || writes.iter().any(|w| self.read.contains(w));
-        if conflict {
-            self.device.inner.full_barrier(self.cb);
-            self.written.clear();
-            self.read.clear();
-            Counters::add(&self.device.inner.counters.barriers, 1);
-        }
-        self.read.extend(reads);
-        self.written.extend(writes);
     }
 
     /// Counts a command about to be recorded, which draws in `fresh` bytes
@@ -2680,14 +2974,29 @@ impl CommandList {
             }
             return;
         }
-        self.commands = 0;
         let wait = minded || heavy;
+        if self.hand_over(wait) {
+            if wait {
+                // (What they drew in is taken now.)
+                self.fresh = 0;
+            }
+            if wait || much {
+                self.look(fresh);
+            }
+        }
+        self.fresh += fresh;
+    }
+
+    /// Hands the GPU what was recorded so far, and goes on. `wait`: only once
+    /// it is done.
+    fn hand_over(&mut self, wait: bool) -> bool {
+        self.commands = 0;
+        let timed = self.pieces + 1 < MAX_PIECES;
         let inner = self.device.inner.clone();
         let d = &inner.device;
         // Without memory for another command buffer this one goes on.
         let Ok(next) = self.next_piece() else {
-            self.fresh += fresh;
-            return;
+            return false;
         };
         let handing = std::time::Instant::now();
         let handed = unsafe {
@@ -2707,19 +3016,10 @@ impl CommandList {
         self.handing += handing.elapsed();
         self.cb = next;
         match handed {
-            Ok(()) => {
-                self.pieces += timed as u32;
-                if wait {
-                    // (What they drew in is taken now.)
-                    self.fresh = 0;
-                }
-                if wait || much {
-                    self.look(fresh);
-                }
-            }
+            Ok(()) => self.pieces += timed as u32,
             Err(e) => self.failed = Some(vk_err(&inner, "submitting part of a frame", e)),
         }
-        self.fresh += fresh;
+        self.failed.is_none()
     }
 
     /// The command buffer after this one, begun.
@@ -2841,23 +3141,105 @@ impl CommandList {
         }
     }
 
-    /// Records setup and uploads of textures created since the last
-    /// command (they precede their first use).
-    fn flush_pending(&mut self) {
-        let setup = self.device.lane.flush(self.cb);
-        if !setup.is_empty() {
-            self.setup.extend(setup);
-            self.written.clear();
-            self.read.clear();
-        }
-    }
-
     /// Everything after this waits for everything before it.
     fn barrier_all(&mut self) {
         self.device.inner.full_barrier(self.cb);
-        self.written.clear();
-        self.read.clear();
+        self.busy = false;
         Counters::add(&self.device.inner.counters.barriers, 1);
+    }
+
+    /// Puts a command after those before it, which reads and writes what
+    /// `self.reads` and `self.writes` say. `beside`: see [`Bindings::beside`].
+    fn queue(&mut self, fresh: u64, beside: bool, what: What) {
+        // (Textures made since the one before may be first used here: this
+        // list sets them up.)
+        self.new.append(&mut self.device.lane.pending.lock().unwrap());
+        let step = match self.order {
+            Order::InTurn => self.queued.len() as u32 + 1,
+            _ => self.steps.next(&self.reads, &self.writes, beside),
+        };
+        self.reads.clear();
+        self.writes.clear();
+        self.queued.push(Queued { step, fresh, what });
+        if self.queued.len() == PIECE {
+            self.record();
+            self.come_back();
+            if self.failed.is_none() && self.pieces + 1 < MAX_PIECES {
+                self.hand_over(false);
+            }
+        }
+    }
+
+    /// The places of a buffer are given out anew: what is written or read
+    /// there from here on waits for all that used any of it so far.
+    pub fn again(&mut self, buf: &Buffer) {
+        self.steps.again(buf.inner.raw.buffer.as_raw());
+    }
+
+    /// The same for the places of a picture.
+    pub fn again_in(&mut self, tex: &Texture) {
+        self.steps.again(tex.inner.image.as_raw());
+    }
+
+    /// Records the commands that are waiting: those of a step together, and
+    /// each step after the one before it.
+    fn record(&mut self) {
+        self.steps.forget();
+        let setup = std::mem::take(&mut self.new);
+        if !setup.is_empty() && self.failed.is_none() {
+            self.come_back();
+            self.device.lane.set_up(self.cb, &setup);
+            self.busy = false;
+        }
+        self.setup.extend(setup);
+        let queued = std::mem::take(&mut self.queued);
+        let images = std::mem::take(&mut self.images);
+        let buffers = std::mem::take(&mut self.buffers);
+        let mut order: Vec<&Queued> = queued.iter().collect();
+        if self.order == Order::Backwards {
+            order.reverse();
+        }
+        // (Those of a kernel together, and what draws last: that may be on
+        // another queue.)
+        let mut kernels: Vec<vk::Pipeline> = Vec::new();
+        order.sort_by_cached_key(|q| {
+            let what = match &q.what {
+                What::Pass { .. } => usize::MAX,
+                What::Dispatch { pipeline, .. } => 1 + number_of(*pipeline, &mut kernels),
+                _ => 0,
+            };
+            (q.step, what)
+        });
+        let mut step = 0;
+        for q in order {
+            if self.failed.is_some() {
+                break;
+            }
+            match &q.what {
+                What::Pass { draws, .. } => {
+                    if self.away.is_none() {
+                        self.count(q.fresh);
+                    }
+                    self.commands += draws.len();
+                    if let Err(e) = self.leave() {
+                        self.failed.get_or_insert(e);
+                        break;
+                    }
+                }
+                _ => {
+                    self.come_back();
+                    self.count(q.fresh);
+                }
+            }
+            if q.step != step {
+                step = q.step;
+                if self.busy {
+                    self.barrier_all();
+                }
+            }
+            self.busy = true;
+            unsafe { self.device.inner.record(self.cb, &q.what, &images, &buffers) };
+        }
     }
 
     /// Copies per-frame data (params, dynamic geometry) where kernels can
@@ -2899,342 +3281,170 @@ impl CommandList {
     }
 
     pub fn dispatch_ex(&mut self, kernel: &Kernel, out: &Texture, inputs: &[&Texture], params: &[f32], b: Bindings) {
-        self.come_back();
-        let buffers = b.buffers.iter().map(|b| match b {
-            BufferBinding::Buffer(b) | BufferBinding::From(b, _) => self.fresh_buffer(b),
-            BufferBinding::Data(_) => 0,
-        });
-        let fresh = self.fresh_texture(out) + buffers.sum::<u64>();
-        self.count(fresh);
-        self.flush_pending();
         #[cfg(windows)]
         self.prepare_drawable(out);
-        let inner = self.device.inner.clone();
-        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(params)) };
-        let (p_buf, p_off, p_len) = self.arena_write(bytes);
-        Counters::add(&inner.counters.uniform_bytes, bytes.len() as u64);
-
-        let out_info = [vk::DescriptorImageInfo::default()
-            .image_view(out.inner.view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let in_infos: Vec<[vk::DescriptorImageInfo; 1]> = inputs
-            .iter()
-            .chain(b.more)
-            .map(|t| {
-                [vk::DescriptorImageInfo::default()
-                    .image_view(t.inner.view)
-                    .image_layout(vk::ImageLayout::GENERAL)]
-            })
-            .collect();
-        let sampler_info = [vk::DescriptorImageInfo::default().sampler(inner.sampler)];
-        let param_info = [vk::DescriptorBufferInfo::default()
-            .buffer(p_buf)
-            .offset(p_off)
-            .range(p_len)];
-        let mut extra: Vec<[vk::DescriptorBufferInfo; 1]> = Vec::new();
-        for binding in b.buffers {
-            extra.push(match binding {
-                BufferBinding::Buffer(buf) => [vk::DescriptorBufferInfo::default()
-                    .buffer(buf.inner.raw.buffer)
-                    .offset(0)
-                    .range(vk::WHOLE_SIZE)],
-                BufferBinding::From(buf, offset) => [vk::DescriptorBufferInfo::default()
-                    .buffer(buf.inner.raw.buffer)
-                    .offset(*offset as u64)
-                    .range(vk::WHOLE_SIZE)],
-                BufferBinding::Data(data) => {
-                    let (b, o, l) = self.arena_write(data);
-                    Counters::add(&inner.counters.uploads, 1);
-                    Counters::add(&inner.counters.upload_bytes, data.len() as u64);
-                    [vk::DescriptorBufferInfo::default().buffer(b).offset(o).range(l)]
-                }
-            });
-        }
-        let mut writes = vec![
-            vk::WriteDescriptorSet::default()
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&out_info),
-        ];
-        for (i, info) in in_infos.iter().enumerate() {
-            let binding = match i.checked_sub(inputs.len()) {
-                None => 1 + i as u32,
-                Some(k) => BINDING_EXTRA_INPUTS + k as u32,
-            };
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(binding)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(info),
-            );
-        }
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_binding(BINDING_SAMPLER)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&sampler_info),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_binding(BINDING_PARAMS)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&param_info),
-        );
-        for (i, info) in extra.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(BINDING_PARAMS + 1 + i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info),
-            );
-        }
-        let (gw, gh) = b.grid.unwrap_or((out.inner.desc.width, out.inner.desc.height));
-        let l = kernel.inner.local;
+        let mut fresh = self.fresh_texture(out);
+        let (images, buffers) = (self.images.len(), self.buffers.len());
         self.retained.push(Retained::Kernel(kernel.inner.clone()));
-        self.retained.push(Retained::Texture(out.inner.clone()));
+        self.writes.extend(out.whole().map(|all| match b.new {
+            true => Use::New(out.inner.image.as_raw()),
+            false => all,
+        }));
+        self.picture(out);
         for t in inputs.iter().chain(b.more) {
-            self.retained.push(Retained::Texture(t.inner.clone()));
+            self.reads.extend(t.whole());
+            self.picture(t);
         }
+        self.params(params);
         for binding in b.buffers {
-            if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
-                self.retained.push(Retained::Buffer(buf.inner.clone()));
-            }
+            fresh += self.buffer(binding);
         }
-        unsafe {
-            let d = &inner.device;
-            d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, kernel.inner.pipeline);
-            inner.push.cmd_push_descriptor_set(
-                self.cb,
-                vk::PipelineBindPoint::COMPUTE,
-                inner.pipeline_layout,
-                0,
-                &writes,
-            );
-        }
-        // Storage buffers may be read and written (accumulators).
-        let mut reads: Vec<u64> = inputs.iter().chain(b.more).map(|t| t.inner.image.as_raw()).collect();
-        let mut writes = vec![out.inner.image.as_raw()];
-        for binding in b.buffers {
-            if let BufferBinding::Buffer(buf) | BufferBinding::From(buf, _) = binding {
-                reads.push(buf.inner.raw.buffer.as_raw());
-                writes.push(buf.inner.raw.buffer.as_raw());
-            }
-        }
-        if let Some((buf, _)) = b.counted {
-            reads.push(buf.inner.raw.buffer.as_raw());
-            self.retained.push(Retained::Buffer(buf.inner.clone()));
-        }
-        match b.beside {
-            true => {
-                self.read.extend(&reads);
-                self.written.extend(&writes);
-            }
-            false => self.hazard(&reads, &writes),
-        }
-        unsafe {
-            match b.counted {
-                Some((buf, at)) => {
-                    let buf = buf.inner.raw.buffer;
-                    inner.device.cmd_dispatch_indirect(self.cb, buf, at as u64);
+        let groups = match b.counted {
+            Some((buf, at)) => {
+                // (It says itself where in a part it is.)
+                let raw = buf.inner.raw.buffer;
+                let known = b.buffers.iter().any(|b| match b.of() {
+                    Some((b, from, len)) => b.inner.raw.buffer == raw && at as u64 >= from && (at as u64 - from) < len,
+                    None => false,
+                });
+                if !known {
+                    self.reads.push(Use::All(raw.as_raw()));
+                    self.retained.push(Retained::Buffer(buf.inner.clone()));
                 }
-                None => {
-                    let (x, y) = (gw.max(1).div_ceil(l[0]), gh.max(1).div_ceil(l[1]));
-                    inner.device.cmd_dispatch(self.cb, x, y, 1);
-                }
+                Groups::Counted(raw, at as u64)
             }
+            None => {
+                let l = kernel.inner.local;
+                let (gw, gh) = b.grid.unwrap_or((out.inner.desc.width, out.inner.desc.height));
+                Groups::Of(gw.max(1).div_ceil(l[0]), gh.max(1).div_ceil(l[1]))
+            }
+        };
+        let what = What::Dispatch {
+            pipeline: kernel.inner.pipeline,
+            images,
+            inputs: inputs.len() as u32,
+            more: b.more.len() as u32,
+            buffers,
+            extra: b.buffers.len() as u32,
+            groups,
+        };
+        self.queue(fresh, b.beside, what);
+        Counters::add(&self.device.inner.counters.dispatches, 1);
+    }
+
+    /// Binds a picture to the next command.
+    fn picture(&mut self, t: &Texture) {
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(t.inner.view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        self.images.push(info);
+        self.retained.push(Retained::Texture(t.inner.clone()));
+    }
+
+    /// Binds its params.
+    fn params(&mut self, params: &[f32]) {
+        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(params)) };
+        let at = self.arena_write(bytes);
+        self.buffers.push(bound(at));
+        Counters::add(&self.device.inner.counters.uniform_bytes, bytes.len() as u64);
+    }
+
+    /// Binds a buffer: what of it is drawn in for the first time.
+    fn buffer(&mut self, binding: &BufferBinding) -> u64 {
+        let Some((buf, at, len)) = binding.of() else {
+            if let BufferBinding::Data(data) = binding {
+                let at = self.arena_write(data);
+                self.buffers.push(bound(at));
+                Counters::add(&self.device.inner.counters.uploads, 1);
+                Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
+            }
+            return 0;
+        };
+        let raw = buf.inner.raw.buffer;
+        self.buffers.push(bound((raw, at, len)));
+        self.retained.push(Retained::Buffer(buf.inner.clone()));
+        let of = raw.as_raw();
+        match binding {
+            BufferBinding::Read(..) => self.reads.push(Use::All(of)),
+            BufferBinding::Part(..) => self.writes.push(Use::Part(of, at)),
+            BufferBinding::New(_) => self.writes.push(Use::New(of)),
+            // Storage buffers may be read and written (accumulators).
+            _ => self.writes.push(Use::All(of)),
         }
-        Counters::add(&inner.counters.dispatches, 1);
+        self.fresh_buffer(buf)
     }
 
     /// Runs a 3D pass: clears, draws, and resolves into `target.resolve`.
     pub fn draw_pass(&mut self, target: DrawTarget, draws: &[Draw]) {
-        let drawn = [Some(target.resolve), target.color, target.depth];
-        let fresh = drawn.into_iter().flatten().map(|t| self.fresh_texture(t)).sum();
-        if self.away.is_none() {
-            self.count(fresh);
+        let mut fresh = 0;
+        for t in [Some(target.resolve), target.color, target.depth].into_iter().flatten() {
+            fresh += self.fresh_texture(t);
+            self.writes.extend(t.whole());
+            self.retained.push(Retained::Texture(t.inner.clone()));
         }
-        self.commands += draws.len();
-        if let Err(e) = self.leave() {
-            self.failed.get_or_insert(e);
-            return;
-        }
-        self.flush_pending();
-        self.barrier_all();
-        let inner = self.device.inner.clone();
-        let d = &inner.device;
-        let (w, h) = (target.resolve.inner.desc.width, target.resolve.inner.desc.height);
-        let [r, g, b, a] = target.clear;
-        let clear = vk::ClearValue {
-            color: vk::ClearColorValue { float32: [r, g, b, a] },
-        };
-        let mut color = vk::RenderingAttachmentInfo::default()
-            .image_layout(vk::ImageLayout::GENERAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(clear);
-        match target.color {
-            Some(msaa) => {
-                color = color
-                    .image_view(msaa.inner.view)
-                    .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                    .resolve_image_view(target.resolve.inner.view)
-                    .resolve_image_layout(vk::ImageLayout::GENERAL);
-                self.retained.push(Retained::Texture(msaa.inner.clone()));
-            }
-            None => color = color.image_view(target.resolve.inner.view),
-        }
-        let depth_view = target.depth.map(|d| d.inner.view).unwrap_or(vk::ImageView::null());
-        let depth = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::GENERAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
-            });
-        self.retained.push(Retained::Texture(target.resolve.inner.clone()));
-        if let Some(d) = target.depth {
-            self.retained.push(Retained::Texture(d.inner.clone()));
-        }
-        let colors = [color];
-        let area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width: w, height: h },
-        };
-        let mut info = vk::RenderingInfo::default()
-            .render_area(area)
-            .layer_count(1)
-            .color_attachments(&colors);
-        if target.depth.is_some() {
-            info = info.depth_attachment(&depth);
-        }
-        unsafe {
-            d.cmd_begin_rendering(self.cb, &info);
-            // Negative height flips y so clip space matches Metal (y up).
-            let vp = vk::Viewport {
-                x: 0.0,
-                y: h as f32,
-                width: w as f32,
-                height: -(h as f32),
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            d.cmd_set_viewport(self.cb, 0, &[vp]);
-            d.cmd_set_scissor(self.cb, 0, &[area]);
-        }
+        let mut all = Vec::with_capacity(draws.len());
         for draw in draws {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(draw.params.as_ptr().cast::<u8>(), std::mem::size_of_val(draw.params))
-            };
-            let (p_buf, off, len) = self.arena_write(bytes);
-            Counters::add(&inner.counters.uniform_bytes, bytes.len() as u64);
-            let p = [vk::DescriptorBufferInfo::default().buffer(p_buf).offset(off).range(len)];
-            // Vertices: a persistent buffer, or per-frame data in the arena.
-            let v = [match &draw.vertices {
-                BufferBinding::Buffer(b) => {
-                    self.retained.push(Retained::Buffer(b.inner.clone()));
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(b.inner.raw.buffer)
-                        .offset(0)
-                        .range(vk::WHOLE_SIZE)
-                }
-                BufferBinding::From(b, offset) => {
-                    self.retained.push(Retained::Buffer(b.inner.clone()));
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(b.inner.raw.buffer)
-                        .offset(*offset as u64)
-                        .range(vk::WHOLE_SIZE)
-                }
-                BufferBinding::Data(data) => {
-                    let (b, o, l) = self.arena_write(data);
-                    Counters::add(&inner.counters.uploads, 1);
-                    Counters::add(&inner.counters.upload_bytes, data.len() as u64);
-                    vk::DescriptorBufferInfo::default().buffer(b).offset(o).range(l)
-                }
-            }];
-            let t = [vk::DescriptorImageInfo::default()
-                .image_view(draw.texture.inner.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let s = [vk::DescriptorImageInfo::default().sampler(inner.sampler)];
-            let t2 = [vk::DescriptorImageInfo::default()
-                .image_view(draw.texture2.inner.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let t3 = [vk::DescriptorImageInfo::default()
-                .image_view(draw.texture3.inner.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let t4 = [vk::DescriptorImageInfo::default()
-                .image_view(draw.texture4.inner.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&p),
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&v),
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&t),
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(3)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&s),
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(4)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&t2),
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(5)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&t3),
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(6)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&t4),
-            ];
-            unsafe {
-                d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::GRAPHICS, draw.pipeline.inner.pipeline);
-                inner.push.cmd_push_descriptor_set(
-                    self.cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    inner.draw_layout,
-                    0,
-                    &writes,
-                );
-                d.cmd_bind_index_buffer(self.cb, draw.indices.inner.raw.buffer, 0, vk::IndexType::UINT32);
-                d.cmd_draw_indexed(self.cb, draw.index_count, 1, 0, 0, 0);
+            let (images, buffers) = (self.images.len(), self.buffers.len());
+            for t in [draw.texture, draw.texture2, draw.texture3, draw.texture4] {
+                self.reads.extend(t.whole());
+                self.picture(t);
             }
-            self.retained.push(Retained::Kernel(draw.pipeline.inner.clone()));
+            self.params(draw.params);
+            // Vertices: a persistent buffer, or per-frame data in the arena.
+            match draw.vertices.of() {
+                Some((b, at, _)) => self.buffer(&BufferBinding::Read(b, at as usize)),
+                None => self.buffer(&draw.vertices),
+            };
+            let indices = draw.indices.inner.raw.buffer;
+            self.reads.push(Use::All(indices.as_raw()));
             self.retained.push(Retained::Buffer(draw.indices.inner.clone()));
-            self.retained.push(Retained::Texture(draw.texture.inner.clone()));
-            self.retained.push(Retained::Texture(draw.texture2.inner.clone()));
-            self.retained.push(Retained::Texture(draw.texture3.inner.clone()));
-            self.retained.push(Retained::Texture(draw.texture4.inner.clone()));
-            Counters::add(&inner.counters.dispatches, 1);
+            self.retained.push(Retained::Kernel(draw.pipeline.inner.clone()));
+            all.push(Drawn {
+                pipeline: draw.pipeline.inner.pipeline,
+                images,
+                buffers,
+                indices,
+                count: draw.index_count,
+            });
         }
-        unsafe { d.cmd_end_rendering(self.cb) };
-        self.barrier_all();
+        let to = target.resolve.inner.desc;
+        let what = What::Pass {
+            resolve: target.resolve.inner.view,
+            color: target.color.map(|t| t.inner.view),
+            depth: target.depth.map(|t| t.inner.view),
+            clear: target.clear,
+            size: [to.width, to.height],
+            draws: all,
+        };
+        self.queue(fresh, false, what);
+        Counters::add(&self.device.inner.counters.dispatches, draws.len() as u64);
     }
 
+    /// Sets so many bytes of a buffer to zero, from a byte on.
     pub fn clear_buffer_range(&mut self, buf: &Buffer, offset: usize, len: usize) {
+        self.clear_as(Use::All(buf.inner.raw.buffer.as_raw()), buf, offset, len);
+    }
+
+    /// The same where a part of it starts that commands use as one
+    /// ([`BufferBinding::Part`]).
+    pub fn clear_part(&mut self, buf: &Buffer, offset: usize, len: usize) {
+        let part = Use::Part(buf.inner.raw.buffer.as_raw(), offset as u64);
+        self.clear_as(part, buf, offset, len);
+    }
+
+    fn clear_as(&mut self, used: Use, buf: &Buffer, offset: usize, len: usize) {
         let len = len.min(buf.len().saturating_sub(offset)) & !3;
         if len == 0 {
             return;
         }
-        self.come_back();
-        self.count(self.fresh_buffer(buf));
-        self.flush_pending();
+        self.writes.push(used);
         self.retained.push(Retained::Buffer(buf.inner.clone()));
-        self.hazard(&[], &[buf.inner.raw.buffer.as_raw()]);
-        unsafe {
-            self.device
-                .inner
-                .device
-                .cmd_fill_buffer(self.cb, buf.inner.raw.buffer, offset as u64, len as u64, 0);
-        }
+        let what = What::Clear {
+            buffer: buf.inner.raw.buffer,
+            at: offset as u64,
+            len: len as u64,
+        };
+        self.queue(self.fresh_buffer(buf), false, what);
     }
 
     pub fn clear_buffer(&mut self, buf: &Buffer) {
@@ -3242,38 +3452,22 @@ impl CommandList {
     }
 
     pub fn copy_texture(&mut self, src: &Texture, dst: &Texture) {
-        let d = src.inner.desc;
-        let layers = vk::ImageSubresourceLayers::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .layer_count(1);
-        let region = [vk::ImageCopy::default()
-            .src_subresource(layers)
-            .dst_subresource(layers)
-            .extent(vk::Extent3D {
-                width: d.width,
-                height: d.height,
-                depth: 1,
-            })];
-        self.come_back();
-        self.count(self.fresh_texture(dst));
-        self.flush_pending();
+        self.reads.extend(src.whole());
+        self.writes.extend(dst.whole());
         self.retained.push(Retained::Texture(src.inner.clone()));
         self.retained.push(Retained::Texture(dst.inner.clone()));
-        self.hazard(&[src.inner.image.as_raw()], &[dst.inner.image.as_raw()]);
-        unsafe {
-            self.device.inner.device.cmd_copy_image(
-                self.cb,
-                src.inner.image,
-                vk::ImageLayout::GENERAL,
-                dst.inner.image,
-                vk::ImageLayout::GENERAL,
-                &region,
-            );
-        }
+        let what = What::Copy {
+            from: src.inner.image,
+            to: dst.inner.image,
+            size: [src.inner.desc.width, src.inner.desc.height],
+        };
+        self.queue(self.fresh_texture(dst), false, what);
     }
 
-    /// What recording ran into, if it did.
-    pub fn failed(&self) -> Option<&GpuError> {
+    /// What recording ran into, if it did. (What waits is recorded first.)
+    pub fn failed(&mut self) -> Option<&GpuError> {
+        self.record();
+        self.come_back();
         self.failed.as_ref()
     }
 
@@ -3287,11 +3481,12 @@ impl CommandList {
     /// ran out of memory, the driver refused it) is the error of waiting
     /// for it.
     pub fn submit(mut self) -> Submitted {
+        self.new.append(&mut self.device.lane.pending.lock().unwrap());
+        self.record();
         self.come_back();
         if self.failed.is_some() {
             return self.abandon();
         }
-        self.flush_pending();
         // What the CPU reads after the fence (readbacks, diff counts) is
         // complete and visible.
         self.barrier_all();
@@ -3372,7 +3567,9 @@ impl Drop for CommandList {
         let inner = self.device.inner.clone();
         let lane = self.device.lane.clone();
         // Textures it would have set up still need it.
-        lane.restore(std::mem::take(&mut self.setup));
+        let mut setup = std::mem::take(&mut self.setup);
+        setup.append(&mut self.new);
+        lane.restore(setup);
         let mut ring = lane.ring.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut ring.1[self.slot];
         s.recording = false;

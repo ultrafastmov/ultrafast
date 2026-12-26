@@ -303,6 +303,7 @@ impl Shared {
                     device: inner.clone(),
                     swapchain: true,
                     untouched: Untouched::new(false),
+                    stands_in: AtomicBool::new(false),
                 }),
             });
             s.rendered
@@ -374,6 +375,7 @@ impl CommandList {
 
     /// Shows `drawable` on its window once this list's work is done.
     pub fn present(&mut self, drawable: &Drawable) {
+        self.record();
         self.come_back();
         self.prepare_drawable(&drawable.texture);
         let s = drawable.shared.state.lock().unwrap();

@@ -971,9 +971,7 @@ pub(crate) struct Stacks {
     /// Per plan node: the transforms on other shapes that are the same.
     twins: Vec<Twin>,
     heap: Option<Heap>,
-    entries: Option<Buffer>,
-    pieces: Option<Buffer>,
-    marks: Option<Buffer>,
+    bench: Bench,
     /// The frames' data, how much of it is this frame's, which frame that is.
     data: Option<(Buffer, usize, u64)>,
     /// Data of stacks drawn sample by sample, and which frame it is of.
@@ -998,9 +996,7 @@ impl Stacks {
     /// Lets go of what is on the GPU.
     pub fn release(&mut self) {
         self.heap = None;
-        self.entries = None;
-        self.pieces = None;
-        self.marks = None;
+        self.bench = Bench::default();
         self.data = None;
         self.ready = Default::default();
     }
@@ -1026,30 +1022,10 @@ impl Stacks {
 
     /// GPU bytes held between frames.
     pub fn bytes(&self) -> u64 {
-        self.working()
+        self.bench.bytes()
             + self.heap.as_ref().map_or(0, |h| h.buf.len() as u64)
             + self.data.as_ref().map_or(0, |d| d.0.len() as u64)
     }
-
-    /// Those that each run uses anew.
-    fn working(&self) -> u64 {
-        let of = |b: &Option<Buffer>| b.as_ref().map_or(0, |b| b.len() as u64);
-        of(&self.entries) + of(&self.pieces) + of(&self.marks)
-    }
-}
-
-/// `buf` with room for `bytes`.
-fn room(device: &Device, buf: &mut Option<Buffer>, bytes: u64) -> Result<Buffer, GpuError> {
-    let bytes = bytes.max(256) as usize;
-    if buf.as_ref().is_none_or(|b| b.len() < bytes) {
-        // (The old one goes first: both at once may not fit.)
-        *buf = None;
-        // With some to spare, in no more than a kernel can read.
-        let spare = (bytes + bytes / 4).next_multiple_of(1 << 16);
-        let size = spare.min(device.max_buffer() as usize).max(bytes);
-        *buf = Some(device.create_private_buffer(size)?);
-    }
-    Ok(buf.clone().expect("made"))
 }
 
 impl Renderer {
@@ -1251,18 +1227,19 @@ impl Renderer {
         let mut tex: Vec<&Texture> = inputs.iter().map(|p| &p.tex).collect();
         tex.resize(plan::MAX_TEXTURES, &self.placeholder);
         for band in &ready.bands {
-            let entries = room(&self.device, &mut self.stacks.entries, band.entries)?;
-            let pieces = room(&self.device, &mut self.stacks.pieces, band.pieces)?;
-            let marks = room(&self.device, &mut self.stacks.marks, band.marks)?;
-            list.clear_buffer_range(&entries, 0, band.entries as usize);
-            list.clear_buffer_range(&marks, 0, band.marks as usize);
+            let bytes = [band.entries, band.pieces, band.marks];
+            let most = self.pool.apart as usize;
+            let bench = &mut self.stacks.bench;
+            let [entries, pieces, marks] = bench.places(&self.device, self.frame_no, most, bytes, list)?;
+            entries.clear(band.entries, list);
+            marks.clear(band.marks, list);
             let heap = heap.as_ref().unwrap_or(&ready.data);
             let buffers = [
-                BufferBinding::Buffer(&entries),
-                BufferBinding::Buffer(heap),
-                BufferBinding::Buffer(&pieces),
-                BufferBinding::Buffer(&marks),
-                BufferBinding::From(&ready.data, band.at),
+                entries.bind(),
+                BufferBinding::Read(heap, 0),
+                pieces.bind(),
+                marks.bind(),
+                BufferBinding::Read(&ready.data, band.at),
             ];
             let bind = |grid: (u32, u32), group: (u32, u32)| Bindings {
                 buffers: &buffers,
@@ -1402,7 +1379,7 @@ impl Renderer {
             self.bounds.insert(id.clone(), b.map(|v| v as f32));
         }
         let lines = self.heap_lines(&kept, &items, list)?;
-        let free = self.device.memory_state().free() + self.stacks.working();
+        let free = self.device.memory_state().free() + self.stacks.bench.bytes();
         let most = (
             self.device.max_buffer(),
             self.stacks.scratch.min((free / 3).max(LEAST_SCRATCH)),
@@ -1492,7 +1469,8 @@ impl Renderer {
             .collect())
     }
 
-    /// Copies `data` into `buf` from its float4 number `at` on.
+    /// Copies `data` into `buf` from its float4 number `at` on, where nothing
+    /// was since its places were given out.
     fn put_lines(
         &mut self,
         buf: &Buffer,
@@ -1519,7 +1497,7 @@ impl Renderer {
                     buffers: &[
                         BufferBinding::Data(&[0; 16]),
                         BufferBinding::Data(bytes),
-                        BufferBinding::Buffer(buf),
+                        BufferBinding::New(buf),
                     ],
                     grid: Some((part.len() as u32, 1)),
                     threadgroup: Some((64, 1)),
@@ -1537,7 +1515,11 @@ impl Renderer {
         let bytes = (data.len() * 4).next_multiple_of(256);
         let used = match &self.stacks.data {
             Some((_, used, frame)) if *frame == self.frame_no => *used,
-            _ => 0,
+            Some((buf, ..)) => {
+                list.again(buf);
+                0
+            }
+            None => 0,
         };
         // (Data put there earlier in the frame stays in the old buffer, which
         // the list keeps.)

@@ -2,6 +2,7 @@
 //! coverage rasterizer into textures of their own.
 
 use super::*;
+use crate::bench::Place;
 
 /// How many outlines of a node are kept (what it looks like now; color glyphs
 /// look otherwise at other sizes), and how many cuts of one: those of the
@@ -418,22 +419,18 @@ impl Renderer {
         self.pool.lease(&self.device, desc)
     }
 
-    /// The coverage accumulator with room for `planes` of them, cleared
-    /// (grown with room to spare: a replaced buffer also lives until
-    /// in-flight frames finish).
+    /// A place where `planes` of coverage are added up, cleared.
     pub(crate) fn accumulator(
         &mut self,
         rw: usize,
         rh: usize,
         planes: usize,
         list: &mut CommandList,
-    ) -> Result<Buffer, GpuError> {
-        let bytes = (rw + 2) * rh * 4 * planes;
-        if self.acc.as_ref().is_none_or(|b| b.len() < bytes) {
-            self.acc = Some(self.device.create_private_buffer(bytes + bytes / 2)?);
-        }
-        let acc = self.acc.clone().unwrap();
-        list.clear_buffer_range(&acc, 0, bytes);
+    ) -> Result<Place, GpuError> {
+        let bytes = ((rw + 2) * rh * 4 * planes) as u64;
+        let most = self.pool.apart as usize;
+        let [acc] = self.acc.places(&self.device, self.frame_no, most, [bytes], list)?;
+        acc.clear(bytes, list);
         Ok(acc)
     }
 
@@ -473,7 +470,7 @@ impl Renderer {
                 &[],
                 &p,
                 Bindings {
-                    buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(seg_bytes)],
+                    buffers: &[acc.bind(), BufferBinding::Data(seg_bytes)],
                     grid: Some((n as u32, 1)),
                     threadgroup: Some((64, 1)),
                     ..Default::default()
@@ -518,7 +515,7 @@ impl Renderer {
             &[&atlas],
             &p,
             Bindings {
-                buffers: &[BufferBinding::Buffer(&acc), BufferBinding::Data(record_bytes)],
+                buffers: &[acc.bind(), BufferBinding::Data(record_bytes)],
                 grid: Some((256, tex.desc().height)),
                 threadgroup: Some((256, 1)),
                 ..Default::default()

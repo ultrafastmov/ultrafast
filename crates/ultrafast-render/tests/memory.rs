@@ -743,6 +743,9 @@ fn still_layers_are_kept_while_there_is_room() {
 fn still_layers_go_as_the_gpu_fills_up() {
     let d = still_parts();
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    // (What is drawn side by side in memory of its own would let go of that
+    // first, and it would do.)
+    r.set_apart(0);
     let kept = |r: &mut Renderer, from: usize| {
         let pictures: Vec<_> = (from..from + 3)
             .map(|k| r.render_rgba8(&d, 0.5 + k as f64 / 30.0).unwrap().0)
