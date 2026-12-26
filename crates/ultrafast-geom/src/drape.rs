@@ -43,6 +43,8 @@ pub struct Drape {
 
 /// Points a thigh's length of an edge gets.
 const FINE: f64 = 24.0;
+/// How far around the hips, of a thigh's length, it bends there.
+const BENDS: f64 = 0.3;
 const MOST: f64 = 20_000.0;
 
 fn smooth(x: f64) -> f64 {
@@ -50,28 +52,56 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Even steps down a cloth, from a little over the hips on.
+#[derive(Debug, Clone, Copy)]
+struct Steps {
+    from: f64,
+    step: f64,
+    n: usize,
+}
+
+impl Steps {
+    /// `thigh`: how long that is, `deep`: how far down they go at least.
+    fn new(thigh: f64, deep: f64) -> Steps {
+        let (from, step) = (-BENDS * thigh, thigh / 40.0);
+        let n = ((deep - from) / step).ceil().clamp(1.0, 400.0) as usize;
+        Steps { from, step, n }
+    }
+
+    /// How far down they go.
+    fn long(&self) -> f64 {
+        self.from + self.step * self.n as f64
+    }
+
+    /// Past which of them what is `s` px down is, and how far on the way to the
+    /// next.
+    fn past(&self, s: f64) -> (usize, f64) {
+        let x = ((s - self.from) / self.step).max(0.0);
+        let i = (x as usize).min(self.n);
+        (i, x - i as f64)
+    }
+}
+
 /// The way one side of the cloth goes, as a curve from the hips down: places,
 /// and the angle there, at even steps.
 struct Curve {
-    from: f64,
-    step: f64,
+    steps: Steps,
     at: Vec<(Point, f64)>,
     /// 0..1, how much it lies on a leg rather than hangs.
     on: f64,
 }
 
 impl Curve {
-    fn new(d: &Drape, way: [f64; 2], down_to: f64, late: f64, early: f64) -> Curve {
+    fn new(d: &Drape, way: [f64; 2], steps: Steps, late: f64, early: f64) -> Curve {
         // It bends over some of its length at the hips (`late` px lower) and
         // the knees (`early` px sooner); sharply only where it lies on a leg.
         let on = d.sits.max(smooth(way[0].abs() / 1.2));
-        let (b, k) = (0.3 * d.thigh, (0.5 - 0.34 * on) * d.thigh);
+        let (b, k) = (BENDS * d.thigh, (0.5 - 0.34 * on) * d.thigh);
         let knee = d.thigh - early;
         let angle = |s: f64| {
             way[0] * smooth((s - late + b) / (2.0 * b)) + (way[1] - way[0]) * smooth((s - knee + k) / (2.0 * k))
         };
-        let (from, step) = (-b, d.thigh / 40.0);
-        let n = ((down_to - from) / step).ceil().clamp(1.0, 400.0) as usize;
+        let Steps { from, step, n } = steps;
         let mut p = Point::new(d.hip.x, d.hip.y - b);
         let mut at = Vec::with_capacity(n + 1);
         for i in 0..=n {
@@ -81,25 +111,59 @@ impl Curve {
             p += step * Vec2::new(a.sin(), a.cos());
         }
         let on = smooth(way[0].abs() / 1.2);
-        Curve { from, step, at, on }
+        Curve { steps, at, on }
     }
 
-    /// How far down it goes.
-    fn long(&self) -> f64 {
-        self.from + self.step * (self.at.len() - 1) as f64
-    }
-
-    fn at(&self, s: f64) -> (Point, f64) {
-        let x = ((s - self.from) / self.step).max(0.0);
-        let i = (x as usize).min(self.at.len() - 1);
-        let (a, b) = (self.at[i], self.at[(i + 1).min(self.at.len() - 1)]);
-        let f = x - i as f64;
-        if i + 1 >= self.at.len() {
-            let over = f * self.step;
+    /// Where it is, and its angle there: past one of its steps, and so far on the
+    /// way to the next ([`Steps::past`]).
+    fn at(&self, (i, f): (usize, f64)) -> (Point, f64) {
+        let a = self.at[i];
+        let Some(b) = self.at.get(i + 1) else {
+            let over = f * self.steps.step;
             return (a.0 + over * Vec2::new(a.1.sin(), a.1.cos()), a.1);
-        }
+        };
         (a.0.lerp(b.0, f), a.1 + (b.1 - a.1) * f)
     }
+}
+
+/// The lines of cloth, and what is the same of where each of their points goes
+/// whichever way the legs do: worked out once for as long as only these move.
+#[derive(Debug)]
+pub struct Cloth {
+    /// What it was worked out for (see [`Drape::stays`]).
+    of: [u64; 9],
+    lines: Vec<Line>,
+    points: Vec<Hung>,
+    /// Those down to its end, and how far forward it is at its top.
+    steps: Steps,
+    waist: f64,
+}
+
+/// What a path is made of, once it has no curves; the first two have a point.
+#[derive(Debug, Clone, Copy)]
+enum Line {
+    From,
+    To,
+    Close,
+}
+
+/// A point of cloth.
+#[derive(Debug, Clone, Copy)]
+struct Hung {
+    /// As drawn.
+    at: Point,
+    /// Where on both sides' curves it is ([`Steps::past`]); none above them.
+    past: Option<(usize, f64)>,
+    /// 0..1, which side's it is: that of the leg behind, or of the one in front.
+    side: f64,
+    /// How far a leg that lifts all of it moves it, the one in front and the one
+    /// behind.
+    lifts: [f64; 2],
+}
+
+/// `x` px beside a leg is so far around it, `most` px at the most.
+fn close(x: f64, most: f64) -> f64 {
+    x.signum() * most * (1.0 - (-x.abs() / most).exp())
 }
 
 impl Drape {
@@ -166,24 +230,45 @@ impl Drape {
         0.45 * self.thigh * self.falls * self.sits
     }
 
-    /// Where a point of the cloth goes. `waist`: how far forward the cloth is
-    /// at its top.
-    fn moved(&self, p: Point, front: &Curve, back: &Curve, waist: f64) -> Point {
-        let down = p.y - self.hip.y;
-        if down <= front.from {
-            return p;
+    /// The numbers that say what a [`Cloth`] is; the others say which way the legs
+    /// go.
+    fn stays(&self) -> [u64; 9] {
+        let (hip, own) = (self.hip, |v: f64| if self.lap.is_some() { -1.0 } else { v });
+        [
+            hip.x,
+            hip.y,
+            self.thigh,
+            own(self.sits),
+            own(self.half),
+            own(self.thick),
+            own(self.under),
+            own(self.thins),
+            own(self.falls),
+        ]
+        .map(f64::to_bits)
+    }
+
+    /// What of a point of cloth stays, on curves with these `steps`.
+    fn hung(&self, p: Point, steps: &Steps) -> Hung {
+        let (x, down) = (p.x - self.hip.x, p.y - self.hip.y);
+        let mut out = Hung {
+            at: p,
+            past: None,
+            side: 0.0,
+            lifts: [0.0; 2],
+        };
+        if self.lap.is_some() || down <= steps.from {
+            return out;
         }
-        let x = p.x - self.hip.x;
         // Which leg's it is: all of it is one or the other's by the hems.
         let half = self.half + 0.1 * down.max(0.0);
-        let w = smooth((x / half + 1.0) / 2.0);
+        out.side = smooth((x / half + 1.0) / 2.0);
+        out.past = Some(steps.past(down));
         // Around the curve, close to a leg that lifts it.
-        let close = |e: f64, most: f64| e.signum() * most * (1.0 - (-e.abs() / most).exp());
         let t = self.thigh;
-        let around = |curve: &Curve, sat: f64| {
-            let (c, a) = curve.at(down);
-            let past = (down - t) / (curve.long() - t).max(0.2 * t);
-            let thin = 1.0 - (1.0 - self.thins) * smooth(past);
+        let past = (down - t) / (steps.long() - t).max(0.2 * t);
+        let thin = 1.0 - (1.0 - self.thins) * smooth(past);
+        out.lifts = [0.0, self.sits].map(|sat| {
             // (Its seat keeps its width; past a knee it falls.)
             let (most, lies) = match x > 0.0 {
                 true => (
@@ -205,17 +290,31 @@ impl Drape {
             let early = if x > 0.0 { 0.0 } else { self.early() };
             let free = self.falls * smooth((down - 0.95 * t + early) / (0.4 * t)) * if x > 0.0 { 0.4 } else { 0.85 };
             let lies = lies * (1.0 - free);
-            let e = x + (close(x, most * thin) - x) * lies * curve.on.max(sat);
+            (close(x, most * thin) - x) * lies
+        });
+        out
+    }
+
+    /// Where a point of the cloth goes. `waist`: how far forward the cloth is at
+    /// its top.
+    fn moved(&self, h: &Hung, front: &Curve, back: &Curve, waist: f64) -> Point {
+        let p = h.at;
+        let Some(past) = h.past else { return p };
+        let (x, down) = (p.x - self.hip.x, p.y - self.hip.y);
+        let around = |curve: &Curve, lifts: f64, sat: f64| {
+            let (c, a) = curve.at(past);
+            let e = x + lifts * curve.on.max(sat);
             c + e * Vec2::new(a.cos(), -a.sin())
         };
-        let a = around(front, 0.0);
-        let b = around(back, self.sits);
-        let mut q = b.lerp(a, w);
+        let a = around(front, h.lifts[0], 0.0);
+        let b = around(back, h.lifts[1], self.sits);
+        let mut q = b.lerp(a, h.side);
         // (Over a lap, the front of it goes down from the waist until it meets
         // that, and along it: inside the bend it would go up and back into a
         // fold, and show what is behind it there.)
-        let lap = smooth((self.front[0] - 0.6) / 0.5) * (1.0 - smooth((down / t - 0.35) / 0.3));
+        let lap = smooth((self.front[0] - 0.6) / 0.5);
         if x > 0.0 && lap > 0.0 {
+            let lap = lap * (1.0 - smooth((down / self.thigh - 0.35) / 0.3));
             let (sin, cos) = self.front[0].sin_cos();
             let up = Vec2::new(cos, -sin);
             let lies = close(x, (1.35 + 0.3 * self.falls) * self.thick);
@@ -235,15 +334,44 @@ impl Drape {
 
     /// `path`, hanging so.
     pub fn over(&self, path: &BezPath) -> BezPath {
-        let tolerance = (self.thigh / 2000.0).clamp(0.01, 0.25);
+        match Cloth::of(self, path) {
+            Some(cloth) => self.hang(&cloth),
+            None => path.clone(),
+        }
+    }
+
+    /// `cloth`, hanging so: it is for this ([`Cloth::is_for`]).
+    pub fn hang(&self, cloth: &Cloth) -> BezPath {
+        // (A skirt sat in is sat on: its back goes down to the seat first.)
+        let late = (0.3 * self.thigh * self.falls).max(self.under - self.thick) * self.sits;
+        let (front, back) = (
+            Curve::new(self, self.front, cloth.steps, 0.0, 0.0),
+            Curve::new(self, self.back, cloth.steps, late, self.early()),
+        );
+        let mut points = cloth.points.iter().map(|h| match &self.lap {
+            Some(lap) => h.at.lerp(lap.moved(h.at), self.much),
+            None => self.moved(h, &front, &back, cloth.waist),
+        });
+        let mut next = || points.next().expect("a point for each");
+        let lines = cloth.lines.iter().map(|l| match l {
+            Line::From => PathEl::MoveTo(next()),
+            Line::To => PathEl::LineTo(next()),
+            Line::Close => PathEl::ClosePath,
+        });
+        BezPath::from_vec(lines.collect())
+    }
+}
+
+impl Cloth {
+    /// `path` as cloth that `d` hangs; none when it is too large to.
+    pub fn of(d: &Drape, path: &BezPath) -> Option<Cloth> {
+        let tolerance = (d.thigh / 2000.0).clamp(0.01, 0.25);
         // (Its lines are worked with one by one; what draws it says that it is
         // too large.)
-        if crate::geom::fits(path, tolerance, crate::geom::MOST_EDGE).is_err() {
-            return path.clone();
-        }
+        crate::geom::fits(path, tolerance, crate::geom::MOST_EDGE).ok()?;
         let mut lines: Vec<PathEl> = Vec::new();
         kurbo::flatten(path.iter(), tolerance, |el| lines.push(el));
-        let (mut length, mut low, mut high) = (0.0, self.hip.y, self.hip.y);
+        let (mut length, mut low, mut high) = (0.0, d.hip.y, d.hip.y);
         let (mut at, mut start) = (Point::ZERO, Point::ZERO);
         for el in &lines {
             match *el {
@@ -263,56 +391,61 @@ impl Drape {
                 _ => {}
             }
         }
-        let deep = low - self.hip.y + self.thigh / 10.0;
-        // (A skirt sat in is sat on: its back goes down to the seat first.)
-        let late = (0.3 * self.thigh * self.falls).max(self.under - self.thick) * self.sits;
-        let (front, back) = (
-            Curve::new(self, self.front, deep, 0.0, 0.0),
-            Curve::new(self, self.back, deep, late, self.early()),
-        );
+        let steps = Steps::new(d.thigh, low - d.hip.y + d.thigh / 10.0);
         // (Its top: what is above where it starts to bend, or its first bit.)
-        let top = high.max(self.hip.y + front.from) + 0.05 * self.thigh;
+        let top = high.max(d.hip.y + steps.from) + 0.05 * d.thigh;
         let waist = lines.iter().filter_map(|el| match *el {
             PathEl::MoveTo(p) | PathEl::LineTo(p) if p.y <= top => Some(p.x),
             _ => None,
         });
-        let waist = waist.fold(self.hip.x, f64::max);
-        let step = (self.thigh / FINE).max(length / MOST).max(1e-3);
-        let moved = |p: Point| match &self.lap {
-            Some(lap) => p.lerp(lap.moved(p), self.much),
-            None => self.moved(p, &front, &back, waist),
+        let mut out = Cloth {
+            of: d.stays(),
+            lines: Vec::new(),
+            points: Vec::new(),
+            steps,
+            waist: waist.fold(d.hip.x, f64::max),
         };
-        let mut out = BezPath::new();
-        let line = |from: Point, to: Point, out: &mut BezPath| {
+        let step = (d.thigh / FINE).max(length / MOST).max(1e-3);
+        let line = |out: &mut Cloth, from: Point, to: Point| {
             let n = (from.distance(to) / step).ceil().max(1.0) as usize;
             for i in 1..n {
-                out.line_to(moved(from.lerp(to, i as f64 / n as f64)));
+                out.put(d, Line::To, from.lerp(to, i as f64 / n as f64));
             }
             // (There to the last bit: a line that ends where it began has none
             // of no length at all to close it.)
-            out.line_to(moved(to));
+            out.put(d, Line::To, to);
         };
         for el in lines {
             match el {
                 PathEl::MoveTo(p) => {
                     (at, start) = (p, p);
-                    out.move_to(moved(p));
+                    out.put(d, Line::From, p);
                 }
                 PathEl::LineTo(p) => {
-                    line(at, p, &mut out);
+                    line(&mut out, at, p);
                     at = p;
                 }
                 PathEl::ClosePath => {
                     if at != start {
-                        line(at, start, &mut out);
+                        line(&mut out, at, start);
                     }
-                    out.close_path();
+                    out.lines.push(Line::Close);
                     at = start;
                 }
                 _ => {}
             }
         }
-        out
+        Some(out)
+    }
+
+    fn put(&mut self, d: &Drape, line: Line, to: Point) {
+        self.lines.push(line);
+        self.points.push(d.hung(to, &self.steps));
+    }
+
+    /// Whether what is known of it is so for `d`, too.
+    pub fn is_for(&self, d: &Drape) -> bool {
+        self.of == d.stays()
     }
 }
 

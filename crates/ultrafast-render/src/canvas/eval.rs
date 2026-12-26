@@ -1847,7 +1847,7 @@ impl Outline {
             Some(p) => p,
             None => {
                 let size = geom::strike_size(strike);
-                let made = geom::filled_outline(shape, &self.node, fmt, t, size);
+                let made = geom::filled_outline(shape, &self.node, fmt, t, size, self.hangs.as_ref());
                 Arc::new(match made {
                     Err(GeomError::Endless(_)) => return Err(RenderError::Endless(shape.clone())),
                     made => made?,

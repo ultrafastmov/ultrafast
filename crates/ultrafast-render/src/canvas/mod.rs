@@ -354,6 +354,8 @@ pub(crate) struct Outline {
     glyphs: Option<Arc<BezPath>>,
     /// It never changes.
     still: bool,
+    /// What is known of it, if it changes in nothing but how it hangs.
+    hangs: Option<geom::Hanging>,
     stroked: bool,
     kept: Mutex<Kept>,
 }
@@ -1884,6 +1886,7 @@ impl Maker<'_> {
                     node: n.clone(),
                     glyphs: Some(path.clone()),
                     still: true,
+                    hangs: None,
                     stroked: false,
                     kept: Default::default(),
                 }),
@@ -2048,6 +2051,7 @@ fn outline(n: &Arc<Node>) -> Arc<Outline> {
             node: n.clone(),
             glyphs: None,
             still,
+            hangs: geom::Hanging::of(n),
             stroked: n.params.contains_key("stroke"),
             kept: Default::default(),
         })

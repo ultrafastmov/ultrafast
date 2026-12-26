@@ -397,6 +397,7 @@ impl Kept {
                         &doc.format,
                         w.time,
                         geom::strike_size(geom::strike_step(w.level)),
+                        None,
                     );
                     // (Too many lines before any of them is made: the same
                     // answer.)

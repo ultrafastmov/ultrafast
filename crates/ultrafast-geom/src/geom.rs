@@ -6,12 +6,13 @@
 //! of every input (params, transform, time when animated). A static path or
 //! label costs nothing per frame; an animated one re-flattens only.
 
+use crate::drape::{Cloth, Drape};
 use crate::{Affine, GeomError, text};
 use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Shape, Vec2};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use ultrafast_graph::{Format, Node, Nums, Param};
 use unicode_script::{Script, UnicodeScript};
 
@@ -2594,7 +2595,7 @@ pub const STROKE_PARAMS: &[&str] = &["stroke", "join", "cap", "dash", "dash_offs
 const ROUGH: &str = "rough";
 /// The param that holds other states of a path's outline.
 const MIX: &str = "mix";
-/// The hidden param that says how cloth hangs (see [`crate::drape`]).
+/// The hidden param that says how cloth hangs (see [`Drape`]).
 pub const DRAPE: &str = "drape";
 /// Such a path that isn't drawn (its color is clear): only the light sees it.
 pub const UNSEEN: &str = "drape_unseen";
@@ -2819,9 +2820,19 @@ fn path_outline(id: &str, node: &Node, fmt: &Format, t: f64, xf: Affine) -> Resu
 
 /// A path's filled outline in its own space, not yet placed: its stroke's
 /// when it has one, as fine as it needs to be at `scale` device texels per
-/// unit.
-pub fn filled_outline(id: &str, node: &Node, fmt: &Format, t: f64, scale: f64) -> Result<BezPath, GeomError> {
-    let local = local_path(id, node, fmt, t)?;
+/// unit. `hangs`: what is known of it, if only how it hangs changes.
+pub fn filled_outline(
+    id: &str,
+    node: &Node,
+    fmt: &Format,
+    t: f64,
+    scale: f64,
+    hangs: Option<&Hanging>,
+) -> Result<BezPath, GeomError> {
+    let local = match hangs {
+        Some(h) => h.path(id, node, fmt, t)?,
+        None => local_path(id, node, fmt, t)?,
+    };
     Ok(match stroke_style(&Reader { id, node, t })? {
         Some(style) => {
             // (A hundredth of a pixel: what it is made of changes between two
@@ -2968,9 +2979,73 @@ impl Lines {
     }
 }
 
-/// A path's outline in its own space: morphed, trimmed and roughened, not yet
-/// stroked or placed.
+/// A path's outline in its own space: morphed, trimmed, roughened and hung, not
+/// yet stroked or placed.
 pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath, GeomError> {
+    let local = drawn_path(id, node, fmt, t)?;
+    Ok(match drape(node, t) {
+        Some(d) => d.over(&local),
+        None => local,
+    })
+}
+
+/// How a path hangs that is cloth over a figure's legs.
+fn drape(node: &Node, t: f64) -> Option<Drape> {
+    let d = Drape::of(&node.params.get(DRAPE)?.eval(t)?)?;
+    Some(match node.params.contains_key(UNSEEN) {
+        true => d.unseen(),
+        false => d,
+    })
+}
+
+/// What is known of a path whose outline changes in nothing but how it hangs: the
+/// same at all times.
+#[derive(Debug, Default)]
+pub struct Hanging {
+    /// As it is drawn, before it hangs.
+    drawn: OnceLock<BezPath>,
+    /// The cloth it is (none: too large to be), for the drape it had last.
+    cloth: Mutex<Option<Arc<Cloth>>>,
+}
+
+impl Hanging {
+    /// None when it hangs always the same, or more of it changes.
+    pub fn of(node: &Node) -> Option<Hanging> {
+        let drawn = text(node, "d").is_some() && !node.params.contains_key(SHAPE) && !boils(node);
+        let mut changes = outlined_by(node).map(|(k, _)| k.as_str());
+        (drawn && changes.next() == Some(DRAPE) && changes.next().is_none()).then(Default::default)
+    }
+
+    /// Its outline, as [`local_path`] has it.
+    fn path(&self, id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath, GeomError> {
+        let drawn = match self.drawn.get() {
+            Some(d) => d,
+            None => {
+                let drawn = drawn_path(id, node, fmt, t)?;
+                self.drawn.get_or_init(|| drawn)
+            }
+        };
+        let Some(d) = drape(node, t) else {
+            return Ok(drawn.clone());
+        };
+        let last = self.cloth.lock().unwrap().clone();
+        let cloth = match last.filter(|c| c.is_for(&d)) {
+            Some(c) => c,
+            None => {
+                let Some(c) = Cloth::of(&d, drawn) else {
+                    return Ok(drawn.clone());
+                };
+                let c = Arc::new(c);
+                *self.cloth.lock().unwrap() = Some(c.clone());
+                c
+            }
+        };
+        Ok(d.hang(&cloth))
+    }
+}
+
+/// A path's outline as [`local_path`] has it, before it hangs.
+fn drawn_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath, GeomError> {
     let r = Reader { id, node, t };
     let local = match (r.text("d"), r.text("kind")) {
         _ if r.text(SHAPE).is_some() => shape_path(&r, r.text(SHAPE).unwrap_or_default(), fmt)?,
@@ -3046,7 +3121,7 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
         _ => local,
     };
     let local = trim(&local, r.num("trim_start", 0.0), r.num("trim_end", 1.0)).map_err(|_| r.endless())?;
-    let local = match node.params.contains_key(ROUGH) {
+    Ok(match node.params.contains_key(ROUGH) {
         true => {
             let v = r.vecn(ROUGH, &[0.0, 14.0]);
             // (One number is how far; `vecn` would spread it over both.)
@@ -3054,17 +3129,7 @@ pub fn local_path(id: &str, node: &Node, fmt: &Format, t: f64) -> Result<BezPath
             crate::rough::rough(&local, v[0], if one { 14.0 } else { v[1] }, redrawn(node, t))
         }
         false => local,
-    };
-    // Cloth that bends with a figure's legs.
-    if let Some(d) = node
-        .params
-        .get(DRAPE)
-        .and_then(|p| crate::drape::Drape::of(&p.eval(t)?))
-    {
-        let unseen = node.params.contains_key(UNSEEN);
-        return Ok(if unseen { d.unseen() } else { d }.over(&local));
-    }
-    Ok(local)
+    })
 }
 
 /// The variable-font instance for a `text` node: `weight` drives the
@@ -4513,12 +4578,13 @@ fn outlined_by(node: &Node) -> impl Iterator<Item = (&String, &Param)> {
 
 /// Whether a path's outline changes over time, where it is placed aside.
 pub fn outline_changes(node: &Node) -> bool {
-    let boils = node.params.contains_key(ROUGH)
-        && node
-            .params
-            .get("boil")
-            .is_some_and(|p| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|b| *b > 0.0)));
-    boils || outlined_by(node).next().is_some()
+    boils(node) || outlined_by(node).next().is_some()
+}
+
+/// Whether a path's edge is drawn again and again.
+fn boils(node: &Node) -> bool {
+    let often = |p: &Param| p.is_animated() || p.eval(0.0).is_some_and(|v| v.first().is_some_and(|b| *b > 0.0));
+    node.params.contains_key(ROUGH) && node.params.get("boil").is_some_and(often)
 }
 
 /// How far (px, in its own space) the points of a path's outline go between
@@ -4652,6 +4718,97 @@ mod tests {
 
     fn node(json: &str) -> Node {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// Cloth hangs the same whether what is known of it is kept or not, and is worked
+    /// out again only where more of it changes than the way the legs go.
+    #[test]
+    fn kept_cloth_hangs_as_it_would_anew() {
+        let fmt = picture();
+        // The hips, a thigh, both ways of its front and back, how much it is sat on,
+        // half the hips, a leg's thickness, the ground, how much it goes so, falls, and
+        // reaches under.
+        let legs = |a: f64, sits: f64, falls: f64, under: f64| {
+            let [back, x, y] = [-a * 0.7, a.sin() * 0.1, a.cos()];
+            format!(
+                "[1,2,70,{a},{},{back},{},{sits},24,14,{x},{y},150,1,{falls},{under}]",
+                a / 3.0,
+                back - 0.4
+            )
+        };
+        // Seen from the front, over a lap: the knees go apart.
+        let lap = |x: f64| format!("[0,0,-60,12,14,{},40,{},42,5,1,120,118,1,16,0]", -14.0 - x, 14.0 + x);
+        let keys = |v: [String; 4]| {
+            let one = |(k, v): (usize, &String)| format!(r#"{{"t":{k},"v":{v}}}"#);
+            let all: Vec<String> = v.iter().enumerate().map(one).collect();
+            format!(r#""drape":{{"keys":[{}]}}"#, all.join(","))
+        };
+        let walks = [0.0, 0.5, -0.4, 0.9];
+        let skirt = r#""d":"M-20 -10L20 -10Q30 40 34 130L-34 130Q-30 40 -20 -10ZM0 -40L4 -30L-4 -30Z""#;
+        let films = [
+            ("walks", skirt, walks.map(|a| legs(a, 0.0, 0.5, 14.0)), "", 1),
+            (
+                "lies on the ground",
+                skirt,
+                walks.map(|a| legs(a, 0.0, 0.0, -5.0)),
+                "",
+                1,
+            ),
+            (
+                "in the light",
+                skirt,
+                walks.map(|a| legs(a, 0.2, 0.0, 20.0)),
+                r#","drape_unseen":true"#,
+                1,
+            ),
+            ("on a lap", skirt, [0.0, 9.0, 4.0, 20.0].map(lap), "", 1),
+            // (It sits down, then stays so.)
+            (
+                "sits down",
+                skirt,
+                [(0.0, 0.0), (0.8, 0.5), (1.5, 1.0), (1.4, 1.0)].map(|(a, sits)| legs(a, sits, 0.7, 20.0)),
+                "",
+                13,
+            ),
+            (
+                "a stroke",
+                skirt,
+                walks.map(|a| legs(a, 0.0, 0.5, 14.0)),
+                r#","stroke":[1,0,0,1],"stroke_width":3"#,
+                1,
+            ),
+        ];
+        for (name, d, hangs, more, made) in films {
+            let n = node(&format!(r#"{{"op":"path","params":{{{d},{}{more}}}}}"#, keys(hangs)));
+            let kept = Hanging::of(&n).expect(name);
+            let (mut cloths, mut last) = (0, None::<Arc<Cloth>>);
+            let mut ways = std::collections::HashSet::new();
+            for k in 0..=17 {
+                let t = 2.9 * k as f64 / 17.0;
+                let of = |kept: Option<&Hanging>| filled_outline(name, &n, &fmt, t, 2.0, kept).unwrap();
+                let (known, anew) = (of(Some(&kept)), of(None));
+                assert_eq!(known.elements(), anew.elements(), "{name} at {t}");
+                ways.insert(format!("{anew:?}"));
+                let now = kept.cloth.lock().unwrap().clone();
+                cloths += i32::from(!last.iter().zip(&now).any(|(a, b)| Arc::ptr_eq(a, b)));
+                last = now;
+            }
+            assert!(ways.len() > 16, "{name}: {}", ways.len());
+            assert_eq!(cloths, made, "{name}");
+        }
+        // Where the outline itself changes, or none of it does, nothing is kept.
+        let still = legs(0.3, 0.0, 0.5, 14.0);
+        for other in [
+            format!(r#"{skirt},"drape":{still}"#),
+            format!(
+                r#"{skirt},"to":"M0 0L9 9","morph":{{"expr":"t"}},{}"#,
+                keys(walks.map(|a| legs(a, 0.0, 0.5, 14.0)))
+            ),
+            format!(r#""kind":"star",{}"#, keys(walks.map(|a| legs(a, 0.0, 0.5, 14.0)))),
+        ] {
+            let n = node(&format!(r#"{{"op":"path","params":{{{other}}}}}"#));
+            assert!(Hanging::of(&n).is_none(), "{other}");
+        }
     }
 
     /// The other states of an outline add up: a mouth opens while it smiles,
