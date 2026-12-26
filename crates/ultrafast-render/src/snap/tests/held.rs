@@ -1936,6 +1936,85 @@ fn a_part_of_a_thing_knows_when_that_is_mirrored() {
     }
 }
 
+/// A thing knows when a hand has it: the handle of a pail is up then, and on
+/// its way up as the hand gets there; it lies down once that is put down.
+#[test]
+fn a_thing_knows_when_a_hand_has_it() {
+    let mut parts = parts();
+    parts["pail"] = json!({
+        "output": "both", "held": "tool", "params": {"in_hand": 0},
+        "points": {"grip": {"on": "handle", "at": [0, -60], "angle": 0}, "foot": [0, 0]},
+        "nodes": {"c": art(), "bow": art(),
+            "handle": {"op": "transform", "inputs": {"source": "bow"}, "params": {
+                "anchor": [0, -40], "position": [0, -40], "rotation": {"expr": "90 * (1 - $in_hand)"}}},
+            "both": {"op": "over", "inputs": {"bg": "c", "fg": "handle"}}},
+    });
+    let at = |x: f64, y: f64, of: &str| {
+        json!({"op": "transform", "inputs": {"source": of},
+        "params": {"anchor": [0, 0], "position": [x, y]}})
+    };
+    let man = |x: f64, items: Json| json!({"op": "person", "params": {"position": [x, 900]}, "items": items});
+    let doc = film(
+        json!({
+            "p1": {"op": "pail"}, "p2": {"op": "pail"}, "p3": {"op": "pail"}, "p4": {"op": "pail", "params": {"in_hand": 0.5}},
+            "one": at(780.0, 800.0, "p1"), "three": at(200.0, 900.0, "p3"), "four": at(300.0, 900.0, "p4"),
+            "ann": man(700.0, json!([{"do": "pick_up", "what": "one", "at": 1}, {"do": "put_down", "to": [790, 805], "at": 3}])),
+            "bob": {"op": "person", "params": {"position": [1300, 900]}, "inputs": {"holds": "p2"},
+                "timing": {"offset": 1}},
+            "out": {"op": "over", "inputs": ["ann", "bob", "one", "three", "four"]},
+        }),
+        parts,
+    );
+    let said = misses(&doc, Path::new("."));
+    assert!(said.is_empty(), "{said:?}");
+    let flat = laid(&doc);
+    let by = |t: f64| {
+        if (1.0..3.0).contains(&t) {
+            "ann/figure"
+        } else {
+            "one/__held"
+        }
+    };
+    // How far its handle lies down, in the pail: 1 all the way.
+    let lies = |id: &str, by: &str, t: f64| {
+        let of = |what: &str| {
+            let [a, b] = [[0.0, 0.0], [10.0, 0.0]].map(|p| lands_by(&flat, &format!("{id}/{what}"), by, p, t));
+            (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+        };
+        (of("bow") - of("c")).rem_euclid(360.0) / 90.0
+    };
+    for (t, is) in [
+        (0.0, 1.0),
+        (0.69, 1.0),
+        (0.85, 0.5),
+        (1.0, 0.0),
+        (2.0, 0.0),
+        (2.98, 0.0),
+        (3.35, 1.0),
+        (5.0, 1.0),
+    ] {
+        let lies = lies("p1", by(t), t);
+        assert!((lies - is).abs() < 0.05, "{lies} for {is} at {t}");
+    }
+    for t in [1.0, 2.0, 5.0] {
+        assert!(
+            lies("p2", "", t).abs() < 1e-6 && (lies("p3", "", t) - 1.0).abs() < 1e-6,
+            "{t}"
+        );
+        assert!((lies("p4", "", t) - 0.5).abs() < 1e-6, "{t}: told, it is so");
+    }
+    // It is had by the handle, wherever that is, and stands where it stood.
+    let grip = lands_by(&flat, "p1/bow", by(2.0), [0.0, -60.0], 2.0);
+    assert!(far(grip, lands(&flat, "ann/hand", [40.0, -190.0], 2.0)) < 1e-6);
+    assert!(far(lands_by(&flat, "p1/c", by(0.5), [0.0; 2], 0.5), [780.0, 800.0]) < 1e-6);
+    assert!(far(lands_by(&flat, "p1/c", by(4.0), [0.0; 2], 4.0), [790.0, 805.0]) < 1e-6);
+    for k in 30..260 {
+        let foot = |k: usize| lands_by(&flat, "p1/c", by(k as f64 / 60.0), [0.0; 2], k as f64 / 60.0);
+        let step = far(foot(k), foot(k + 1));
+        assert!(step < 25.0, "{step} px at frame {k}");
+    }
+}
+
 #[test]
 fn a_thing_knows_when_it_is_mirrored() {
     let mut parts = parts();

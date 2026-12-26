@@ -2,9 +2,9 @@
 //! shows is stuck to the slot's point ([`given`]), who has a thing in a hand
 //! has the setting for how that is held (`cup_near`) at 1 for as long, and who
 //! wears one has the setting for where (`wears_head`) ([`styles`]). What is
-//! held has settings for how far that turns it (`turned_by`), whether it is
-//! seen mirrored (`mirrored`), and when it is flat how it is turned to who has
-//! it (`side`) ([`turned`]).
+//! held has settings for that (`in_hand`), and for how far that turns it
+//! (`turned_by`), whether it is seen mirrored (`mirrored`), and when it is flat
+//! how it is turned to who has it (`side`) ([`turned`]).
 
 use super::hands;
 use super::places::{Scene, film_time, local};
@@ -46,6 +46,10 @@ const MIRRORED: &str = "mirrored";
 /// The setting of a page or a shield that is how it is turned: 0 it is drawn
 /// flat, 1 as one sees it who stands beside its reader, 2 from behind it.
 const SIDE: &str = "side";
+/// The setting of a part that is 1 while a hand has it by its grip, and on its
+/// way there a little before and after, as the hand's own are: the handle of a
+/// bucket goes up.
+const IN_HAND: &str = "in_hand";
 /// These, as [`Turned`] has them.
 const TOLD: [&str; 3] = [TURNED, MIRRORED, SIDE];
 
@@ -55,6 +59,11 @@ fn told_of(c: &Component, n: Option<&Node>) -> Vec<&'static str> {
     let flat = || c.held.as_deref().is_some_and(|h| used::side(h, false, None).is_some());
     let own = |k: &&str| c.params.contains_key(*k) && !n.is_some_and(|n| n.params.contains_key(*k));
     TOLD.into_iter().filter(|k| own(k) && (*k != SIDE || flat())).collect()
+}
+
+/// Whether a part is told when a hand has it.
+fn knows_hands(c: &Component) -> bool {
+    c.held.is_some() && c.params.contains_key(IN_HAND)
 }
 
 /// Whether a value reads one of the settings `told`.
@@ -96,7 +105,7 @@ pub(super) fn gives(doc: &Document, n: &Node) -> bool {
 /// is seen, of the settings `later` that are told: each instance of a part is
 /// told on its own.
 pub(crate) fn reads_turn(n: &Node, later: &BTreeSet<String>) -> bool {
-    let told = TOLD.into_iter().chain([SCALED]);
+    let told = TOLD.into_iter().chain([SCALED, IN_HAND]);
     let told: Vec<&str> = told.filter(|k| later.contains(*k)).collect();
     !told.is_empty() && reads_told(n, &told)
 }
@@ -129,6 +138,7 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     all.chain(touch.into_iter().flatten().map(String::from))
         .filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
         .chain(told.map(String::from))
+        .chain(doc.components.values().any(knows_hands).then(|| IN_HAND.to_string()))
         .chain(wearing(doc).cloned())
         .chain(size::used_by(doc).then(|| SCALED.to_string()))
         .collect()
@@ -502,14 +512,19 @@ fn part_given<'a>(scene: &'a Scene, g: usize, thing: &str) -> Option<&'a Compone
     }
 }
 
-/// What the settings of figures that hold or wear things are: the component
-/// of each, the setting, and its value.
+/// What the settings of figures that hold or wear things are, and those of the
+/// things they hold: the component of each, the setting, and its value.
 fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param)> {
     let mut all: BTreeMap<(String, String), Vec<(f64, f64)>> = BTreeMap::new();
     for g in 0..scene.graphs.len() {
         for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "snap") {
             for hold in Hold::all(id, n).0 {
-                let told = [style(scene, g, &hold), second(scene, g, &hold), worn(scene, g, &hold)];
+                let told = [
+                    style(scene, g, &hold),
+                    second(scene, g, &hold),
+                    worn(scene, g, &hold),
+                    had(scene, g, &hold),
+                ];
                 for (component, names, span) in told.into_iter().flatten() {
                     let has = |k: &String| later.contains(k) && scene.doc.components[&component].params.contains_key(k);
                     for name in names.into_iter().filter(has) {
@@ -550,8 +565,8 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
         .collect()
 }
 
-/// Settings a hold gives a figure: its component, their names, and from when
-/// until when, on that component's clock.
+/// Settings a hold gives a figure, or what that has: its component, their names,
+/// and from when until when, on that component's clock.
 type Given = (String, Vec<String>, (f64, f64));
 
 /// Those of who holds by it.
@@ -606,6 +621,15 @@ fn worn(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
     }
     let (component, span) = on_its_clock(scene, g, hold, scene.inside(k, &on.node)?)?;
     Some((component, vec![format!("{WEARS}{place}")], span))
+}
+
+/// That of a thing a hand has by it.
+fn had(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
+    style(scene, g, hold)?;
+    let (at, thing) = scene.moved(g, &hold.what).ok()?;
+    let (_, own) = instance(scene, at, &thing.node)?;
+    let (component, span) = on_its_clock(scene, g, hold, own)?;
+    Some((component, vec![IN_HAND.into()], span))
 }
 
 /// The component of graph `own`, and from when until when a hold of graph `g`
