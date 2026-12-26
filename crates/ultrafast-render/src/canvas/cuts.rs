@@ -235,9 +235,17 @@ pub(super) fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2], marg
         }
     };
     let [mx, my] = cut.lines.middle;
-    let seen = |k: usize| {
-        let Some(b) = cut.boxes.get(k / BLOCK) else {
-            return true;
+    // (None of it is where it counts: all it has on the left goes down as far as
+    // up.)
+    let all = bounds_of(cut, m);
+    let apart = all[0] > hi[0] || all[1] > hi[1] || all[2] < lo[0] || all[3] < lo[1];
+    let seen = |block: usize| {
+        let b = match cut.boxes.get(block) {
+            Some(b) => *b,
+            None => {
+                let [x0, y0, x1, y1] = cut.blocks[block].map(f64::from);
+                [mx + x0, my + y0, mx + x1, my + y1]
+            }
         };
         let mid = |i: usize| (b[i] + b[i + 2]) / 2.0;
         let half = |i: usize| (b[i + 2] - b[i]) / 2.0;
@@ -246,15 +254,10 @@ pub(super) fn near(cut: &Cut, m: &Affine, origin: [i64; 2], size: [u32; 2], marg
         let more = 1.0 + 1e-9 * r.iter().fold(0.0, |a: f64, v| a.max(v.abs()));
         r[1] <= hi[1] + more && r[3] >= lo[1] - more && r[0] <= hi[0] + more
     };
-    let mut shows = true;
-    for (k, l) in cut.lines.lines.iter().enumerate() {
-        // (Many at once are nowhere near it.)
-        if k % BLOCK == 0 {
-            shows = seen(k);
-        }
-        if !shows {
-            continue;
-        }
+    // (Many at once are nowhere near it.)
+    let blocks = (0..cut.blocks.len()).filter(|b| !apart && seen(*b));
+    let some = blocks.flat_map(|b| (b * BLOCK..).zip(cut.lines.lines[b * BLOCK..].iter().take(BLOCK)));
+    for (k, l) in some {
         let (a, b) = match cut.lines.exact.get(k) {
             Some([p, q]) => (m.apply(p.x, p.y), m.apply(q.x, q.y)),
             None => {
@@ -323,6 +326,71 @@ mod tests {
         let [x, y] = c.lines.middle;
         let at = |l: &[f32; 4]| [x + l[0] as f64, y + l[1] as f64, x + l[2] as f64, y + l[3] as f64];
         c.lines.lines.iter().map(at).collect()
+    }
+
+    /// How often lines (where `corners` has them) go around a point.
+    fn winds(lines: &[[f64; 4]], [x, y]: [f64; 2]) -> i32 {
+        lines
+            .iter()
+            .filter(|[x0, y0, x1, y1]| (*y0 <= y) != (*y1 <= y) && x0 + (y - y0) / (y1 - y0) * (x1 - x0) < x)
+            .map(|[_, y0, _, y1]| if y1 > y0 { 1 } else { -1 })
+            .sum()
+    }
+
+    /// The lines of an outline near a picture fill it as all of them do, wherever
+    /// it is and however many of them are passed over at once.
+    #[test]
+    fn the_lines_near_a_picture_fill_it_as_all_do() {
+        // Rings and a star, of several thousand lines, kept as they are drawn
+        // smaller and exactly, and one that is a part of the way to another.
+        let ring = |r: f64, n: usize, wave: f64| {
+            let at = |k: usize| {
+                let a = std::f64::consts::TAU * k as f64 / n as f64;
+                let r = r * (1.0 + wave * (9.0 * a).sin());
+                format!("{:.4} {:.4}", r * a.cos(), r * a.sin())
+            };
+            let all: Vec<String> = (0..n).map(at).collect();
+            format!("M{}Z", all.join("L"))
+        };
+        let d = [ring(400.0, 3000, 0.3), ring(220.0, 1500, 0.0), ring(90.0, 700, 0.5)].concat();
+        let path = kurbo::BezPath::from_svg(&d).unwrap();
+        let small = Cut::new(geom::cut(&path, 1.0, geom::MOST_EVER, EXACT), false);
+        let exact = Cut::new(geom::cut(&path, 1000.0, geom::MOST_EVER, EXACT), false);
+        assert!(small.boxes.is_empty() && !exact.boxes.is_empty());
+        let (origin, size) = ([-20i64, 10], [320u32, 180]);
+        let (mut seen, mut nothing) = (0, 0);
+        for cut in [&small, &exact, &between(&small, &small, 0.4)] {
+            for scale in [0.4, 3.0, 40.0, 900.0] {
+                for k in 0..60 {
+                    // Somewhere on it, or far from it, at the picture's middle.
+                    let a = k as f64 * 0.71;
+                    let from = [0.0, 88.0, 219.0, 230.0, 390.0, 900.0][k % 6];
+                    let turn = Affine::rotate(k as f64 * 13.0).mul(Affine::scale(scale, scale * 0.8));
+                    let (x, y) = turn.apply(from * a.cos(), from * a.sin());
+                    let m = Affine::translate(140.0 - x, 100.0 - y).mul(turn);
+                    let put = |l: &[f64; 4]| {
+                        let ((x0, y0), (x1, y1)) = (m.apply(l[0], l[1]), m.apply(l[2], l[3]));
+                        [x0, y0, x1, y1]
+                    };
+                    let all: Vec<[f64; 4]> = corners(cut).iter().map(put).collect();
+                    let some = near(cut, &m, origin, size, 0.0);
+                    let few = corners(&some);
+                    for p in 0..40 {
+                        let p = [
+                            origin[0] as f64 + (p * 37 % 320) as f64 + 0.37,
+                            origin[1] as f64 + (p * 71 % 180) as f64 + 0.61,
+                        ];
+                        assert_eq!(winds(&few, p), winds(&all, p), "at {p:?}, {scale} times, {k}");
+                    }
+                    let b = bounds_of(cut, &m);
+                    let apart = b[0] > 400.0 || b[2] < -100.0 || b[1] > 300.0 || b[3] < -100.0;
+                    assert!(!apart || few.is_empty(), "{} lines of nothing", few.len());
+                    nothing += usize::from(apart);
+                    seen += usize::from(!few.is_empty());
+                }
+            }
+        }
+        assert!(seen > 200 && nothing > 40, "{seen} seen, {nothing} not");
     }
 
     #[test]
