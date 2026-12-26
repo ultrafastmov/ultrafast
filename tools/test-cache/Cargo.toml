@@ -1,7 +1,8 @@
 [package]
 name = "ultrafast-test-cache"
 description = "Gives ultrafast's tests a cache folder of their own"
-version.workspace = true
+# (Never released: a version of its own, which a release leaves as it is.)
+version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
