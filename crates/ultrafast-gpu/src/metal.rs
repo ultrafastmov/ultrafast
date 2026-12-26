@@ -308,9 +308,10 @@ impl Device {
         self.fork()
     }
 
-    /// The most bytes of one buffer a kernel can read (every Mac has more).
+    /// The most bytes of one buffer a kernel can read: all that Metal makes in
+    /// one piece (gigabytes, on Apple's own), as far as 32 bits count.
     pub fn max_buffer(&self) -> u64 {
-        256 << 20
+        (self.inner.device.maxBufferLength() as u64).min(u32::MAX as u64)
     }
 
     /// GPU memory this device has allocated.
