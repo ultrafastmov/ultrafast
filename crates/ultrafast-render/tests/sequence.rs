@@ -5,7 +5,7 @@ ultrafast_test_cache::own!();
 use serde_json::{Value, json};
 use ultrafast_gpu::Device;
 use ultrafast_graph::Document;
-use ultrafast_render::Renderer;
+use ultrafast_render::{Found, Renderer};
 
 const W: usize = 64;
 const H: usize = 64;
@@ -226,4 +226,57 @@ fn a_long_film_shows_every_shot_a_window_at_a_time() {
         "{planned} {}",
         r.plan().unwrap().nodes.len()
     );
+}
+
+/// A long film is looked through to its end: what is stretched in any shot is said,
+/// in the film's order, and that one of them can't be drawn. What is drawn next is as
+/// if nobody had looked.
+#[test]
+fn a_long_film_is_checked_to_its_end() {
+    let film = |last: Value| {
+        let mut nodes = json!({
+            "word": {"op": "text", "params": {"text": "Aa", "size": 20}},
+            "look": {"op": "shader", "inputs": {"in0": "word"},
+                "params": {"code": "float4 shade(float2 pos, float px) { return input(0, pos); }"}},
+            "red": {"op": "solid", "params": {"color": "#ff0000"}}, "last": last});
+        let mut items = Vec::new();
+        // (A shot of 9 s each: some show in two windows.)
+        for k in 0..12 {
+            let source = match k {
+                3 | 7 | 10 => format!("cam{k}"),
+                11 => "last".into(),
+                _ => "red".into(),
+            };
+            items.push(json!({"id": format!("s{k}"), "source": source, "start": 9 * k}));
+            nodes[format!("cam{k}")] = json!({"op": "transform", "inputs": {"source": "look"},
+                "params": {"scale": {"keys": [[0, 1], [4, 3 + k]]}}});
+        }
+        nodes["film"] = json!({"op": "sequence", "items": items});
+        let text = json!({"version": 1, "format": {"width": W, "height": H, "fps": 30, "duration": 108},
+            "output": "film", "nodes": nodes});
+        Document::from_json(&text.to_string()).unwrap()
+    };
+    let named = ["cam3", "cam7", "cam10"];
+    let d = film(json!({"op": "solid", "params": {"color": "#0000ff"}}));
+    let mut r = renderer();
+    let (found, drawn) = r.check(&d);
+    drawn.unwrap();
+    let nodes = |f: &Found| -> Vec<String> { f.stretched.iter().map(|(n, _)| n.clone()).collect() };
+    assert_eq!(nodes(&found).len(), named.len(), "{found:?}");
+    assert!(
+        nodes(&found).iter().zip(named).all(|(n, c)| n.ends_with(c)),
+        "{found:?}"
+    );
+    assert_eq!(r.look_through(&d), found);
+    for frame in [30, 9 * 3 * 30 + 45, 107 * 30] {
+        assert_eq!(
+            draw(&mut r, &d, frame),
+            draw(&mut renderer(), &d, frame),
+            "frame {frame}"
+        );
+    }
+    // The last shot has nothing to draw it.
+    let (same, drawn) = r.check(&film(json!({"op": "blot"})));
+    assert!(drawn.unwrap_err().to_string().contains("blot"));
+    assert_eq!(same, found);
 }

@@ -14,8 +14,32 @@ pub(crate) struct Expander<'a> {
     pub fonts: &'a mut geom::Fonts,
     pub kept: &'a mut Kept,
     pub diagnostics: &'a mut Vec<Diagnostic>,
-    /// What is stuck is asked for, though nothing may be.
-    pub inspect: bool,
+    /// What is found wrong with it, when that is looked for.
+    pub found: Option<&'a mut Found>,
+}
+
+/// What is wrong with a document that shows as it is laid out, without a picture.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Found {
+    /// What should touch and doesn't, and what is wrong with what is stuck.
+    pub misses: Vec<snap::Problem>,
+    /// What its transforms stretch rather than draw moved, as (node, message).
+    pub stretched: Vec<(NodeId, String)>,
+}
+
+impl Found {
+    /// With what is `more`, each once.
+    pub(crate) fn add(&mut self, more: Found) {
+        fn new<T: PartialEq>(all: &mut Vec<T>, more: Vec<T>) {
+            for x in more {
+                if !all.contains(&x) {
+                    all.push(x);
+                }
+            }
+        }
+        new(&mut self.misses, more.misses);
+        new(&mut self.stretched, more.stretched);
+    }
 }
 
 /// What is kept from one document to the next.
@@ -289,10 +313,13 @@ impl Renderer {
         }
         let whole = self.whole;
         let mut said = Vec::new();
+        // (What is found is the same whichever way the layers are drawn.)
+        let mut found = self.found.as_ref().filter(|_| !whole).map(|_| Found::default());
         let layouts = self.layouts.clone();
         let mut make = || {
             let mut x = self.expander();
             x.diagnostics = &mut said;
+            x.found = found.as_mut();
             lay_out(x, doc, whole)
         };
         let made = match layouts {
@@ -303,18 +330,28 @@ impl Renderer {
             Ok(l) => l,
             Err(e) => {
                 said.into_iter().for_each(|d| self.diagnose(&d.node, d.message));
+                self.finds(found.unwrap_or_default());
                 return Err(e);
             }
         };
         for d in &l.said {
             self.diagnose(&d.node, d.message.clone());
         }
+        self.finds(l.found.clone());
         self.set_text(&l);
         self.canvases.forget();
         self.canvases.list = l.canvases.clone();
         let flat = l.flat.clone();
         self.laid = Some((key, l));
         Ok(flat)
+    }
+
+    /// More that is wrong with what is looked through now (see
+    /// [`Renderer::check`]).
+    fn finds(&mut self, more: Found) {
+        if let Some(all) = &mut self.found {
+            all.add(more);
+        }
     }
 
     /// Text is set from here on as `l` sets it.
@@ -342,7 +379,7 @@ impl Renderer {
             fonts: &mut self.fonts,
             kept: &mut self.kept,
             diagnostics: &mut self.diagnostics,
-            inspect: false,
+            found: None,
         }
     }
 }
@@ -357,6 +394,7 @@ pub(crate) fn lay_out(mut x: Expander, doc: &Document, whole: bool) -> Result<La
         words: x.fonts.own(),
         fonts: x.fonts.named().clone(),
         said: std::mem::take(x.diagnostics),
+        found: x.found.map(std::mem::take).unwrap_or_default(),
     })
 }
 
@@ -397,7 +435,7 @@ pub fn laid_out_nodes(doc: &Document, base_dir: &Path) -> Result<usize, RenderEr
         fonts: &mut fonts,
         kept: &mut kept,
         diagnostics: &mut diagnostics,
-        inspect: false,
+        found: None,
     };
     x.moved(doc, false).map(|f| f.0.doc.nodes.len())
 }
@@ -431,6 +469,9 @@ impl Expander<'_> {
             ultrafast_gpu::may_go_on()?;
             return Err(RenderError::Setup("transforms were not pushed down".into()));
         }
+        if let Some(found) = &mut self.found {
+            found.stretched = pushdown::notes(&f);
+        }
         Ok((f, made))
     }
 
@@ -439,6 +480,8 @@ impl Expander<'_> {
     /// is stuck in it.
     pub fn laid_out(&mut self, doc: &Document) -> Result<(ultrafast_graph::Flat, Option<snap::Holds>), RenderError> {
         let mut doc = doc;
+        // Whether what should touch in it is looked at.
+        let looks = self.found.is_some() && snap::wanted(doc);
         // (A document that came with no file of its own.)
         let read;
         if doc.uses_packs() && !doc.packs_read() {
@@ -530,37 +573,61 @@ impl Expander<'_> {
             own = Some(d);
         }
         let doc = own.as_ref().unwrap_or(doc);
-        let (mut f, mut holds) = self.placed(doc, written)?;
+        let (mut f, mut holds) = self.placed(doc, written, looks)?;
         // Who was to go where there is nothing does without.
         if let Some(d) = holds.as_ref().and_then(|h| h.without_lost(doc)) {
             let said = holds.map(|h| h.problems).unwrap_or_default();
-            (f, holds) = self.placed(&d, written)?;
+            (f, holds) = self.placed(&d, written, looks)?;
             if let Some(h) = &mut holds {
                 h.problems.splice(0..0, said);
             }
         }
-        if instances::used_by(&f.doc) {
-            let problems = instances::attach(&mut f, self.fonts, self.base_dir);
-            self.report(problems);
+        // Things are looked at in the film's own layers, before they go into the
+        // slots of figures.
+        let looked = holds.as_ref().filter(|_| looks);
+        let mut misses = None;
+        if let Some(h) = looked.filter(|h| h.fills_slots()) {
+            let mut before = f.clone();
+            self.attached(&mut before);
+            misses = Some(h.misses(&before));
+            snap::in_slots(&mut f, h);
         }
-        if flat3d::fronts(&f.doc) {
-            flat3d::attach(&mut f, self.fonts, self.base_dir);
-        }
+        let problems = self.attached(&mut f);
+        self.report(problems);
+        let misses = misses.or_else(|| looked.map(|h| h.misses(&f)));
         ultrafast_gpu::may_go_on()?;
+        if let Some((found, misses)) = self.found.as_mut().zip(misses) {
+            found.misses = misses;
+        }
         Ok((f, holds))
     }
 
+    /// Finds what copies of a layer and what stands before a pinned one are drawn
+    /// as. Returns what is wrong, by node.
+    fn attached(&mut self, f: &mut ultrafast_graph::Flat) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        if instances::used_by(&f.doc) {
+            problems = instances::attach(f, self.fonts, self.base_dir);
+        }
+        if flat3d::fronts(&f.doc) {
+            flat3d::attach(f, self.fonts, self.base_dir);
+        }
+        problems
+    }
+
     /// A document whose things are named, with all in it laid out and where
-    /// what is stuck to other things is.
+    /// what is stuck to other things is. `looks`: that is looked at next, though
+    /// nothing may be stuck; nothing is in a figure's slot yet.
     fn placed(
         &mut self,
         doc: &Document,
         written: &Document,
+        looks: bool,
     ) -> Result<(ultrafast_graph::Flat, Option<snap::Holds>), RenderError> {
         let mut own = None;
         // What is stuck to other things gets numbers to be.
         let mut holds = None;
-        if let Some((next, h)) = snap::prepare(doc, written, self.inspect) {
+        if let Some((next, h)) = snap::prepare(doc, written, looks) {
             own = Some(next);
             holds = Some(h);
         }
@@ -584,7 +651,7 @@ impl Expander<'_> {
             fonts: self.fonts,
             kept: self.kept,
             diagnostics: &mut Vec::new(),
-            inspect: false,
+            found: None,
         };
         let flat = around.spread(&doc);
         flat.map(|f| snap::size::Sizes::of(doc, &f)).unwrap_or_default()

@@ -1,11 +1,13 @@
 //! A film laid out once for all who draw it: the workers of an export draw
 //! other frames of the same shots. And ahead of them: the shots each will
-//! draw next are laid out while it draws those before them.
+//! draw next are laid out while it draws those before them. And a film looked
+//! through for what is wrong with it.
 
-use crate::expand::{Expander, Kept, lay_out, needs_flat, uses_op};
-use crate::{Diagnostic, RenderError, WINDOW, canvas, geom};
+use crate::expand::{Expander, Found, Kept, lay_out, needs_flat, uses_op};
+use crate::{Diagnostic, RenderError, Renderer, WINDOW, canvas, geom, windows};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use ultrafast_graph::{Document, Flat};
@@ -21,6 +23,8 @@ pub(crate) struct Laid {
     pub fonts: Arc<Vec<String>>,
     /// What was found wrong with it.
     pub said: Vec<Diagnostic>,
+    /// And what was looked for in it.
+    pub found: Found,
 }
 
 /// Shots of a long film (see [`crate::Renderer::window_at`]): the film they
@@ -71,6 +75,8 @@ pub struct Layouts {
     /// The windows somebody will come to, by when they begin.
     soon: Mutex<VecDeque<f64>>,
     changed: Condvar,
+    /// What is laid out ahead is looked through ([`Laid::found`]).
+    looks: bool,
 }
 
 impl std::fmt::Debug for Layouts {
@@ -102,6 +108,12 @@ impl Layouts {
             w += WINDOW;
         }
         then.map(window_of).into_iter().for_each(add);
+    }
+
+    /// Somebody will come to the window that begins at `from`.
+    fn come_to(&self, from: f64) {
+        lock(&self.soon).push_back(from);
+        self.changed.notify_one();
     }
 
     /// The shots of `doc` from the time `from` on, for a renderer that begins
@@ -153,18 +165,185 @@ impl Layouts {
             if !needs_flat(film) || uses_op(film, &["clip_camera"]) {
                 continue;
             }
-            let mut said = Vec::new();
+            let (mut said, mut found) = (Vec::new(), Found::default());
             let x = Expander {
                 device: None,
                 base_dir,
                 fonts: &mut fonts,
                 kept: &mut kept,
                 diagnostics: &mut said,
-                inspect: false,
+                found: self.looks.then_some(&mut found),
             };
             // (What can't be laid out says so to the one that draws it.)
             let _ = self.laid.get((which(film), false), true, || lay_out(x, film, false));
         }
+    }
+}
+
+/// How many windows of a film that is looked through are laid out side by side.
+/// (One of many figures takes 2.5 GB meanwhile.)
+fn side_by_side() -> usize {
+    const MOST: usize = 4;
+    const EACH: u64 = 4 << 30;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let free = ultrafast_gpu::host_memory().map_or(0, |m| m.free);
+    let free = match ultrafast_gpu::memory_limit() {
+        Some((held, most)) => free.min(most.saturating_sub(held)),
+        None => free,
+    };
+    usize::try_from(free / EACH)
+        .unwrap_or(MOST)
+        .min(cores / 2)
+        .clamp(1, MOST)
+}
+
+/// The windows of `doc`, by when they begin: one if `whole`, all of it.
+fn starts(doc: &Document, whole: bool) -> Vec<f64> {
+    windows(doc).take(if whole { 1 } else { usize::MAX }).collect()
+}
+
+/// What should touch in `doc` and doesn't, and what is wrong with what is stuck:
+/// that needs no GPU. (What can't be laid out says so where it is drawn.) `base`:
+/// where its files are.
+pub(crate) fn look_through(doc: &Document, base: &Path) -> Found {
+    let starts = starts(doc, Shots::of(doc, 0.0).doc.is_none());
+    let (next, all) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let some = || {
+        let (mut fonts, mut kept) = (geom::Fonts::new(), Kept::default());
+        while let Some(&from) = starts.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let shots = Shots::of(doc, from);
+            let mut found = Found::default();
+            let mut x = Expander {
+                device: None,
+                base_dir: base,
+                fonts: &mut fonts,
+                kept: &mut kept,
+                diagnostics: &mut Vec::new(),
+                found: Some(&mut found),
+            };
+            let _ = x.laid_out(shots.doc.as_deref().unwrap_or(doc));
+            lock(&all).push((from, shots.doc.is_none(), found));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..side_by_side().min(starts.len()) {
+            s.spawn(some);
+        }
+        some();
+    });
+    let mut all = std::mem::take(&mut *lock(&all));
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut found = Found::default();
+    for (_, whole, more) in all {
+        found.add(more);
+        // (One that leaves nothing out is the whole film.)
+        if whole {
+            break;
+        }
+    }
+    found
+}
+
+impl Renderer {
+    /// What is wrong with `doc`, and an error if it can't be drawn. Its first frame
+    /// is, small (its long side at most 320 px) and without motion blur: everything
+    /// a document can get wrong shows (nodes that don't plan, shaders that don't
+    /// compile, missing files), for a hundredth of the GPU memory of a 4K frame. A
+    /// long film's other shots are planned.
+    pub fn check(&mut self, doc: &Document) -> (Found, Result<(), RenderError>) {
+        const SIDE: f64 = 320.0;
+        let (w, h) = (doc.format.width as f64, doc.format.height as f64);
+        let k = (SIDE / w.max(h)).min(1.0);
+        let size = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
+        let (own, off) = (self.out_size.replace(size), std::mem::replace(&mut self.mb_off, true));
+        // Layers faded out at first are drawn too: their mistakes show.
+        let skip = std::mem::replace(&mut self.no_skip, true);
+        let mut drawn = Ok(());
+        let mut said = None;
+        let found = self.through(doc, |r, film, first| {
+            if drawn.is_err() {
+                return;
+            }
+            drawn = match first {
+                true => r
+                    .submit_frame(doc, 0.0, false)
+                    .and_then(|(sub, _)| sub.wait().map_err(Into::into))
+                    .map(|_| ()),
+                false => r.prepare(film),
+            };
+            // (Of what comes after it only this is asked.)
+            said = drawn.is_err().then(|| r.diagnostics.clone());
+        });
+        if let Some(said) = said {
+            self.diagnostics = said;
+        }
+        self.out_size = own;
+        self.mb_off = off;
+        self.no_skip = skip;
+        (found, drawn)
+    }
+
+    /// What is wrong with `doc` that shows without a picture. (Nothing is kept of
+    /// it.)
+    pub fn look_through(&mut self, doc: &Document) -> Found {
+        let found = self.through(doc, |_, _, _| {});
+        self.release_document();
+        found
+    }
+
+    /// Lays `doc` out a window at a time, looks through it, and does `each` with the
+    /// film of every window (and whether it is the first). The next ones are laid
+    /// out meanwhile.
+    fn through(&mut self, doc: &Document, mut each: impl FnMut(&mut Self, &Document, bool)) -> Found {
+        let all = Arc::new(Layouts {
+            looks: true,
+            ..Default::default()
+        });
+        let own = self.layouts.replace(all.clone());
+        (self.laid, self.window) = (None, None);
+        self.found = Some(Found::default());
+        let (base, named) = (self.base_dir.clone(), self.doc_fonts.clone());
+        let starts = starts(doc, self.window_at(doc, 0.0).is_none());
+        let ahead = match starts.len() {
+            1 => 0,
+            n => side_by_side().min(n - 1),
+        };
+        let ends = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // (Also when what is done here falls over.)
+            struct End<'a>(&'a AtomicBool);
+            impl Drop for End<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _end = End(&ends);
+            let mut next = starts[1..].iter();
+            next.by_ref().take(ahead).for_each(|&from| all.come_to(from));
+            for _ in 0..ahead {
+                s.spawn(|| {
+                    let goes_on = || !ends.load(Ordering::Relaxed);
+                    let ahead = || all.ahead(doc, &base, &named, goes_on);
+                    // (Whoever comes to what this fell over says why.)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ahead));
+                });
+            }
+            for (k, &from) in starts.iter().enumerate() {
+                if let Some(&from) = (k > 0).then(|| next.next()).flatten() {
+                    all.come_to(from);
+                }
+                let window = self.window_at(doc, from);
+                let film = window.as_deref().unwrap_or(doc);
+                each(self, film, k == 0);
+                // (Not every film has to be laid out to be drawn.)
+                let _ = self.flattened(film);
+                if window.is_none() {
+                    break;
+                }
+            }
+        });
+        self.layouts = own;
+        self.found.take().unwrap_or_default()
     }
 }
 

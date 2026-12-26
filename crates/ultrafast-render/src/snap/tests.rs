@@ -2,6 +2,7 @@
 //! lands is worked out here from the transforms that are drawn, on their own.
 
 mod apart;
+mod found;
 mod held;
 mod size;
 mod trips;
@@ -18,8 +19,9 @@ fn film(nodes: Json, components: Json) -> Document {
     Document::from_json(&text.to_string()).unwrap()
 }
 
-/// Laid out, with everything that was wrong.
-fn lay(doc: &Document) -> (Flat, Vec<String>) {
+/// Laid out, with everything that was wrong; what should touch in it is looked at
+/// for `found`.
+fn lay_for(found: Option<&mut crate::Found>, doc: &Document) -> (Flat, Vec<String>) {
     let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
     let mut x = crate::expand::Expander {
         device: None,
@@ -27,11 +29,44 @@ fn lay(doc: &Document) -> (Flat, Vec<String>) {
         fonts: &mut fonts,
         kept: &mut kept,
         diagnostics: &mut diagnostics,
-        inspect: false,
+        found,
     };
     let (flat, _) = x.laid_out(doc).unwrap();
     let bad = diagnostics.iter().map(|d| format!("{}: {}", d.node, d.message));
     (flat, bad.collect())
+}
+
+/// Laid out, with everything that was wrong: the same whether what should touch in
+/// it is looked at or not.
+fn lay(doc: &Document) -> (Flat, Vec<String>) {
+    let (flat, bad) = lay_for(None, doc);
+    let (looked, same) = lay_for(Some(&mut Default::default()), doc);
+    assert_eq!(same, bad);
+    let (looked, not) = (told(&looked), told(&flat));
+    assert_eq!(looked.len(), not.len());
+    looked.iter().zip(&not).for_each(|(a, b)| assert_eq!(a, b));
+    (flat, bad)
+}
+
+/// Every node of a film laid out and when it shows, with numbers as what they are
+/// every half second.
+fn told(flat: &Flat) -> Vec<String> {
+    let told = |params: &BTreeMap<String, Param>| {
+        let one = |(k, p): (&String, &Param)| match p.eval(0.0) {
+            Some(_) => format!(
+                "{k}: {:?}",
+                (0..=12).map(|t| p.eval(t as f64 / 2.0)).collect::<Vec<_>>()
+            ),
+            None => format!("{k}: {p:?}"),
+        };
+        params.iter().map(one).collect::<Vec<_>>().join(", ")
+    };
+    let nodes = flat.doc.nodes.iter().map(|(id, n)| {
+        let items = n.items.iter().map(|i| format!("{:?} {}", i.source, told(&i.params)));
+        let (items, shows) = (items.collect::<Vec<_>>(), flat.chains.get(id));
+        format!("{id}: {} {:?} {} {items:?} {shows:?}", n.op, n.inputs, told(&n.params))
+    });
+    nodes.collect()
 }
 
 fn laid(doc: &Document) -> Flat {
@@ -1576,7 +1611,9 @@ fn a_ring_is_named_and_stops() {
         ),
         json!({}),
     );
-    let flat = laid(&film(nodes, json!({})));
+    // (Where they are depends on which is asked for first.)
+    let (flat, bad) = lay_for(None, &film(nodes, json!({})));
+    assert!(bad.is_empty(), "{bad:?}");
     let cup = lands(&flat, "cup", [0.0, 0.0], 1.0);
     assert!(cup[0].is_finite() && cup[1].is_finite());
 }
@@ -2172,17 +2209,14 @@ fn a_figure_stands_the_same_without_what_it_takes_in_another_shot() {
                     fonts: &mut fonts,
                     kept: &mut kept,
                     diagnostics: &mut diagnostics,
-                    inspect: true,
+                    found: Some(&mut Default::default()),
                 };
                 x.laid_out(&doc).unwrap()
             };
             // (Every number is known: one that isn't is worked out again for
             // each bone.)
-            let known = holds
-                .unwrap()
-                .movers
-                .iter()
-                .all(|m| m.numbers.cell.solved.get().is_some());
+            let movers = holds.iter().flat_map(|h| &h.movers);
+            let known = { movers }.all(|m| m.numbers.cell.solved.get().is_some());
             (flat, known)
         };
         let (dot, bone) = match part {

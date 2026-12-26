@@ -187,12 +187,17 @@ impl<'a> Eyes<'a> {
             .filter(|i| i.severity != "info")
             .map(|i| Wrong::new(i.severity, &i.node, &i.message))
             .collect();
-        // What should touch and doesn't, as `uf check` says it (worked out without drawing).
+        // What should touch and doesn't, and what is stretched, as `uf check` says it
+        // (worked out without drawing).
+        let found = r.look_through(doc);
         wrong.extend(
-            ultrafast_render::snap::misses(doc, &base)
-                .into_iter()
+            found
+                .misses
+                .iter()
                 .map(|p| Wrong::new(p.severity(), &p.node, &p.message)),
         );
+        let stretched = found.stretched.iter();
+        wrong.extend(stretched.map(|(node, message)| Wrong::new("warning", node, message)));
         let mut shots = scenes(doc);
         if shots.is_empty() {
             shots.push(Scene {
@@ -246,9 +251,6 @@ impl<'a> Eyes<'a> {
                 drawn: true,
                 ..Wrong::new(d.severity(), &d.node, &d.message)
             });
-        }
-        for (node, message) in self.r.camera_notes(&self.film) {
-            self.wrong.insert(Wrong::new("warning", &node, &message));
         }
         let wrong = said_wrong(&self.wrong, &self.album.wrong);
         let (sheets, mut more) = seen.map_err(|e| match wrong.is_empty() {

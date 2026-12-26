@@ -1333,11 +1333,13 @@ impl Engine {
             return answer(issues);
         }
         let rendered = self.with_document(&req.document, None, Some(0.0), grants, |r, m| {
-            let mut found: Vec<Value> = ultrafast_render::snap::misses(&m.doc, r.base_dir())
+            let (all, tried) = r.check(&m.doc);
+            let mut found: Vec<Value> = all
+                .misses
                 .into_iter()
                 .map(|p| serde_json::json!({"node": p.node, "severity": p.severity(), "message": p.message}))
                 .collect();
-            if let Err(e) = r.try_small(&m.doc) {
+            if let Err(e) = tried {
                 found.push(serde_json::json!({"node": "", "severity": "error", "message": e.to_string()}));
             }
             for d in r.diagnostics() {
@@ -1346,7 +1348,7 @@ impl Engine {
                     found.push(said);
                 }
             }
-            for (node, message) in r.camera_notes(&m.doc) {
+            for (node, message) in all.stretched {
                 found.push(serde_json::json!({"node": node, "severity": "warning", "message": message}));
             }
             Ok(found)

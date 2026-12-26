@@ -79,8 +79,8 @@ pub use ultrafast_ops::{builtins, ops, schema};
 
 pub use canvas::{draw_all_on_canvases, gpu_gave_up_on_canvases, try_canvases, try_canvases_with};
 use draw3d::scene_key;
-pub use expand::laid_out_nodes;
 pub(crate) use expand::needs_flat;
+pub use expand::{Found, laid_out_nodes};
 use images::ImageCache;
 use kernels::{KernelState, Kernels};
 pub use layouts::Layouts;
@@ -986,6 +986,8 @@ pub struct Renderer {
     laid: Option<((u64, u64), Arc<Laid>)>,
     /// What others who draw the film laid out, too.
     layouts: Option<Arc<Layouts>>,
+    /// What is wrong with a film that is looked through now.
+    found: Option<Found>,
     /// The fonts the document names (see [`Renderer::set_doc_fonts`]).
     doc_fonts: geom::DocFonts,
     /// Where swarm particles settle, by the shape they form.
@@ -1266,6 +1268,7 @@ impl Renderer {
             videos: HashMap::new(),
             laid: None,
             layouts: None,
+            found: None,
             doc_fonts: Default::default(),
             swarm_homes: HashMap::new(),
             three: None,
@@ -1986,28 +1989,6 @@ impl Renderer {
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     }
 
-    /// What transforms in `doc` stretch rather than draw moved, for `check`,
-    /// as (node, message).
-    pub fn camera_notes(&mut self, doc: &Document) -> Vec<(NodeId, String)> {
-        let mut out: Vec<(NodeId, String)> = Vec::new();
-        // (A long film a window at a time, as it is drawn.)
-        for from in windows(doc) {
-            let window = self.window_at(doc, from);
-            let notes = self
-                .flattened(window.as_deref().unwrap_or(doc))
-                .map(|f| pushdown::notes(&f));
-            for n in notes.unwrap_or_default() {
-                if !out.contains(&n) {
-                    out.push(n);
-                }
-            }
-            if window.is_none() {
-                break;
-            }
-        }
-        out
-    }
-
     /// Fetches the font families `doc` names that this machine lacks,
     /// several at once, before its first render would fetch them one by one.
     pub fn prefetch_fonts(&mut self, doc: &Document) {
@@ -2334,39 +2315,6 @@ impl Renderer {
         let chains = flat.as_ref().map(|f| &f.chains);
         self.ensure_plan(flat.as_ref().map(|f| &f.doc).unwrap_or(doc), chains)?;
         Ok(())
-    }
-
-    /// Draws the first frame small (its long side at most 320 px) and without
-    /// motion blur: everything a document can get wrong shows (nodes that
-    /// don't plan, shaders that don't compile, missing files), for a
-    /// hundredth of the GPU memory of a 4K frame.
-    pub fn try_small(&mut self, doc: &Document) -> Result<(), RenderError> {
-        const SIDE: f64 = 320.0;
-        let (w, h) = (doc.format.width as f64, doc.format.height as f64);
-        let k = (SIDE / w.max(h)).min(1.0);
-        let size = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
-        let (own, off) = (self.out_size.replace(size), std::mem::replace(&mut self.mb_off, true));
-        // Layers faded out at first are drawn too: their mistakes show.
-        let skip = std::mem::replace(&mut self.no_skip, true);
-        let mut drawn = self
-            .submit_frame(doc, 0.0, false)
-            .and_then(|(sub, _)| sub.wait().map_err(Into::into))
-            .map(|_| ());
-        // A long film's other shots are planned too, a window at a time.
-        for from in windows(doc).skip(1) {
-            if drawn.is_err() {
-                break;
-            }
-            let window = self.window_at(doc, from);
-            drawn = self.prepare(window.as_deref().unwrap_or(doc));
-            if window.is_none() {
-                break;
-            }
-        }
-        self.out_size = own;
-        self.mb_off = off;
-        self.no_skip = skip;
-        drawn.map(|_| ())
     }
 
     /// The film a frame at `t` is drawn from: a long one's shots of the

@@ -638,17 +638,18 @@ fn run() -> Result<()> {
                 }));
             }
             // What should touch and doesn't is worked out without drawing.
-            issues.extend(
-                ultrafast_render::snap::misses(&doc, path.parent().unwrap_or(Path::new(".")))
-                    .into_iter()
-                    .map(|p| serde_json::json!({ "node": p.node, "severity": p.severity(), "message": p.message })),
-            );
-            // Render one small frame to surface plan errors, shader compile
-            // errors and missing files as well.
-            let mut r = if has("--no-gpu") { None } else { Some(renderer(&path)?) };
-            if let Some(r) = &mut r {
+            let miss = |p: ultrafast_render::snap::Problem| serde_json::json!({ "node": p.node, "severity": p.severity(), "message": p.message });
+            if has("--no-gpu") {
+                let dir = path.parent().unwrap_or(Path::new("."));
+                issues.extend(ultrafast_render::snap::misses(&doc, dir).into_iter().map(miss));
+            } else {
+                // One small frame is, to surface plan errors, shader compile
+                // errors and missing files as well.
+                let mut r = renderer(&path)?;
+                let (found, tried) = r.check(&doc);
+                issues.extend(found.misses.into_iter().map(miss));
                 let mut drawn = Vec::new();
-                match r.try_small(&doc) {
+                match tried {
                     Ok(()) => {}
                     Err(_) if ultrafast_render::gpu_gave_up_on_canvases() => return Err(GaveUp.into()),
                     Err(e) => {
@@ -658,7 +659,7 @@ fn run() -> Result<()> {
                 for d in r.diagnostics() {
                     drawn.push(serde_json::json!({ "node": d.node, "severity": d.severity(), "message": d.message }));
                 }
-                for (node, message) in r.camera_notes(&doc) {
+                for (node, message) in found.stretched {
                     drawn.push(serde_json::json!({ "node": node, "severity": "warning", "message": message }));
                 }
                 // (A name that is wrong was said before.)

@@ -583,7 +583,9 @@ and what is made for the node itself `node/__name`, so an item may have any name
   and memory comes to those shots, however long the film is. A frame always
   comes from its own window, however the renderer got to it, and a window
   begins as another film would (what was kept for the last one goes);
-  `check` lays out and plans the film a window at a time too.
+  `check` lays the film out a window at a time too, up to four of them side by
+  side, and plans each: all it says comes from that one time
+  (`Renderer::check` in `layouts.rs`).
 
 ### Sound levels
 

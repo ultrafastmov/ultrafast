@@ -883,7 +883,7 @@ fn figure(laid: &Laid, g: usize, id: &str, lines: &[usize]) -> Vec<Problem> {
 }
 
 /// Whether anything in a document can be looked at here.
-pub(super) fn wanted(doc: &ultrafast_graph::Document) -> bool {
+pub(crate) fn wanted(doc: &ultrafast_graph::Document) -> bool {
     // (Any node: a part, a pack's person among them, hands what it doesn't
     // take itself on to its figure.)
     let reaches = |n: &ultrafast_graph::Node| n.params.keys().any(|k| k.starts_with("reach_"));

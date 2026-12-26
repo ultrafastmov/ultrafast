@@ -28,6 +28,8 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use check::wanted;
+
 use crate::looks::{clear, node};
 use crate::schema::{self, may_name};
 use places::{Beside, Laid, P, Point, Scene, Spot, When};
@@ -423,8 +425,12 @@ pub(crate) struct Holds {
     touches: Vec<Line>,
     /// What is wrong if a figure is in the picture: its graph and node.
     figures: Vec<(usize, NodeId, Problem)>,
-    /// They are only looked at, not drawn: things stay in the film's layers.
+    /// They are looked at first: things stay in the film's layers until they are
+    /// put [`in_slots`].
     inspect: bool,
+    /// What goes on reading a thing in its own place while it is in a slot: by the
+    /// node, laid out, that moves the thing.
+    apart: BTreeMap<NodeId, Apart>,
     /// How hands turn what they keep upright.
     tips: Vec<hands::Tips>,
     /// Which movers are in the picture and have nothing to go by.
@@ -433,6 +439,24 @@ pub(crate) struct Holds {
 }
 
 impl Holds {
+    /// Whether some thing is to go into a slot of a figure (see [`in_slots`]).
+    pub(crate) fn fills_slots(&self) -> bool {
+        let slot = |m: &Mover| {
+            m.numbers
+                .cell
+                .solved
+                .get()
+                .is_some_and(|s| s.holds.iter().any(|h| h.slot))
+        };
+        self.movers.iter().any(|m| m.kind == Kind::Drawing && slot(m))
+    }
+
+    /// What should touch in `flat`, where things are in the film's own layers, and
+    /// doesn't.
+    pub(crate) fn misses(&self, flat: &Flat) -> Vec<Problem> {
+        check::all(flat, self).into_iter().map(Problem::plain).collect()
+    }
+
     /// `d`, as it was before those numbers, without what figures were to do at
     /// places there are none of; none when there is no such thing. They stand
     /// there as if nobody had said it: what is wrong is told already.
@@ -478,37 +502,10 @@ const SCALE: (usize, usize) = (4, 2);
 /// What should touch in a film and doesn't, and what is wrong with what is
 /// stuck in it, with no GPU. `base`: where its files are.
 pub fn misses(doc: &Document, base: &Path) -> Vec<Problem> {
-    if !check::wanted(doc) {
-        return Vec::new();
+    match wanted(doc) {
+        true => crate::layouts::look_through(doc, base).misses,
+        false => Vec::new(),
     }
-    let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
-    let mut out: Vec<Problem> = Vec::new();
-    // (A long film a window at a time, as it is drawn.)
-    for from in crate::windows(doc) {
-        let window = doc.window(from, crate::WINDOW).and_then(|w| w.doc);
-        let whole = window.is_none();
-        let laid = crate::expand::Expander {
-            device: None,
-            base_dir: base,
-            fonts: &mut fonts,
-            kept: &mut kept,
-            diagnostics: &mut diagnostics,
-            inspect: true,
-        }
-        .laid_out(window.as_ref().unwrap_or(doc));
-        // (What can't be laid out says so where it is drawn.)
-        if let Ok((flat, Some(holds))) = laid {
-            for p in check::all(&flat, &holds).into_iter().map(Problem::plain) {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
-        if whole {
-            break;
-        }
-    }
-    out
 }
 
 /// Gives what `doc`'s lists and named points move numbers to be, and takes
@@ -735,6 +732,7 @@ pub(crate) fn prepare(doc: &Document, written: &Document, inspect: bool) -> Opti
         movers,
         touches,
         inspect,
+        apart: BTreeMap::new(),
         tips: hands.2,
         lost: Vec::new(),
         problems,
@@ -1103,8 +1101,9 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     for id in films {
         flat.chains.remove(&id);
     }
+    holds.apart = apart;
     if !holds.inspect {
-        in_slots(flat, holds, &apart);
+        in_slots(flat, holds);
     }
     for (id, v) in still {
         if let Some(n) = flat.doc.nodes.get_mut(&id) {
@@ -1152,10 +1151,10 @@ fn in_its_place(laid: &Laid, m: &Mover, me: &str, solved: &mut Solved, figures: 
 
 /// Shows things in the slots of the figures they are stuck to, and not in
 /// their own places meanwhile. (What is worked out from them goes on as if
-/// they were in those: they are seen in the same place.) What `apart` has for
-/// one reads it in its own place all the same: a shadow it throws, a mask it is
-/// the shape of as well.
-fn in_slots(flat: &mut Flat, holds: &Holds, apart: &BTreeMap<NodeId, Apart>) {
+/// they were in those: they are seen in the same place.) What [`Holds::apart`]
+/// has for one reads it in its own place all the same: a shadow it throws, a mask
+/// it is the shape of as well.
+pub(crate) fn in_slots(flat: &mut Flat, holds: &Holds) {
     let mut there: BTreeMap<NodeId, Vec<(NodeId, Vec<(String, Param)>)>> = BTreeMap::new();
     for m in holds.movers.iter().filter(|m| m.kind == Kind::Drawing) {
         let Some(solved) = m.numbers.cell.solved.get() else {
@@ -1178,7 +1177,7 @@ fn in_slots(flat: &mut Flat, holds: &Holds, apart: &BTreeMap<NodeId, Apart>) {
                 .push((source.clone(), solve::shown(&m.numbers.cell, Place::Slot(i))));
         }
         let mut copies: BTreeMap<&Vec<usize>, NodeId> = BTreeMap::new();
-        for (r, holds) in apart.get(&own).into_iter().flatten() {
+        for (r, holds) in holds.apart.get(&own).into_iter().flatten() {
             let next = format!("{own}/__apart{}", copies.len());
             let copy = copies.entry(holds).or_insert(next);
             let inputs = flat
