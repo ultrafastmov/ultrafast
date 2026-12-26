@@ -88,8 +88,10 @@ def send(method, path, token, body=None, raw=False):
                 got = r.read()
                 return got if raw else json.loads(got or b"null")
         except urllib.error.HTTPError as e:
-            # (A dispatch isn't sent twice: it may have arrived.)
-            if e.code < 500 or wait is None or method == "POST":
+            # (A dispatch isn't sent twice: it may have arrived. A run that was
+            # just asked for isn't known to all of GitHub at once.)
+            late = e.code == 404 and method == "GET"
+            if (e.code < 500 and not late) or wait is None or method == "POST":
                 raise
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if wait is None or method == "POST":
