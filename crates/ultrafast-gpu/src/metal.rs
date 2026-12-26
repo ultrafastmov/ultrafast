@@ -10,24 +10,30 @@
 //! | sampler(0)   | bilinear, clamp-to-zero (transparent outside)   |
 //! | buffer(0)    | params (float array), from the per-frame arena  |
 //! | buffer(1..)  | extra storage buffers (geometry, accumulators)  |
+//!
+//! Command lists know what each command reads and writes, and give each a step
+//! ([`Steps`]): after all that wrote what it reads, and all that used what it
+//! writes. The GPU gets them step by step, and works on those of a step at the
+//! same time.
 
 use crate::stats::Counters;
-use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, PixelFormat, TextureDesc, TransferStats};
+use crate::steps::{Steps, Use};
+use crate::{GpuError, GpuTiming, MemoryShortage, MemoryState, Order, PixelFormat, TextureDesc, TransferStats};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResource, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLBarrierScope, MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLCullMode,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDispatchType, MTLIndexType, MTLLibrary,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
+    MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Metal objects that Apple documents as thread-safe (device, queue,
@@ -80,6 +86,8 @@ struct Inner {
     live: Arc<AtomicU64>,
     peak_bytes: AtomicU64,
     frame_peak: AtomicU64,
+    /// See [`Device::set_order`].
+    order: Mutex<Order>,
 }
 
 /// What one texture or buffer a device made holds, counted against the device
@@ -140,10 +148,32 @@ impl Kernel {
     }
 }
 
+/// A picture, and whether it only stands in ([`Texture::stand_in`]).
+struct Picture {
+    raw: Shared<P<dyn MTLTexture>>,
+    stands_in: AtomicBool,
+}
+
+impl Picture {
+    fn new(raw: P<dyn MTLTexture>) -> Arc<Picture> {
+        Arc::new(Picture {
+            raw: Shared(raw),
+            stands_in: AtomicBool::new(false),
+        })
+    }
+}
+
+impl std::ops::Deref for Picture {
+    type Target = P<dyn MTLTexture>;
+    fn deref(&self) -> &P<dyn MTLTexture> {
+        &self.raw
+    }
+}
+
 /// A GPU texture. Cheap to clone (reference counted).
 #[derive(Clone)]
 pub struct Texture {
-    raw: Arc<Shared<P<dyn MTLTexture>>>,
+    raw: Arc<Picture>,
     desc: TextureDesc,
     /// (None: memory the device doesn't count, an attachment that keeps
     /// nothing or a texture made elsewhere.)
@@ -161,9 +191,23 @@ impl Texture {
     }
 
     /// From here on it only stands in where a kernel has no picture to read or
-    /// to draw in: nothing is written to it any more. (Commands run one after
-    /// the other here, whatever they name.)
-    pub fn stand_in(&self) {}
+    /// to draw in: nothing is written to it any more, and commands that name
+    /// it don't wait for each other.
+    pub fn stand_in(&self) {
+        self.raw.stands_in.store(true, Ordering::Relaxed);
+    }
+
+    /// What commands know it by. (Two of these may be made of one that comes
+    /// from elsewhere.)
+    fn handle(&self) -> u64 {
+        Retained::as_ptr(&self.raw.raw).cast::<()>() as u64
+    }
+
+    /// All of it, if commands wait for each other's use of it.
+    fn whole(&self) -> Option<Use> {
+        let free = self.raw.stands_in.load(Ordering::Relaxed);
+        (!free).then(|| Use::All(self.handle()))
+    }
 
     pub fn raw(&self) -> &ProtocolObject<dyn MTLTexture> {
         &self.raw
@@ -193,6 +237,11 @@ impl Buffer {
         self.len == 0
     }
 
+    /// What commands know it by.
+    fn handle(&self) -> u64 {
+        Retained::as_ptr(&self.raw.0).cast::<()>() as u64
+    }
+
     /// The buffer's memory, for filling it from the CPU in place. Writers
     /// report the bytes with [`Device::note_upload`].
     ///
@@ -215,6 +264,11 @@ fn mtl_format(f: PixelFormat) -> MTLPixelFormat {
         PixelFormat::Rgba32Float => MTLPixelFormat::RGBA32Float,
         PixelFormat::Depth32Float => MTLPixelFormat::Depth32Float,
     }
+}
+
+/// Whether a GPU of this name is one of Apple's own.
+fn apples(name: &str) -> bool {
+    name.starts_with("Apple M") || name.starts_with("Apple A")
 }
 
 impl Device {
@@ -240,8 +294,15 @@ impl Device {
                 recording: false,
             });
         }
+        // (What a virtual machine makes of a GPU, and those of others, are not
+        // known to do more than one thing at a time right.)
+        let order = match apples(&device.name().to_string()) {
+            true => Order::asked(),
+            false => Order::InTurn,
+        };
         Ok(Self {
             inner: Arc::new(Inner {
+                order: Mutex::new(order),
                 device: Shared(device),
                 queue: Shared(queue),
                 sampler: Shared(sampler),
@@ -274,17 +335,19 @@ impl Device {
     /// Whether it is a GPU of Apple's own, not what a virtual machine makes of
     /// one.
     fn own(&self) -> bool {
-        let name = self.name();
-        name.starts_with("Apple M") || name.starts_with("Apple A")
+        apples(&self.name())
     }
 
-    /// How lists go from here on (one command after the other here, always).
-    pub fn set_order(&self, _: crate::Order) {}
+    /// How the lists of this handle and its clones go from here on: for tests,
+    /// since nothing they draw may show it.
+    pub fn set_order(&self, order: Order) {
+        *self.inner.order.lock().unwrap() = order;
+    }
 
     /// Whether it works on commands that don't need each other at the same
-    /// time: they run one after the other here.
+    /// time.
     pub fn overlaps(&self) -> bool {
-        false
+        *self.inner.order.lock().unwrap() != Order::InTurn
     }
 
     /// Metal always runs on the GPU.
@@ -490,7 +553,7 @@ impl Device {
         self.inner.frame_peak.fetch_max(held, Ordering::Relaxed);
         Counters::add(&self.inner.counters.textures_created, 1);
         Ok(Texture {
-            raw: Arc::new(Shared(raw)),
+            raw: Picture::new(raw),
             desc,
             _held,
         })
@@ -650,16 +713,22 @@ impl Device {
             (idx, s.arena.0.clone())
         };
         let cb = self.inner.queue.commandBuffer().expect("command buffer");
-        let enc = cb.computeCommandEncoder().expect("compute encoder");
         Ok(CommandList {
             device: self.clone(),
             cb,
-            enc,
+            enc: None,
             slot,
             arena,
             arena_used: 0,
             submitted: false,
             failed: None,
+            steps: Steps::default(),
+            queued: Vec::new(),
+            pictures: Vec::new(),
+            buffers: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            order: *self.inner.order.lock().unwrap(),
         })
     }
 
@@ -722,7 +791,7 @@ impl Device {
             cpu_readable: false,
         };
         Texture {
-            raw: Arc::new(Shared(raw)),
+            raw: Picture::new(raw),
             desc,
             _held: None,
         }
@@ -885,7 +954,7 @@ impl Device {
         };
         Counters::add(&self.inner.counters.textures_created, 1);
         Ok(Texture {
-            raw: Arc::new(Shared(raw)),
+            raw: Picture::new(raw),
             _held: None,
             desc: TextureDesc {
                 width,
@@ -908,11 +977,12 @@ fn region(w: u32, h: u32) -> MTLRegion {
     }
 }
 
-/// Records dispatches for one frame into one command buffer.
+/// One frame's commands, for one command buffer.
 pub struct CommandList {
     device: Device,
     cb: P<dyn MTLCommandBuffer>,
-    enc: P<dyn MTLComputeCommandEncoder>,
+    /// What kernels are recorded with, once there was one.
+    enc: Option<P<dyn MTLComputeCommandEncoder>>,
     slot: usize,
     arena: P<dyn MTLBuffer>,
     arena_used: usize,
@@ -920,6 +990,17 @@ pub struct CommandList {
     /// What recording ran into (no room for a frame's data): the list is
     /// not executed, and waiting for it gives this.
     failed: Option<GpuError>,
+    /// Which commands wait for which, and all of them: they are recorded when
+    /// the list is handed over.
+    steps: Steps,
+    queued: Vec<Queued>,
+    /// Their pictures, and their buffers with the bytes they start at.
+    pictures: Vec<Arc<Picture>>,
+    buffers: Vec<(P<dyn MTLBuffer>, usize)>,
+    /// What the next one reads and writes.
+    reads: Vec<Use>,
+    writes: Vec<Use>,
+    order: Order,
 }
 
 impl Drop for CommandList {
@@ -927,10 +1008,73 @@ impl Drop for CommandList {
     /// discarded instead of tripping Metal's encoder assertions.
     fn drop(&mut self) {
         if !self.submitted {
-            self.enc.endEncoding();
+            self.end();
             self.device.inner.ring.lock().unwrap().1[self.slot].recording = false;
         }
     }
+}
+
+/// A command that isn't recorded yet: others may run before it.
+struct Queued {
+    step: u32,
+    what: What,
+}
+
+/// (Where its pictures and buffers are in the list's: `pictures` and `buffers`
+/// from there on.)
+enum What {
+    Dispatch {
+        pipeline: Arc<Shared<P<dyn MTLComputePipelineState>>>,
+        pictures: usize,
+        /// How many pictures it reads: its inputs, and the others.
+        inputs: usize,
+        more: usize,
+        /// Its params, and so many buffers.
+        buffers: usize,
+        extra: usize,
+        threads: Threads,
+        group: MTLSize,
+    },
+    Clear {
+        buffer: Buffer,
+        at: usize,
+        len: usize,
+    },
+    Copy {
+        from: Texture,
+        to: Texture,
+    },
+    Pass {
+        resolve: Texture,
+        color: Option<Texture>,
+        depth: Option<Texture>,
+        clear: [f32; 4],
+        draws: Vec<Drawn>,
+    },
+}
+
+/// How many threads run: so many, or as many groups as a buffer says from a
+/// byte on.
+enum Threads {
+    Of(MTLSize),
+    Counted(Buffer, usize),
+}
+
+/// A draw of a pass: its four pictures, and its params and vertices.
+struct Drawn {
+    pipeline: DrawPipeline,
+    pictures: usize,
+    buffers: usize,
+    indices: Buffer,
+    count: u32,
+}
+
+/// Which of `all` it is, added if it is a new one.
+fn number_of(one: usize, all: &mut Vec<usize>) -> usize {
+    all.iter().position(|p| *p == one).unwrap_or_else(|| {
+        all.push(one);
+        all.len() - 1
+    })
 }
 
 /// A storage buffer binding: a persistent buffer, or bytes copied into the
@@ -982,8 +1126,7 @@ pub struct Bindings<'a> {
     pub counted: Option<(&'a Buffer, usize)>,
     /// It uses nothing that the dispatch before it, or those before that which
     /// were beside one another, write (all they share is only read, or written
-    /// in other places): it need not wait for them. (They run one after the
-    /// other here all the same.)
+    /// in other places): it need not wait for them.
     pub beside: bool,
     /// It draws in `out` only where nothing was read or written since its
     /// places were given out ([`CommandList::again_in`]).
@@ -997,35 +1140,6 @@ impl CommandList {
     }
 
     pub fn dispatch_ex(&mut self, kernel: &Kernel, out: &Texture, inputs: &[&Texture], params: &[f32], b: Bindings) {
-        self.enc.setComputePipelineState(&kernel.pipeline);
-        unsafe {
-            self.enc.setTexture_atIndex(Some(&out.raw), 0);
-            for (i, t) in inputs.iter().enumerate() {
-                self.enc.setTexture_atIndex(Some(&t.raw), i + 1);
-            }
-            for (i, t) in b.more.iter().enumerate() {
-                self.enc.setTexture_atIndex(Some(&t.raw), 17 + i);
-            }
-            self.enc.setSamplerState_atIndex(Some(&self.device.inner.sampler), 0);
-        }
-        for (i, binding) in b.buffers.iter().enumerate() {
-            if let Some((buf, offset)) = binding.of() {
-                unsafe { self.enc.setBuffer_offset_atIndex(Some(&buf.raw), offset, i + 1) };
-            } else if let BufferBinding::Data(data) = binding {
-                let offset = self.arena_write(data);
-                unsafe { self.enc.setBuffer_offset_atIndex(Some(&self.arena), offset, i + 1) };
-                Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
-                Counters::add(&self.device.inner.counters.uploads, 1);
-            }
-        }
-        // Params go into the frame's arena: no allocation, one write into
-        // shared memory.
-        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(params)) };
-        let offset = self.arena_write(bytes);
-        unsafe { self.enc.setBuffer_offset_atIndex(Some(&self.arena), offset, 0) };
-        Counters::add(&self.device.inner.counters.uniform_bytes, bytes.len() as u64);
-
-        let (gw, gh) = b.grid.unwrap_or((out.desc.width, out.desc.height));
         let most = kernel.pipeline.maxTotalThreadsPerThreadgroup();
         let (tw, th) = match b.threadgroup {
             // (Metal would end the program.)
@@ -1044,28 +1158,97 @@ impl CommandList {
                 (w, (most / w).clamp(1, 16))
             }
         };
-        let group = MTLSize {
-            width: tw,
-            height: th,
+        let (pictures, buffers) = (self.pictures.len(), self.buffers.len());
+        self.writes.extend(out.whole().map(|all| match b.new {
+            true => Use::New(out.handle()),
+            false => all,
+        }));
+        self.pictures.push(out.raw.clone());
+        for t in inputs.iter().chain(b.more) {
+            self.reads.extend(t.whole());
+            self.pictures.push(t.raw.clone());
+        }
+        self.params(params);
+        for binding in b.buffers {
+            self.buffer(binding);
+        }
+        let size = |width: usize, height: usize| MTLSize {
+            width,
+            height,
             depth: 1,
         };
-        match b.counted {
-            Some((buf, at)) => unsafe {
-                self.enc
-                    .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
-                        &buf.raw, at, group,
-                    )
-            },
-            None => self.enc.dispatchThreads_threadsPerThreadgroup(
-                MTLSize {
-                    width: gw.max(1) as usize,
-                    height: gh.max(1) as usize,
-                    depth: 1,
-                },
-                group,
-            ),
-        }
+        let threads = match b.counted {
+            Some((buf, at)) => {
+                // (It says itself where in a part it is.)
+                let known = b.buffers.iter().any(|b| match b {
+                    BufferBinding::Part(b, from, len) => b.handle() == buf.handle() && at >= *from && at - from < *len,
+                    _ => b.of().is_some_and(|(b, from)| b.handle() == buf.handle() && at >= from),
+                });
+                if !known {
+                    self.reads.push(Use::All(buf.handle()));
+                }
+                Threads::Counted(buf.clone(), at)
+            }
+            None => {
+                let (w, h) = b.grid.unwrap_or((out.desc.width, out.desc.height));
+                Threads::Of(size(w.max(1) as usize, h.max(1) as usize))
+            }
+        };
+        let what = What::Dispatch {
+            pipeline: kernel.pipeline.clone(),
+            pictures,
+            inputs: inputs.len(),
+            more: b.more.len(),
+            buffers,
+            extra: b.buffers.len(),
+            threads,
+            group: size(tw, th),
+        };
+        self.queue(b.beside, what);
         Counters::add(&self.device.inner.counters.dispatches, 1);
+    }
+
+    /// Binds params to the next command: they go into the frame's arena, so no
+    /// allocation, one write into shared memory.
+    fn params(&mut self, params: &[f32]) {
+        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(params)) };
+        let at = self.arena_write(bytes);
+        self.buffers.push((self.arena.clone(), at));
+        Counters::add(&self.device.inner.counters.uniform_bytes, bytes.len() as u64);
+    }
+
+    /// Binds a buffer to it.
+    fn buffer(&mut self, binding: &BufferBinding) {
+        let Some((buf, at)) = binding.of() else {
+            if let BufferBinding::Data(data) = binding {
+                let at = self.arena_write(data);
+                self.buffers.push((self.arena.clone(), at));
+                Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
+                Counters::add(&self.device.inner.counters.uploads, 1);
+            }
+            return;
+        };
+        self.buffers.push(((*buf.raw).clone(), at));
+        let of = buf.handle();
+        match binding {
+            BufferBinding::Read(..) => self.reads.push(Use::All(of)),
+            BufferBinding::Part(..) => self.writes.push(Use::Part(of, at as u64)),
+            BufferBinding::New(_) => self.writes.push(Use::New(of)),
+            // Storage buffers may be read and written (accumulators).
+            _ => self.writes.push(Use::All(of)),
+        }
+    }
+
+    /// Puts a command after those before it, which reads and writes what
+    /// `self.reads` and `self.writes` say. `beside`: see [`Bindings::beside`].
+    fn queue(&mut self, beside: bool, what: What) {
+        let step = match self.order {
+            Order::InTurn => self.queued.len() as u32 + 1,
+            _ => self.steps.next(&self.reads, &self.writes, beside),
+        };
+        self.reads.clear();
+        self.writes.clear();
+        self.queued.push(Queued { step, what });
     }
 
     /// Copies bytes into the frame arena; returns the offset into
@@ -1102,58 +1285,253 @@ impl CommandList {
     }
 
     /// The places of a buffer are given out anew: what is written or read
-    /// there from here on waits for all that used any of it so far (as every
-    /// command does here).
-    pub fn again(&mut self, _: &Buffer) {}
+    /// there from here on waits for all that used any of it so far.
+    pub fn again(&mut self, buf: &Buffer) {
+        self.steps.again(buf.handle());
+    }
 
     /// The same for the places of a picture.
-    pub fn again_in(&mut self, _: &Texture) {}
-
-    /// [`CommandList::clear_buffer_range`] where a part of it starts that
-    /// commands use as one ([`BufferBinding::Part`]).
-    pub fn clear_part(&mut self, buf: &Buffer, offset: usize, len: usize) {
-        self.clear_buffer_range(buf, offset, len);
+    pub fn again_in(&mut self, tex: &Texture) {
+        self.steps.again(tex.handle());
     }
 
     /// Zeroes `len` bytes of a buffer starting at `offset` (GPU side).
     pub fn clear_buffer_range(&mut self, buf: &Buffer, offset: usize, len: usize) {
+        self.clear_as(Use::All(buf.handle()), buf, offset, len);
+    }
+
+    /// The same where a part of it starts that commands use as one
+    /// ([`BufferBinding::Part`]).
+    pub fn clear_part(&mut self, buf: &Buffer, offset: usize, len: usize) {
+        self.clear_as(Use::Part(buf.handle(), offset as u64), buf, offset, len);
+    }
+
+    fn clear_as(&mut self, used: Use, buf: &Buffer, offset: usize, len: usize) {
         let len = len.min(buf.len.saturating_sub(offset));
         if len == 0 {
             return;
         }
-        self.enc.endEncoding();
-        let blit = self.cb.blitCommandEncoder().expect("blit encoder");
-        blit.fillBuffer_range_value(&buf.raw, objc2_foundation::NSRange::new(offset, len), 0);
-        blit.endEncoding();
-        self.enc = self.cb.computeCommandEncoder().expect("compute encoder");
+        self.writes.push(used);
+        let what = What::Clear {
+            buffer: buf.clone(),
+            at: offset,
+            len,
+        };
+        self.queue(false, what);
+    }
+
+    /// Fills a buffer with zeros (GPU side, no transfer).
+    pub fn clear_buffer(&mut self, buf: &Buffer) {
+        self.clear_buffer_range(buf, 0, buf.len);
+    }
+
+    /// Copies one texture to another of identical size and format (GPU side).
+    pub fn copy_texture(&mut self, src: &Texture, dst: &Texture) {
+        self.reads.extend(src.whole());
+        self.writes.extend(dst.whole());
+        let what = What::Copy {
+            from: src.clone(),
+            to: dst.clone(),
+        };
+        self.queue(false, what);
     }
 
     /// Runs a 3D pass: clears, draws, and resolves into `target.resolve`.
     pub fn draw_pass(&mut self, target: DrawTarget, draws: &[Draw]) {
-        self.enc.endEncoding();
+        for t in [Some(target.resolve), target.color, target.depth].into_iter().flatten() {
+            self.writes.extend(t.whole());
+        }
+        let mut all = Vec::with_capacity(draws.len());
+        for draw in draws {
+            let (pictures, buffers) = (self.pictures.len(), self.buffers.len());
+            for t in [draw.texture, draw.texture2, draw.texture3, draw.texture4] {
+                self.reads.extend(t.whole());
+                self.pictures.push(t.raw.clone());
+            }
+            self.params(draw.params);
+            // Vertices: a persistent buffer, or per-frame data in the arena.
+            match draw.vertices.of() {
+                Some((b, at)) => self.buffer(&BufferBinding::Read(b, at)),
+                None => self.buffer(&draw.vertices),
+            }
+            self.reads.push(Use::All(draw.indices.handle()));
+            all.push(Drawn {
+                pipeline: draw.pipeline.clone(),
+                pictures,
+                buffers,
+                indices: draw.indices.clone(),
+                count: draw.index_count,
+            });
+        }
+        let what = What::Pass {
+            resolve: target.resolve.clone(),
+            color: target.color.cloned(),
+            depth: target.depth.cloned(),
+            clear: target.clear,
+            draws: all,
+        };
+        self.queue(false, what);
+        Counters::add(&self.device.inner.counters.dispatches, draws.len() as u64);
+    }
+
+    /// Ends what kernels are recorded with: something else comes next.
+    fn end(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+    }
+
+    /// Records the commands: those of a step together, and each step after the
+    /// one before it. (What needs another encoder waits by itself for all that
+    /// Metal knows it to need.)
+    fn record(&mut self) {
+        self.steps.forget();
+        let queued = std::mem::take(&mut self.queued);
+        let mut order: Vec<&Queued> = queued.iter().collect();
+        if self.order == Order::Backwards {
+            order.reverse();
+        }
+        // (What isn't a kernel first, then those of a kernel together, and what
+        // draws last.)
+        let mut kernels: Vec<usize> = Vec::new();
+        order.sort_by_cached_key(|q| {
+            let what = match &q.what {
+                What::Clear { .. } | What::Copy { .. } => 0,
+                What::Dispatch { pipeline, .. } => 1 + number_of(Arc::as_ptr(pipeline) as usize, &mut kernels),
+                What::Pass { .. } => usize::MAX,
+            };
+            (q.step, what)
+        });
+        for step in order.chunk_by(|a, b| a.step == b.step) {
+            let other = step.partition_point(|q| matches!(q.what, What::Clear { .. } | What::Copy { .. }));
+            let (other, step) = step.split_at(other);
+            let passes = step.partition_point(|q| matches!(q.what, What::Dispatch { .. }));
+            let (kernels, passes) = step.split_at(passes);
+            if !other.is_empty() {
+                self.end();
+                self.fill_and_copy(other);
+            }
+            if !kernels.is_empty() {
+                self.run(kernels);
+            }
+            for q in passes {
+                self.end();
+                self.pass(&q.what);
+            }
+        }
+        self.end();
+    }
+
+    fn fill_and_copy(&self, all: &[&Queued]) {
+        let blit = self.cb.blitCommandEncoder().expect("blit encoder");
+        for q in all {
+            match &q.what {
+                What::Clear { buffer, at, len } => {
+                    blit.fillBuffer_range_value(&buffer.raw, objc2_foundation::NSRange::new(*at, *len), 0)
+                }
+                What::Copy { from, to } => unsafe { blit.copyFromTexture_toTexture(&from.raw, &to.raw) },
+                _ => {}
+            }
+        }
+        blit.endEncoding();
+    }
+
+    /// Records the kernels of a step.
+    fn run(&mut self, all: &[&Queued]) {
+        let in_turn = self.order == Order::InTurn;
+        let enc = match &self.enc {
+            Some(enc) => {
+                if !in_turn {
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                    Counters::add(&self.device.inner.counters.barriers, 1);
+                }
+                enc.clone()
+            }
+            None => {
+                let kind = match in_turn {
+                    true => MTLDispatchType::Serial,
+                    false => MTLDispatchType::Concurrent,
+                };
+                let enc = self
+                    .cb
+                    .computeCommandEncoderWithDispatchType(kind)
+                    .expect("compute encoder");
+                unsafe { enc.setSamplerState_atIndex(Some(&self.device.inner.sampler), 0) };
+                self.enc.insert(enc).clone()
+            }
+        };
+        for q in all {
+            let What::Dispatch {
+                pipeline,
+                pictures,
+                inputs,
+                more,
+                buffers,
+                extra,
+                threads,
+                group,
+            } = &q.what
+            else {
+                continue;
+            };
+            enc.setComputePipelineState(pipeline);
+            unsafe {
+                let read = &self.pictures[*pictures..];
+                for (i, t) in read[..=*inputs].iter().enumerate() {
+                    enc.setTexture_atIndex(Some(t), i);
+                }
+                for (i, t) in read[1 + inputs..][..*more].iter().enumerate() {
+                    enc.setTexture_atIndex(Some(t), 17 + i);
+                }
+                for (i, (b, at)) in self.buffers[*buffers..][..=*extra].iter().enumerate() {
+                    enc.setBuffer_offset_atIndex(Some(b), *at, i);
+                }
+            }
+            match threads {
+                Threads::Of(size) => enc.dispatchThreads_threadsPerThreadgroup(*size, *group),
+                Threads::Counted(b, at) => unsafe {
+                    enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                        &b.raw, *at, *group,
+                    )
+                },
+            }
+        }
+    }
+
+    fn pass(&self, what: &What) {
+        let What::Pass {
+            resolve,
+            color,
+            depth,
+            clear,
+            draws,
+        } = what
+        else {
+            return;
+        };
         let pass = MTLRenderPassDescriptor::new();
         unsafe {
             let c = pass.colorAttachments().objectAtIndexedSubscript(0);
-            let [r, g, b, a] = target.clear;
+            let [r, g, b, a] = clear.map(f64::from);
             c.setClearColor(MTLClearColor {
-                red: r as f64,
-                green: g as f64,
-                blue: b as f64,
-                alpha: a as f64,
+                red: r,
+                green: g,
+                blue: b,
+                alpha: a,
             });
             c.setLoadAction(MTLLoadAction::Clear);
-            match target.color {
+            match color {
                 Some(msaa) => {
                     c.setTexture(Some(&msaa.raw));
-                    c.setResolveTexture(Some(&target.resolve.raw));
+                    c.setResolveTexture(Some(&resolve.raw));
                     c.setStoreAction(MTLStoreAction::MultisampleResolve);
                 }
                 None => {
-                    c.setTexture(Some(&target.resolve.raw));
+                    c.setTexture(Some(&resolve.raw));
                     c.setStoreAction(MTLStoreAction::Store);
                 }
             }
-            if let Some(depth) = target.depth {
+            if let Some(depth) = depth {
                 let d = pass.depthAttachment();
                 d.setTexture(Some(&depth.raw));
                 d.setClearDepth(1.0);
@@ -1165,12 +1543,11 @@ impl CommandList {
             .cb
             .renderCommandEncoderWithDescriptor(&pass)
             .expect("render encoder");
-        let (w, h) = (target.resolve.desc.width as f64, target.resolve.desc.height as f64);
         enc.setViewport(MTLViewport {
             originX: 0.0,
             originY: 0.0,
-            width: w,
-            height: h,
+            width: resolve.desc.width as f64,
+            height: resolve.desc.height as f64,
             znear: 0.0,
             zfar: 1.0,
         });
@@ -1180,65 +1557,25 @@ impl CommandList {
             if let Some(ds) = &d.pipeline.depth {
                 enc.setDepthStencilState(Some(ds));
             }
-            let bytes =
-                unsafe { std::slice::from_raw_parts(d.params.as_ptr().cast::<u8>(), std::mem::size_of_val(d.params)) };
-            let off = self.arena_write(bytes);
-            let pbuf = self.arena.clone();
-            Counters::add(&self.device.inner.counters.uniform_bytes, bytes.len() as u64);
-            // Vertices: a persistent buffer, or per-frame data in the arena.
-            let (vbuf, voff) = match &d.vertices {
-                BufferBinding::Data(data) => {
-                    let o = self.arena_write(data);
-                    Counters::add(&self.device.inner.counters.uploads, 1);
-                    Counters::add(&self.device.inner.counters.upload_bytes, data.len() as u64);
-                    (self.arena.clone(), o)
-                }
-                kept => {
-                    let (b, at) = kept.of().expect("a buffer");
-                    ((*b.raw).clone(), at)
-                }
-            };
             unsafe {
-                enc.setVertexBuffer_offset_atIndex(Some(&pbuf), off, 0);
-                enc.setFragmentBuffer_offset_atIndex(Some(&pbuf), off, 0);
-                enc.setVertexBuffer_offset_atIndex(Some(&vbuf), voff, 1);
-                enc.setFragmentBuffer_offset_atIndex(Some(&vbuf), voff, 1);
-                enc.setFragmentTexture_atIndex(Some(&d.texture.raw), 0);
-                enc.setFragmentTexture_atIndex(Some(&d.texture2.raw), 1);
-                enc.setFragmentTexture_atIndex(Some(&d.texture3.raw), 2);
-                enc.setFragmentTexture_atIndex(Some(&d.texture4.raw), 3);
+                for (i, (b, at)) in self.buffers[d.buffers..][..2].iter().enumerate() {
+                    enc.setVertexBuffer_offset_atIndex(Some(b), *at, i);
+                    enc.setFragmentBuffer_offset_atIndex(Some(b), *at, i);
+                }
+                for (i, t) in self.pictures[d.pictures..][..4].iter().enumerate() {
+                    enc.setFragmentTexture_atIndex(Some(t), i);
+                }
                 enc.setFragmentSamplerState_atIndex(Some(&self.device.inner.sampler), 0);
                 enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
                     MTLPrimitiveType::Triangle,
-                    d.index_count as usize,
+                    d.count as usize,
                     MTLIndexType::UInt32,
                     &d.indices.raw,
                     0,
                 );
             }
-            Counters::add(&self.device.inner.counters.dispatches, 1);
         }
         enc.endEncoding();
-        self.enc = self.cb.computeCommandEncoder().expect("compute encoder");
-    }
-
-    /// Fills a buffer with zeros (GPU side, no transfer).
-    pub fn clear_buffer(&mut self, buf: &Buffer) {
-        // Compute encoders cannot fill; end, blit, and resume.
-        self.enc.endEncoding();
-        let blit = self.cb.blitCommandEncoder().expect("blit encoder");
-        blit.fillBuffer_range_value(&buf.raw, objc2_foundation::NSRange::new(0, buf.len), 0);
-        blit.endEncoding();
-        self.enc = self.cb.computeCommandEncoder().expect("compute encoder");
-    }
-
-    /// Copies one texture to another of identical size and format (GPU side).
-    pub fn copy_texture(&mut self, src: &Texture, dst: &Texture) {
-        self.enc.endEncoding();
-        let blit = self.cb.blitCommandEncoder().expect("blit encoder");
-        unsafe { blit.copyFromTexture_toTexture(&src.raw, &dst.raw) };
-        blit.endEncoding();
-        self.enc = self.cb.computeCommandEncoder().expect("compute encoder");
     }
 
     /// Schedules `drawable` to be shown when this frame completes.
@@ -1266,7 +1603,7 @@ impl CommandList {
                 failed: Some(e),
             };
         }
-        self.enc.endEncoding();
+        self.record();
         self.submitted = true;
         self.cb.commit();
         let mut ring = self.device.inner.ring.lock().unwrap();

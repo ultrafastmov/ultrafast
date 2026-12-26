@@ -665,6 +665,18 @@ rasters). Two things use it:
   per dispatch, continuing in an overflow buffer when a frame uploads more
   (zooming type under motion blur). No per-node allocations; frames in flight
   never stall unless the GPU is 3 frames behind.
+- **Command lists**: every command says what it reads and writes, and gets a
+  step after all that wrote what it reads and all that used what it writes.
+  The GPU gets a frame step by step and works on the commands of a step at the
+  same time: the hundreds of small pictures of a frame (every kind of plant in
+  a field) are drawn side by side. So that one needn't wait for memory that
+  another works in, each has a place of its own in the buffers kernels work
+  in, and a texture used before in the frame is drawn into again only once
+  enough of them lie there: up to 32 MB of each, less where little is free,
+  and none in what `uf estimate` says a film needs. Nothing a frame shows
+  depends on it: `ULTRAFAST_ORDER=in-turn` runs one command after the other,
+  to compare (as on Macs without a GPU of Apple's own), and `backwards`
+  records those of a step the last one first, for tests.
 - **Group slots**: a plan can name thousands of frame-sized outputs (the
   flagship: 2,089, 32 GiB at 1080p half float). A slot gets a texture the
   first time a live group needs it; slots and kept raster textures share a

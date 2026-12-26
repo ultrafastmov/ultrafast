@@ -261,7 +261,18 @@ void ENTRY_POINT(uint3 id: SV_DispatchThreadID) {
         /// All there is in it.
         fn holds(&self) -> Vec<Vec<u8>> {
             let buffers = [&self.whole, &self.parts, &self.new].map(|b| self.device.read_buffer(b, b.len()));
-            let pictures = self.pictures.iter().map(|t| self.device.readback(t).unwrap());
+            let picture = |t: &Texture| {
+                let to = TextureDesc {
+                    cpu_readable: true,
+                    ..t.desc()
+                };
+                let to = self.device.create_texture(to).unwrap();
+                let mut list = self.device.begin().unwrap();
+                list.copy_texture(t, &to);
+                list.submit().wait().unwrap();
+                self.device.readback(&to).unwrap()
+            };
+            let pictures = self.pictures.iter().map(picture);
             buffers.into_iter().chain(pictures).collect()
         }
     }
