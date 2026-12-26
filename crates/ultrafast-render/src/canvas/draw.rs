@@ -252,8 +252,8 @@ pub(crate) enum Onto {
     /// This, all of it.
     Frame(Texture),
     /// A texture of its own, as large as what it draws: this one, when it is
-    /// that.
-    Own(Option<Placed>),
+    /// that. What was drawn into it last (as [`Renderer::encode_canvas`] says).
+    Own(Option<(Placed, u64)>),
 }
 
 /// A canvas laid out to be drawn: where it is, and where it draws anything
@@ -413,9 +413,10 @@ impl Reads {
 
 impl Renderer {
     /// Draws canvas group `gi`, where it is read outside the frame (`region`)
-    /// or on the frame. Returns that, and where it drew anything (frame px).
-    /// `own`: the inputs that are another picture at each sample, when it
-    /// draws them all.
+    /// or on the frame. Returns that, where it drew anything (frame px), and a
+    /// number for what that is: the same one for the same picture, 0 where that
+    /// isn't known. `own`: the inputs that are another picture at each sample,
+    /// when it draws them all.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_canvas(
         &mut self,
@@ -429,7 +430,7 @@ impl Renderer {
         run: Run,
         onto: Onto,
         list: &mut CommandList,
-    ) -> Result<(Placed, ops::Rect), RenderError> {
+    ) -> Result<(Placed, ops::Rect, u64), RenderError> {
         let node = plan.groups[gi].canvas.as_ref().expect("a canvas").node;
         let look = self.canvases.look(plan, doc, node)?;
         let (mut sample, samples) = match run {
@@ -473,6 +474,7 @@ impl Renderer {
             copies: COPIES,
         };
         let px = self.view.px as f64;
+        let mut number = 0;
         let laid = match known {
             Some(Ready { laid: Some(l), .. }) => l,
             known => {
@@ -533,11 +535,21 @@ impl Renderer {
                         }
                     };
                     let packed = scene.pack(area, each, &c.painter.fits(&gpu), !c.painter.plain);
+                    let bounds = intersect(scene.bounds(), area.rect()).map(|v| v * px);
+                    // (Before a camera that stands still most of a scene is as it was,
+                    // and so is, for a while, a sheet that copies are stamped from.)
+                    let same = match &onto {
+                        Onto::Own(held) if !one && inputs.is_empty() && plates.of.is_empty() => {
+                            number = scene.number(&packed, samples, self.needs.cut(gi));
+                            held.as_ref().filter(|(_, last)| *last == number && !self.no_skip)
+                        }
+                        _ => None,
+                    };
                     let laid = start.elapsed();
                     if std::env::var_os("ULTRAFAST_DEBUG_CANVAS").is_some() {
                         eprintln!(
                             "canvas g{gi} t={:.3}{}: {}x{} at {},{}: {}, {} plates, {samples} samples, {} bands, {} KB; look {:.2} ms, \
-                         scene {:.2} ms, layout {:.2} ms",
+                         scene {:.2} ms, layout {:.2} ms{}",
                             look.time(),
                             if one { ", one sample" } else { "" },
                             area.size[0],
@@ -551,14 +563,18 @@ impl Renderer {
                             look.took.as_secs_f64() * 1e3,
                             made.as_secs_f64() * 1e3,
                             (laid - made).as_secs_f64() * 1e3,
+                            if same.is_some() { "; as it was" } else { "" },
                         );
+                    }
+                    if let Some((same, _)) = same {
+                        return Ok((same.clone(), bounds, number));
                     }
                     match c.painter.ready(&gpu, &scene, packed, list) {
                         Ok(ready) => {
                             break Laid {
                                 ready,
                                 area,
-                                bounds: intersect(scene.bounds(), area.rect()).map(|v| v * px),
+                                bounds,
                                 reads: from,
                             };
                         }
@@ -595,7 +611,7 @@ impl Renderer {
                     format: PixelFormat::Rgba16Float,
                     cpu_readable: false,
                 };
-                let tex = match held {
+                let tex = match held.map(|(p, _)| p) {
                     Some(p) if p.tex.desc() == desc => p.tex,
                     held => {
                         // (One a later phase may still read lasts the frame.)
@@ -681,7 +697,7 @@ impl Renderer {
             origin: area.origin.map(|v| v as f32 * self.view.px),
             scale: self.view.px,
         };
-        Ok((placed, laid.bounds))
+        Ok((placed, laid.bounds, number))
     }
 
     /// Draws the layers of canvas group `gi` that are drawn once for all samples

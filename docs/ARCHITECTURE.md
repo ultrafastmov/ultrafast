@@ -353,7 +353,9 @@ without motion blur, though the large ones would take less time on canvases.
   that a camera takes along as one are painted once and put where they are at
   each sample, where that is less work (`canvas/eval/plates.rs`); so is a
   picture on a canvas that goes no farther than its texture holds (`carry.rs`).
-  Those are read by a curve through their texels, which keeps them sharp.
+  Those are read by a curve through their texels, which keeps them sharp. A
+  canvas on which all of this comes to the same as in the last frame (its camera
+  stands still, say) is not drawn again.
 - **On the GPU** (`shaders/canvas*.slang`, `canvas/painter.rs`): `canvas_lines`
   puts each line of an outline where it is at a sample, cuts it at the edges of
   tiles of 16 x 16 texels and hangs the pieces on those tiles. `canvas_rows`
@@ -387,7 +389,7 @@ without motion blur, though the large ones would take less time on canvases.
 - `ULTRAFAST_CANVAS=0` draws everything layer by layer, and `1` all that can be
   on canvases, few layers or many, blurred or not (`draw_all_on_canvases` for a
   program of your own). `ULTRAFAST_DEBUG_CANVAS=1` prints what each canvas of a
-  frame holds.
+  frame holds, and whether it is as it was.
 
 ### Flat light
 

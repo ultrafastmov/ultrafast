@@ -618,9 +618,11 @@ struct Active {
     cache: Vec<Option<StaticKey>>,
     /// Bounds-sized output textures of raster groups.
     raster: Vec<Option<Placed>>,
-    /// What each raster group last drew (geometry and paint), so geometry
-    /// that holds still is not drawn again.
+    /// What each raster group last drew (geometry and paint) and each canvas
+    /// group, so what holds still is not drawn again.
     drawn: Vec<u64>,
+    /// The same of canvas groups, whether they still hold it or not.
+    shown: Vec<u64>,
     /// Fused groups that only pass an earlier group's output through at
     /// the current time (inactive layers, empty foregrounds) show it
     /// directly instead of copying it.
@@ -2135,6 +2137,7 @@ impl Renderer {
             cache: vec![None; n],
             raster: vec![None; n],
             drawn: vec![0; n],
+            shown: vec![0; n],
             alias: vec![None; n],
             borrowed: vec![false; n],
             bounds: vec![ops::UNBOUNDED; n],
@@ -3697,7 +3700,9 @@ impl Renderer {
                     true => canvas::Onto::Frame(self.pool.lease(&self.device, active.slot_desc)?),
                     false => canvas::Onto::Own(None),
                 };
-                self.encode_canvas(plan, gi, &inputs, &own, bounds, region, doc, run, onto, list)?
+                let (placed, b, _) =
+                    self.encode_canvas(plan, gi, &inputs, &own, bounds, region, doc, run, onto, list)?;
+                (placed, b)
             }
             _ => {
                 let tex = self
@@ -4549,6 +4554,7 @@ impl Renderer {
             cache,
             raster,
             drawn,
+            shown,
             alias,
             borrowed,
             bounds,
@@ -5265,13 +5271,24 @@ impl Renderer {
                     };
                     let onto = match gi == last {
                         true => canvas::Onto::Frame(slots[g.output].clone()),
-                        false => canvas::Onto::Own(raster[gi].take()),
+                        false => canvas::Onto::Own(raster[gi].take().map(|p| (p, drawn[gi]))),
                     };
                     let own = self.pieces_of(plan, gi);
-                    let (placed, b) =
+                    let (placed, b, number) =
                         self.encode_canvas(plan, gi, &inputs, &own, content, region, doc, run, onto, list)?;
                     if gi != last {
                         raster[gi] = Some(placed);
+                        // (Kept once it is as it was in the last frame: what goes on
+                        // changing is held for nothing.)
+                        let same = number != 0 && shown[gi] == number;
+                        early.changes[gi] = !g.is_static && !same;
+                        shown[gi] = number;
+                        let held = std::mem::replace(&mut drawn[gi], number) == number;
+                        if held && same && !self.no_skip {
+                            content[gi] = filled[gi];
+                            report.groups_cached += 1;
+                            continue;
+                        }
                     }
                     content[gi] = b;
                     report.kernels_run += 1;
@@ -5467,7 +5484,7 @@ impl Renderer {
             // Kept, while there is room, unless it is drawn anew each frame:
             // a layer that changed, a blur or composite that isn't still.
             let anew = match g.kind {
-                GroupKind::Raster => early.changes[s],
+                GroupKind::Raster | GroupKind::Canvas => early.changes[s],
                 _ => !g.is_static && self.ran[s],
             };
             if early.held <= early.budget && !anew {

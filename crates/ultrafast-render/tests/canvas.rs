@@ -1064,6 +1064,42 @@ fn a_still_scene_has_what_a_camera_comes_to() {
     }
 }
 
+/// A scene before a camera that stands between two moves, from frame 9 to 21, and
+/// from 30 on (under a swirl, so the frame isn't the scene).
+fn a_camera_that_stands() -> Document {
+    let mut nodes = json!({});
+    let out = all_over(&mut nodes, 6, 160, 5.0);
+    let keys = [(0.0, 400), (0.3, 340), (0.7, 340), (1.0, 300)].map(|(t, x)| json!({"t": t, "v": [x, 200]}));
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": out}, "params": {"anchor": {"keys": keys}}});
+    nodes["swirl"] = json!({"op": "twirl", "inputs": {"source": "cam"}, "params": {"radius": 60, "angle": 80}});
+    doc(&nodes, "swirl")
+}
+
+/// Nor is a scene drawn again that could be another one and isn't. It looks as if
+/// it were.
+#[test]
+fn a_scene_that_is_as_it_was_is_not_drawn_again() {
+    let film = a_camera_that_stands();
+    let mut sharp = film.clone();
+    sharp.format.motion_blur = None;
+    for d in [film, sharp] {
+        let (mut export, mut anew) = (renderer(true), renderer(true));
+        anew.set_skip_redundant(false);
+        let mut kept = Vec::new();
+        for k in 0..36 {
+            let t = k as f64 / 30.0;
+            let (drawn, report) = export.render_rgba8(&d, t).unwrap();
+            assert!(canvases(&export) > 0);
+            kept.extend((report.groups_cached > 0).then_some(k));
+            assert!(drawn == anew.render_rgba8(&d, t).unwrap().0, "frame {k} is another one");
+        }
+        // (What is as it was in the last frame is held on to, for the one after
+        // that.)
+        let still = |k: &usize| (11..=21).contains(k) || *k >= 32;
+        assert!(kept.iter().all(still) && kept.len() >= 12, "kept at {kept:?}");
+    }
+}
+
 /// What is nowhere near the frame is left out of a canvas, without motion blur
 /// (drafts, single frames) as with it: that takes no part of what drawing it
 /// takes, which no picture shows.

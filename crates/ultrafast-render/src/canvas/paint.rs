@@ -828,6 +828,29 @@ impl Scene {
         )
     }
 
+    /// A number for the picture it is, laid out as `packed`, the mean of so many
+    /// `samples` and cut off at `cut`: another one for another picture. (Never 0.
+    /// Only for one that shows no pictures of others.)
+    pub fn number(&self, packed: &Packed, samples: usize, cut: Option<ops::Rect>) -> u64 {
+        // (Each step keeps apart what was apart before it.)
+        let mix = |h: u64, v: u64| {
+            let h = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^ (h >> 32)
+        };
+        let area = packed.area.expect("laid out");
+        let all = [samples as u64, area.size[0] as u64, area.size[1] as u64].into_iter();
+        let all = all.chain(area.origin.map(|v| v as u64));
+        let all = all.chain(cut.into_iter().flatten().map(f64::to_bits));
+        // (The words say which of these each part shows.)
+        let all = all
+            .chain(self.cuts.iter().map(|c| c.id))
+            .chain(self.softs.iter().map(|s| s.key));
+        let (two, rest) = packed.words.as_chunks::<2>();
+        let two = two.iter().map(|[a, b]| u64::from(*a) << 32 | u64::from(*b));
+        let all = all.chain(two).chain(rest.iter().map(|v| u64::from(*v)));
+        all.fold(self.cuts.len() as u64 + 1, mix) | 1
+    }
+
     /// Where it draws anything (texels of the frame).
     pub fn bounds(&self) -> [f64; 4] {
         self.items.iter().fold(cuts::NOWHERE, |r, i| ops::union(r, i.bounds))
