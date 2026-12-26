@@ -242,6 +242,8 @@ pub struct Links {
     /// Where each node's inputs start, and where the last one's end.
     first: Vec<u32>,
     inputs: Vec<u32>,
+    /// The last node that reads each (itself: none does).
+    last: Vec<u32>,
     /// [`PlanNode::gated`].
     pub gated: Vec<bool>,
 }
@@ -250,14 +252,17 @@ impl Links {
     fn of(nodes: &[PlanNode]) -> Self {
         let mut first = Vec::with_capacity(nodes.len() + 1);
         let mut inputs = Vec::new();
-        for pn in nodes {
+        let mut last: Vec<u32> = (0..nodes.len() as u32).collect();
+        for (i, pn) in nodes.iter().enumerate() {
             first.push(inputs.len() as u32);
-            inputs.extend(pn.inputs.iter().map(|&i| i as u32));
+            inputs.extend(pn.inputs.iter().map(|&s| s as u32));
+            pn.inputs.iter().for_each(|&s| last[s] = i as u32);
         }
         first.push(inputs.len() as u32);
         Links {
             first,
             inputs,
+            last,
             gated: nodes.iter().map(|pn| pn.gated).collect(),
         }
     }
@@ -265,6 +270,11 @@ impl Links {
     /// [`PlanNode::inputs`].
     pub fn inputs(&self, i: usize) -> &[u32] {
         &self.inputs[self.first[i] as usize..self.first[i + 1] as usize]
+    }
+
+    /// The last node that reads `i`, if any does.
+    pub fn last_reader(&self, i: usize) -> Option<usize> {
+        Some(self.last[i] as usize).filter(|&r| r != i)
     }
 }
 

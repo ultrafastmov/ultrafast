@@ -4098,27 +4098,41 @@ impl Renderer {
         Ok(())
     }
 
-    /// Where each node's output lands in the frame: the transforms after it
-    /// (along its last consumer), at the frame's time.
-    fn down(&self, plan: &Plan, doc: &Document, t: f64) -> Vec<Option<ops::Affine>> {
-        let mut down: Vec<Option<ops::Affine>> = vec![None; plan.nodes.len()];
-        if let Some(last) = down.last_mut() {
-            *last = Some(ops::Affine::IDENTITY);
-        }
-        for (i, pn) in plan.nodes.iter().enumerate().rev() {
-            let Some(d) = down[i] else { continue };
-            let d = match (
-                pn.def.name == "transform" && !plan.stacked[i],
-                local_time(pn, self.at(t)),
-            ) {
-                (true, (t, true)) => d.mul(ops::transform_affine(&doc.nodes[&pn.id], &doc.format, t)),
-                _ => d,
-            };
-            for &c in &pn.inputs {
-                down[c].get_or_insert(d);
+    /// Where the output of node `i` lands in the frame: the transforms after it
+    /// (along its last consumer), at the frame's time. `known`: where those lie
+    /// that were asked for before, and what is after them.
+    fn down(
+        &self,
+        plan: &Plan,
+        doc: &Document,
+        t: f64,
+        i: usize,
+        known: &mut HashMap<usize, ops::Affine>,
+    ) -> ops::Affine {
+        let (mut at, mut way) = (i, Vec::new());
+        let mut d = loop {
+            if let Some(d) = known.get(&at) {
+                break *d;
             }
+            let Some(reader) = plan.links.last_reader(at) else {
+                break ops::Affine::IDENTITY;
+            };
+            way.push(at);
+            at = reader;
+        };
+        // (From the frame down.)
+        for i in way.into_iter().rev() {
+            let pn = &plan.nodes[at];
+            if pn.def.name == "transform"
+                && !plan.stacked[at]
+                && let (t, true) = local_time(pn, self.at(t))
+            {
+                d = d.mul(ops::transform_affine(&doc.nodes[&pn.id], &doc.format, t));
+            }
+            known.insert(i, d);
+            at = i;
         }
-        down
+        d
     }
 
     /// How far (px) the fastest moving layer travels over the shutter
@@ -4153,8 +4167,8 @@ impl Renderer {
         if !plan.groups.iter().any(drawn) && !(0..n).any(measured) {
             return 0.0;
         }
-        let down = self.down(plan, doc, tm);
-        let down = |i: usize| down[i].unwrap_or(ops::Affine::IDENTITY);
+        let mut known = HashMap::new();
+        let mut down = |i: usize| self.down(plan, doc, tm, i, &mut known);
         let corners = |b: ops::Rect| [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])];
         let bbox = |pts: [(f64, f64); 4]| {
             pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, &(x, y)| {
@@ -4219,12 +4233,18 @@ impl Renderer {
                 }
             }
         }
-        // Bounds of each node's output in its own space, at the frame's time.
-        let mut local = vec![ops::EMPTY; n];
-        if !(0..n).any(|i| measured(i) && !chained[i]) {
-            return most;
+        // Bounds of what the others move in its own space, at the frame's time, and
+        // of all that is made of.
+        let mut of = vec![false; n];
+        for (i, pn) in plan.nodes.iter().enumerate().rev() {
+            let source = pn.inputs.first().filter(|_| measured(i) && !chained[i]);
+            source.into_iter().for_each(|&s| of[s] = true);
+            if of[i] {
+                pn.inputs.iter().for_each(|&s| of[s] = true);
+            }
         }
-        for (i, pn) in plan.nodes.iter().enumerate() {
+        let mut local = vec![ops::EMPTY; n];
+        for (i, pn) in plan.nodes.iter().enumerate().filter(|(i, _)| of[*i]) {
             if plan.stacked[i] {
                 local[i] = ops::UNBOUNDED;
                 continue;
