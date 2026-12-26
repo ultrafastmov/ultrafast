@@ -156,7 +156,9 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
 
 - A cup, a tray, a page or a staff stays upright as the arm moves: the wrist
   turns for it. `tilt_near` and `tilt_far` on the figure lean it. A tool turns
-  with the hand; a pen lies in the fingers.
+  with the hand; a pen lies in the fingers. A tool that points down (`aim_near`)
+  is had the other way round, thumb up: a ladle in a pot, but never one with a
+  point `edge` (a knife, a saw).
 - Brought somewhere, it knows how: a cup tips at a mouth, a jug by its `lip`
   over what it fills, a pen leans on the page, a spoon goes to its holder's
   mouth from the front.

@@ -140,7 +140,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "aim_near",
                 "vec2",
                 "[0,0]",
-                "the way its near hand points the working end of a tool it has, whatever its arm does (a ladle into a pot, a trowel into the ground, a torch at a wall): degrees (0 ahead, 90 down, -90 up), and how much, 0..1",
+                "the way its near hand points the working end of a tool it has, whatever its arm does (a ladle into a pot, a trowel into the ground, a torch at a wall): degrees (0 ahead, 90 down, -90 up), and how much, 0..1. A tool that points down most of the time is had the other way round, thumb up; never one with a point `edge` (a knife)",
             ),
             ("aim_far", "vec2", "[0,0]", "the same of its far hand"),
             (

@@ -1333,6 +1333,62 @@ fn a_figure_points_a_tool_it_has() {
     }
 }
 
+/// Which way round a hand has a tool it points down is by how it points it while
+/// it has it and is seen; and one with an edge is never turned over.
+#[test]
+fn a_tool_is_had_by_how_it_is_pointed_while_it_is_seen() {
+    let mut parts = parts();
+    let points = json!({"grip": {"at": [-20, 0], "angle": 0}, "tip": {"at": [40, 0], "angle": 0}, "foot": [0, 0]});
+    parts["ladle"] = json!({"output": "c", "nodes": {"c": art()}, "held": "tool", "points": points});
+    parts["knife"] = parts["ladle"].clone();
+    parts["knife"]["points"]["edge"] = json!([10, 2]);
+    // The way the hand goes and the way the tool points at a time, degrees.
+    let ways = |thing: &str, aim: &Json, picks_up: bool, shown: &Json, t: f64| {
+        let mut nodes = json!({
+            "it": {"op": thing}, "out": {"op": "over", "inputs": ["man"]},
+            "man": {"op": "person", "params": {"position": [900, 900], "aim_near": aim}, "timing": shown},
+        });
+        if picks_up {
+            nodes["put"] = json!({"op": "transform", "inputs": {"source": "it"},
+                "params": {"anchor": [0, 0], "position": [980, 710]}});
+            nodes["man"]["items"] = json!([{"do": "pick_up", "what": "put", "at": 1}]);
+            nodes["out"]["inputs"] = json!(["man", "put"]);
+        } else {
+            nodes["man"]["inputs"] = json!({"holds": "it"});
+        }
+        let flat = laid(&film(nodes, parts.clone()));
+        let way = |id: &str, a: P, b: P| {
+            let (a, b) = (lands(&flat, id, a, t), lands(&flat, id, b, t));
+            (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+        };
+        let hand = way("man/hand", [40.0, -190.0], [50.0, -190.0]);
+        (hand, way("it/c", [-20.0, 0.0], [40.0, 0.0]))
+    };
+    // Whether the hand has the ladle the other way round than the knife, both
+    // of which point the same way.
+    let turned_over = |aim: Json, picks_up: bool, shown: Json, t: f64| {
+        let [(ladle, a), (knife, b)] = ["ladle", "knife"].map(|thing| ways(thing, &aim, picks_up, &shown, t));
+        let apart = |a: f64, b: f64| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs();
+        assert!(apart(a, b) < 1.0, "{aim} at {t}: {a} and {b}");
+        apart(ladle, knife) > 1.0
+    };
+    // (The film is 6 s long.)
+    for picks_up in [false, true] {
+        assert!(turned_over(json!([80, 1]), picks_up, json!({}), 2.4));
+        assert!(!turned_over(json!([10, 1]), picks_up, json!({}), 2.4));
+    }
+    // It points it down only as the shot ends, or before it has it.
+    let ends = json!({"keys": [[0, [10, 1]], [2.6, [10, 1]], [3, [85, 1]]]});
+    assert!(turned_over(ends.clone(), false, json!({}), 4.0));
+    assert!(!turned_over(ends.clone(), false, json!({"out": 3}), 2.4));
+    assert!(!turned_over(ends, false, json!({"out": 3}), 2.9));
+    let begins = json!({"keys": [[0, [85, 1]], [0.9, [85, 1]], [1, [10, 1]]]});
+    assert!(!turned_over(begins, true, json!({"out": 3}), 2.4));
+    // (While it points it nowhere counts for nothing.)
+    let once = json!({"keys": [[0, [0, 0]], [2, [0, 0]], [2.2, [80, 1]], [2.8, [80, 1]], [3, [0, 0]]]});
+    assert!(turned_over(once, false, json!({}), 2.4));
+}
+
 /// What is brought to a place of the name of its own point, both of which say
 /// how they face, turns as if it were stuck there: an earpiece to an ear.
 #[test]

@@ -2972,7 +2972,7 @@ export interface SteamNode {
 export interface RigParams {
   /** the same of its far hand. Default: [0,0]. */
   aim_far?: Param<number | [number, number]>;
-  /** the way its near hand points the working end of a tool it has, whatever its arm does (a ladle into a pot, a trowel into the ground, a torch at a wall): degrees (0 ahead, 90 down, -90 up), and how much, 0..1. Default: [0,0]. */
+  /** the way its near hand points the working end of a tool it has, whatever its arm does (a ladle into a pot, a trowel into the ground, a torch at a wall): degrees (0 ahead, 90 down, -90 up), and how much, 0..1. A tool that points down most of the time is had the other way round, thumb up; never one with a point `edge` (a knife). Default: [0,0]. */
   aim_near?: Param<number | [number, number]>;
   /** 1: it blinks now and then. Default: 0. */
   blink?: Param<number>;

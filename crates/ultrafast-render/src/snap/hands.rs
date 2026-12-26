@@ -137,6 +137,16 @@ struct Kept {
     thumb: f64,
     /// The word for how it has it.
     word: String,
+    /// It has an edge.
+    cuts: bool,
+}
+
+impl Kept {
+    /// Whether the hand has it the other way round where its thumb would go
+    /// this way along it.
+    fn over(&self, thumb: f64) -> bool {
+        !self.cuts && used::turns_over(&self.word, thumb)
+    }
 }
 
 impl Read {
@@ -161,6 +171,7 @@ impl Read {
             turn: thumb - to,
             thumb,
             word: held.clone(),
+            cuts: c.points.contains_key(used::EDGE),
         })
     }
 }
@@ -250,12 +261,19 @@ fn aims(aim: &Param) -> bool {
     aim.is_animated() || aim.eval(0.0).is_some_and(much)
 }
 
-/// The way it points things most of the time, degrees: which way round a hand
-/// has them for that doesn't change as it works.
-fn usual(aim: &Param) -> f64 {
-    let at = |k: usize| aim.eval(0.37 * k as f64).and_then(|v| v.first().copied());
-    let (sum, all) = (0..24).filter_map(at).fold((0.0, 0.0), |(s, n), a| (s + a, n + 1.0));
-    sum / f64::max(all, 1.0)
+/// The way it points a thing on the whole, `from` until `until` (seconds of the
+/// film, where its clock is `own`), degrees: which way round a hand has it for
+/// that doesn't change as it works.
+fn usual(aim: &Param, own: &[Timing], (from, until): (f64, f64)) -> f64 {
+    const MOMENTS: usize = 24;
+    let at = |k: usize| {
+        let u = (k as f64 + 0.5) / MOMENTS as f64;
+        let v = aim.eval(local(own, from + (until - from) * u))?;
+        Some((*v.first()?, v.get(1).copied().unwrap_or(1.0).clamp(0.0, 1.0)))
+    };
+    let all = (0..MOMENTS).filter_map(at);
+    let (sum, all) = all.fold((0.0, 0.0), |(s, n), (a, much)| (s + a * much, n + much));
+    if all > 0.0 { sum / all } else { 0.0 }
 }
 
 /// How a hand is turned for what it has, at each moment of its figure's clock:
@@ -688,7 +706,7 @@ impl Hands {
                     until: b.until,
                     before: b.before,
                     after: b.after,
-                    over: used::turns_over(&kept.word, kept.thumb + there),
+                    over: kept.over(kept.thumb + there),
                     upright: used::upright(&kept.word),
                     tips,
                     shift: b.shift.clone(),
@@ -770,6 +788,13 @@ impl Hands {
         // (Where it points a tool counts less than where it brings it.)
         let node = scene.node(g, id);
         let aim = node.and_then(|n| n.params.get(AIM[side])).filter(|p| aims(p));
+        let (from, until) = scene.when_shown(g, id);
+        // (While it has it and is seen.)
+        let seen = |h: &Has| {
+            let (a, b) = (film_time(&own, h.from), film_time(&own, h.until));
+            let from = from.max(a.min(b));
+            (from, until.min(a.max(b)).max(from))
+        };
         let aimed = mine
             .iter()
             .filter(|(_, h)| h.turns && !h.always)
@@ -779,7 +804,7 @@ impl Hands {
                     until: h.until,
                     before: 0.0,
                     after: 0.0,
-                    over: used::turns_over(&kept.word, usual(aim?)),
+                    over: kept.over(usual(aim?, &own, seen(h))),
                     upright: false,
                     tips: aim?.clone(),
                     shift: None,

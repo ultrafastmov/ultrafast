@@ -14,6 +14,8 @@ pub const GRIP_FAR: &str = "grip_far";
 pub const FOOT: &str = "foot";
 /// And its other end: a stick slips no further through a hand than that.
 pub const END: &str = "top";
+/// Where a tool cuts: a hand never has one with that the other way round.
+pub const EDGE: &str = "edge";
 
 /// Words for things a hand keeps upright as it has them, whatever its arm does:
 /// the wrist turns for it. (Others are upright as they are taken and left, and
@@ -160,7 +162,8 @@ pub fn tips_beside(off: f64, out: f64) -> f64 {
 }
 
 /// Whether a hand has a thing held so the other way round than it says, when
-/// its thumb would point `thumb` along it there (degrees).
+/// its thumb would point `thumb` along it there (degrees). (Not one with an
+/// [`EDGE`].)
 pub fn turns_over(held: &str, thumb: f64) -> bool {
     turned_for(held) && !upright(held) && thumb.to_radians().sin() > DOWN.to_radians().sin()
 }
@@ -539,7 +542,10 @@ mod tests {
         assert!(upright("above") && upright("cup") && !upright("over") && !upright("tool"));
         // (A finer word says nothing here.)
         assert!(upright("cup.mug") && !upright("tool.cup") && !turned_for("pen.coin") && stands("staff.spear"));
-        assert_eq!(places("tool.knife", "far").collect::<Vec<_>>(), ["knife_far", "tool_far"]);
+        assert_eq!(
+            places("tool.knife", "far").collect::<Vec<_>>(),
+            ["knife_far", "tool_far"]
+        );
     }
 
     /// A page turns to who reads it: from beside them it is narrow, one who

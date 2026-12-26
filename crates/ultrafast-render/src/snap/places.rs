@@ -2,6 +2,7 @@
 //! transforms each point is seen through once the film is laid out.
 
 use crate::ops::{self, Affine};
+use crate::pushdown::window;
 use crate::{hand, schema};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -209,6 +210,21 @@ impl Scene {
     pub fn clock(&self, g: usize, id: &str) -> Vec<Timing> {
         let own = self.node(g, id).and_then(|n| n.timing).map(clock);
         self.graphs[g].chain.iter().copied().chain(own).collect()
+    }
+
+    /// From when until when the film may show a node, by the windows of its
+    /// clock: seconds of the film.
+    pub fn when_shown(&self, g: usize, id: &str) -> (f64, f64) {
+        let own = |g: usize, id: &str| self.node(g, id).and_then(|n| n.timing);
+        let mut clocks: Vec<Timing> = own(g, id).into_iter().collect();
+        let mut at = g;
+        while let Some((up, id)) = &self.graphs[at].of {
+            clocks.extend(own(*up, id));
+            at = *up;
+        }
+        clocks.reverse();
+        let (from, until) = window(&clocks);
+        (from.max(0.0), until.min(self.doc.format.duration))
     }
 
     /// The way what is on the end of a bone of figure `id` faces, degrees at
