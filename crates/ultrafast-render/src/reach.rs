@@ -18,7 +18,8 @@
 
 use crate::canvas::Canvas;
 use crate::carry::{self, Carried};
-use crate::plan::{GroupKind, Plan, TexSource};
+use crate::moves::Moves;
+use crate::plan::{Group, GroupKind, Plan, TexSource};
 use crate::{At, Spread, canvas, local_time, transitions};
 use std::sync::Arc;
 use ultrafast_graph::{Document, Format, Node};
@@ -353,18 +354,28 @@ fn asks_of_a_scene(node: &Node, name: &str, at: Rect, lt: f64, fmt: &Format, px:
     })
 }
 
-/// What `node` (evaluated over `at`, at local time `lt`) reads of the input
-/// on `port`. `back`: what undoes it, if it is a transform that can be undone.
-fn asks(
-    node: &Node,
-    form: Form,
-    name: &str,
-    port: usize,
-    at: Rect,
-    lt: f64,
-    back: Option<ops::Affine>,
-    fmt: &Format,
-) -> Need {
+/// What a transform (evaluated over `at`) reads of its input. `back`: what undoes
+/// it, if it can be undone.
+fn moved_back(at: Rect, back: Option<ops::Affine>) -> Need {
+    let Some(inv) = back else {
+        // At zero scale nothing is read.
+        return Need::UNREAD;
+    };
+    let pts = [(at[0], at[1]), (at[2], at[1]), (at[0], at[3]), (at[2], at[3])].map(|(x, y)| inv.apply(x, y));
+    let mut r = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for (x, y) in pts {
+        r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+    }
+    // Taps spread over the pixel's footprint in the source.
+    let [a, b, c, d, ..] = inv.0;
+    let foot = (a.abs() + c.abs()).max(b.abs() + d.abs());
+    let m = 2.0 + 2.0 * foot;
+    Need::exact(grow(r, m, m))
+}
+
+/// What `node`, any other (evaluated over `at`, at local time `lt`), reads of the
+/// input on `port`.
+fn asks(node: &Node, form: Form, name: &str, port: usize, at: Rect, lt: f64, fmt: &Format) -> Need {
     match form {
         Form::Map => Need::exact(at),
         // The map is read in place; the source displaced by up to `amount`.
@@ -374,22 +385,6 @@ fn asks(
             let ax = a.first().copied().unwrap_or(20.0).abs();
             let ay = a.get(1).copied().unwrap_or(ax).abs();
             Need::exact(grow(at, ax + 2.0, ay + 2.0))
-        }
-        Form::Warp if name == "transform" => {
-            let Some(inv) = back else {
-                // At zero scale nothing is read.
-                return Need::UNREAD;
-            };
-            let pts = [(at[0], at[1]), (at[2], at[1]), (at[0], at[3]), (at[2], at[3])].map(|(x, y)| inv.apply(x, y));
-            let mut r = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-            for (x, y) in pts {
-                r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
-            }
-            // Taps spread over the pixel's footprint in the source.
-            let [a, b, c, d, ..] = inv.0;
-            let foot = (a.abs() + c.abs()).max(b.abs() + d.abs());
-            let m = 2.0 + 2.0 * foot;
-            Need::exact(grow(r, m, m))
         }
         Form::Custom => match transitions::reads(node, at, fmt) {
             Some(r) => Need::exact(r),
@@ -539,6 +534,16 @@ impl Asked {
 /// No node, or none that is looked at.
 const NONE: u32 = u32::MAX;
 
+/// What a node is, looked up once: a long film's names are long.
+#[derive(Clone, Copy)]
+struct Is {
+    /// It is in the document.
+    there: bool,
+    /// A transform, and one that undoes what its params say.
+    camera: bool,
+    undoes: bool,
+}
+
 /// Finds where the groups of a plan are read, frame after frame.
 #[derive(Default)]
 pub(crate) struct Reads {
@@ -550,6 +555,10 @@ pub(crate) struct Reads {
     list: Vec<u32>,
     /// From when to when (the times of frames) it is these.
     holds: (f64, f64),
+    /// What there is to know of each of those.
+    is: Vec<Is>,
+    /// The groups that are vector layers by themselves on a canvas.
+    alone: Vec<bool>,
     /// Where each node is among them ([`NONE`]: nowhere).
     place: Vec<u32>,
     /// What is read of each of those at an instant, and at all of them.
@@ -599,6 +608,21 @@ impl Reads {
         self.list.clear();
         self.list
             .extend(plan.open.iter().rev().filter(|&&i| shows[i]).map(|&i| i as u32));
+        let is = |&i: &u32| {
+            let pn = &plan.nodes[i as usize];
+            let node = doc.nodes.get(&pn.id);
+            Is {
+                there: node.is_some(),
+                camera: node.is_some() && pn.def.form == Form::Warp && pn.def.name == "transform",
+                undoes: node.is_some_and(ops::undoes),
+            }
+        };
+        self.is.clear();
+        self.is.extend(self.list.iter().map(is));
+        let own = |g: &Group| doc.nodes.get(&plan.nodes[g.canvas.as_ref()?.node].id);
+        self.alone.clear();
+        self.alone
+            .extend(plan.groups.iter().map(|g| own(g).is_some_and(canvas::alone)));
         self.place.clear();
         self.place.resize(plan.nodes.len(), NONE);
         for (k, &i) in self.list.iter().enumerate() {
@@ -617,14 +641,15 @@ impl Reads {
     /// Where each group's output may be read at any of `times` (instants of the
     /// frame at `frame_t`, that itself first). `px`: frame px per device texel.
     /// `carried`: the groups that are not drawn at all of them, but moved.
-    /// `canvases`: those of the document. (Of a group that can't show then it
-    /// may say that nothing reads it.)
+    /// `canvases`: those of the document, and `moves` its transforms. (Of a group
+    /// that can't show then it may say that nothing reads it.)
     #[allow(clippy::too_many_arguments)]
     pub fn needs(
         &mut self,
         plan: &Plan,
         doc: &Document,
         canvases: &[Arc<Canvas>],
+        moves: &mut Moves,
         times: &[f64],
         frame_t: f64,
         px: f64,
@@ -637,11 +662,6 @@ impl Reads {
         let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
         let kind = |i: Option<&usize>| Some(plan.groups.get(plan.group_of[*i?])?.kind);
         let scenes = plan.groups.iter().any(|g| g.kind == GroupKind::Canvas);
-        // Each node read is looked up once for all the instants, and a camera's
-        // params found once (a long film's names are long, and a camera pushed
-        // down onto every layer is thousands of them, each read at every sample
-        // of the blur).
-        let mut looked: Vec<Option<(Option<&Node>, Option<ops::Transform>)>> = vec![None; self.list.len()];
         // What is read of those that are moved, where they were drawn, and (`still`)
         // what it would be if they weren't. They are looked at when they are drawn:
         // those that are drawn the most times first, since they may show the
@@ -686,19 +706,15 @@ impl Reads {
                 }
                 self.all[at].join(&what);
                 let (ask, core, still) = (what.all, what.core, what.still);
-                let i = self.list[at] as usize;
-                let pn = &plan.nodes[i];
-                let (node, moves) = looked[at].get_or_insert_with(|| {
-                    let node = doc.nodes.get(&pn.id);
-                    let camera = pn.def.form == Form::Warp && pn.def.name == "transform";
-                    let moves = node.filter(|_| camera).map(|n| ops::Transform::of(n, &doc.format));
-                    (node, moves)
-                });
-                let Some(node) = *node else {
+                let (i, is) = (self.list[at] as usize, self.is[at]);
+                if !is.there {
                     continue;
-                };
+                }
+                let pn = &plan.nodes[i];
+                let node = || &doc.nodes[&pn.id];
                 let (lt, on) = local_time(pn, t);
-                let spread = (pn.def.form == Form::Blur).then(|| Spread::of(pn, doc, t, num(node, "radius", lt, 8.0)));
+                let spread =
+                    (pn.def.form == Form::Blur).then(|| Spread::of(pn, doc, t, num(node(), "radius", lt, 8.0)));
                 // Where the node is evaluated: a fused group fills the frame, or
                 // where it is read; a blur draws as far past the frame as it
                 // spreads.
@@ -759,7 +775,10 @@ impl Reads {
                     // (What such a picture holds goes on past the quad's edges,
                     // the frame's too: they are smoothed over a texel.)
                     let past = margin(&doc.format, px);
-                    let own = plan.groups[g].canvas.as_ref();
+                    let own = plan.groups[g]
+                        .canvas
+                        .as_ref()
+                        .filter(|_| !plan.groups[g].textures.is_empty());
                     let own = own.and_then(|c| canvases.get(canvas::number(plan, doc, c.node)?));
                     for (k, tex) in plan.groups[g].textures.iter().enumerate() {
                         let TexSource::Group(from) = tex else { continue };
@@ -793,7 +812,7 @@ impl Reads {
                 // Outside its window only the input it passes through shows.
                 let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
                 // A move is worked out once for all that depends on it here.
-                let moved = moves.as_ref().filter(|_| through.is_none()).map(|m| m.at(lt));
+                let moved = (is.camera && through.is_none()).then(|| moves.at(plan, doc, i, lt));
                 let back = moved.and_then(|m| m.inverse());
                 for (port, &src) in pn.inputs.iter().enumerate() {
                     if let Some(k) = through
@@ -822,14 +841,21 @@ impl Reads {
                             }
                             (past(at, room), core(shown), core(still))
                         }
+                        (None, None) if is.camera => {
+                            let of = |n: Need| n.each(|r| moved_back(r, back));
+                            let (want, want_core) = (of(at), of(at_core));
+                            let want_still = if at_still == at_core { want_core } else { of(at_still) };
+                            (want, want_core, want_still)
+                        }
                         (None, None) => {
+                            let node = node();
                             let (form, name, fmt) = (pn.def.form, pn.def.name, &doc.format);
                             let of = |n: Need| {
                                 n.each(|r| {
                                     (scenes && form == Form::Warp)
                                         .then(|| asks_of_a_scene(node, name, r, lt, fmt, px))
                                         .flatten()
-                                        .unwrap_or_else(|| asks(node, form, name, port, r, lt, back, fmt))
+                                        .unwrap_or_else(|| asks(node, form, name, port, r, lt, fmt))
                                 })
                             };
                             // A transition's own spread (its streaks, say) is cut
@@ -846,7 +872,7 @@ impl Reads {
                     let by = match (pn.def.form, moved) {
                         (Form::Warp, Some(m)) => {
                             let (most, least) = m.stretch();
-                            if ops::undoes(node) { least } else { most }
+                            if is.undoes { least } else { most }
                         }
                         _ => 1.0,
                     };
@@ -890,8 +916,7 @@ impl Reads {
                         let goes = carried.get(gi).is_some();
                         let what = at(g.root);
                         // (A vector layer is there for a blur past the frame, too.)
-                        let own = g.canvas.as_ref().and_then(|c| doc.nodes.get(&plan.nodes[c.node].id));
-                        let (core, still) = match own.is_some_and(canvas::alone) {
+                        let (core, still) = match self.alone[gi] {
                             true => (what.all, what.all),
                             false => (what.core, what.still),
                         };

@@ -21,20 +21,22 @@ impl Renderer {
         let node = &doc.nodes[&pn.id];
         let mut stamp = None;
         let sys = if on && node.op == "instances" {
-            let (sys, s) = instances::evaluate(&pn.id, node, &doc.format, lt, t)?;
+            let frame = (self.frame_no, self.no_skip);
+            let (sys, s) = self.copies.at(doc, frame, (&pn.id, &pn.chain), (t, lt))?;
             stamp = Some(s);
             sys
         } else if on && node.op == "swarm" {
-            swarm::evaluate(&pn.id, node, lt, &mut self.fonts, &self.base_dir, &mut self.swarm_homes)?
+            let (fonts, homes) = (&mut self.fonts, &mut self.swarm_homes);
+            Arc::new(swarm::evaluate(&pn.id, node, lt, fonts, &self.base_dir, homes)?)
         } else if on {
             stamp = instances::carried(node).map(|c| c.0);
-            particles::evaluate(&pn.id, node, lt)?
+            Arc::new(particles::evaluate(&pn.id, node, lt)?)
         } else {
-            particles::Particles {
+            Arc::new(particles::Particles {
                 data: Vec::new(),
                 count: 0,
                 bounds: [0.0; 4],
-            }
+            })
         };
         if self.sprites.is_none() {
             let target = if self.device.backend() == "metal" {
@@ -91,7 +93,11 @@ impl Renderer {
         };
         // The transforms over them put them in the frame: at its time, and
         // where the shutter opens and closes.
-        let place = |t: f64| absorbed(plan, doc, &chain.transforms, self.at(t));
+        let frame = self.frame_t;
+        let mut place = |t: f64| {
+            let moves = &mut self.canvases.moves;
+            moves.absorbed(plan, doc, &chain.transforms, At { t, frame })
+        };
         let placed = place(t);
         let [opens, closes] = match span > 0.0 {
             true => [place(t - span / 2.0), place(t + span / 2.0)],

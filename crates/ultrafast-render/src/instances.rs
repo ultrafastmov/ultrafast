@@ -15,6 +15,7 @@ use crate::{RenderError, geom, ops};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use ultrafast_graph::changes::{Changes, Meanwhile};
 use ultrafast_graph::computed::{Motion, Shared};
 use ultrafast_graph::{Computed, Document, Flat, Format, Node, NodeId, Param, Timing, outside};
 
@@ -259,6 +260,7 @@ fn colors(node: &Node) -> Vec<[f64; 3]> {
 /// What the particle pass is told of the sheet copies are stamped from:
 /// columns, a cell's size, half a picture's, and where the first cell begins
 /// (frame px). Pictures without room around them in their cells are cut out.
+#[derive(Clone, Copy)]
 pub(crate) struct Stamp {
     pub columns: f64,
     pub cell: [f64; 2],
@@ -288,14 +290,89 @@ pub(crate) fn carried(node: &Node) -> Option<(Stamp, [f64; 2])> {
     Some((stamp, if keeps { [w / long, h / long] } else { [1.0; 2] }))
 }
 
+/// The copies of the last frame, which are the same ones for as long as nothing
+/// that says where they are changes.
+#[derive(Default)]
+pub(crate) struct Copies {
+    /// The document they are of.
+    of: (u64, u64),
+    /// The number of the frame.
+    frame: u64,
+    all: HashMap<NodeId, Stays>,
+}
+
+struct Stays {
+    /// The last frame that had them, and from when to when (film seconds) they are
+    /// known to be the same.
+    frame: u64,
+    holds: [f64; 2],
+    /// When what they are made from changes: on the node's clock, and on the
+    /// film's.
+    own: Changes,
+    sheet: Changes,
+    copies: (Arc<Particles>, Stamp),
+}
+
+impl Copies {
+    /// Every copy that node `id`, on the clocks `chain`, shows at `t`, its own time
+    /// `lt`, in the frame with this number: see [`evaluate`]. `anew`: worked out
+    /// again whatever is known.
+    pub fn at(
+        &mut self,
+        doc: &Document,
+        (frame, anew): (u64, bool),
+        (id, chain): (&NodeId, &[Timing]),
+        (t, lt): (f64, f64),
+    ) -> Result<(Arc<Particles>, Stamp), RenderError> {
+        if anew || self.of != (doc.instance, doc.revision) {
+            self.of = (doc.instance, doc.revision);
+            self.all.clear();
+        }
+        if self.frame != frame {
+            self.all.retain(|_, s| s.frame == self.frame);
+            self.frame = frame;
+        }
+        if let Some(s) = self.all.get_mut(id) {
+            let same = |from: f64, to: f64| {
+                s.sheet.none(from, to)
+                    && match Meanwhile::of(chain, from, to) {
+                        Meanwhile::Goes(from, to) => s.own.none(from, to),
+                        _ => false,
+                    }
+            };
+            let [from, to] = s.holds;
+            if (t <= to || same(to, t)) && (t >= from || same(t, from)) {
+                (s.frame, s.holds) = (frame, [from.min(t), to.max(t)]);
+                return Ok(s.copies.clone());
+            }
+        }
+        let node = &doc.nodes[id];
+        let (made, stamp) = evaluate(id, node, &doc.format, lt, t)?;
+        let copies = (Arc::new(made), stamp);
+        let sheet = |k: &str| [BOX, MOMENTS, BOTH_WAYS, SHEET].contains(&k);
+        let of = |on_sheet: bool| {
+            let params = node.params.iter().filter(move |(k, _)| sheet(k) == on_sheet);
+            Changes::of(params.filter(|(_, p)| p.is_animated()).map(|(_, p)| p.changes()))
+        };
+        // (Along a line they go on by themselves.)
+        let own = match (R { node, t: lt }).n("speed", 0.0) == 0.0 {
+            true => of(false),
+            false => Changes::always(),
+        };
+        let stays = Stays {
+            frame,
+            holds: [t; 2],
+            own,
+            sheet: of(true),
+            copies: copies.clone(),
+        };
+        self.all.insert(id.clone(), stays);
+        Ok(copies)
+    }
+}
+
 /// Every copy as a sprite, at local time `lt` (`t` in the composition).
-pub(crate) fn evaluate(
-    id: &str,
-    node: &Node,
-    fmt: &Format,
-    lt: f64,
-    t: f64,
-) -> Result<(Particles, Stamp), RenderError> {
+fn evaluate(id: &str, node: &Node, fmt: &Format, lt: f64, t: f64) -> Result<(Particles, Stamp), RenderError> {
     let bad = |(param, reason): (String, String)| RenderError::BadParam {
         node: id.into(),
         param,
@@ -566,10 +643,48 @@ fn merged(flat: &Flat, n: &Node, source: &str) -> Option<Node> {
     Some(out)
 }
 
+/// How much a transform enlarges what it is over.
+struct Enlarges {
+    chain: Vec<Timing>,
+    by: ops::Transform<'static>,
+    /// That, when it is so much at any time.
+    still: Option<f64>,
+}
+
+impl Enlarges {
+    fn of((n, chain): &(Node, Vec<Timing>), fmt: &Format) -> Enlarges {
+        let by = ops::Transform::of(n, fmt).owned();
+        Enlarges {
+            chain: chain.clone(),
+            still: (!by.resizes()).then(|| Self::much(&by, 0.0)),
+            by,
+        }
+    }
+
+    fn much(by: &ops::Transform, t: f64) -> f64 {
+        by.at(t).det().abs().sqrt()
+    }
+
+    /// None at a time it is not on.
+    fn at(&self, t: f64) -> Option<f64> {
+        let t = ultrafast_graph::resolve_chain(&self.chain, t)?;
+        Some(self.still.unwrap_or_else(|| Self::much(&self.by, t)))
+    }
+
+    /// Whether it is as much all the way from `from` to `to`, for sure.
+    fn holds(&self, from: f64, to: f64) -> bool {
+        match Meanwhile::of(&self.chain, from, to) {
+            Meanwhile::Off => true,
+            Meanwhile::Goes(..) => self.still.is_some(),
+            Meanwhile::Turns => false,
+        }
+    }
+}
+
 /// How much the cameras over a node zoom, the most of them.
 struct Zoom {
     /// The transforms from it to the picture, by each way there.
-    ways: Vec<Way>,
+    ways: Vec<Vec<Enlarges>>,
     fmt: Format,
     /// The largest copy.
     size: f64,
@@ -577,22 +692,16 @@ struct Zoom {
 }
 
 impl Zoom {
+    /// How much they do at `t`.
+    fn much(&self, t: f64) -> f64 {
+        let way = |w: &Vec<Enlarges>| w.iter().filter_map(|e| e.at(t)).product::<f64>();
+        self.ways.iter().map(way).fold(1e-3, f64::max)
+    }
+
     /// The sheet's scale at `t`: as large as copies appear, in steps, so it
     /// is not drawn again at every moment of a push.
     fn scale(&self, t: f64) -> f64 {
-        let zoom = self
-            .ways
-            .iter()
-            .map(|way| {
-                way.iter()
-                    .filter_map(|(n, chain)| {
-                        let t = ultrafast_graph::resolve_chain(chain, t)?;
-                        Some(ops::transform_affine(n, &self.fmt, t).det().abs().sqrt())
-                    })
-                    .product::<f64>()
-            })
-            .fold(1e-3, f64::max);
-        let want = (zoom * self.size * FINER).max(1e-3);
+        let want = (self.much(t) * self.size * FINER).max(1e-3);
         self.sheet.fit((2.0 * want.log2()).ceil().exp2().sqrt())
     }
 }
@@ -602,6 +711,16 @@ impl Motion for Zoom {
     /// from one sheet.
     fn moment(&self, t: f64) -> f64 {
         (t * self.fmt.fps).round() / self.fmt.fps
+    }
+
+    fn lasts(&self) -> Option<f64> {
+        Some(1.0 / self.fmt.fps)
+    }
+
+    /// (Before a camera that goes by, a scale does.)
+    fn holds(&self, from: f64, to: f64) -> bool {
+        let (from, to) = (from.min(self.moment(from)), to.max(self.moment(to)));
+        self.ways.iter().flatten().all(|e| e.holds(from, to))
     }
 
     /// The sheet's scale, then each picture's middle.
@@ -797,8 +916,11 @@ fn stamped(
         pictures: moments * (1 + both as usize),
         frame,
     };
+    let moving = |(n, c): &(Node, Vec<Timing>)| n.is_animated() || c.iter().any(Timing::has_window);
+    let moving = ways.iter().flatten().any(moving);
+    let way = |w: &Way| w.iter().map(|m| Enlarges::of(m, &fmt)).collect();
     let mut zoom = Zoom {
-        ways,
+        ways: ways.iter().map(way).collect(),
         fmt,
         size,
         sheet: sheet(moments),
@@ -806,22 +928,7 @@ fn stamped(
     // Fewer moments rather than soft ones: at its largest, a copy keeps at
     // least this much of its sharpness.
     let widest = (0..=24)
-        .map(|i| fmt.duration * i as f64 / 24.0)
-        .map(|t| {
-            let way = |w: &Way| {
-                w.iter()
-                    .filter_map(|(n, c)| {
-                        Some(
-                            ops::transform_affine(n, &fmt, ultrafast_graph::resolve_chain(c, t)?)
-                                .det()
-                                .abs()
-                                .sqrt(),
-                        )
-                    })
-                    .product::<f64>()
-            };
-            zoom.ways.iter().map(way).fold(1e-3, f64::max)
-        })
+        .map(|i| zoom.much(fmt.duration * i as f64 / 24.0))
         .fold(1e-3, f64::max)
         * size;
     while moments > 2 && zoom.sheet.fit(widest) < 0.75 * widest {
@@ -829,11 +936,6 @@ fn stamped(
         zoom.sheet = sheet(moments);
     }
     let pictures = zoom.sheet.pictures;
-    let moving = zoom
-        .ways
-        .iter()
-        .flatten()
-        .any(|(n, c)| n.is_animated() || c.iter().any(Timing::has_window));
     // (from, len) of the numbers a param is.
     let of: Box<dyn Fn(usize, usize) -> Param> = if moving {
         let shared: Arc<Shared> = Shared::new(zoom);

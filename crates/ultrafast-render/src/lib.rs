@@ -49,6 +49,7 @@ mod layouts;
 pub mod light;
 mod looks;
 pub mod lottie;
+mod moves;
 pub mod particles;
 pub mod plan;
 pub mod pushdown;
@@ -1030,6 +1031,8 @@ pub struct Renderer {
     stacks: stack_draw::Stacks,
     /// The scenes that are drawn in one go.
     canvases: canvas::Canvases,
+    /// The copies the frame before showed.
+    copies: instances::Copies,
     /// Every layer stays a node of its own (see [`Renderer::set_whole`]).
     whole: bool,
     /// What is planned for the other way.
@@ -1296,6 +1299,7 @@ impl Renderer {
             kept: Default::default(),
             stacks: stack_draw::Stacks::new(),
             canvases: Default::default(),
+            copies: Default::default(),
             whole: mb_full,
             other: Other::default(),
             layered: false,
@@ -2485,7 +2489,7 @@ impl Renderer {
         self.trim_slots(&mut active);
         let blur = doc.format.motion_blur.filter(|m| m.samples > 1 && !self.mb_off);
         let span = blur.map_or(0.0, |m| m.shutter / doc.format.fps);
-        self.canvases.begin(doc, self.view, t, span);
+        self.canvases.begin(doc, self.view, (t, span), self.no_skip);
         // A cut to other shots leaves much of what was kept unseen: it goes
         // (and what the frames in flight hold of it, once they are done)
         // before this frame takes its own, so the shots on either side of
@@ -2724,7 +2728,7 @@ impl Renderer {
             return;
         }
         let Some(mut active) = self.active.take() else { return };
-        self.canvases.begin(doc, self.view, t, 0.0);
+        self.canvases.begin(doc, self.view, (t, 0.0), self.no_skip);
         let gone = self.let_go_of_unseen(&mut active, doc, t, 0);
         self.active = Some(active);
         // (What went wrong does so again as the frame is drawn.)
@@ -4497,6 +4501,12 @@ impl Renderer {
     /// nobody could see in it are left out.
     pub fn canvas_layers(&self) -> usize {
         self.canvases.layers()
+    }
+
+    /// How many canvases of the last frame were as in the one before it, which was
+    /// known without looking at what is in them.
+    pub fn canvases_held(&self) -> usize {
+        self.canvases.held
     }
 
     /// Whether the layers of a canvas that go as one are drawn once and moved

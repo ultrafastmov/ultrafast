@@ -9,6 +9,7 @@
 ultrafast_test_cache::own!();
 
 mod canonical;
+pub mod changes;
 pub mod computed;
 pub mod cues;
 mod curve;
@@ -34,6 +35,7 @@ pub mod used;
 mod vals;
 
 pub use canonical::canonical_json;
+pub use changes::Changes;
 pub use computed::Computed;
 pub use cues::{Cues, Time};
 pub use curve::{Ease, Interp, Key, KeySpace};
@@ -427,11 +429,14 @@ impl<'a, const N: usize> Nums<'a, N> {
         }
     }
 
-    /// With a param of its own, for keeping longer than the node.
+    /// With a param of its own, for keeping longer than the node. (One that never
+    /// changes is these numbers, however it is written.)
     pub fn owned(self) -> Nums<'static, N> {
         match self {
-            Nums::Always(v) => Nums::Always(v),
-            Nums::Over(p, default) => Nums::Over(std::borrow::Cow::Owned(p.into_owned()), default),
+            Nums::Over(p, default) if !p.changes().is_never() => {
+                Nums::Over(std::borrow::Cow::Owned(p.into_owned()), default)
+            }
+            all => Nums::Always(all.at(0.0)),
         }
     }
 

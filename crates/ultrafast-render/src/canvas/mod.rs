@@ -43,6 +43,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use ultrafast_gpu::{GpuError, Kernel};
+use ultrafast_graph::changes::{Changes, Meanwhile};
 use ultrafast_graph::{Flat, Node, Nums, Param, Timing};
 
 /// A param of a node that shows a canvas ([`ops::CANVAS`]): which of the
@@ -231,6 +232,16 @@ impl Matte {
     /// Where its matte has nothing, neither has its source.
     fn wants(self) -> bool {
         matches!(self, Matte::Alpha | Matte::Luma)
+    }
+}
+
+/// Whether what changes at `changes`, on the innermost of these clocks, is the same
+/// from `from` to `to` (film seconds).
+fn holds(chain: &[Timing], changes: &Changes, from: f64, to: f64) -> bool {
+    match Meanwhile::of(chain, from, to) {
+        Meanwhile::Off => true,
+        Meanwhile::Goes(from, to) => changes.none(from, to),
+        Meanwhile::Turns => false,
     }
 }
 
@@ -458,12 +469,20 @@ pub(crate) struct Canvas {
     /// Transforms from a light over the canvas down to it, the outermost
     /// first: which of `moves`, on which clock.
     backs: Vec<Vec<(u32, u32)>>,
+    /// When what is in it changes, on which clock. (Those transforms aren't.)
+    changes: Vec<(u32, Changes)>,
     /// How many layers that are faded, masked or changed as one may be in one
     /// another, at most.
     scopes: usize,
 }
 
 impl Canvas {
+    /// Whether nothing in it changes from `from` to `to` (film seconds).
+    fn holds(&self, from: f64, to: f64) -> bool {
+        let holds = |(clock, c): &(u32, Changes)| holds(&self.clocks[*clock as usize], c, from, to);
+        self.changes.iter().all(holds)
+    }
+
     /// Notes when the pictures in the steps from `i` to `to` may show, all of which
     /// do so from `on.0` to `on.1` at most.
     fn find_when(&mut self, mut i: usize, to: usize, on: (f64, f64)) {
@@ -940,6 +959,7 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
                 spans: Vec::new(),
                 endless: Vec::new(),
                 backs: Vec::new(),
+                changes: Vec::new(),
                 scopes: all[t].scopes,
             },
             number: made.len(),
@@ -953,6 +973,8 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             inputs: Vec::new(),
             reads: Vec::new(),
             still: true,
+            changes: BTreeMap::new(),
+            over: false,
         };
         m.all(t);
         m.find_limbs();
@@ -961,8 +983,15 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             inputs,
             reads,
             still,
+            changes,
             ..
         } = m;
+        canvas.changes = changes
+            .into_iter()
+            .map(|(clock, all)| (clock, Changes::of(all)))
+            .collect();
+        // (What goes on all the time is asked first.)
+        canvas.changes.sort_by_key(|(_, c)| !c.is_always());
         canvas.inputs = reads.iter().map(|r| Input::new(*r)).collect();
         canvas.find_when(0, canvas.steps.len(), pushdown::ALWAYS);
         let mut params: BTreeMap<String, Param> = [(NUMBER.to_string(), Param::Number(made.len() as f64))].into();
@@ -1321,6 +1350,10 @@ struct Maker<'a> {
     reads: Vec<Option<ops::Rect>>,
     /// Nothing of it changes.
     still: bool,
+    /// When what is in it changes, by clock, and whether what is asked for now is
+    /// over it.
+    changes: BTreeMap<u32, Vec<Changes>>,
+    over: bool,
 }
 
 /// Which picture: see [`Maker::pictures`].
@@ -1339,7 +1372,8 @@ impl Maker<'_> {
             .get(&self.order[i])
             .map(Vec::as_slice)
             .unwrap_or_default();
-        self.still &= !n.is_animated() && !chain.iter().any(Timing::has_window);
+        let still = !n.is_animated() && !chain.iter().any(Timing::has_window);
+        self.still &= still;
         let c = match chain.is_empty() {
             true => 0,
             false => {
@@ -1364,7 +1398,18 @@ impl Maker<'_> {
             }
         };
         self.known.entry(i).or_default().clock = Some(c);
+        if !(still || self.over) {
+            self.changes.entry(c).or_default().push(n.changes());
+        }
         c
+    }
+
+    /// What light `i` says by itself: one that flickers never stands still.
+    fn flickers(&mut self, i: usize, clock: u32) {
+        if self.nodes[i].params.contains_key("flicker") {
+            self.still = false;
+            self.changes.entry(clock).or_default().push(Changes::always());
+        }
     }
 
     /// Where node `i` is in one of the canvas's lists, put there now if it is
@@ -1433,10 +1478,12 @@ impl Maker<'_> {
         let (Some(light), moves) = self.between(None, self.root) else {
             return self.emit(t, 0, false);
         };
-        self.still &= !self.nodes[light].params.contains_key("flicker");
         let clock = self.clock(light);
+        self.flickers(light, clock);
         let what = self.op(light);
+        self.over = true;
         let back: Vec<(u32, u32)> = moves.iter().map(|&m| (self.moved(m), self.clock(m))).collect();
+        self.over = false;
         let back = match back.is_empty() {
             true => NONE,
             false => {
@@ -1595,8 +1642,7 @@ impl Maker<'_> {
                 }
             }
             Part::Light => {
-                // (One that flickers does so by itself.)
-                self.still &= !n.params.contains_key("flicker");
+                self.flickers(i, clock);
                 let what = self.op(i);
                 let way = self.way(way, i);
                 self.emit(below, way, true);
@@ -2093,7 +2139,17 @@ mod tests {
         let group = |name: &str| plan.groups.iter().position(|g| plan.nodes[g.root].id == name).unwrap();
         let read = |reads: &mut reach::Reads, t: f64| {
             let when = [t, t - 0.004, t + 0.004];
-            reads.needs(&plan, &flat.doc, &canvases, &when, t, 1.0, &Carried::default())
+            let mut moves = crate::moves::Moves::default();
+            reads.needs(
+                &plan,
+                &flat.doc,
+                &canvases,
+                &mut moves,
+                &when,
+                t,
+                1.0,
+                &Carried::default(),
+            )
         };
         let mut going = reach::Reads::default();
         for (t, shown) in [

@@ -6,7 +6,7 @@ use crate::expand::Expansion;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::{Computed, Document, Format, Node, NodeId, Param, Timing};
+use ultrafast_graph::{Changes, Computed, Document, Format, Node, NodeId, Param, Timing};
 
 /// Ops this expands.
 pub const OPS: &[&str] = &["light_pool", "cast_shadow"];
@@ -84,11 +84,19 @@ impl Value {
     }
 }
 
-struct Worked<F>(F);
+struct Worked<F> {
+    by: F,
+    /// When what it is worked out of changes.
+    changes: Changes,
+}
 
 impl<F: Fn(f64) -> Vec<f64> + Send + Sync> Motion for Worked<F> {
     fn at(&self, t: f64) -> Vec<f64> {
-        (self.0)(t)
+        (self.by)(t)
+    }
+
+    fn holds(&self, from: f64, to: f64) -> bool {
+        self.changes.none(from, to)
     }
 }
 
@@ -118,7 +126,11 @@ pub(crate) fn worked_all(
             })
             .collect();
     }
-    let of: Arc<Shared> = Shared::new(Worked(f));
+    let changes = match moves {
+        true => Changes::always(),
+        false => Changes::of(from.iter().filter_map(|v| v.param.as_ref()).map(Param::changes)),
+    };
+    let of: Arc<Shared> = Shared::new(Worked { by: f, changes });
     places
         .into_iter()
         .map(|(from, len)| {

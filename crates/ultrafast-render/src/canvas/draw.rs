@@ -1,10 +1,11 @@
 //! Canvases in the renderer: what they show at the frame being drawn, and
 //! drawing it.
 
-use super::eval::{Of, Plate, Seen};
+use super::eval::{Of, Over, Plate, Seen};
 use super::paint::Area;
 use super::*;
 use crate::carry::{Carried, Carry, Motion};
+use crate::moves::Moves;
 use crate::stack_draw::Run;
 
 /// The frame canvases are looked at for.
@@ -35,8 +36,17 @@ pub(crate) struct Canvases {
     /// Where the pictures of that frame are read while its shutter is open.
     read: Option<reach::Reach>,
     reads: reach::Reads,
+    pub moves: Moves,
     /// By the plan node that shows it.
     looks: HashMap<usize, Arc<Look>>,
+    /// Those of the frame before: they may show the same at this one.
+    last: HashMap<usize, Arc<Look>>,
+    /// The document's transforms over them.
+    over: HashMap<NodeId, Arc<Over>>,
+    /// How many of `looks` are those of the frame before.
+    pub held: usize,
+    /// By group: what was drawn of it last, if that is known.
+    drew: HashMap<usize, Drew>,
     /// Some of them move pictures that are drawn once.
     carries: bool,
     /// What is kept of those that are drawn a sample at a time: by group, for
@@ -69,17 +79,25 @@ pub(crate) fn number(plan: &Plan, doc: &Document, i: usize) -> Option<usize> {
 
 impl Canvases {
     /// The frame that is drawn next: at `t`, with its shutter open for `span`
-    /// seconds around it.
-    pub fn begin(&mut self, doc: &Document, view: View, t: f64, span: f64) {
+    /// seconds around it. `anew`: nothing the frame before it showed is used for it.
+    pub fn begin(&mut self, doc: &Document, view: View, (t, span): (f64, f64), anew: bool) {
         let when = When {
             at: [t - span / 2.0, t, t + span / 2.0],
             view,
             doc: (doc.instance, doc.revision),
         };
         if self.when != Some(when) || self.carries {
+            let alike = |w: When| (w.view, w.doc) == (when.view, when.doc);
+            if anew || !self.when.is_some_and(alike) {
+                self.looks.clear();
+                self.last.clear();
+                self.over.clear();
+            }
             self.when = Some(when);
-            self.looks.clear();
-            (self.read, self.carries) = (None, false);
+            if !self.looks.is_empty() {
+                self.last = std::mem::take(&mut self.looks);
+            }
+            (self.read, self.carries, self.held) = (None, false, 0);
         }
         self.failed = None;
     }
@@ -111,6 +129,9 @@ impl Canvases {
     pub fn forget(&mut self) {
         self.list.clear();
         self.looks.clear();
+        self.last.clear();
+        self.over.clear();
+        self.drew.clear();
         (self.when, self.read) = (None, None);
     }
 
@@ -124,13 +145,32 @@ impl Canvases {
         let canvas = number(plan, doc, i).and_then(|n| self.list.get(n)).expect("a canvas");
         let over = plan.groups.get(plan.owner[i]).and_then(|g| g.canvas.as_ref());
         // (The outermost first.)
-        let outer = over.into_iter().flat_map(|c| c.transforms.iter().rev());
-        let outer = outer.map(|&t| {
+        let mut outer: Vec<Arc<Over>> = Vec::new();
+        for &t in over.into_iter().flat_map(|c| c.transforms.iter().rev()) {
             let pn = &plan.nodes[t];
-            (pn.chain.clone(), Move::of(&doc.nodes[&pn.id], &doc.format))
-        });
+            let made = self.over.get(&pn.id).filter(|o| o.is_on(&pn.chain));
+            outer.push(match made {
+                Some(o) => o.clone(),
+                None => {
+                    let made = Arc::new(Over::of(&doc.nodes[&pn.id], &pn.chain, &doc.format));
+                    self.over.insert(pn.id.clone(), made.clone());
+                    made
+                }
+            });
+        }
         let px = when.view.px as f64;
-        let look = Arc::new(Look::at(canvas, outer.collect(), doc.format, px, seen, when.at)?);
+        let mut last = self.last.remove(&i);
+        let again = |l: &mut Look| l.again(canvas, &outer, px, seen, when.at);
+        let holds = last.as_mut().and_then(Arc::get_mut).is_some_and(again);
+        let look = match last.filter(|_| holds) {
+            Some(l) => {
+                #[cfg(debug_assertions)]
+                assert!(l.is_as(&Look::at(canvas, outer, doc.format, px, seen, when.at)?));
+                l
+            }
+            None => Arc::new(Look::at(canvas, outer, doc.format, px, seen, when.at)?),
+        };
+        self.held += usize::from(holds);
         self.looks.insert(i, look.clone());
         Ok(look)
     }
@@ -154,7 +194,7 @@ impl Canvases {
         let still = |w: &When| w.still() && times == [w.at[1]] && w.at[1] == frame_t && w.view.px as f64 == px;
         match &self.read {
             Some(r) if self.when.as_ref().is_some_and(still) && !carried.any() => r.clone(),
-            _ => self.reads.needs(plan, doc, &self.list, times, frame_t, px, carried),
+            _ => (self.reads).needs(plan, doc, &self.list, &mut self.moves, times, frame_t, px, carried),
         }
     }
 
@@ -166,7 +206,8 @@ impl Canvases {
         if self.read.is_none() {
             let times = if when.still() { &when.at[1..2] } else { &when.at[..] };
             let none = Carried::default();
-            self.read = Some(self.reads.needs(plan, doc, &self.list, times, t, px, &none));
+            let read = (self.reads).needs(plan, doc, &self.list, &mut self.moves, times, t, px, &none);
+            self.read = Some(read);
         }
         let read = self.read.as_ref().expect("found above");
         let on = match read.region(g) {
@@ -266,6 +307,17 @@ struct Laid {
     /// The pictures it reads: of which input (its plates come after them), at
     /// which sample; none where a binding is left empty.
     reads: Vec<Option<(usize, usize)>>,
+}
+
+/// What of a canvas was drawn into a texture of its own.
+#[derive(Clone, Copy)]
+struct Drew {
+    /// Which look it had ([`Look::mark`]), where it is read, at how many samples,
+    /// and what of it is cut off.
+    of: (u64, Area, usize, Option<ops::Rect>),
+    /// Where that is anything (frame px), and its number.
+    bounds: ops::Rect,
+    number: u64,
 }
 
 /// The layers of a canvas that are drawn once for all samples ([`Plate`]).
@@ -460,6 +512,20 @@ impl Renderer {
                 size: [self.view.w, self.view.h],
             },
         };
+        // (What holds still needn't be laid out to know that it does. Tests do so all
+        // the same, and look whether it did.)
+        let now = (look.mark, area, samples, self.needs.cut(gi));
+        let drew = c.drew.get(&gi).filter(|d| d.of == now && !one).copied();
+        if let (Onto::Own(Some((held, last))), Some(d)) = (&onto, drew)
+            && d.number == *last
+            && !self.no_skip
+            && !cfg!(debug_assertions)
+        {
+            if std::env::var_os("ULTRAFAST_DEBUG_CANVAS").is_some() {
+                eprintln!("canvas g{gi} t={:.3}: holds still; as it was", look.time());
+            }
+            return Ok((held.clone(), d.bounds, d.number));
+        }
         let plates = match &known {
             Some(k) => k.plates.clone(),
             None => Arc::new(self.encode_plates(plan, gi, &look, (inputs, own), content, area, doc, run, list)?),
@@ -541,6 +607,15 @@ impl Renderer {
                     let same = match &onto {
                         Onto::Own(held) if !one && inputs.is_empty() && plates.of.is_empty() => {
                             number = scene.number(&packed, samples, self.needs.cut(gi));
+                            debug_assert!(drew.is_none_or(|d| (d.number, d.bounds) == (number, bounds)));
+                            c.drew.insert(
+                                gi,
+                                Drew {
+                                    of: now,
+                                    bounds,
+                                    number,
+                                },
+                            );
                             held.as_ref().filter(|(_, last)| *last == number && !self.no_skip)
                         }
                         _ => None,

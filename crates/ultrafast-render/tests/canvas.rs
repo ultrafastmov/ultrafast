@@ -1139,18 +1139,135 @@ fn a_scene_that_is_as_it_was_is_not_drawn_again() {
     for d in [film, sharp] {
         let (mut export, mut anew) = (renderer(true), renderer(true));
         anew.set_skip_redundant(false);
-        let mut kept = Vec::new();
+        let (mut kept, mut held) = (Vec::new(), Vec::new());
         for k in 0..36 {
             let t = k as f64 / 30.0;
             let (drawn, report) = export.render_rgba8(&d, t).unwrap();
             assert!(canvases(&export) > 0);
             kept.extend((report.groups_cached > 0).then_some(k));
+            held.extend((export.canvases_held() > 0).then_some(k));
             assert!(drawn == anew.render_rgba8(&d, t).unwrap().0, "frame {k} is another one");
+            assert_eq!(anew.canvases_held(), 0);
         }
         // (What is as it was in the last frame is held on to, for the one after
         // that.)
         let still = |k: &usize| (11..=21).contains(k) || *k >= 32;
         assert!(kept.iter().all(still) && kept.len() >= 12, "kept at {kept:?}");
+        // (Nor is it looked at to know that, from the second frame on at which
+        // nothing moves while the shutter is open.)
+        let of: Vec<usize> = (11..21).chain(32..36).collect();
+        assert_eq!(held, of);
+    }
+}
+
+/// `n` leaves on stalks, side by side, turned by `sway` (a param).
+fn leaves(nodes: &mut Value, name: &str, n: usize, sway: &Value) -> String {
+    let mut top = String::new();
+    for i in 0..n {
+        let (id, x) = (format!("{name}{i}"), 8 * i as i64 - 4 * n as i64);
+        let color = ["#3d6b33", "#5a8f4a", "#c8b45a"][i % 3];
+        nodes[&id] = json!({"op": "path", "params": {"color": color, "rotation": sway,
+            "d": format!("M{x} 0c-9 -14 {} -30 4 -44c9 12 8 30 0 44Z", i % 5)}});
+        let below = std::mem::replace(&mut top, id);
+        if i > 0 {
+            let both = format!("{name}{i}_on");
+            nodes[&both] = json!({"op": "over", "inputs": {"fg": top, "bg": below}});
+            top = both;
+        }
+    }
+    top
+}
+
+/// What isn't worked out again as nothing in it changes is what it would be, however
+/// it is that nothing does and whatever goes on around it: a window that ends, a loop,
+/// a param that is written as if it moved, a light that wanders or flickers, one over a
+/// camera that drifts and turns.
+#[test]
+fn what_holds_still_is_what_it_would_be() {
+    let keys = |of: &[(f64, Value)]| -> Value {
+        let all: Vec<Value> = of
+            .iter()
+            .map(|(t, v)| json!({"t": t, "v": v, "ease": "linear"}))
+            .collect();
+        json!({"keys": all})
+    };
+    let still = json!(4);
+    let gust = keys(&[(0.2, json!(0)), (0.4, json!(12)), (0.7, json!(12)), (0.8, json!(3))]);
+    let mut nodes = json!({"sky": {"op": "gradient", "params": {"kind": "linear", "a": "#a8c8e0", "b": "#f0e0c0",
+        "start": [0, 0], "end": [0, 180]}}});
+    // Six kinds of plants. One moves for a while, one is written as if it did, one has
+    // a window, one goes round, one is lit from its side, one by a fire.
+    let mut plants = Vec::new();
+    for (k, sway) in [&gust, &json!({"expr": "4 + 0 * t"}), &still, &still, &still, &still]
+        .into_iter()
+        .enumerate()
+    {
+        let mut top = leaves(&mut nodes, &format!("p{k}l"), 12 + k, sway);
+        let (id, timing, light) = (format!("p{k}"), &mut Value::Null, &mut Value::Null);
+        match k {
+            2 => *timing = json!({"in": 0.25, "out": 0.8}),
+            3 => {
+                nodes["round"] = json!({"op": "transform", "inputs": {"source": top}, "timing": {"loop": 0.5},
+                    "params": {"skew": keys(&[(0.0, json!(0)), (0.1, json!(9)), (0.2, json!(0))])}});
+                top = "round".into();
+            }
+            4 => {
+                let turn = keys(&[(0.3, json!(-40)), (0.5, json!(30))]);
+                *light = json!({"angle": turn, "lit_width": 3, "shade_width": 5});
+            }
+            5 => *light = json!({"kind": "point", "light": [0, 10], "flicker": 0.6, "lit_width": 4}),
+            _ => {}
+        }
+        if !light.is_null() {
+            nodes[format!("lit{k}")] = json!({"op": "toon", "inputs": {"source": top}, "params": light});
+            top = format!("lit{k}");
+        }
+        nodes[&id] = json!({"op": "instances", "inputs": {"source": top}, "params": {"count": 12, "seed": k,
+            "scatter": [10, 50, 300, 130], "scale": [0.5, 1.1]}});
+        if !timing.is_null() {
+            nodes[&id]["timing"] = timing.clone();
+        }
+        plants.push(id);
+    }
+    // One that goes somewhere else, copies and all, after a rest.
+    nodes["p1"]["params"]["scatter"] = keys(&[(0.5, json!([10, 50, 300, 130])), (0.6, json!([0, 70, 200, 60]))]);
+    let field = pile(&mut nodes, &plants);
+    let field = {
+        nodes["on_sky"] = json!({"op": "over", "inputs": {"fg": field, "bg": "sky"}});
+        "on_sky"
+    };
+    // A camera that drifts, stands, and turns as it comes closer, and the light over
+    // all of it.
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": field}, "params": {"anchor": [160, 90],
+        "position": keys(&[(0.0, json!([150, 90])), (0.3, json!([160, 90])), (0.6, json!([160, 90])), (1.0, json!([170, 94]))]),
+        "rotation": keys(&[(0.75, json!(0)), (1.0, json!(6))]),
+        "scale": keys(&[(0.65, json!([1.0])), (1.0, json!([1.1]))])}});
+    nodes["lit"] = json!({"op": "toon", "inputs": {"source": "cam"},
+        "params": {"angle": -50, "lit_width": 2, "shade_width": 4}});
+    let film = doc(&nodes, "lit");
+    let mut sharp = film.clone();
+    sharp.format.motion_blur = None;
+    for (d, budget) in [(&film, None), (&sharp, None), (&sharp, Some(100 << 10))] {
+        let (mut export, mut anew) = (renderer(true), renderer(true));
+        budget.into_iter().for_each(|b| export.set_slot_budget(b));
+        anew.set_skip_redundant(false);
+        let mut held = 0;
+        for k in 0..32 {
+            let t = k as f64 / 30.0;
+            let (drawn, _) = export.render_rgba8(d, t).unwrap();
+            held += export.canvases_held();
+            let now = anew.render_rgba8(d, t).unwrap().0;
+            let off = drawn.iter().zip(&now).filter(|(a, b)| a != b).count();
+            assert_eq!(off, 0, "frame {k} (budget {budget:?})");
+        }
+        // (There are seven: the plants and all of it.)
+        assert!(held > 100, "only {held} were not looked at again");
+        // (Nor does it depend on which frames were drawn before it.)
+        for k in [3, 25, 12, 13, 31, 0] {
+            let t = k as f64 / 30.0;
+            let (after, _) = export.render_rgba8(d, t).unwrap();
+            assert!(after == renderer(true).render_rgba8(d, t).unwrap().0, "frame {k}");
+        }
     }
 }
 

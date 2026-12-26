@@ -266,7 +266,7 @@ impl Renderer {
                 continue;
             }
             let span = mb.map_or(0.0, |m| m.shutter / fps);
-            self.canvases.begin(doc, self.view, tf, span);
+            self.canvases.begin(doc, self.view, (tf, span), self.no_skip);
             let mask = crate::live_from(&active.plan, At { t: ts, frame: tf }, &roots, &mut |i| {
                 self.canvases.shows(&active.plan, doc, i)
             });
@@ -286,8 +286,8 @@ impl Renderer {
             report.sim_catchup_frames += 1;
         }
         self.frame_t = t;
-        self.canvases
-            .begin(doc, self.view, t, mb.map_or(0.0, |m| m.shutter / fps));
+        let span = mb.map_or(0.0, |m| m.shutter / fps);
+        self.canvases.begin(doc, self.view, (t, span), self.no_skip);
         Ok(())
     }
 

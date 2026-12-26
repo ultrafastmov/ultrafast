@@ -9,9 +9,16 @@ use crate::carry::{self, Carry, Goes, Going, Motion, at_each, same};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 use ultrafast_geom::GeomError;
 
 mod plates;
+
+/// A number no [`Look`] had yet.
+fn next_mark() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Relaxed) + 1
+}
 
 /// How far (texels) something goes during the shutter to be blurred: less
 /// changes nothing anyone can see.
@@ -93,8 +100,29 @@ pub fn strays(p: &Param, t: Three) -> bool {
         .any(|k| past(at(t[0] + (t[2] - t[0]) * f64::from(k) / 8.0)))
 }
 
-/// A transform over a canvas, and its clocks.
-type Outer = (Vec<Timing>, Move);
+/// A transform over a canvas.
+#[derive(Debug)]
+pub(super) struct Over {
+    /// The clocks it is on.
+    chain: Vec<Timing>,
+    what: Move,
+    changes: Changes,
+}
+
+impl Over {
+    pub fn of(n: &Node, chain: &[Timing], fmt: &ultrafast_graph::Format) -> Over {
+        Over {
+            chain: chain.to_vec(),
+            what: Move::of(n, fmt),
+            changes: n.changes(),
+        }
+    }
+
+    /// Whether these are its clocks.
+    pub fn is_on(&self, chain: &[Timing]) -> bool {
+        self.chain == chain
+    }
+}
 
 /// How a layer is put on the frame: a transform and all those it is under.
 #[derive(Debug, Clone, Copy)]
@@ -153,8 +181,8 @@ enum Varies {
 struct Shining {
     op: u32,
     way: u32,
-    /// Its own time at the frame.
-    t: f64,
+    /// What says its own time.
+    clock: u32,
 }
 
 /// What of a canvas is drawn.
@@ -263,7 +291,7 @@ fn density(sigma: f64, stretch: f64) -> Option<(f64, f64)> {
 }
 
 /// How a canvas shows on the frame.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Seen {
     /// All that reads it while the shutter is open does so in here (texels).
     pub on: [f64; 4],
@@ -384,10 +412,16 @@ impl Layer<'_> {
 pub(crate) struct Look {
     canvas: Arc<Canvas>,
     /// What moves all of it, the outermost first.
-    outer: Vec<Outer>,
+    outer: Vec<Arc<Over>>,
     fmt: ultrafast_graph::Format,
+    px: f64,
     pub seen: Seen,
     at: Three,
+    /// From when to when it is known to show the same.
+    holds: Option<[f64; 2]>,
+    /// No other has this number, but it itself at a later frame at which its picture
+    /// is the same.
+    pub mark: u64,
     ways: Vec<Way>,
     things: Vec<Thing>,
     scopes: Vec<Scope>,
@@ -476,7 +510,7 @@ impl Look {
     /// texels of `px` px.
     pub(super) fn at(
         canvas: &Arc<Canvas>,
-        outer: Vec<Outer>,
+        outer: Vec<Arc<Over>>,
         fmt: ultrafast_graph::Format,
         px: f64,
         seen: Seen,
@@ -490,8 +524,11 @@ impl Look {
             canvas: canvas.clone(),
             outer,
             fmt,
+            px,
             seen,
             at,
+            holds: None,
+            mark: next_mark(),
             ways: vec![Way {
                 parent: 0,
                 what: NONE,
@@ -556,6 +593,78 @@ impl Look {
         look.settle()?;
         look.took = start.elapsed();
         Ok(look)
+    }
+
+    /// Makes it what `canvas` shows at another frame, as [`Look::at`] has these, if
+    /// that is the same but for where a light over it is; else it stays what it was.
+    /// Returns whether it is.
+    pub(super) fn again(&mut self, canvas: &Arc<Canvas>, outer: &[Arc<Over>], px: f64, seen: Seen, at: Three) -> bool {
+        let alike = Arc::ptr_eq(&self.canvas, canvas)
+            && self.outer.len() == outer.len()
+            && self.outer.iter().zip(outer).all(|(a, b)| Arc::ptr_eq(a, b))
+            // (However large it is shown, what goes nowhere isn't blurred.)
+            && (self.px, Seen { larger: seen.larger, ..self.seen }) == (px, seen)
+            && self.carried.is_empty();
+        let holds = |from: f64, to: f64| {
+            canvas.holds(from, to) && outer.iter().all(|o| super::holds(&o.chain, &o.changes, from, to))
+        };
+        let [from, to] = self.holds.unwrap_or([self.at[0], self.at[2]]);
+        let (first, last) = (from.min(at[0]), to.max(at[2]));
+        // (What is known already isn't asked again.)
+        let same = alike
+            && match self.holds {
+                None => holds(first, last),
+                Some(_) => (last == to || holds(to, last)) && (first == from || holds(first, from)),
+            };
+        if !same {
+            return false;
+        }
+        (self.holds, self.at, self.seen) = (Some([first, last]), at, seen);
+        let mut same = true;
+        for k in 0..self.lights.len() {
+            let way = self.lights[k].way as usize;
+            let Way { parent, back, .. } = self.ways[way];
+            if back != NONE {
+                let was = self.falls(k);
+                self.ways[way] = self.way_back(parent, back);
+                same &= self.falls(k) == was;
+            }
+        }
+        if !same {
+            self.mark = next_mark();
+        }
+        true
+    }
+
+    /// Whether it is all that `new`, worked out for the same frame, is.
+    #[cfg(debug_assertions)]
+    pub(super) fn is_as(&self, new: &Look) -> bool {
+        let all = |l: &Look| {
+            let things = l.things.iter().map(|x| Thing {
+                cut: None,
+                ends: None,
+                ..x.clone()
+            });
+            let things: Vec<Thing> = things.collect();
+            let of = (l.seen, l.at, &l.ways, things, &l.scopes, &l.lights, &l.limbs, &l.words);
+            format!("{of:?} {:?}", (&l.fades, &l.crops, &l.endless, l.travel))
+        };
+        // (Its lines may have been made again: the same ones.)
+        let lines = |l: &Look| {
+            let of = |x: &Thing| x.cut.as_ref().map(|c| (c.lines.lines.clone(), c.lines.middle));
+            l.things.iter().map(of).collect::<Vec<_>>()
+        };
+        all(self) == all(new) && lines(self) == lines(new)
+    }
+
+    /// How light `k` falls on what holds still (its numbers' bits: see
+    /// [`falls`]).
+    fn falls(&self, k: usize) -> Option<[u32; 3]> {
+        let sh = &self.lights[k];
+        let node = &self.canvas.ops[sh.op as usize].node;
+        let t = self.local(sh.clock, self.at[1]);
+        let to = &self.ways[sh.way as usize].at[1];
+        falls(node, t, self.shines_from(node, t), to).map(|v| v.map(f32::to_bits))
     }
 
     /// The frame's time.
@@ -898,7 +1007,8 @@ impl Look {
         };
         let sh = &self.lights[x.light as usize];
         let node = &self.canvas.ops[sh.op as usize].node;
-        let num = |k: &str, d: f64| light::num(node, k, sh.t, d);
+        let t = self.local(sh.clock, self.at[1]);
+        let num = |k: &str, d: f64| light::num(node, k, t, d);
         let base = [num("lit_width", LIT_WIDTH), num("shade_width", SHADE_WIDTH)];
         let own = |k: usize| {
             let own = s.lit.as_deref().and_then(|o| o.widths[k].as_ref());
@@ -907,7 +1017,7 @@ impl Look {
         let width = [0, 1].map(|k| own(k).unwrap_or(base[k]).max(0.0));
         let width = width[0].max(width[1]) * scale_of(&x.at[1]);
         let to = &self.ways[sh.way as usize].at;
-        let place = self.shines_from(node, sh.t);
+        let place = self.shines_from(node, t);
         let b = cuts::bounds_of(c, &x.at[1]);
         let mid = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
         let off = |k: usize| match ops::text(node, "kind") == Some("point") {
@@ -961,7 +1071,7 @@ impl Look {
         let own = &self.canvas.clocks;
         match own.get(clock as usize) {
             Some(c) => c,
-            None => &self.outer[clock as usize - own.len()].0,
+            None => &self.outer[clock as usize - own.len()].chain,
         }
     }
 
@@ -984,7 +1094,35 @@ impl Look {
         let own = &self.canvas.moves;
         match own.get(what as usize) {
             Some(m) => m,
-            None => &self.outer[what as usize - own.len()].1,
+            None => &self.outer[what as usize - own.len()].what,
+        }
+    }
+
+    /// The way back from `parent` to the light over the canvas, through the
+    /// transforms between them ([`Canvas::backs`] `back`).
+    fn way_back(&self, parent: u32, back: u32) -> Way {
+        // (Those outside their windows are none.)
+        let on = |clock: u32| clock == 0 || on_clock(self.chain(clock), self.at[1], self.at[1]).is_some();
+        let changes = self.canvas.backs[back as usize]
+            .iter()
+            .any(|&(what, clock)| self.canvas.moves[what as usize].changes && on(clock));
+        let outer = &self.ways[parent as usize];
+        let own = match changes {
+            true => at_each(self.at, |t| self.undone(back, t)),
+            false => [self.undone(back, self.at[1]); 3],
+        };
+        let at = match changes || outer.changes {
+            false => [outer.at[1].mul(own[1]); 3],
+            true => std::array::from_fn(|k| outer.at[k].mul(own[k])),
+        };
+        Way {
+            parent,
+            what: NONE,
+            clock: 0,
+            back,
+            changes: changes || outer.changes,
+            moves: (changes || outer.changes) && self.drifts(&at),
+            at,
         }
     }
 }
@@ -1096,12 +1234,16 @@ impl Walk<'_> {
                 }
                 Step::Light { clock, what, back, end } => {
                     let light = match self.on(clock) {
-                        Some(t) => {
+                        Some(_) => {
                             let way = match back {
                                 NONE => u.way,
-                                b => self.back(u.way, b),
+                                b => {
+                                    let way = self.look.way_back(u.way, b);
+                                    self.look.ways.push(way);
+                                    self.look.ways.len() as u32 - 1
+                                }
                             };
-                            self.look.lights.push(Shining { op: what, way, t: t[1] });
+                            self.look.lights.push(Shining { op: what, way, clock });
                             self.look.lights.len() as u32 - 1
                         }
                         None => UNLIT,
@@ -1389,34 +1531,6 @@ impl Walk<'_> {
             back: NONE,
             changes: changes || outer.changes,
             moves,
-            at,
-        });
-        self.look.ways.len() as u32 - 1
-    }
-
-    /// The way back from `parent` to the light over the canvas, through the
-    /// transforms between them.
-    fn back(&mut self, parent: u32, back: u32) -> u32 {
-        // (Those outside their windows are none.)
-        let changes = self.c.backs[back as usize]
-            .iter()
-            .any(|&(what, clock)| self.on(clock).is_some() && self.c.moves[what as usize].changes);
-        let outer = self.look.ways[parent as usize];
-        let own = match changes {
-            true => at_each(self.look.at, |t| self.look.undone(back, t)),
-            false => [self.look.undone(back, self.look.at[1]); 3],
-        };
-        let at = match changes || outer.changes {
-            false => [outer.at[1].mul(own[1]); 3],
-            true => std::array::from_fn(|k| outer.at[k].mul(own[k])),
-        };
-        self.look.ways.push(Way {
-            parent,
-            what: NONE,
-            clock: 0,
-            back,
-            changes: changes || outer.changes,
-            moves: (changes || outer.changes) && self.look.drifts(&at),
             at,
         });
         self.look.ways.len() as u32 - 1
@@ -3777,7 +3891,7 @@ impl Build<'_> {
         let look = self.look;
         let sh = &look.lights[x.light as usize];
         let node = &look.canvas.ops[sh.op as usize].node;
-        let t = sh.t;
+        let t = look.local(sh.clock, look.at[1]);
         let point = ops::text(node, "kind") == Some("point");
         let start = x.each.then(|| self.along(sh.way, when));
         let num = |k: &str, d: f64| light::num(node, k, t, d);
@@ -3788,7 +3902,7 @@ impl Build<'_> {
         };
         let unit = |v: f64| v.clamp(0.0, 1.0) as f32;
         let strengths = [unit(num("lit", 1.0) * waver), unit(num("shade", 1.0))];
-        let reach = num("reach", 0.0).max(0.0) as f32;
+        let reach = reach_of(node, t);
         let own = s.lit.as_deref();
         let fixed = own.is_some_and(|o| o.widths.iter().any(Option::is_some));
         let base = [num("lit_width", LIT_WIDTH), num("shade_width", SHADE_WIDTH)];
@@ -3800,22 +3914,8 @@ impl Build<'_> {
                 Some(a) => self.mats[a + k],
                 None => look.ways[sh.way as usize].at[1],
             };
-            let (scale, light_scale) = (scale_of(m), scale_of(&to));
-            if !(scale.is_finite() && light_scale.is_finite()) || light_scale <= 0.0 {
-                return None;
-            }
-            let (px, py) = to.apply(place[0], place[1]);
-            let [px, py] = match point {
-                true => [px, py],
-                false => {
-                    // (A direction turns with the space it is in, but isn't
-                    // moved.)
-                    let o = to.apply(0.0, 0.0);
-                    let (x, y) = (px - o.0, py - o.1);
-                    let len = x.hypot(y).max(1e-12);
-                    [x / len, y / len]
-                }
-            };
+            let scale = scale_of(m);
+            let [px, py, per_texel] = falls(node, t, place, &to).filter(|_| scale.is_finite())?;
             let lt = look.local(s.clock, if x.each { when.when()[k] } else { look.at[1] });
             let width = |k: usize| {
                 let own = own.and_then(|o| o.widths[k].as_ref()).map(|w| w.at(lt)[0]);
@@ -3840,14 +3940,14 @@ impl Build<'_> {
             look_far = look_far.max(widths[0]).max(widths[1]);
             words.extend([
                 point as u8 as f32,
-                px as f32,
-                py as f32,
+                px,
+                py,
                 widths[0] as f32,
                 widths[1] as f32,
                 strengths[0],
                 strengths[1],
                 reach,
-                light::per_texel(point, reach, light_scale),
+                per_texel,
             ]);
         }
         let edge = match x.limb {
@@ -3941,6 +4041,35 @@ impl Build<'_> {
         self.scene.depth = depth;
         Ok(())
     }
+}
+
+/// How far a light reaches (px of its own space; 0: all the way).
+fn reach_of(node: &Node, t: f64) -> f32 {
+    light::num(node, "reach", t, 0.0).max(0.0) as f32
+}
+
+/// Where light `node` is at its time `t` (texels), or which way it shines from
+/// `place` ([`Look::shines_from`]), where `to` puts its space, and how far of its
+/// reach a texel is. None where that has no size.
+fn falls(node: &Node, t: f64, place: [f64; 2], to: &ops::Affine) -> Option<[f32; 3]> {
+    let point = ops::text(node, "kind") == Some("point");
+    let scale = scale_of(to);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let (px, py) = to.apply(place[0], place[1]);
+    let [px, py] = match point {
+        true => [px, py],
+        false => {
+            // (A direction turns with the space it is in, but isn't moved.)
+            let o = to.apply(0.0, 0.0);
+            let (x, y) = (px - o.0, py - o.1);
+            let len = x.hypot(y).max(1e-12);
+            [x / len, y / len]
+        }
+    };
+    let per_texel = light::per_texel(point, reach_of(node, t), scale);
+    Some([px as f32, py as f32, per_texel])
 }
 
 fn mean(v: &[f32]) -> f32 {

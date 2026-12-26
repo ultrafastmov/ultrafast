@@ -19,6 +19,16 @@ pub trait Motion: Send + Sync {
         t
     }
 
+    /// How long (seconds) such a while is, when all of them are as long.
+    fn lasts(&self) -> Option<f64> {
+        None
+    }
+
+    /// Whether it is the same all the way from `from` to `to`, for sure.
+    fn holds(&self, _from: f64, _to: f64) -> bool {
+        false
+    }
+
     /// What it is when it would wait for itself: worked out without what
     /// other motions say.
     fn rest(&self, _t: f64) -> Vec<f64> {
@@ -209,6 +219,8 @@ pub struct Shared {
     beside: Moments<f64>,
     /// The motions it was found to wait for itself through.
     ring: Mutex<Option<Vec<String>>>,
+    /// What [`Shared::holds`] was last asked, and what it said.
+    held: Mutex<Option<([u64; 2], bool)>>,
 }
 
 impl Shared {
@@ -219,6 +231,7 @@ impl Shared {
             kept: Moments::new(),
             beside: Moments::new(),
             ring: Mutex::new(None),
+            held: Mutex::new(None),
         })
     }
 
@@ -315,6 +328,28 @@ impl Shared {
     /// The motions it waited for itself through, if it ever did.
     pub fn ring(&self) -> Option<Vec<String>> {
         self.ring.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether it is the same all the way from `from` to `to`, as far as that is
+    /// known. (All that it moves asks so, one after the other.)
+    pub(crate) fn holds(&self, from: f64, to: f64) -> bool {
+        /// So many moments are looked at, one by one, at most.
+        const LOOKED_AT: f64 = 8.0;
+        let asked = [from, to].map(f64::to_bits);
+        let last = *self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, held)) = last.filter(|(of, _)| *of == asked) {
+            return held;
+        }
+        // (In steps of half a moment none is left out.)
+        let steps = self.motion.lasts().map(|l| ((to - from) / (l / 2.0)).ceil());
+        let held = self.motion.holds(from, to)
+            || steps.is_some_and(|n| {
+                let first = self.at(from);
+                let at = |k: u32| from + (to - from) * f64::from(k) / n.max(1.0);
+                n <= LOOKED_AT && (1..=n as u32).all(|k| self.at(at(k)) == first)
+            });
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((asked, held));
+        held
     }
 
     /// The figure it moves, when it is one.

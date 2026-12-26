@@ -610,6 +610,12 @@ impl<'a> Transform<'a> {
         vectors.iter().any(|v| v.changes()) || self.rotation.changes() || self.skew.changes()
     }
 
+    /// Whether how large it makes things does.
+    pub fn resizes(&self) -> bool {
+        // (The numbers that it comes from.)
+        self.scale.changes() || self.rotation.changes() || self.skew.changes()
+    }
+
     /// At the node's own time `t`.
     pub fn at(&self, t: f64) -> Affine {
         let (pos, anchor, scale) = (self.position.at(t), self.anchor.at(t), self.scale.at(t));

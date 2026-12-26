@@ -15,7 +15,7 @@
 //! hash (0..1) wiggle(freq, amp[, seed]).
 
 use crate::snap::unscoped;
-use crate::{Param, Vals};
+use crate::{Changes, Param, Vals};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
@@ -290,6 +290,11 @@ impl Expr {
         }
     }
 
+    /// When its value changes.
+    pub fn changes(&self) -> Changes {
+        Changes::of(self.ast.iter().flatten().map(Ast::changes))
+    }
+
     /// Calls `f` on the settings' values it holds that change with time.
     pub fn held<'a>(&'a self, f: &mut dyn FnMut(&'a Param)) {
         for a in self.ast.iter().flatten() {
@@ -403,6 +408,57 @@ impl Ast {
             }
         });
         still
+    }
+}
+
+impl Ast {
+    /// When its value changes.
+    fn changes(&self) -> Changes {
+        let all = |of: &[&Ast]| Changes::of(of.iter().map(|a| a.changes()));
+        match self {
+            Ast::Num(_) | Ast::Cue(_) | Ast::Setting(..) => Changes::default(),
+            Ast::Var(_) => Changes::always(),
+            Ast::Of(p, _) => p.changes(),
+            Ast::Neg(x) => x.changes(),
+            // (A number and nothing more or less: by an amount that is 0, or written
+            // so for it to count as moving.)
+            Ast::Bin('+' | '-', x, none) if x.is_some() && none.is_none() => Changes::default(),
+            Ast::Bin('+', none, x) if x.is_some() && none.is_none() => Changes::default(),
+            Ast::Bin(_, x, y) => all(&[x, y]),
+            Ast::Call(Func::Wiggle, _) => Changes::always(),
+            Ast::Call(_, args) => Changes::of(args.iter().map(Ast::changes)),
+        }
+    }
+
+    /// Whether it is the same number at any time, and not 0.
+    fn is_some(&self) -> bool {
+        self.is_still() && eval(self, 0.0) != 0.0
+    }
+
+    /// Whether it is 0 at any time (whichever its sign).
+    fn is_none(&self) -> bool {
+        match self {
+            Ast::Num(v) => *v == 0.0,
+            Ast::Neg(x) => x.is_none(),
+            Ast::Bin('*', x, y) => x.is_none() && y.most().is_finite() || y.is_none() && x.most().is_finite(),
+            _ => false,
+        }
+    }
+
+    /// No less than how far from 0 it is at any time (infinite when that isn't known).
+    fn most(&self) -> f64 {
+        /// (Seconds: no film is as long.)
+        const LONG: f64 = 1e12;
+        match self {
+            Ast::Num(v) => v.abs(),
+            Ast::Var(_) => LONG,
+            Ast::Neg(x) => x.most(),
+            Ast::Bin('+' | '-', x, y) => x.most() + y.most(),
+            Ast::Bin('*', x, y) => x.most() * y.most(),
+            Ast::Call(Func::Sin | Func::Cos, args) if args[0].most().is_finite() => 1.0,
+            Ast::Call(Func::Abs, args) => args[0].most(),
+            _ => f64::INFINITY,
+        }
     }
 }
 
