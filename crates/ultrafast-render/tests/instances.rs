@@ -87,6 +87,18 @@ fn copies_of_what_spreads_are_the_layer_itself() {
                 "one": {"op": "over", "inputs": ["man", "dots"]}}),
         ),
         (
+            "an outlined figure",
+            json!({"one": {"op": "stroke_outline", "inputs": {"source": "man"}, "params": {"width": 5, "color": "#ffffff"}}}),
+        ),
+        (
+            "what shows where another is bright",
+            json!({"dark": {"op": "solid", "params": {"color": "#000000"}}, "red": {"op": "solid", "params": {"color": "#c03020"}},
+                "pale": {"op": "path", "params": {"d": "M-14 -56h40v56h-40Z", "color": "#ffffff"}},
+                "lit": {"op": "over", "inputs": ["dark", "pale"]},
+                "matte": {"op": "levels", "inputs": {"source": "lit"}, "params": {"in_black": 0.1, "in_white": 0.9}},
+                "one": {"op": "mask", "inputs": {"source": "red", "matte": "matte"}, "params": {"mode": "luma"}}}),
+        ),
+        (
             "a shifted figure",
             json!({"map": {"op": "solid", "params": {"color": "#00ff00"}},
                 "one": {"op": "displace", "inputs": {"source": "man", "map": "map"}, "params": {"amount": [16, 12]}}}),
@@ -111,15 +123,19 @@ fn copies_of_what_spreads_are_the_layer_itself() {
 }
 
 /// What a drawing puts a long way off, as it is not to be seen, takes nothing of
-/// the sheet its copies are stamped from; what one of them shows does.
+/// the sheet its copies are stamped from, and nor does what never shows; what one
+/// of them shows does.
 #[test]
-fn what_is_far_away_does_not_blur_the_copies() {
+fn what_is_not_seen_does_not_blur_the_copies() {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
     let put = |of: &str, x: i32, y: i32, scale: f64| json!({"op": "transform", "inputs": {"source": of}, "params": {"anchor": [0, 0], "position": [x, y], "scale": scale}});
     let one = with(
         figure(),
         json!({"hat": {"op": "path", "params": {"d": "M-10 -70h20v20h-20Z", "color": "#20c040"}},
-            "away": put("hat", 0, 40000, 1.0), "one": {"op": "over", "inputs": ["man", "away"]}}),
+            "away": put("hat", 0, 40000, 1.0),
+            "farther": {"op": "instances", "inputs": {"source": "hat"}, "params": {"points": [0, -90000, 70000, 0, 150000, 0, 240000, 0]}},
+            "sheet": {"op": "path", "params": {"d": "M-3000 -3000h6000v6000h-6000Z", "color": "#101018", "opacity": {"expr": "0.5 * 0"}}},
+            "one": {"op": "over", "inputs": ["sheet", "man", "away", "farther"]}}),
     );
     let copies = |points: Value| {
         with(

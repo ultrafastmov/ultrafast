@@ -899,7 +899,10 @@ fn stamped(
                     .collect();
                 all = if near.is_empty() { all } else { near };
             }
-            let b = roomy(around(&all, &fmt));
+            let b = roomy(match goes_on(&all, &fmt) {
+                true => [0.0, 0.0, frame[0], frame[1]],
+                false => around(&all, &fmt),
+            });
             [b[0], b[1], b[2] - b[0], b[3] - b[1]]
         }
     };
@@ -1079,6 +1082,15 @@ fn around(spots: &[ops::Rect], fmt: &Format) -> ops::Rect {
     std::array::from_fn(|k| if all[k].abs() >= 1e8 { frame[k] } else { all[k] })
 }
 
+/// Whether these go on for frames and frames on every side, as a sheet laid under
+/// or over all else does: a picture of all that would be a blur.
+fn goes_on(spots: &[ops::Rect], fmt: &Format) -> bool {
+    let size = [fmt.width as f64, fmt.height as f64];
+    let far = 3.0 * size[0].max(size[1]);
+    let all = spots.iter().copied().fold(ops::EMPTY, ops::union);
+    (0..2).all(|k| all[k] < -far && all[k + 2] > size[k] + far)
+}
+
 /// Where a layer shows anything: boxes far apart from one another. (What a
 /// drawing leaves out is often put a long way off.)
 type Spots = Vec<ops::Rect>;
@@ -1098,10 +1110,17 @@ fn put(spots: &mut Spots, mut r: ops::Rect, fmt: &Format) {
         r = ops::union(r, spots.swap_remove(k));
     }
     spots.push(r);
-    while spots.len() > 4 {
-        let last = spots.pop().expect("a spot");
-        let first = &mut spots[0];
-        *first = ops::union(*first, last);
+    while spots.len() > 8 {
+        // (The two that grow least by it are one from here on.)
+        let grows = |&(i, j): &(usize, usize)| {
+            let (a, b) = (&spots[i], &spots[j]);
+            long(&ops::union(*a, *b)) - long(a).max(long(b))
+        };
+        let pairs = (1..spots.len()).flat_map(|j| (0..j).map(move |i| (i, j)));
+        let least = pairs.min_by(|a, b| grows(a).total_cmp(&grows(b)));
+        let (i, j) = least.expect("two spots");
+        let b = spots.swap_remove(j);
+        spots[i] = ops::union(spots[i], b);
     }
 }
 
@@ -1110,7 +1129,8 @@ fn join(mut a: Spots, b: &[ops::Rect], fmt: &Format) -> Spots {
     a
 }
 
-/// Where `source` shows anything over its first while.
+/// Where `source` shows anything over its first while (or has anything, if none of
+/// it is ever to be seen).
 fn spots(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, base: &Path) -> Spots {
     let doc = &flat.doc;
     // From when it is on screen.
@@ -1126,35 +1146,54 @@ fn spots(flat: &Flat, source: &str, mine: &[Timing], fonts: &mut geom::Fonts, ba
         })
         .2;
     let span = doc.format.duration.clamp(0.1, 8.0);
-    let mut all = Spots::new();
-    for i in 0..MEASURED {
-        let t = start + span * i as f64 / MEASURED as f64;
-        let mut known = HashMap::new();
-        all = join(all, &filled(flat, source, t, fonts, base, &mut known), &doc.format);
+    let mut over_time = |what: What| {
+        let mut all = Spots::new();
+        for i in 0..MEASURED {
+            let t = start + span * i as f64 / MEASURED as f64;
+            let now = filled(flat, source, t, what, fonts, base, &mut Default::default());
+            all = join(all, &now, &doc.format);
+        }
+        all
+    };
+    match over_time(What::Shows) {
+        none if none.is_empty() => over_time(What::IsThere),
+        all => all,
     }
-    all
 }
 
-/// Where `id` shows anything at `t`.
+/// What of a layer is looked for.
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    /// All that it has, to be seen or not.
+    IsThere,
+    /// What may be seen of it.
+    Shows,
+    /// What may be seen and isn't black: all of it that a matte read by its
+    /// brightness lets through.
+    Shines,
+}
+
+/// Where `id` has any of `what` at `t`.
 fn filled(
     flat: &Flat,
     id: &str,
     t: f64,
+    what: What,
     fonts: &mut geom::Fonts,
     base: &Path,
-    known: &mut HashMap<NodeId, Spots>,
+    known: &mut [HashMap<NodeId, Spots>; 3],
 ) -> Spots {
-    if let Some(r) = known.get(id) {
+    if let Some(r) = known[what as usize].get(id) {
         return r.clone();
     }
-    known.insert(id.to_string(), Spots::new());
+    known[what as usize].insert(id.to_string(), Spots::new());
     let Some(n) = flat.doc.nodes.get(id) else {
         return Spots::new();
     };
     // (A light, which isn't drawn itself, shows on what is there.)
     if let ("toon", Some(on)) = (n.op.as_str(), n.inputs.get("source")) {
-        let r = filled(flat, on, t, fonts, base, known);
-        known.insert(id.to_string(), r.clone());
+        let r = filled(flat, on, t, what, fonts, base, known);
+        known[what as usize].insert(id.to_string(), r.clone());
         return r;
     }
     let fmt = &flat.doc.format;
@@ -1164,16 +1203,23 @@ fn filled(
     let Ok(ports) = ops::connected_ports(def, id, n) else {
         return vec![ops::UNBOUNDED];
     };
+    let chain = flat.chains.get(id).map_or(&[][..], Vec::as_slice);
+    let own = ultrafast_graph::resolve_chain(chain, t);
+    if own.is_some() && what != What::IsThere && never_shows(n) {
+        return Spots::new();
+    }
     let mut ins: Vec<Spots> = ports
         .iter()
-        .map(|p| filled(flat, &n.inputs[p], t, fonts, base, known))
+        .map(|p| {
+            let what = own.map_or(what, |lt| reads(n, p, lt, what));
+            filled(flat, &n.inputs[p], t, what, fonts, base, known)
+        })
         .collect();
     let grown = |of: Option<&Spots>, x: f64, y: f64| -> Spots {
         let of = of.into_iter().flatten();
         of.map(|b| [b[0] - x, b[1] - y, b[2] + x, b[3] + y]).collect()
     };
-    let chain = flat.chains.get(id).map_or(&[][..], Vec::as_slice);
-    let r = match ultrafast_graph::resolve_chain(chain, t) {
+    let r = match own {
         None => ops::passthrough(def, ins.len()).map_or_else(Spots::new, |k| ins.swap_remove(k)),
         Some(lt) => match n.op.as_str() {
             "path" | "text" => {
@@ -1182,14 +1228,15 @@ fn filled(
                     _ => geom::text_node(id, n, fmt, lt, ops::Affine::IDENTITY, fonts, base),
                 };
                 match g {
-                    Ok(g) if !g.is_empty() && g.bounds[0] <= g.bounds[2] => vec![g.bounds.map(|v| v as f64)],
+                    Ok(g) if !g.is_empty() && g.bounds[0] <= g.bounds[2] => outlines(&g, fmt),
                     _ => Spots::new(),
                 }
             }
-            "instances" => evaluate(id, n, fmt, lt, t).map_or_else(|_| Spots::new(), |(p, _)| vec![p.bounds]),
+            "instances" => evaluate(id, n, fmt, lt, t).map_or_else(|_| Spots::new(), |(p, _)| each(&p, fmt)),
             "particles" => flown(id, n, lt).into_iter().collect(),
             // (An empty layer has no end, and nothing in it.)
             "solid" if n.params == crate::looks::clear().params => Spots::new(),
+            "solid" if what == What::Shines && black(def, id, n, fmt, lt) => Spots::new(),
             // (A glow ends where it is clear.)
             "gradient" => {
                 let mut v = Vec::with_capacity(def.params);
@@ -1201,6 +1248,8 @@ fn filled(
                 let [x, y] = R { node: n, t: lt }.two("amount", [20.0; 2]);
                 grown(ins.first(), x.abs(), y.abs())
             }
+            // (It is cut out of its source, blurred.)
+            "shader" if crate::expand::is_outline(n) => ins.into_iter().next().unwrap_or_default(),
             "blur" => {
                 let radius = n.params.get("radius").and_then(|p| p.eval(lt)).map_or(8.0, |v| v[0]);
                 // (A path's soft edge grows with the path's own scale.)
@@ -1234,8 +1283,74 @@ fn filled(
         },
     };
     let r: Spots = r.into_iter().filter(|r| r[0] <= r[2] && r[1] <= r[3]).collect();
-    known.insert(id.to_string(), r.clone());
+    known[what as usize].insert(id.to_string(), r.clone());
     r
+}
+
+/// Whether `n` is there and never to be seen, whatever its size.
+fn never_shows(n: &Node) -> bool {
+    let fades = matches!(
+        n.op.as_str(),
+        "path" | "text" | "shape" | "image" | "video" | "particles" | "instances" | "opacity"
+    );
+    let none = |p: &Param| p.changes().is_never() && p.eval(0.0).is_some_and(|v| v[0] <= 0.0);
+    fades && n.params.get("opacity").is_some_and(none)
+}
+
+/// Whether the layer `n` of one colour is black, and stays so.
+fn black(def: &ops::OpDef, id: &str, n: &Node, fmt: &Format, lt: f64) -> bool {
+    let mut v = Vec::with_capacity(def.params);
+    let read = ops::pack(def, id, n, fmt, lt, None, &mut v);
+    read.is_ok() && v.len() >= 3 && v[..3] == [0.0; 3] && n.changes().is_never()
+}
+
+/// What to look for in what `n` reads at `port`, looking for `what` in it.
+fn reads(n: &Node, port: &str, lt: f64, what: What) -> What {
+    let text = |name: &str| ops::text(n, name);
+    let at = |name: &str| n.params.get(name).and_then(|p| p.eval(lt)).map_or(0.0, |v| v[0]);
+    let black_stays = match n.op.as_str() {
+        "over" | "mix" | "mask" | "opacity" | "crop" | "transform" | "blur" | "displace" => true,
+        "blend" => text("mode") != Some("divide"),
+        "composite" => matches!(text("operator"), None | Some("over" | "plus" | "multiply")),
+        "levels" => at("in_black") >= 0.0 && at("out_black") <= 0.0,
+        _ => false,
+    };
+    match what {
+        What::IsThere => What::IsThere,
+        _ if n.op == "mask" && port != "source" => match text("mode") {
+            Some("luma") => What::Shines,
+            _ => What::Shows,
+        },
+        What::Shines if !black_stays => What::Shows,
+        what => what,
+    }
+}
+
+/// Where these outlines are.
+fn outlines(g: &geom::Geometry, fmt: &Format) -> Spots {
+    let all = g.bounds.map(f64::from);
+    // (So near to one another they are in one.)
+    let near = (all[2] - all[0]).max(all[3] - all[1]) <= fmt.width.max(fmt.height) as f64;
+    if near || !g.images.is_empty() {
+        return vec![all];
+    }
+    let mut out = Spots::new();
+    for l in g.segments.chunks_exact(8) {
+        let [x, y, u, v] = [l[0], l[1], l[2], l[3]].map(f64::from);
+        put(&mut out, [x.min(u), y.min(v), x.max(u), y.max(v)], fmt);
+    }
+    out
+}
+
+/// Where each of these copies is.
+fn each(copies: &Particles, fmt: &Format) -> Spots {
+    let mut all = Spots::new();
+    for p in copies.data.chunks_exact(12) {
+        let [x, y, half, wider] = [p[0], p[1], p[2], p[10]].map(f64::from);
+        let reach = (half * (wider + 1.0)).hypot(half) + 2.0;
+        put(&mut all, [x - reach, y - reach, x + reach, y + reach], fmt);
+    }
+    all
 }
 
 /// Where particles fly until they are looked at again. (None: nowhere.)
@@ -1456,6 +1571,49 @@ mod tests {
             panic!("no box")
         };
         assert_eq!(*b, [-11.0, -11.0, 22.0, 22.0]);
+    }
+
+    /// What never shows, or lies a long way off where no copy shows it, takes no
+    /// room on a sheet that something else is on.
+    #[test]
+    fn a_sheet_holds_what_may_show() {
+        let copied = |others: &str| {
+            let f = attached(&format!(
+                r##""man":{{"op":"path","params":{{"d":"M-20 -80h40v80h-40Z"}}}},
+                "hat":{{"op":"path","params":{{"d":"M-10 -90h20v10h-20Z"}}}},{others},
+                "o":{{"op":"instances","params":{{"points":[100,90,300,90]}},"inputs":{{"source":"all"}}}}"##
+            ));
+            f.doc.nodes["o"].params[BOX].eval(0.0).unwrap()
+        };
+        let all = r##""all":{"op":"over","inputs":["other","man","hat"]}"##;
+        let sheet = |opacity: &str| {
+            copied(&format!(
+                r##""other":{{"op":"path","params":{{"d":"M-3000 -3000h6000v6000h-6000Z","opacity":{opacity}}}}},{all}"##
+            ))
+        };
+        let man = [-21.0, -91.0, 42.0, 92.0];
+        assert_eq!(sheet("0"), man);
+        assert_eq!(sheet(r##"{"expr":"0.5*0"}"##), man);
+        // (It comes later.)
+        assert_eq!(sheet(r##"{"keys":[[3,0],[4,1]]}"##), [-3001.0, -3001.0, 6002.0, 6002.0]);
+        // Copies of its own, one of them near.
+        let hats = |at: &str| {
+            copied(&format!(
+                r##""other":{{"op":"instances","inputs":{{"source":"hat"}},"params":{{"points":{at}}}}},{all}"##
+            ))
+        };
+        assert_eq!(hats("[0,-10,70000,0,150000,0,240000,0]"), [-21.0, -101.0, 42.0, 102.0]);
+        // Nothing of it ever shows: it is no larger for that.
+        let puff = copied(
+            r##""a":{"op":"path","params":{"kind":"circle","center":[0,0],"radius":10,"opacity":0}},
+            "b":{"op":"path","params":{"kind":"circle","center":[0,0],"radius":5,"opacity":0}},"all":{"op":"over","inputs":["a","b"]}"##,
+        );
+        assert_eq!(puff, [-11.0, -11.0, 22.0, 22.0]);
+        // Nor is what goes on for good a blur of it all: the frame's part of it is copied.
+        let under = copied(
+            r##""other":{"op":"path","params":{"d":"M-20000 -20000h40000v40000h-40000Z"}},"all":{"op":"over","inputs":["other","man"]}"##,
+        );
+        assert_eq!(under, [-1.0, -1.0, 1922.0, 1082.0]);
     }
 
     #[test]

@@ -398,21 +398,24 @@ pub(crate) fn lay_out(mut x: Expander, doc: &Document, whole: bool) -> Result<La
     })
 }
 
-/// Has what cuts out a `stroke_outline` done by an op of the renderer's: a shader
-/// has to be given a picture of what it reads, and could make anything of nothing.
-fn outlines(doc: &mut Document) {
+/// Whether it is what cuts out a `stroke_outline`: that component's shader.
+pub(crate) fn is_outline(n: &ultrafast_graph::Node) -> bool {
     static SHADER: std::sync::LazyLock<Option<ultrafast_graph::Param>> = std::sync::LazyLock::new(|| {
         let (_, outline) = builtins::components()
             .iter()
             .find(|(name, _)| name == "stroke_outline")?;
         outline.nodes.get("edge")?.params.get("code").cloned()
     });
-    let is =
-        |n: &ultrafast_graph::Node| n.op == "shader" && n.params.len() == 1 && n.params.get("code") == SHADER.as_ref();
+    n.op == "shader" && n.params.len() == 1 && n.params.get("code") == SHADER.as_ref()
+}
+
+/// Has it done by an op of the renderer's: a shader has to be given a picture of
+/// what it reads, and could make anything of nothing.
+fn outlines(doc: &mut Document) {
     let ids: Vec<NodeId> = doc
         .nodes
         .iter()
-        .filter(|(_, n)| is(n))
+        .filter(|(_, n)| is_outline(n))
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
