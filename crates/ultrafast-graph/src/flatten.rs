@@ -55,7 +55,8 @@ pub struct Component {
     pub sizes: BTreeMap<String, f64>,
     /// How a hand has it by its `grip`, in a word (`cup`, `pen`): a figure
     /// that takes it has its setting `cup_near` (of its near hand) at 1 for
-    /// as long.
+    /// as long. A finer word may follow after a dot: `cup.mug` is had as any
+    /// cup is, by a figure whose `mug_near` is 1 as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
     /// Where it draws, around its own (0, 0): left, top, right, bottom px. Who

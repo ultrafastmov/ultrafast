@@ -953,8 +953,8 @@ impl<'a> Rigs<'a> {
             // (How it holds that is a setting it has.)
             let word = e.part.and_then(|c| c.held.as_ref()).filter(|_| e.act.does.takes_hold());
             let side = if e.act.arms[0] { "near" } else { "far" };
-            let has = |w: &String| settings.is_some_and(|s| s.contains_key(&format!("{w}_{side}")));
-            if word.is_some_and(has) {
+            let has = |own: String| settings.is_some_and(|s| s.contains_key(&own));
+            if word.is_some_and(|held| used::places(held, side).any(has)) {
                 tell(POSED, Param::Bool(true));
             }
         }

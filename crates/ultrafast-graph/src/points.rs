@@ -2,6 +2,7 @@
 //! attached to what a component draws.
 
 use crate::Component;
+use crate::used::words;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -120,8 +121,9 @@ impl Component {
                 out.push((name.clone(), "`sizes`: px across, more than 0".into()));
             }
         }
-        if let Some(word) = self.held.as_ref().filter(|w| !is_name(w)) {
-            out.push((word.clone(), "`held`: one word, of letters, digits and _".into()));
+        if let Some(held) = self.held.as_ref().filter(|held| !words(held).all(is_name)) {
+            let why = "`held`: one word, of letters, digits and _, or with a finer one after a dot (`cup.mug`)";
+            out.push((held.clone(), why.into()));
         }
         for (name, p) in &self.points {
             let mut bad = |why: String| out.push((name.clone(), why));
@@ -218,5 +220,17 @@ mod tests {
         );
         let names: Vec<String> = c.point_problems(&|_| None).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["head", "neck", "a cup"]);
+        for (held, right) in [
+            ("cup.mug", true),
+            ("tool.knife.small", true),
+            ("cup.", false),
+            (".mug", false),
+            ("cup.a mug", false),
+        ] {
+            let c = component(&format!(
+                r#"{{"nodes":{{"a":{{"op":"solid"}}}},"output":"a","held":"{held}"}}"#
+            ));
+            assert_eq!(c.point_problems(&|_| None).is_empty(), right, "{held}");
+        }
     }
 }

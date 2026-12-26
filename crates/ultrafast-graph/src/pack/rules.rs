@@ -9,6 +9,7 @@
 use super::allowed::{self, Words};
 use super::{Kind, Manifest, Part, Picture, is_name, split};
 use crate::settings::{PRESET, named};
+use crate::used::words;
 use crate::{Component, Item, Node, Param};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -369,9 +370,10 @@ fn misnamed(part: &Part, out: &mut Vec<(String, String)>) {
         .chain(c.presets.keys())
         .chain(c.points.keys())
         .chain(c.sizes.keys())
-        .chain(&c.held)
-        .chain(&c.inputs);
-    for k in names.filter(|k| !is_setting_name(k)) {
+        .chain(&c.inputs)
+        .map(String::as_str);
+    let held = c.held.iter().flat_map(|held| words(held));
+    for k in names.chain(held).filter(|k| !is_setting_name(k)) {
         out.push((
             String::new(),
             format!("`{}` can't name a setting, a preset, a point or an input", line_of(k)),

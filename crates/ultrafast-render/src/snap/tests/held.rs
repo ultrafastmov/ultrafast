@@ -728,6 +728,69 @@ fn a_pen_is_taken_with_what_the_hand_reaches_with() {
     }
 }
 
+/// A finer word for how a thing is held (`cup.mug`) is for who has it: it is had
+/// as any cup is, by one whose settings for both words say so, at the place for
+/// the finer one when there is such.
+#[test]
+fn a_mug_is_held_as_a_cup_by_who_knows_mugs() {
+    let film = |held: &str, place: bool, how: &str| {
+        let mut parts = parts();
+        let man = &mut parts["person"];
+        man["params"]["mug_near"] = json!(0);
+        for (name, x) in [("cup_near", 30), ("mug_near", 50)].into_iter().filter(|_| place) {
+            man["points"][name] = json!({"on": format!("figure#{name}"), "at": [x, -190], "angle": 0});
+        }
+        let figure = &mut man["nodes"]["figure"];
+        figure["params"]["pose_mug"] = json!("$mug_near");
+        let items = figure["items"].as_array_mut().unwrap();
+        items.push(json!({"pose": "mug", "head": 30}));
+        let slot = items.iter().position(|i| i["id"] == "in_near").unwrap();
+        items[slot]["slot"] = json!("grip_near hand_near cup_near mug_near");
+        if place {
+            let hand = items.iter().position(|i| i["id"] == "hand_near").unwrap();
+            for (name, x) in [("cup_near", 30), ("mug_near", 50)] {
+                items.insert(
+                    hand + 1,
+                    json!({"id": name, "parent": "hand_near", "pivot": [x, -190], "angle": 0}),
+                );
+            }
+        }
+        parts["mug"] = parts["cup"].clone();
+        parts["mug"]["held"] = json!(held);
+        let mut man = json!({"op": "person", "params": {"position": [700, 900]}});
+        let mut nodes = json!({"mug1": {"op": "mug"}, "out": {"op": "over", "inputs": ["man", "mug1"]}});
+        match how {
+            "given" => {
+                man["inputs"] = json!({"holds": "mug1"});
+                nodes["out"]["inputs"] = json!(["man"]);
+            }
+            "stuck" => nodes["l"] = snap(json!([{"what": "mug1", "to": "man.hand_near"}])),
+            _ => man["items"] = json!([{"do": "hold", "what": "mug1"}]),
+        }
+        nodes["man"] = man;
+        laid(&super::film(nodes, parts))
+    };
+    let at = |flat: &Flat, id: &str, p: P| lands(flat, id, p, 1.0);
+    for how in ["given", "stuck", "held"] {
+        let (cup, mug) = (film("cup", false, how), film("cup.mug", false, how));
+        for p in [[0.0, 0.0], [0.0, -8.0], [9.0, -16.0]] {
+            let (a, b) = (at(&cup, "mug1/c", p), at(&mug, "mug1/c", p));
+            assert!(far(a, b) < 1e-6, "{how}: {a:?} {b:?}");
+        }
+        let skull = |flat: &Flat| at(flat, "man/skull", [0.0, -300.0]);
+        assert!(far(skull(&cup), skull(&mug)) > 15.0, "{how}");
+        let held = |held: &str, x: f64| {
+            let flat = film(held, true, how);
+            let (grip, place) = (at(&flat, "mug1/c", [0.0, -8.0]), at(&flat, "man/hand", [x, -190.0]));
+            assert!(far(grip, place) < 1e-6, "{how} {held}: {grip:?} {place:?}");
+        };
+        held("cup", 30.0);
+        held("cup.mug", 50.0);
+        held("cup.glass", 30.0);
+        held("tool.spoon", 40.0);
+    }
+}
+
 /// A hand touches a thing with its finger, whatever it holds, and takes hold
 /// of a handle; its owner is told how it is meanwhile.
 #[test]

@@ -27,21 +27,39 @@ const DOWN: f64 = 40.0;
 /// How far down the tip of a pen goes on what it writes on, degrees.
 const WRITES: f64 = 55.0;
 
+/// What a thing held so is had as: `cup.mug` as any `cup` is. The words after
+/// that are for who has it.
+pub fn kind(held: &str) -> &str {
+    held.split('.').next().unwrap_or(held)
+}
+
+/// The words of how a thing is held, the finest first: `mug`, `cup`.
+pub fn words(held: &str) -> impl Iterator<Item = &str> {
+    held.rsplit('.')
+}
+
+/// What a figure may have on one side for things held so, by the finest word
+/// first (`mug_near`, `cup_near`): a place, that is a bone or a point (without
+/// one its hand has them), and settings, each 1 while it has such a thing.
+pub fn places<'a>(held: &'a str, side: &'a str) -> impl Iterator<Item = String> + 'a {
+    words(held).map(move |word| place(word, side))
+}
+
 /// Whether a hand keeps a thing held so upright all the time.
 pub fn upright(held: &str) -> bool {
-    UPRIGHT.contains(&held)
+    UPRIGHT.contains(&kind(held))
 }
 
 /// Whether what is held so stands on the ground beside its holder: it neither
 /// goes into it nor ends a little above it ([`slides`]).
 pub fn stands(held: &str) -> bool {
-    held == "staff"
+    kind(held) == "staff"
 }
 
 /// Whether what is held so hangs below its hand: one longer than that is high
 /// has its elbow bend, for the foot of it to be on the ground and not in it.
 pub fn hangs(held: &str) -> bool {
-    held == "bag"
+    kind(held) == "bag"
 }
 
 /// How far a staff goes down through the hand that has it, `long` from its
@@ -70,13 +88,13 @@ pub fn slips(gap: f64, down: f64, long: f64) -> f64 {
 
 /// How far from where the thumb points a hand has a thing held so, degrees.
 pub fn aside(held: &str) -> f64 {
-    if held == PEN { 90.0 } else { 0.0 }
+    if kind(held) == PEN { 90.0 } else { 0.0 }
 }
 
 /// Whether a hand turns for a thing held so to be as it is drawn when it takes
 /// it and leaves it. (Fingers take a pen however it lies, and turn it.)
 pub fn turned_for(held: &str) -> bool {
-    held != PEN
+    kind(held) != PEN
 }
 
 /// How what is flat is turned while a hand has it so, by its setting `side`: 0
@@ -85,7 +103,7 @@ pub fn turned_for(held: &str) -> bool {
 /// inside. `faces_us`: whether they do, when they are not seen from the side.
 /// None: such things are not turned.
 pub fn side(held: &str, far: bool, faces_us: Option<bool>) -> Option<f64> {
-    match (held, faces_us) {
+    match (kind(held), faces_us) {
         ("page", None) => Some(1.0),
         ("page", Some(us)) => Some(if us { 2.0 } else { 0.0 }),
         ("shield", None) => Some(if far { 2.0 } else { 0.0 }),
@@ -97,7 +115,7 @@ pub fn side(held: &str, far: bool, faces_us: Option<bool>) -> Option<f64> {
 /// The same where a hand brings it to a point called `to`, when it is turned
 /// otherwise there: a phone lies on a cheek, that is across to who reads it.
 pub fn side_at(held: &str, to: &str, faces_us: Option<bool>) -> Option<f64> {
-    (held == "page" && sided(to).0 == "ear").then_some(if faces_us.is_some() { 1.0 } else { 2.0 })
+    (kind(held) == "page" && sided(to).0 == "ear").then_some(if faces_us.is_some() { 1.0 } else { 2.0 })
 }
 
 /// How far a thing held so is turned from upright, when a hand brings its
@@ -111,7 +129,7 @@ pub fn side_at(held: &str, to: &str, faces_us: Option<bool>) -> Option<f64> {
 pub fn tips(held: &str, by: &str, faces: Option<f64>, eats: Option<f64>, there: Option<f64>, mirrored: bool) -> f64 {
     let across = |way: f64| if mirrored { 180.0 - way } else { way };
     let (faces, eats) = (faces.map(across), eats.map(across));
-    match (held, by) {
+    match (kind(held), by) {
         ("cup", "mouth") => -40.0,
         (_, "lip") => {
             if mirrored {
@@ -171,10 +189,10 @@ pub fn touches(to: &Param) -> &'static str {
     }
 }
 
-/// The place a figure may have on one side for things held so, a bone or a
-/// point called `pen_near`: without it, its hand has them.
-pub fn place(held: &str, side: &str) -> String {
-    format!("{held}_{side}")
+/// The name of something a figure has on each side (`hand`), on that `side`:
+/// `hand_near`.
+pub fn place(name: &str, side: &str) -> String {
+    format!("{name}_{side}")
 }
 
 /// The name of a place without its side (`hand_near`: `hand`), and the side.
@@ -197,7 +215,7 @@ impl Component {
     /// its edge is at one seen from the side, its middle hides one that looks
     /// at us. The same of what is eaten out of the hand.
     pub fn at_mouth(&self) -> Option<&'static str> {
-        let cup = self.held.as_deref() == Some("cup");
+        let cup = self.held.as_deref().map(kind) == Some("cup");
         ["rim", "middle"]
             .into_iter()
             .find(|p| cup && self.points.contains_key(*p))
@@ -205,11 +223,16 @@ impl Component {
 
     /// The point of it that goes to a point called `to` of what it is on.
     pub fn goes_to<'a>(&self, to: &'a str) -> Option<&'a str> {
+        let held = |so: &str| {
+            self.held
+                .as_deref()
+                .is_some_and(|held| words(held).any(|word| word == so))
+        };
         let base = match sided(to) {
             ("hand" | "finger", _) => GRIP,
             // (What is carried on the head has no grip there.)
             (base @ ("head" | "shoulder"), None) => base,
-            (base, _) if self.held.as_deref() == Some(base) => GRIP,
+            (base, _) if held(base) => GRIP,
             (base, _) => base,
         };
         // (What stands on the top of another doesn't do so by its own top.)
@@ -250,7 +273,7 @@ fn meet<'a>(thing: &'a Component, other: &'a Component) -> Option<(&'a str, &'a 
     let has = |c: &'a Component, name: &str| c.points.keys().find(|k| *k == name).map(String::as_str);
     let there = |name: &str| has(other, name).or_else(|| has(other, &format!("{name}_near")));
     let grip = thing.held.as_ref().and_then(|_| has(thing, GRIP));
-    let own = || has(other, &place(thing.held.as_deref()?, "near"));
+    let own = || places(thing.held.as_deref()?, "near").find_map(|own| has(other, &own));
     if let Some((by, to)) = grip.zip(own().or_else(|| there(GRIP)).or_else(|| there("hand"))) {
         return Some((by, to));
     }
@@ -492,9 +515,9 @@ fn meant(
                 // (In the hand, it is where that has such things.)
                 let (base, side) = sided(&p);
                 let own = thing.held.as_deref().zip(side.filter(|_| base == "hand"));
-                let own = own.map(|(held, side)| place(held, side));
                 let there = |own: &String| part_of(doc, nodes, &node).is_some_and(|c| c.points.contains_key(own));
-                if let Some(own) = own.filter(there).filter(|_| !i.params.contains_key("to_at")) {
+                let own = own.and_then(|(held, side)| places(held, side).find(there));
+                if let Some(own) = own.filter(|_| !i.params.contains_key("to_at")) {
                     let of = to.and_then(|s| s.strip_suffix(p.as_str()));
                     out.extend(of.map(|of| ("to", Some(format!("{of}{own}")))));
                 }
@@ -514,6 +537,9 @@ mod tests {
         assert_eq!((slips(20.0, 50.0, 100.0), slips(90.0, 100.0, 100.0)), (0.0, 0.0));
         // (What is over a head is as upright as a cup.)
         assert!(upright("above") && upright("cup") && !upright("over") && !upright("tool"));
+        // (A finer word says nothing here.)
+        assert!(upright("cup.mug") && !upright("tool.cup") && !turned_for("pen.coin") && stands("staff.spear"));
+        assert_eq!(places("tool.knife", "far").collect::<Vec<_>>(), ["knife_far", "tool_far"]);
     }
 
     /// A page turns to who reads it: from beside them it is narrow, one who

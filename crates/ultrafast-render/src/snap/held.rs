@@ -112,9 +112,12 @@ fn wearing(doc: &Document) -> impl Iterator<Item = &String> {
 /// held is, and what is over them.
 pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     let words: BTreeSet<&String> = doc.components.values().filter_map(|c| c.held.as_ref()).collect();
-    let all = words
-        .into_iter()
-        .flat_map(|w| ["near", "far"].map(|side| format!("{w}_{side}")));
+    let sides = |held| {
+        ["near", "far"]
+            .into_iter()
+            .flat_map(move |side| used::places(held, side))
+    };
+    let all = words.into_iter().flat_map(|held| sides(held));
     let told = doc.components.values().flat_map(|c| told_of(c, None));
     let nodes = || {
         doc.nodes
@@ -372,7 +375,8 @@ fn given(scene: &Scene) -> (Vec<List>, Vec<SlotOf>) {
                 let has = |n: &&&str| points.contains_key(**n);
                 // (Its own place there, when there is one for how it is held.)
                 let held = part.and_then(|c| c.held.as_deref());
-                let kept = names.iter().filter(|n| held == Some(sided(n).0)).find(has);
+                let so = |word: &str| names.iter().filter(|n| sided(n).0 == word).find(has);
+                let kept = held.and_then(|held| used::words(held).find_map(so));
                 // (And its hand, wherever among the bones that is drawn, before the
                 // places of things held in other ways.)
                 let hand = || (names.iter()).filter(|n| PALM.contains(&sided(n).0)).find(has);
@@ -506,9 +510,10 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
         for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "snap") {
             for hold in Hold::all(id, n).0 {
                 let told = [style(scene, g, &hold), second(scene, g, &hold), worn(scene, g, &hold)];
-                for (component, name, span) in told.into_iter().flatten() {
-                    if later.contains(&name) && scene.doc.components[&component].params.contains_key(&name) {
-                        all.entry((component, name)).or_default().push(span);
+                for (component, names, span) in told.into_iter().flatten() {
+                    let has = |k: &String| later.contains(k) && scene.doc.components[&component].params.contains_key(k);
+                    for name in names.into_iter().filter(has) {
+                        all.entry((component.clone(), name)).or_default().push(span);
                     }
                 }
             }
@@ -545,13 +550,16 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
         .collect()
 }
 
-/// The setting a hold gives who holds by it: its component, its name, and from
-/// when until when, on that component's clock.
-fn style(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f64))> {
+/// Settings a hold gives a figure: its component, their names, and from when
+/// until when, on that component's clock.
+type Given = (String, Vec<String>, (f64, f64));
+
+/// Those of who holds by it.
+fn style(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
     let To::Named(to) = &hold.to else { return None };
     let (at, thing) = scene.moved(g, &hold.what).ok()?;
     let by_grip = matches!(&thing.part, Part::Point(p) if sided(p).0 == GRIP);
-    let word = part_of(&scene.doc, scene.nodes(at), &thing.node)?
+    let held = part_of(&scene.doc, scene.nodes(at), &thing.node)?
         .held
         .as_ref()
         .filter(|_| by_grip)?;
@@ -560,18 +568,18 @@ fn style(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, 
     let rig = scene.rig(arm.graph, &arm.rig)?;
     let side = if rig.is_far(arm.top) { "far" } else { "near" };
     let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
-    Some((component, format!("{word}_{side}"), span))
+    Some((component, used::places(held, side).collect(), span))
 }
 
-/// The setting it gives who has a thing in both hands: that for the second,
-/// held there as in the first.
-fn second(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f64))> {
+/// Those of who has a thing in both hands: for the second, which has it as the
+/// first does.
+fn second(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
     let To::Named(to) = &hold.to else { return None };
     let (at, on) = scene.find(g, to).ok()?;
     if !matches!(&on.part, Part::Point(p) if p == GRIP_FAR) {
         return None;
     }
-    let word = part_of(&scene.doc, scene.nodes(at), &on.node)?.held.as_ref()?;
+    let held = part_of(&scene.doc, scene.nodes(at), &on.node)?.held.as_ref()?;
     let (k, hand) = scene.moved(g, &hold.what).ok()?;
     let arm = hands::arm(scene, k, &hand.node, &hand.part, 0)?;
     let side = if scene.rig(arm.graph, &arm.rig)?.is_far(arm.top) {
@@ -580,12 +588,12 @@ fn second(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64,
         "near"
     };
     let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
-    Some((component, format!("{word}_{side}"), span))
+    Some((component, used::places(held, side).collect(), span))
 }
 
-/// The setting a hold gives who wears a thing by it: one that sits on a point
-/// of its by its own point of that name (a hat's `head`).
-fn worn(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f64))> {
+/// That of who wears a thing by it: one that sits on a point of its by its own
+/// point of that name (a hat's `head`).
+fn worn(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
     let To::Named(to) = &hold.to else { return None };
     let (k, on) = scene.find(g, to).ok()?;
     let Part::Point(place) = &on.part else { return None };
@@ -597,7 +605,7 @@ fn worn(scene: &Scene, g: usize, hold: &Hold) -> Option<(String, String, (f64, f
         return None;
     }
     let (component, span) = on_its_clock(scene, g, hold, scene.inside(k, &on.node)?)?;
-    Some((component, format!("{WEARS}{place}"), span))
+    Some((component, vec![format!("{WEARS}{place}")], span))
 }
 
 /// The component of graph `own`, and from when until when a hold of graph `g`

@@ -1457,8 +1457,8 @@ impl Rig {
     /// hand.
     pub fn has_at(&self, side: usize, held: Option<&str>) -> Option<&str> {
         let arm = (*self.parts.arms.get(side)?)?;
-        let own = held.and_then(|w| self.bone(&crate::used::place(w, ["near", "far"][side])));
-        match own.filter(|b| self.limb(*b) == Some(arm)) {
+        let on = |own: String| self.bone(&own).filter(|b| self.limb(*b) == Some(arm));
+        match held.and_then(|held| used::places(held, ["near", "far"][side]).find_map(on)) {
             Some(b) => Some(self.name(b)),
             None => self.hand(side),
         }

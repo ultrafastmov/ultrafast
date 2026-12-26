@@ -171,6 +171,9 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
   itself, stays in those.
 - The figure's setting called `cup_near` (`pen_near`, `tool_far`) is 1 while it
   has such a thing: a `with` or a pose on it closes the fingers the right way.
+  A finer word goes after a dot: `"held": "cup.mug"` is held as a cup, and
+  `mug_near` is 1 too, for a figure whose fingers go through a mug's ear. With a
+  bone or a point of that name, the thing is there and not in the palm.
 
 ## Things that touch
 
