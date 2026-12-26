@@ -14,10 +14,11 @@
 //!   counted in the transfer stats.
 //! - Sound alone is mixed and encoded without rendering a frame.
 
+use std::collections::HashMap;
 #[cfg(any(all(target_os = "macos", not(feature = "vulkan")), target_os = "linux", windows))]
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use ultrafast_graph::Document;
 #[cfg(all(target_os = "macos", not(feature = "vulkan")))]
@@ -559,6 +560,15 @@ struct Run<'a> {
     /// Where others find it, to help with it (None: it is its own).
     #[cfg(any(target_os = "linux", windows))]
     runs: Option<&'a nvenc::Runs>,
+    /// How many more than usual may help with it, and the seconds of the
+    /// processor a frame of it is thought to take because of its figures.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    more: usize,
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    posing: f64,
+    /// What the workers of the export share of the GPU's memory for what they
+    /// keep.
+    keeps: u64,
     /// The document already has the quality level's motion blur.
     tuned: bool,
     /// Where to count the GPU time of finished frames (microseconds).
@@ -581,6 +591,9 @@ impl<'a> Run<'a> {
             board: None,
             #[cfg(any(target_os = "linux", windows))]
             runs: None,
+            more: 0,
+            posing: 0.0,
+            keeps: 0,
             tuned: false,
             gpu_us: None,
         }
@@ -631,7 +644,17 @@ impl<'a> Run<'a> {
     /// drawn goes first.
     fn may_draw(&self, renderer: &mut Renderer) -> Result<(), String> {
         crate::turns::give_way();
-        if self.board.is_some() {
+        if let Some((board, _)) = self.board {
+            // (Others come and go while it draws.)
+            let active = board.active().max(1);
+            renderer.set_slot_budget(self.keeps / active as u64);
+            // Alone, it waits for other programs; with others of this export
+            // running, it leaves the film to them.
+            renderer.set_memory_wait(match active {
+                1 => self.patience,
+                _ => std::time::Duration::ZERO,
+            });
+            renderer.set_alone(active == 1);
             // One of several workers: near what a film with packs may hold, it
             // waits for the others to let go of some, keeping nothing itself.
             crate::memory::room_for_a_frame(|| renderer.drop_kept(), || self.stopped())?;
@@ -785,7 +808,7 @@ fn export_frames(
             };
             let (since, mut said) = (Instant::now(), false);
             let opened = loop {
-                match nvenc::open(renderer, &target) {
+                match nvenc::open(renderer, &target, run.more) {
                     Err(nvenc::Error::NoneFree(_)) if run.waits(since.elapsed(), patience, &mut said) => {
                         std::thread::sleep(nvenc::ASK_AGAIN)
                     }
@@ -1453,7 +1476,7 @@ mod nvenc {
     use crate::ahead::{self, Ahead};
     use crate::mux::{Mux, stream_of, time_of};
     use crate::pieces::Writer;
-    use crate::together::{Begun, Ends, Frames, Next};
+    use crate::together::{Begun, Ends, Frames, Next, Pace};
     use ultrafast_gpu::{Bindings, Buffer, BufferBinding, Submitted};
     use ultrafast_media::EncodeRate;
     use ultrafast_media::nvenc::Encoder;
@@ -1489,6 +1512,14 @@ mod nvenc {
     }
     /// Finished frames queued for the encoder thread.
     const QUEUED: usize = 2;
+
+    /// The fewest seconds a worker saves who begins to help with a run: where it
+    /// was asked for, and where nobody said how many.
+    pub const COMES_ASKED: f64 = 0.25;
+    pub const COMES: f64 = 1.0;
+
+    /// The most who help with a run where there are no more places than usual.
+    const HELPERS: usize = 3;
 
     /// How many frames apart to ask whether the GPU has room for one more
     /// encoder.
@@ -1527,8 +1558,14 @@ mod nvenc {
         }
     }
 
-    /// Opens the encoder for `t`, with its input buffers.
-    pub fn open(renderer: &Renderer, t: &Target) -> Result<Encoder, Error> {
+    /// Frames of a run that are under way at a time, where `more` than usual may
+    /// draw it.
+    fn places(more: usize) -> usize {
+        in_flight() + QUEUED + 1 + more
+    }
+
+    /// Opens the encoder for `t`, with its input buffers. `more`: see [`places`].
+    pub fn open(renderer: &Renderer, t: &Target, more: usize) -> Result<Encoder, Error> {
         let codec = match t.codec() {
             Some(VideoCodec::Hevc) => ultrafast_media::Codec::Hevc,
             _ => ultrafast_media::Codec::H264,
@@ -1536,7 +1573,7 @@ mod nvenc {
         let rate = rate(t);
         // Input buffers: frames on the GPU, queued, being handed over, and
         // held by the encoder until their bitstream is read.
-        let slots = in_flight() + QUEUED + 1 + ultrafast_media::nvenc::frames_held(&rate);
+        let slots = places(more) + ultrafast_media::nvenc::frames_held(&rate);
         Encoder::new(renderer.device(), t.width, t.height, t.fps, codec, rate, slots).map_err(|e| {
             // A full GPU is no reason to encode another way.
             if is_out_of_memory(&e) {
@@ -1673,12 +1710,27 @@ mod nvenc {
         start: u64,
         clock: Clock,
         since: Instant,
+        pace: std::sync::Mutex<Pace>,
         size: Option<(u32, u32)>,
         /// The encoder's input buffers, which frames take in turn, and the
         /// size of a picture in them.
         bufs: Vec<Buffer>,
         pitch: u32,
         rows: u32,
+    }
+
+    impl Open {
+        fn pace(&self) -> std::sync::MutexGuard<'_, Pace> {
+            self.pace.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// How many seconds sooner it is done if one more draws who has drawn none
+        /// of the film.
+        fn sooner(&self) -> f64 {
+            self.frames
+                .room()
+                .map_or(0.0, |(left, draw)| self.pace().sooner(left, draw))
+        }
     }
 
     /// The runs of an export that are being drawn.
@@ -1690,19 +1742,31 @@ mod nvenc {
             self.0.lock().unwrap_or_else(|e| e.into_inner())
         }
 
+        /// The one that `each` says most of, if that is `least` or more.
+        fn first_by(&self, least: f64, each: impl Fn(&Open) -> f64) -> Option<std::sync::Arc<Open>> {
+            let all = self.lock().iter().map(|r| (each(r), r.clone())).collect::<Vec<_>>();
+            let most = all.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+            (most.0 >= least).then_some(most.1)
+        }
+
         /// The one that is done soonest for one more who draws, of those that
         /// take a while.
         fn longest(&self) -> Option<std::sync::Arc<Open>> {
-            let left = |r: &Open| {
+            self.first_by(0.1, |r| {
                 let each = r.since.elapsed().as_secs_f64() / r.frames.begun().max(1) as f64;
-                r.frames.share().map(|frames| frames * each).filter(|s| *s > 0.1)
-            };
-            let all = self
-                .lock()
-                .iter()
-                .filter_map(|r| Some((left(r)?, r.clone())))
-                .collect::<Vec<_>>();
-            all.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r)
+                r.frames.share().map_or(0.0, |frames| frames * each)
+            })
+        }
+
+        /// The one that a worker who has drawn none of the film helps most, if
+        /// that is `least` seconds or more.
+        fn worth(&self, least: f64) -> Option<std::sync::Arc<Open>> {
+            self.first_by(least, Open::sooner)
+        }
+
+        /// Whether there is one.
+        pub fn are_long(&self, least: f64) -> bool {
+            self.worth(least).is_some()
         }
     }
 
@@ -1740,22 +1804,35 @@ mod nvenc {
 
     /// A worker with nothing left to take draws frames of the run on `board`
     /// that takes longest yet, as long as it has any, one at a time: `may` says
-    /// before each whether to go on. (False: there was nothing to help with.)
+    /// before each whether to go on. One that has no `renderer` yet `comes`, and
+    /// gets one, where that saves `least` seconds. (False: there was nothing to
+    /// help with.)
+    #[allow(clippy::too_many_arguments)]
     pub fn help(
-        renderer: &mut Renderer,
+        renderer: &mut Option<Renderer>,
+        (least, comes): (f64, impl FnOnce() -> Result<Renderer, String>),
         doc: &Document,
         (runs, board): (&Runs, &Board),
         timing: &mut ExportTiming,
         may: impl Fn(&mut Renderer) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let Some(run) = runs.longest() else { return Ok(false) };
+        let run = match renderer {
+            Some(_) => runs.longest(),
+            None => runs.worth(least),
+        };
+        let Some(run) = run else { return Ok(false) };
         let Some(helper) = run.frames.join() else {
             return Ok(false);
+        };
+        let renderer = match renderer {
+            Some(r) => r,
+            None => renderer.insert(comes()?),
         };
         let (mode, size) = (renderer.mode(), renderer.output_size());
         renderer.set_mode(Mode::Exact);
         renderer.set_sequential(true);
         renderer.set_output_size(run.size);
+        let mut first = true;
         let mut drawn = || {
             while let Some(begun) = helper.next() {
                 may(renderer)?;
@@ -1776,6 +1853,10 @@ mod nvenc {
                 timing.gpu += gpu_ms / 1000.0;
                 timing.render_cpu += (w0 - c0).as_secs_f64();
                 timing.gpu_wait += w0.elapsed().as_secs_f64();
+                // (Its first has the run's shots to draw first.)
+                if !std::mem::take(&mut first) {
+                    run.pace().cpu((w0 - c0).as_secs_f64());
+                }
             }
             Ok(true)
         };
@@ -1838,10 +1919,11 @@ mod nvenc {
         let image0 = renderer.image_wait();
         let start = Instant::now();
         let open = std::sync::Arc::new(Open {
-            frames: Frames::new(total, in_flight + QUEUED + 1),
+            frames: Frames::new(total, places(run.more), HELPERS + run.more),
             start: run.board.map_or(0, |(_, start)| start),
             clock,
             since: start,
+            pace: std::sync::Mutex::new(Pace::guess(run.posing)),
             size: renderer.output_size(),
             bufs: (0..slots).map(|i| enc.buffer(i).clone()).collect(),
             pitch: enc.pitch(),
@@ -1931,6 +2013,7 @@ mod nvenc {
                 begun.drawn();
                 costs.print(gpu_ms);
                 timing.gpu += gpu_ms / 1000.0;
+                open.pace().gpu(gpu_ms / 1000.0);
                 if let Some(total) = run.gpu_us {
                     total.fetch_add((gpu_ms * 1000.0) as u64, Ordering::Relaxed);
                 }
@@ -1974,8 +2057,12 @@ mod nvenc {
                     let c0 = Instant::now();
                     let to = &open.bufs[i as usize % slots];
                     let (sub, costs) = draw(renderer, doc, clock.time(i), to, (open.pitch, open.rows))?;
-                    timing.render_cpu += c0.elapsed().as_secs_f64();
+                    let took = c0.elapsed().as_secs_f64();
+                    timing.render_cpu += took;
                     timing.handing += costs.1.handing_ms / 1000.0;
+                    if i > 0 {
+                        open.pace().cpu(took);
+                    }
                     inflight.push_back((sub, begun, costs));
                     progress(encoded.load(Ordering::Relaxed), total);
                 }
@@ -2064,8 +2151,7 @@ impl Workers {
         let fit = || {
             let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
             let most = (cpus / 2).clamp(1, crate::estimate::MAX_WORKERS) as u64;
-            // (A short film is done before more would have warmed up.)
-            most.min(frames / AUTO_PART)
+            most.min(worth(frames, posing(doc)))
         };
         let most = match self {
             Workers::Exactly(n) => n as u64,
@@ -2092,8 +2178,58 @@ impl std::str::FromStr for Workers {
     }
 }
 
-/// The fewest frames a part has where nobody says how many workers.
+/// The fewest frames a part has where nobody says how many workers, unless
+/// its frames take long.
 const AUTO_PART: u64 = 120;
+
+/// How many workers so many frames of a film are worth where nobody says how
+/// many, if each takes the processor so many seconds because of its figures. (A
+/// short film is done before more would have warmed up.)
+fn worth(frames: u64, posing: f64) -> u64 {
+    /// The fewest seconds of a film that several draw for that reason, and for
+    /// each of them.
+    const LONG: f64 = 8.0;
+    const EACH: f64 = 2.0;
+    let seconds = frames as f64 * posing;
+    let long = if seconds < LONG { 0 } else { (seconds / EACH) as u64 };
+    long.max(frames / AUTO_PART)
+}
+
+/// The seconds a frame takes the processor for each node of a figure: 5 ms for a
+/// thousand of them.
+const POSED: f64 = 5e-6;
+
+/// The seconds a frame of `doc` takes the processor at most because of its
+/// figures: they stand otherwise in each, so what hangs from their bones is
+/// placed and outlined anew.
+fn posing(doc: &Document) -> f64 {
+    type Nodes = std::collections::BTreeMap<ultrafast_graph::NodeId, ultrafast_graph::Node>;
+    // How many these are with all that is in them, and those of figures.
+    fn count<'a>(doc: &'a Document, nodes: &'a Nodes, known: &mut HashMap<&'a str, (u64, u64)>) -> (u64, u64) {
+        let (mut all, mut posed, mut figure) = (0u64, 0u64, false);
+        for n in nodes.values() {
+            figure |= n.op == "rig";
+            let (a, p) = match (known.get(n.op.as_str()), doc.components.get(&n.op)) {
+                (Some(is), _) => *is,
+                (None, None) => (1 + n.items.len() as u64, 0),
+                (None, Some(c)) => {
+                    // (One that is in itself draws nothing.)
+                    known.insert(&n.op, (0, 0));
+                    let is = count(doc, &c.nodes, known);
+                    known.insert(&n.op, is);
+                    is
+                }
+            };
+            all = all.saturating_add(a);
+            posed = posed.saturating_add(p);
+        }
+        (all, if figure { all } else { posed })
+    }
+    count(doc, &doc.nodes, &mut HashMap::new()).1 as f64 * POSED
+}
+
+/// How many more than usual draw one run together, at most.
+const MOST_MORE: usize = 4;
 
 /// Whether `frames` of `doc` are a few seconds' work for one worker: it draws
 /// few shapes, and its encoder keeps up.
@@ -2113,7 +2249,32 @@ fn quick(doc: &Document, target: &Target, frames: u64) -> bool {
             .flat_map(|n| n.values())
     };
     let drawn = nodes().filter(|n| matches!(n.op.as_str(), "path" | "text"));
-    pixels < ENCODED * SHORT && !doc.holds_packs() && drawn.take(FEW).count() < FEW
+    let few = drawn.take(FEW).count() < FEW;
+    pixels < ENCODED * SHORT && !doc.holds_packs() && few && frames as f64 * posing(doc) < SHORT
+}
+
+/// How many draw a film at a time, and did at the most.
+#[derive(Default)]
+struct Count {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+/// One of them, until this is dropped.
+struct One<'a>(&'a Count);
+
+impl Count {
+    fn one(&self) -> One<'_> {
+        let now = self.now.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most.fetch_max(now, Ordering::Relaxed);
+        One(self)
+    }
+}
+
+impl Drop for One<'_> {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// How many seconds the frames of an unfinished piece took, for them to stay
@@ -2452,9 +2613,10 @@ fn export_parts(
     let cuts: Vec<u64> = cuts.iter().map(|c| c - clock.first).collect();
     let starts: Vec<u64> = all.iter().skip(1).map(|p| p.start - clock.first).collect();
     // As many parts as the workers make of the whole film, or what is left.
+    let posing = posing(film);
     let workers_for = |frames: u64| match workers {
         Workers::Exactly(_) => most,
-        _ => most.min((frames / AUTO_PART).max(1)),
+        _ => most.min(worth(frames, posing).max(1)),
     };
     let ranges: Vec<std::ops::Range<u64>> = resume::gaps(&(0..clock.total), &there)
         .iter()
@@ -2529,6 +2691,11 @@ fn export_parts(
         runs: helps.then_some(&runs),
         tuned: true,
         gpu_us: Some(&gpu_us),
+        // (A film of fewer runs than workers: the others help with these.)
+        more: (most as usize).saturating_sub(ranges.len()).min(MOST_MORE),
+        posing,
+        // A third of the GPU's memory.
+        keeps: device.memory_bytes() / 3,
     };
     // A worker's own queue and renderer. (They draw parts of the same shots,
     // which are laid out once.)
@@ -2549,6 +2716,15 @@ fn export_parts(
         }
     };
     let told = AtomicBool::new(false);
+    // What a worker held that ran out of memory goes back to the computer, for
+    // the others, who may wait for it meanwhile.
+    let gave_way = |e: &str| {
+        if e.contains(ultrafast_gpu::LEFT_ROOM) {
+            crate::memory::give_back();
+            ultrafast_gpu::let_go_of();
+        }
+    };
+    let draw = Count::default();
     // One worker: parts one after another until none are left.
     let work = |current: &AtomicU64| -> ExportTiming {
         // One of several: while a film with packs holds too much, one of them
@@ -2562,11 +2738,14 @@ fn export_parts(
         }
         ultrafast_gpu::one_of_several(true);
         let _several = Several;
+        // (Those who find nothing to do don't count.)
+        let mut one_draws = None;
         let mut timing = ExportTiming::default();
         let (mut renderer, mut last) = (None, None);
         loop {
             // (None: it has left the board.)
             while let Some(taken) = board.take(last) {
+                one_draws.get_or_insert_with(|| draw.one());
                 let start = taken.frames.start;
                 // (What it comes to is laid out by the time it gets there.)
                 let then = board.keep_next(start).map(|f| clock.time(f));
@@ -2577,16 +2756,6 @@ fn export_parts(
                     None => renderer_for(),
                 };
                 let result = made.and_then(|mut r| {
-                    // They share a third of the GPU for what they keep.
-                    let active = board.active().max(1);
-                    r.set_slot_budget(device.memory_bytes() / 3 / active as u64);
-                    // Alone, it waits for other programs; with others of this
-                    // export running, it leaves the film to them.
-                    r.set_memory_wait(match active {
-                        1 => opts.memory_wait,
-                        _ => std::time::Duration::ZERO,
-                    });
-                    r.set_alone(active == 1);
                     // Whole parts by their names only.
                     let file = file_of(start);
                     let part = Partial::new(&file, &part_target);
@@ -2635,12 +2804,7 @@ fn export_parts(
                     }
                     // The renderer and what it held are gone by now.
                     Err(e) if is_short(&e) => {
-                        if e.contains(ultrafast_gpu::LEFT_ROOM) {
-                            // (What it held goes back to the computer, for the
-                            // others, who wait for it meanwhile.)
-                            crate::memory::give_back();
-                            ultrafast_gpu::let_go_of();
-                        }
+                        gave_way(&e);
                         // The rest goes on where it stopped.
                         let each = began.elapsed().as_secs_f64() / drawn.max(1) as f64;
                         let until = match way_now() {
@@ -2682,34 +2846,61 @@ fn export_parts(
                 }
             }
             // Nothing is left to take: until all is drawn it helps those who
-            // are at the last runs.
+            // are at the last runs. One that has drawn none of the film is not
+            // there until it does (and what comes free is for those who are).
             #[cfg(any(target_os = "linux", windows))]
-            if let Some(r) = renderer.as_mut().filter(|_| helps && way_now() == Some(Way::Nvenc)) {
-                board.join();
+            if helps {
+                let mut there = renderer.is_some();
+                if there {
+                    board.join();
+                }
                 let one = Run {
                     board: Some((&board, 0)),
                     ..run
                 };
+                let least = match workers {
+                    Workers::Exactly(_) => nvenc::COMES_ASKED,
+                    _ => nvenc::COMES,
+                };
                 let again = loop {
-                    if board.has_work() {
+                    if there && board.has_work() {
                         break true;
                     }
-                    if board.is_done() || one.stopped() {
+                    if board.is_done() || one.stopped() || way_now() == Some(Way::Other) {
                         break false;
                     }
-                    match nvenc::help(r, film, (&runs, &board), &mut timing, |r| one.may_draw(r)) {
+                    let comes = || {
+                        board.join();
+                        there = true;
+                        one_draws.get_or_insert_with(|| draw.one());
+                        renderer_for()
+                    };
+                    let may = |r: &mut Renderer| one.may_draw(r);
+                    match nvenc::help(&mut renderer, (least, comes), film, (&runs, &board), &mut timing, may) {
                         Ok(true) => {}
                         Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
                         // (Who is at the run draws the frame.)
-                        Err(_) => break false,
+                        Err(e) => {
+                            if is_short(&e) {
+                                drop(renderer.take());
+                                gave_way(&e);
+                                board.leave_short();
+                                return timing;
+                            }
+                            break false;
+                        }
                     }
                 };
-                tell_found(r);
+                if let Some(r) = &renderer {
+                    tell_found(r);
+                }
                 if again {
                     last = None;
                     continue;
                 }
-                board.leave();
+                if there {
+                    board.leave();
+                }
             }
             break;
         }
@@ -2719,7 +2910,6 @@ fn export_parts(
         timing
     };
     let mut timing = ExportTiming::default();
-    let mut most_active = 0;
     let mut sound = Ok(None);
     std::thread::scope(|scope| {
         // Leaving early (a panic in `progress`) stops the workers.
@@ -2781,7 +2971,6 @@ fn export_parts(
                     more -= 1;
                 }
             }
-            most_active = most_active.max(board.active());
             std::thread::park_timeout(std::time::Duration::from_millis(250));
             let on: u64 = current.iter().map(|d| d.load(Ordering::Relaxed)).sum();
             let frames = finished.load(Ordering::Relaxed) + on;
@@ -2800,8 +2989,12 @@ fn export_parts(
                 host: ultrafast_gpu::held_memory().unwrap_or(0).saturating_sub(empty.host),
             };
             let at = (start.elapsed().as_secs_f64(), frames);
-            more = match board.has_work() {
-                true => crew.more(at, there, board.stopped(), together, |each| {
+            #[cfg(any(target_os = "linux", windows))]
+            let helped = runs.are_long(nvenc::COMES);
+            #[cfg(not(any(target_os = "linux", windows)))]
+            let helped = false;
+            more = match board.has_work() || helped {
+                true => crew.more(at, board.active(), board.stopped(), together, |each| {
                     Room::now(device)
                         .for_workers(each)
                         .min(crate::memory::room_for_workers())
@@ -2912,7 +3105,7 @@ fn export_parts(
         readbacks,
         timing,
         peak_memory: device.memory_peak(),
-        workers: most_active,
+        workers: draw.most.load(Ordering::Relaxed).max(1),
         found: found.into_inner().unwrap_or_else(|e| e.into_inner()),
         bytes,
         reused,
@@ -3267,6 +3460,48 @@ mod tests {
         assert_eq!(of("film.webm", "{}", 100_000), (1, 3));
         assert_eq!(of("film/", "{}", 100_000), (1, 3));
         assert_eq!(of("film.mp4", "{}", 2), (1, 2));
+    }
+
+    /// A film of so many figures of twenty shapes each.
+    fn crowd(figures: usize) -> Document {
+        let mut man =
+            serde_json::json!({"all": {"op": "rig", "items": [{"id": "body", "pivot": [0, 0], "source": "s0"}]}});
+        for i in 0..20 {
+            man[format!("s{i}")] = serde_json::json!({"op": "path", "params": {"kind": "circle", "radius": 9}});
+        }
+        let nodes: serde_json::Map<_, _> = (0..figures)
+            .map(|i| (format!("m{i}"), serde_json::json!({"op": "man"})))
+            .collect();
+        let doc = serde_json::json!({"version": 1, "output": "m0", "nodes": nodes,
+            "components": {"man": {"output": "all", "nodes": man}},
+            "format": {"width": 1080, "height": 1920, "fps": 60, "duration": 4}});
+        Document::from_json(&doc.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_short_film_of_many_figures_has_many_workers() {
+        // (The rig counts as two: itself, and its bone.)
+        assert_eq!((posing(&crowd(10)) / POSED).round(), 220.0);
+        assert_eq!((posing(&crowd(1000)) / POSED).round(), 22_000.0);
+        // Shapes that are no figure's don't.
+        let mut shapes = crowd(1000);
+        shapes.components.get_mut("man").unwrap().nodes.remove("all");
+        assert_eq!(posing(&shapes), 0.0);
+        // By the seconds one worker would be at it: from eight on, one for two.
+        let at = |seconds: f64| worth(240, seconds / 240.0);
+        assert_eq!([0.0, 7.9, 8.1, 13.0, 60.0].map(at), [2, 2, 4, 6, 30]);
+        assert_eq!(worth(1200, 0.0), 10);
+        // It is the same where nobody says how many as for `auto`.
+        let target = Target::of(&hd());
+        let most = |w: Workers, figures| w.most(&crowd(figures), &target, 180);
+        assert_eq!((most(Workers::Auto, 10), most(Workers::Exactly(3), 10)), (1, 3));
+        let many = most(Workers::Auto, 1000);
+        assert_eq!(
+            many > 1,
+            std::thread::available_parallelism().is_ok_and(|n| n.get() > 3)
+        );
+        let nvenc = may_use_nvenc(&target);
+        assert_eq!(most(Workers::Unsaid, 1000), if nvenc { many } else { 1 });
     }
 
     #[test]

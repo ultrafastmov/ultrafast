@@ -277,16 +277,18 @@ share a third of the GPU for what they keep.
 
 An export's workers draw different parts of the film side by side, up to eight
 of them (one for every two threads of the processor): one alone leaves the GPU
-and its encoders waiting. As many begin as there should be room for, and more
-once it shows what each takes. Hardware-encoded H.264 and HEVC at constant
-quality come out the same however many there were, so that is what these do
-where nobody says; other codecs, `--bitrate` and `--max-bitrate` have one
-worker unless `--workers N` or `--workers auto` says otherwise. A worker that
-runs out of memory frees what it holds and leaves its frames to the others, and
-another takes its place when there is room again; an export fails for lack of
-memory only when a frame doesn't fit with the GPU to itself, and the error
-names the frame, the layer and the bytes. `--workers 1` takes the least of the
-GPU, for work beside something else.
+and its encoders waiting. Where there are fewer parts than workers, those with
+none draw frames of another's, so a crowd in one long shot has all of them. As
+many begin as there should be room for, and more once it shows what each takes.
+Hardware-encoded H.264 and HEVC at constant quality come out the same however
+many there were, so that is what these do where nobody says; other codecs,
+`--bitrate` and `--max-bitrate` have one worker unless `--workers N` or
+`--workers auto` says otherwise. A worker that runs out of memory frees what it
+holds and leaves its frames to the others, and another takes its place when
+there is room again; an export fails for lack of memory only when a frame
+doesn't fit with the GPU to itself, and the error names the frame, the layer
+and the bytes. `--workers 1` takes the least of the GPU, for work beside
+something else.
 
 A film with motion blur and more than a hundred paths and texts has whole
 scenes of them drawn in one go, which is many times faster than one layer after

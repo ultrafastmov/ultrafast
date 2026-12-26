@@ -6,9 +6,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-/// The most who help with a run: there are places for a few frames only.
-const HELPERS: usize = 3;
-
 /// The fewest frames that are worth it: who comes to help has the run's shots
 /// to draw first.
 const WORTH: u64 = 8;
@@ -18,6 +15,8 @@ pub struct Frames {
     /// How many are under way at most, from when they are begun until they
     /// are encoded.
     places: u64,
+    /// The most who help.
+    helpers: usize,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -86,10 +85,12 @@ impl Drop for Helper<'_> {
 }
 
 impl Frames {
-    /// For a run of `count` frames, `places` of them under way at a time.
-    pub fn new(count: u64, places: usize) -> Frames {
+    /// For a run of `count` frames, `places` of them under way at a time, that
+    /// so many may help with.
+    pub fn new(count: u64, places: usize, helpers: usize) -> Frames {
         Frames {
             places: places as u64,
+            helpers,
             state: Mutex::new(State {
                 next: 0,
                 end: count,
@@ -158,6 +159,15 @@ impl Frames {
         }
     }
 
+    /// The frames nobody has begun, and how many draw them now: None if there is
+    /// no room for one more, or it isn't worth coming.
+    pub fn room(&self) -> Option<(u64, usize)> {
+        let s = self.lock();
+        let left = s.end.saturating_sub(s.next);
+        let more = !s.over && s.helpers < self.helpers && left >= WORTH;
+        more.then_some((left, s.helpers + 1))
+    }
+
     /// Whether others draw some of them.
     pub fn helped(&self) -> bool {
         self.lock().helpers > 0
@@ -165,10 +175,7 @@ impl Frames {
 
     /// Frames one more helper would have to itself, if it is worth coming.
     pub fn share(&self) -> Option<f64> {
-        let s = self.lock();
-        let left = s.end.saturating_sub(s.next);
-        let more = !s.over && s.helpers < HELPERS && left >= WORTH;
-        more.then(|| left as f64 / (s.helpers + 2) as f64)
+        self.room().map(|(left, draw)| left as f64 / (draw + 1) as f64)
     }
 
     /// Frames that were begun.
@@ -179,7 +186,7 @@ impl Frames {
     /// One comes to help, unless there are enough.
     pub fn join(&self) -> Option<Helper<'_>> {
         let mut s = self.lock();
-        (s.helpers < HELPERS).then(|| {
+        (s.helpers < self.helpers).then(|| {
             s.helpers += 1;
             Helper(self)
         })
@@ -225,6 +232,50 @@ impl Helper<'_> {
             }
             s = self.0.wait(s);
         }
+    }
+}
+
+/// The seconds a frame of a run takes, by the last few: those of one who draws
+/// it, on the processor, and the GPU's.
+pub struct Pace {
+    cpu: f64,
+    gpu: f64,
+    /// Whether they were measured.
+    known: (bool, bool),
+}
+
+impl Pace {
+    /// Before any is drawn: so long on the processor.
+    pub fn guess(cpu: f64) -> Pace {
+        Pace {
+            cpu,
+            gpu: 0.0,
+            known: (false, false),
+        }
+    }
+
+    fn add(to: &mut f64, known: &mut bool, seconds: f64) {
+        *to = match std::mem::replace(known, true) {
+            true => *to + (seconds - *to) / 8.0,
+            false => seconds,
+        };
+    }
+
+    /// One took this long on the processor.
+    pub fn cpu(&mut self, seconds: f64) {
+        Pace::add(&mut self.cpu, &mut self.known.0, seconds);
+    }
+
+    /// One took the GPU this long.
+    pub fn gpu(&mut self, seconds: f64) {
+        Pace::add(&mut self.gpu, &mut self.known.1, seconds);
+    }
+
+    /// How many seconds sooner `left` frames are drawn if one more joins those
+    /// who `draw` them. (They take turns at the GPU.)
+    pub fn sooner(&self, left: u64, draw: usize) -> f64 {
+        let each = |n: usize| (self.cpu / n as f64).max(self.gpu);
+        left as f64 * (each(draw) - each(draw + 1))
     }
 }
 
@@ -276,7 +327,7 @@ mod tests {
     #[test]
     fn all_are_drawn_once_and_encoded_in_order() {
         for (helpers, at_once) in [(0, 3), (0, 9), (1, 1), (3, 1), (3, 3)] {
-            let frames = Frames::new(300, 6);
+            let frames = Frames::new(300, 6, 3);
             let times: Vec<AtomicU64> = (0..300).map(|_| AtomicU64::new(0)).collect();
             let draw = |f: u64| {
                 assert!(f < frames.lock().encoded + 6);
@@ -304,10 +355,26 @@ mod tests {
         }
     }
 
+    /// One more is of use as long as the processor is what a frame waits for.
+    #[test]
+    fn one_more_helps_where_the_processor_is_slow() {
+        let mut pace = Pace::guess(0.5);
+        assert_eq!(pace.sooner(100, 1), 25.0);
+        // What is measured counts, by the last few.
+        pace.cpu(0.2);
+        pace.gpu(0.05);
+        assert_eq!([1, 2].map(|n| pace.sooner(60, n).round()), [6.0, 2.0]);
+        assert!(pace.sooner(1000, 4) < 1e-9);
+        (0..80).for_each(|_| pace.cpu(0.04));
+        assert!(pace.sooner(1000, 1) < 0.1);
+        (0..80).for_each(|_| pace.gpu(0.01));
+        assert_eq!(pace.sooner(1000, 1).round(), 20.0);
+    }
+
     /// What a helper leaves, the run's worker draws: also the last frame.
     #[test]
     fn what_a_helper_leaves_is_drawn() {
-        let frames = Frames::new(10, 6);
+        let frames = Frames::new(10, 6, 3);
         let helper = frames.join().unwrap();
         std::thread::scope(|s| {
             let encoded = s.spawn(|| encode(&frames));
@@ -330,7 +397,7 @@ mod tests {
     /// Others may take the end of a run while it is drawn, and it may stop.
     #[test]
     fn a_run_may_end_early() {
-        let frames = Frames::new(100, 6);
+        let frames = Frames::new(100, 6, 3);
         std::thread::scope(|s| {
             let encoded = s.spawn(|| encode(&frames));
             work(&frames, 3, |f| {
@@ -341,14 +408,14 @@ mod tests {
             assert_eq!(encoded.join().unwrap().len(), 50);
         });
         // One beyond its end is nobody's.
-        let frames = Frames::new(100, 6);
+        let frames = Frames::new(100, 6, 3);
         let Next::Draw(begun) = frames.next(true) else { panic!() };
         frames.ends_at(0);
         drop(begun);
         assert!(matches!(frames.next(true), Next::Done) && !frames.take(0));
         // An encoder that has stopped is waited for by nobody, and the other
         // way around.
-        let frames = Frames::new(100, 2);
+        let frames = Frames::new(100, 2, 3);
         let helper = frames.join().unwrap();
         drop(Ends(&frames));
         assert!(helper.next().is_none() && matches!(frames.next(true), Next::Done) && !frames.take(0));
@@ -357,9 +424,9 @@ mod tests {
     /// Only so many come, and only where they are worth it.
     #[test]
     fn a_few_help_where_it_is_worth_it() {
-        let frames = Frames::new(100, 6);
-        assert_eq!(frames.share(), Some(50.0));
-        let all: Vec<_> = (0..HELPERS).map(|_| frames.join().unwrap()).collect();
+        let frames = Frames::new(100, 6, 3);
+        assert_eq!((frames.share(), frames.room()), (Some(50.0), Some((100, 1))));
+        let all: Vec<_> = (0..3).map(|_| frames.join().unwrap()).collect();
         assert!(frames.helped() && frames.join().is_none() && frames.share().is_none());
         drop(all);
         assert!(!frames.helped());

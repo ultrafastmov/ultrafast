@@ -72,6 +72,54 @@ fn the_same(name: &str, more: &[&str]) {
     same_frames(&s.path("stopped.mp4"), &s.path("whole.mp4"));
 }
 
+/// A film of one shot has nothing to share out, so those who come draw its
+/// frames in turn: it is the same, and so it is where nobody says how many.
+#[test]
+fn one_shot_drawn_by_several_is_the_same() {
+    let s = Scratch::new("one-shot");
+    // (Figures of sixty shapes whose bones turn, so many that a frame takes long
+    // enough for others to come.)
+    let (mut man, mut turns, mut bones) = (json!({}), json!({}), Vec::new());
+    for i in 0..60 {
+        let (x, y) = ((i % 4) as f64 * 6.0 - 9.0, i as f64 * 1.2 - 36.0);
+        let d = format!("M{x},{y} q6,-4 12,0 t-3,9 q-6,4 -9,-9 z");
+        man[format!("s{i}")] = json!({"op": "path", "params": {"d": d, "color": COLORS[i % 3]}});
+        turns[format!("turn_b{i}")] = json!({"keys": [{"t": 0, "v": -9}, {"t": 5, "v": 9 + i % 5}]});
+        let mut bone = json!({"id": format!("b{i}"), "source": format!("s{i}"), "pivot": [x, y]});
+        if i > 3 {
+            bone["parent"] = json!(format!("b{}", i - 4));
+        }
+        bones.push(bone);
+    }
+    man["all"] = json!({"op": "rig", "params": turns, "items": bones});
+    let mut nodes = json!({"ground": {"op": "solid", "params": {"color": "#f0e8d8"}}});
+    let mut layers = vec![json!({"source": "ground"})];
+    for i in 0..200 {
+        let place = json!({"anchor": [0, 0], "position": [25 + 31 * (i % 20), 40 + 32 * (i / 20)]});
+        nodes[format!("m{i}")] = json!({"op": "man"});
+        nodes[format!("at{i}")] = json!({"op": "transform", "inputs": {"source": format!("m{i}")}, "params": place});
+        layers.push(json!({"source": format!("at{i}")}));
+    }
+    nodes["all"] = json!({"op": "scene2d", "items": layers});
+    s.film(&json!({"version": 1, "output": "all", "nodes": nodes,
+        "components": {"man": {"output": "all", "nodes": man}},
+        "format": {"width": 640, "height": 360, "fps": 60, "duration": 5, "motion_blur": {"samples": 8}}}));
+    if !nvenc(&s) {
+        return;
+    }
+    s.run(&["export", "film.json", "one.mp4", "--workers", "1"]);
+    let four = s.run(&["export", "film.json", "four.mp4", "--workers", "4"]);
+    assert!(four.contains("with 4 workers"), "{four}");
+    let unsaid = s.run(&["export", "film.json", "unsaid.mp4"]);
+    assert!(unsaid.contains(" workers"), "{unsaid}");
+    for film in ["four.mp4", "unsaid.mp4"] {
+        same_frames(&s.path("one.mp4"), &s.path(film));
+    }
+    // (They move in all of them.)
+    let all: std::collections::HashSet<_> = frames(&s.path("one.mp4")).into_iter().collect();
+    assert!(all.len() > 290, "{}", all.len());
+}
+
 #[test]
 fn every_way_of_making_a_film_makes_the_same() {
     the_same("same-h264", &[]);

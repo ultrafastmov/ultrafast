@@ -198,6 +198,14 @@ impl Board {
         self.lock().active -= 1;
     }
 
+    /// A worker that was on no part stops, for lack of memory.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    pub fn leave_short(&self) {
+        let mut b = self.lock();
+        b.active -= 1;
+        b.retired += 1;
+    }
+
     pub fn active(&self) -> usize {
         self.lock().active
     }
