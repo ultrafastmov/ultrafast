@@ -156,8 +156,8 @@ result's structure changes):
    with their params filled in; timings chain from the outermost instance to
    each node.
 3. Params driven by the soundtrack become keyframes, 60 a second.
-4. In films with motion blur and many vector layers, whole scenes of them
-   become one node each (see Canvases).
+4. In films with many vector layers, whole scenes of them become one node
+   each (see Canvases).
 5. A `transform` over a composite is copied down onto the composite's layers
    (T(over(a, b)) = over(T(a), T(b)), and likewise for blends, masks and
    color ops), so a camera zooming over a scene keeps its type and vectors
@@ -323,12 +323,10 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
 Drawn one by one, every vector layer takes commands and a texture of its own,
 and one that moves takes them again at every sample of the motion blur. In an
 illustrated shot of thousands of paths the GPU then waits for the thread that
-writes them. So a film with motion blur and 128 paths and texts or more has
-whole scenes drawn as one node each, a **canvas** (`canvas/`), by kernels that
-paint the picture tile by tile, all of a frame's samples at once. Its drafts,
-which have no motion blur, are drawn that way too (`Document::with_blur`).
-Films with fewer paths are as fast drawn one by one, and are. So are films
-without motion blur, though the large ones would take less time on canvases.
+writes them. So a film with 128 paths and texts or more has whole scenes drawn
+as one node each, a **canvas** (`canvas/`), by kernels that paint the picture
+tile by tile, all of a frame's samples at once. Films with fewer paths are as
+fast drawn one by one, and are.
 
 - **What is on one** (`canvas::take`): trees of paths, texts, solids,
   gradients, shapes, noise and checkers, blurs of a single path, and what joins
@@ -390,8 +388,8 @@ without motion blur, though the large ones would take less time on canvases.
   canvas later (the command then starts again by itself), films are drawn layer
   by layer on that GPU, and a line on stderr says so.
 - `ULTRAFAST_CANVAS=0` draws everything layer by layer, and `1` all that can be
-  on canvases, few layers or many, blurred or not (`draw_all_on_canvases` for a
-  program of your own). `ULTRAFAST_DEBUG_CANVAS=1` prints what each canvas of a
+  on canvases, few layers or many (`draw_all_on_canvases` for a program of your
+  own). `ULTRAFAST_DEBUG_CANVAS=1` prints what each canvas of a
   frame holds, and whether it is as it was.
 
 ### Flat light

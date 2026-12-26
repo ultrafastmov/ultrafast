@@ -290,12 +290,12 @@ doesn't fit with the GPU to itself, and the error names the frame, the layer
 and the bytes. `--workers 1` takes the least of the GPU, for work beside
 something else.
 
-A film with motion blur and more than a hundred paths and texts has whole
-scenes of them drawn in one go, which is many times faster than one layer after
-another. The first such film on a computer takes some seconds more, for the GPU
-is tried with a small scene first; where it can't draw them that way they are
-drawn layer by layer, and a line on stderr says so. `ULTRAFAST_CANVAS=0` does
-that for one command, should a frame ever look wrong.
+A film with more than a hundred paths and texts has whole scenes of them drawn
+in one go, which is many times faster than one layer after another. The first
+such film on a computer takes some seconds more, for the GPU is tried with a
+small scene first; where it can't draw them that way they are drawn layer by
+layer, and a line on stderr says so. `ULTRAFAST_CANVAS=0` does that for one
+command, should a frame ever look wrong.
 
 `ULTRAFAST_DEBUG_MEM=N` prints where memory goes on the first frame and every
 Nth after it, each frame's peak and largest layers included;

@@ -12,6 +12,15 @@ const ROWS: u32 = 18;
 /// A square and its gap, px.
 const CELL: u32 = 10;
 
+/// A device that draws everything layer by layer, which takes thousands of
+/// commands: many squares go on one canvas otherwise.
+fn device() -> Device {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: both tests begin here, before anything reads it.
+    ONCE.call_once(|| unsafe { std::env::set_var("ULTRAFAST_CANVAS", "0") });
+    Device::new().unwrap()
+}
+
 /// The color of square `i`, told apart from every other.
 fn color(i: u32) -> [u8; 3] {
     [
@@ -57,7 +66,7 @@ fn check(frame: &[u8], what: &str) {
 /// Every part of a long frame is drawn, in order, whatever piece it is in.
 #[test]
 fn a_frame_of_thousands_of_commands_is_whole() {
-    let device = Device::new().unwrap();
+    let device = device();
     let mut r = Renderer::new_on_demand(device.clone()).unwrap();
     let d = grid(0.0);
     let before = device.stats().dispatches;
@@ -77,7 +86,7 @@ fn a_frame_of_thousands_of_commands_is_whole() {
 /// The GPU time of a long frame is that of all its pieces.
 #[test]
 fn a_long_frame_is_timed() {
-    let mut r = Renderer::new_on_demand(Device::new().unwrap()).unwrap();
+    let mut r = Renderer::new_on_demand(device()).unwrap();
     let (sub, _) = r.submit_frame(&grid(0.0), 0.5, false).unwrap();
     let ms = sub.wait().unwrap().gpu_ms;
     assert!(ms > 0.0 && ms < 600_000.0, "{ms} ms");
