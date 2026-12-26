@@ -27,6 +27,7 @@ pub(crate) struct Canvases {
     when: Option<When>,
     /// Where the pictures of that frame are read while its shutter is open.
     read: Option<reach::Reach>,
+    reads: reach::Reads,
     /// By the plan node that shows it.
     looks: HashMap<usize, Arc<Look>>,
     /// Some of them move pictures that are drawn once.
@@ -52,7 +53,7 @@ const ALWAYS: i64 = 1 << 23;
 const COARSE: i32 = 6;
 
 /// Which canvas plan node `i` shows.
-fn number(plan: &Plan, doc: &Document, i: usize) -> Option<usize> {
+pub(crate) fn number(plan: &Plan, doc: &Document, i: usize) -> Option<usize> {
     match doc.nodes.get(&plan.nodes[i].id)?.params.get(NUMBER)? {
         Param::Number(n) => Some(*n as usize),
         _ => None,
@@ -132,6 +133,19 @@ impl Canvases {
         self.when.map_or(1.0, |when| self.seen(plan, doc, g, when).larger)
     }
 
+    /// Where the groups of a plan are read: see [`reach::Reads::needs`].
+    pub fn needs(
+        &mut self,
+        plan: &Plan,
+        doc: &Document,
+        times: &[f64],
+        frame_t: f64,
+        px: f64,
+        carried: &Carried,
+    ) -> reach::Reach {
+        self.reads.needs(plan, doc, &self.list, times, frame_t, px, carried)
+    }
+
     /// How canvas group `g` shows at the frame: where it is read while the
     /// shutter is open, and how much larger the frame shows it.
     fn seen(&mut self, plan: &Plan, doc: &Document, g: usize, when: When) -> Seen {
@@ -147,9 +161,10 @@ impl Canvases {
             };
         }
         let px = when.view.px as f64;
-        let read = self
-            .read
-            .get_or_insert_with(|| reach::needs(plan, doc, &when.at, t, px, &Carried::default()));
+        if self.read.is_none() {
+            self.read = Some(self.needs(plan, doc, &when.at, t, px, &Carried::default()));
+        }
+        let read = self.read.as_ref().expect("found above");
         let frame = [0.0, 0.0, when.view.w as f64, when.view.h as f64];
         Seen {
             on: read.region(g).map_or(frame, |r| r.map(|v| v / px)),

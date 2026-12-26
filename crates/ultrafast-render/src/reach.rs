@@ -16,10 +16,12 @@
 //! layer that several of them share is drawn for the one that shows it
 //! biggest (see [`Reach::zoom`]).
 
+use crate::canvas::Canvas;
 use crate::carry::{self, Carried};
 use crate::plan::{GroupKind, Plan, TexSource};
 use crate::{At, Spread, canvas, local_time, transitions};
-use ultrafast_graph::{Document, Format, Node, Param};
+use std::sync::Arc;
+use ultrafast_graph::{Document, Format, Node};
 use ultrafast_ops::ops::{self, Form, Rect};
 
 /// What is read of a picture (frame px).
@@ -501,421 +503,432 @@ impl Reach {
     }
 }
 
-/// Where each group's output may be read at any of `times` (instants of the
-/// frame at `frame_t`, that itself first). `px`: frame px per device texel.
-/// `carried`: the groups that are not drawn at all of them, but moved.
-pub(crate) fn needs(plan: &Plan, doc: &Document, times: &[f64], frame_t: f64, px: f64, carried: &Carried) -> Reach {
-    SCRATCH.with_borrow_mut(|s| {
-        // (As it was left by a frame that ended half way, too.)
-        s.clear();
-        s.fit(plan.nodes.len());
-        let out = needs_in(s, plan, doc, times, frame_t, px, carried);
-        s.clear();
-        out
-    })
+/// What is read of a node, at an instant or at all of them.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    /// Everything.
+    all: Need,
+    /// What is read for itself rather than to be spread by a blur.
+    core: Need,
+    /// That, but for its being moved from where it was drawn.
+    still: Need,
+    /// How much what reads it enlarges it.
+    zoom: f64,
+    /// How much all that is after it enlarges it on the frame.
+    larger: f64,
 }
 
-thread_local! {
-    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+impl Asked {
+    const NOTHING: Asked = Asked {
+        all: Need::UNREAD,
+        core: Need::UNREAD,
+        still: Need::UNREAD,
+        zoom: 0.0,
+        larger: 0.0,
+    };
+
+    fn join(&mut self, o: &Asked) {
+        self.all.join(o.all);
+        self.core.join(o.core);
+        self.still.join(o.still);
+        self.zoom = self.zoom.max(o.zoom);
+        self.larger = self.larger.max(o.larger);
+    }
 }
 
-/// What [`needs`] works with, kept from frame to frame: a long film has
-/// hundreds of thousands of nodes, and a frame reads a few of them. Only
-/// what was read is put back.
+/// No node, or none that is looked at.
+const NONE: u32 = u32::MAX;
+
+/// Finds where the groups of a plan are read, frame after frame.
 #[derive(Default)]
-struct Scratch {
-    /// Everything read of a node at any instant, and what is read for
-    /// itself rather than to be spread by a blur; and how much it is
-    /// enlarged.
-    all: Vec<Need>,
-    all_core: Vec<Need>,
-    /// What is read for itself, but for its being moved from where it was
-    /// drawn.
-    all_still: Vec<Need>,
-    all_zoom: Vec<f64>,
-    all_larger: Vec<f64>,
-    /// The same, at one of the instants.
-    need: Vec<Need>,
-    cores: Vec<Need>,
-    still: Vec<Need>,
-    zoom: Vec<f64>,
-    /// How much all that is after a node enlarges it on the frame.
-    larger: Vec<f64>,
-    /// Those read at the instant, and those read at all.
-    read: Vec<usize>,
-    seen: Vec<usize>,
-    /// Whether a node is among them.
-    in_read: Vec<bool>,
-    in_seen: Vec<bool>,
-    /// Where a node that was seen is among those looked up (set as it is
-    /// seen first).
-    slot: Vec<u32>,
-    /// What is still to be looked at, the last first.
-    todo: std::collections::BinaryHeap<usize>,
+pub(crate) struct Reads {
+    /// The document and plan that what is below is of.
+    of: Option<(u64, u64, u64)>,
+    /// The nodes that are looked at, the last first: those groups come of that
+    /// may show, and what is between them and the picture. (A long film has
+    /// hundreds of thousands of nodes, and a frame shows a few of them.)
+    list: Vec<u32>,
+    /// From when to when (the times of frames) it is these.
+    holds: (f64, f64),
+    /// Where each node is among them ([`NONE`]: nowhere).
+    place: Vec<u32>,
+    /// What is read of each of those at an instant, and at all of them.
+    now: Vec<Asked>,
+    all: Vec<Asked>,
 }
 
-impl Scratch {
-    fn fit(&mut self, n: usize) {
-        if self.need.len() != n {
-            *self = Scratch {
-                all: vec![Need::UNREAD; n],
-                all_core: vec![Need::UNREAD; n],
-                all_still: vec![Need::UNREAD; n],
-                all_zoom: vec![0.0; n],
-                all_larger: vec![0.0; n],
-                need: vec![Need::UNREAD; n],
-                cores: vec![Need::UNREAD; n],
-                still: vec![Need::UNREAD; n],
-                zoom: vec![0.0; n],
-                larger: vec![0.0; n],
-                in_read: vec![false; n],
-                in_seen: vec![false; n],
-                slot: vec![0; n],
-                ..Scratch::default()
-            };
+impl Reads {
+    /// Finds the nodes to look at for the frame at `t`. A picture that only
+    /// canvases show, in layers that are outside their windows then, is drawn
+    /// for nothing: what is read of it is asked by nobody, but where it is
+    /// made of what shows elsewhere.
+    fn find(&mut self, plan: &Plan, doc: &Document, canvases: &[Arc<Canvas>], t: f64) {
+        let of = Some((doc.instance, doc.revision, plan.signature));
+        if self.of == of && self.place.len() == plan.nodes.len() && self.holds.0 <= t && t < self.holds.1 {
+            return;
         }
-    }
-
-    /// Nothing read at the instant.
-    fn next_instant(&mut self) {
-        for i in self.read.drain(..) {
-            (self.need[i], self.cores[i], self.still[i]) = (Need::UNREAD, Need::UNREAD, Need::UNREAD);
-            (self.zoom[i], self.larger[i], self.in_read[i]) = (0.0, 0.0, false);
-        }
-        self.todo.clear();
-    }
-
-    /// Nothing read at all.
-    fn clear(&mut self) {
-        self.next_instant();
-        for i in self.seen.drain(..) {
-            (self.all[i], self.all_core[i], self.all_still[i]) = (Need::UNREAD, Need::UNREAD, Need::UNREAD);
-            (self.all_zoom[i], self.all_larger[i], self.in_seen[i]) = (0.0, 0.0, false);
-        }
-    }
-
-    /// Node `i` is read at the instant, while node `from` is looked at: it
-    /// is looked at after it (if it is one that is looked at at all), as
-    /// every node before it in the plan is.
-    fn reads(&mut self, plan: &Plan, i: usize, from: usize) {
-        if !std::mem::replace(&mut self.in_read[i], true) {
-            self.read.push(i);
-            if i < from && plan.open.binary_search(&i).is_ok() {
-                self.todo.push(i);
-            }
-        }
-    }
-}
-
-fn needs_in(
-    s: &mut Scratch,
-    plan: &Plan,
-    doc: &Document,
-    times: &[f64],
-    frame_t: f64,
-    px: f64,
-    carried: &Carried,
-) -> Reach {
-    let n = plan.nodes.len();
-    let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
-    let kind = |i: Option<&usize>| Some(plan.groups.get(plan.group_of[*i?])?.kind);
-    let scenes = plan.groups.iter().any(|g| g.kind == GroupKind::Canvas);
-    // Each node seen is looked up once for all the instants, and a camera's
-    // params found once (a long film's names are long, and a camera pushed
-    // down onto every layer is thousands of them, each read at every sample
-    // of the blur).
-    let mut looked: Vec<(Option<&Node>, Option<ops::Transform>)> = Vec::new();
-    // What is read of those that are moved, where they were drawn, what it
-    // would be if they weren't, and how much it is enlarged. They are looked at when they are drawn: those that are
-    // drawn the most times first, since they may show the others, and at last
-    // what is drawn at the frame's own time.
-    let mut was: Vec<(Need, Need, f64, f64)> = match carried.any() {
-        true => vec![(Need::UNREAD, Need::UNREAD, 0.0, 0.0); plan.groups.len()],
-        false => Vec::new(),
-    };
-    let mut when: Vec<(f64, usize)> = times[1..].iter().rev().map(|&t| (t, 0)).collect();
-    for k in carried.counts() {
-        when.extend(carried.times(k).iter().map(|&t| (t, k)));
-    }
-    when.extend(times.first().map(|&t| (t, 1)));
-    for (t, drawn) in when {
-        let t = At { t, frame: frame_t };
-        s.next_instant();
-        if let Some(last) = n.checked_sub(1) {
-            s.reads(plan, last, n);
-            s.need[last] = Need::exact(frame);
-            (s.cores[last], s.still[last]) = (s.need[last], s.need[last]);
-            (s.zoom[last], s.larger[last]) = (1.0, 1.0);
-        }
-        for (g, &(need, still, zoom, larger)) in was.iter().enumerate() {
-            if need != Need::UNREAD && carried.pieces(g) == drawn {
-                let src = plan.groups[g].root;
-                s.reads(plan, src, n);
-                (s.need[src], s.cores[src], s.still[src]) = (need, need, still);
-                (s.zoom[src], s.larger[src]) = (zoom, larger);
-            }
-        }
-        // (Nodes come after what they read: each is looked at once all that
-        // reads it was.)
-        while let Some(i) = s.todo.pop() {
-            let (ask, core, still) = (s.need[i], s.cores[i], s.still[i]);
-            if ask == Need::UNREAD {
+        let mut holds = (f64::NEG_INFINITY, f64::INFINITY);
+        // (A simulation goes on unseen.)
+        let mut shows = vec![plan.groups.iter().any(|g| g.kind == GroupKind::Sim); plan.nodes.len()];
+        let mut todo: Vec<usize> = plan.nodes.len().checked_sub(1).into_iter().collect();
+        while let Some(i) = todo.pop() {
+            if std::mem::replace(&mut shows[i], true) {
                 continue;
             }
-            let pn = &plan.nodes[i];
-            if !std::mem::replace(&mut s.in_seen[i], true) {
-                s.seen.push(i);
-                s.slot[i] = looked.len() as u32;
-                let node = doc.nodes.get(&pn.id);
-                let camera = pn.def.form == Form::Warp && pn.def.name == "transform";
-                let moves = node.filter(|_| camera).map(|n| ops::Transform::of(n, &doc.format));
-                looked.push((node, moves));
-            }
-            s.all[i].join(ask);
-            s.all_core[i].join(core);
-            s.all_still[i].join(still);
-            s.all_zoom[i] = s.all_zoom[i].max(s.zoom[i]);
-            s.all_larger[i] = s.all_larger[i].max(s.larger[i]);
-            let (node, moves) = &looked[s.slot[i] as usize];
-            let Some(node) = *node else {
-                continue;
-            };
-            let (lt, on) = local_time(pn, t);
-            let spread = (pn.def.form == Form::Blur).then(|| Spread::of(pn, doc, t, num(node, "radius", lt, 8.0)));
-            // Where the node is evaluated: a fused group fills the frame, or
-            // where it is read; a blur draws as far past the frame as it
-            // spreads.
-            let root = plan.group_of.get(i).copied().filter(|&g| g < plan.groups.len());
-            let fused = root.is_some_and(|g| plan.groups[g].kind == GroupKind::Fused);
-            let stack = root.filter(|&g| matches!(plan.groups[g].kind, GroupKind::Stack | GroupKind::Canvas));
-            let (at, at_core, at_still) = match root.map(|g| plan.groups[g].kind) {
-                Some(kind @ (GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas)) => {
-                    let goes = root.is_some_and(|g| carried.get(g).is_some());
-                    let r = Need::exact(elsewhere(kind, ask, core, still, &doc.format, px, goes).unwrap_or(frame));
-                    let at_frame = core != still && still.all().is_some_and(|r| in_frame(r, &doc.format));
-                    (r, r, if at_frame { Need::exact(frame) } else { r })
-                }
-                // (Out of its window it shows its source as it is.)
-                Some(GroupKind::Blur) if on => {
-                    let reach = spread.expect("blur").reach();
-                    let asked = ask.drawn([0.0, 0.0], &doc.format);
-                    let of = kind(pn.inputs.first());
-                    let r = match window(asked, reach, of, None, &doc.format, px) {
-                        // Too much for any other picture; a vector layer is
-                        // drawn only as far as it goes.
-                        (_, false) if of.is_some_and(as_large_as_it_holds) => {
-                            let asked = asked.map(|r| grow(r, reach, reach));
-                            union(Some(near(reach, &doc.format)), asked).expect("a rect")
-                        }
-                        (r, _) => r,
-                    };
-                    (Need::exact(r), core, still)
-                }
-                _ => (ask, core, still),
-            };
-            // A fused group that only passes an input through now (a layer
-            // out of its window, an `over` with nothing to lay) is that
-            // input's texture as it is, past the frame too.
-            if fused {
-                let mut cur = i;
-                loop {
-                    let c = &plan.nodes[cur];
-                    let next = if c.gated && !local_time(c, t).1 {
-                        ops::passthrough(c.def, c.inputs.len())
-                    } else {
-                        (c.def.name == "over" && c.inputs.len() == 2).then_some(1)
-                    };
-                    let Some(k) = next else { break };
-                    cur = c.inputs[k];
-                    if plan.group_of[cur] < plan.groups.len() {
-                        s.reads(plan, cur, i);
-                        s.need[cur].join(ask);
-                        s.cores[cur].join(core);
-                        s.still[cur].join(still);
-                        s.larger[cur] = s.larger[cur].max(s.larger[i]);
-                        break;
+            let canvas = (plan.nodes[i].def.form == Form::Canvas)
+                .then(|| canvases.get(canvas::number(plan, doc, i)?))
+                .flatten();
+            for (k, &s) in plan.links.inputs(i).iter().enumerate() {
+                let (from, to) = canvas.map_or((f64::NEG_INFINITY, f64::INFINITY), |c| c.inputs[k].shows);
+                for at in [from, to] {
+                    match at <= t {
+                        true => holds.0 = holds.0.max(at),
+                        false => holds.1 = holds.1.min(at),
                     }
                 }
-            }
-            // What a kernel evaluates is drawn at the size the frame has.
-            let here = if fused || stack.is_some() { 1.0 } else { s.zoom[i] };
-            // A stack or a canvas reads its pictures wherever it is drawn (what
-            // else is in it is looked at nowhere), but those it puts on quads:
-            // what of them that shows.
-            if let Some(g) = stack {
-                // (What such a picture holds goes on past the quad's edges,
-                // the frame's too: they are smoothed over a texel.)
-                let past = margin(&doc.format, px);
-                let own = plan.groups[g]
-                    .canvas
-                    .as_ref()
-                    .map(|c| &doc.nodes[&plan.nodes[c.node].id]);
-                let mut ports = own.into_iter().flat_map(|n| n.inputs.keys());
-                for tex in &plan.groups[g].textures {
-                    let port = ports.next();
-                    let TexSource::Group(from) = tex else { continue };
-                    let src = plan.groups[*from].root;
-                    let on_quads = port.and_then(|p| match own?.params.get(p)? {
-                        Param::Vector(r) => Some(Need::exact(grow([r[0], r[1], r[2], r[3]], past, past))),
-                        _ => None,
-                    });
-                    let (mut want, mut want_core, mut want_still) =
-                        on_quads.map_or((at, at_core, at_still), |all| (all, all, all));
-                    if let Some(back) = carried.back(*from, t.t, px) {
-                        // (Between its texels, so a little farther.)
-                        let of = |r: Rect| Need::exact(grow(carry::moved(&back, r), BETWEEN * px, BETWEEN * px));
-                        let (all, as_it_is, zoom, larger) = &mut was[*from];
-                        all.join(want.each(of));
-                        as_it_is.join(want_still);
-                        (*zoom, *larger) = (zoom.max(here), larger.max(s.larger[i]));
-                        if carried.pieces(*from) != drawn {
-                            continue;
-                        }
-                        (want, want_core, want_still) = (*all, *all, *as_it_is);
-                    }
-                    s.reads(plan, src, i);
-                    s.need[src].join(want);
-                    s.cores[src].join(want_core);
-                    s.still[src].join(want_still);
-                    s.zoom[src] = s.zoom[src].max(here);
-                    s.larger[src] = s.larger[src].max(s.larger[i]);
+                if from <= t && t < to {
+                    todo.push(s as usize);
                 }
-                continue;
-            }
-            // Outside its window only the input it passes through shows.
-            let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
-            // A move is worked out once for all that depends on it here.
-            let moved = moves.as_ref().filter(|_| through.is_none()).map(|m| m.at(lt));
-            let back = moved.and_then(|m| m.inverse());
-            for (port, &src) in pn.inputs.iter().enumerate() {
-                if let Some(k) = through
-                    && k != Some(port)
-                {
-                    continue;
-                }
-                let (want, want_core, want_still) = match (through, spread) {
-                    (Some(_), _) => (at, at_core, at_still),
-                    (None, Some(spread)) => {
-                        let past = |n: Need, by: f64| n.each(|r| Need::exact(grow(r, by, by)));
-                        let room = source_reach(px);
-                        let core = |n: Need| match pn.under.is_empty() {
-                            true => n,
-                            false => past(n, spread.reach() + room),
-                        };
-                        // (The frame cuts it, there if what is blurred is
-                        // read a hair past its edge, and so much farther out
-                        // as that is moved.)
-                        let over = past_the_edge(at_still, &doc.format);
-                        let cut = |n: Need, by: f64| n.each(|r| Need::exact(without(r, over.map(|v| v + by))));
-                        let still = cut(at_still, 0.0);
-                        let mut shown = still;
-                        if at_core != at_still {
-                            shown.join(cut(at_core, BETWEEN * px));
-                        }
-                        (past(at, room), core(shown), core(still))
-                    }
-                    (None, None) => {
-                        let (form, name, fmt) = (pn.def.form, pn.def.name, &doc.format);
-                        let of = |n: Need| {
-                            n.each(|r| {
-                                (scenes && form == Form::Warp)
-                                    .then(|| asks_of_a_scene(node, name, r, lt, fmt, px))
-                                    .flatten()
-                                    .unwrap_or_else(|| asks(node, form, name, port, r, lt, back, fmt))
-                            })
-                        };
-                        // A transition's own spread (its streaks, say) is cut
-                        // off at the frame.
-                        let core = |n: Need| match pn.def.form == Form::Custom && transitions::is_shader(node) {
-                            true => n,
-                            false => of(n),
-                        };
-                        let (want, want_core) = (of(at), core(at_core));
-                        let want_still = if at_still == at_core { want_core } else { core(at_still) };
-                        (want, want_core, want_still)
-                    }
-                };
-                s.reads(plan, src, i);
-                s.need[src].join(want);
-                s.cores[src].join(want_core);
-                s.still[src].join(want_still);
-                let by = match (pn.def.form, moved) {
-                    (Form::Warp, Some(m)) => {
-                        let (most, least) = m.stretch();
-                        if ops::undoes(node) { least } else { most }
-                    }
-                    _ => 1.0,
-                };
-                let shows = match pn.def.form {
-                    Form::Map | Form::Displace => here,
-                    Form::Warp if matches!(pn.def.name, "wave" | "transform") => here * by,
-                    _ => 1.0,
-                };
-                s.zoom[src] = s.zoom[src].max(shows);
-                s.larger[src] = s.larger[src].max(s.larger[i] * by);
             }
         }
+        // (Nodes come after what they read.)
+        for i in 0..shows.len() {
+            shows[i] &= plan.group_of[i] < plan.groups.len();
+            shows[i] |= plan.links.inputs(i).iter().any(|&s| shows[s as usize]);
+        }
+        self.list.clear();
+        self.list
+            .extend(plan.open.iter().rev().filter(|&&i| shows[i]).map(|&i| i as u32));
+        self.place.clear();
+        self.place.resize(plan.nodes.len(), NONE);
+        for (k, &i) in self.list.iter().enumerate() {
+            self.place[i as usize] = k as u32;
+        }
+        (self.of, self.holds) = (of, holds);
     }
-    let mut cuts = vec![false; plan.groups.len()];
-    let out = Reach {
-        needs: plan
-            .groups
-            .iter()
-            .map(|g| {
-                // (What looks around may look a frame away.)
-                let past = match g.kind {
-                    GroupKind::Blur => [0.0, 0.0],
-                    _ => [frame[2], frame[3]],
-                };
-                s.all[g.root].drawn(past, &doc.format)
-            })
-            .collect(),
-        regions: plan
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(gi, g)| match g.kind {
-                GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas => {
-                    let goes = carried.get(gi).is_some();
-                    // (A vector layer is there for a blur past the frame, too.)
-                    let own = g.canvas.as_ref().and_then(|c| doc.nodes.get(&plan.nodes[c.node].id));
-                    let (core, still) = match own.is_some_and(canvas::alone) {
-                        true => (s.all[g.root], s.all[g.root]),
-                        false => (s.all_core[g.root], s.all_still[g.root]),
-                    };
-                    let ask = s.all[g.root];
-                    cuts[gi] = ask != core && still.all().is_some_and(|r| in_frame(r, &doc.format));
-                    elsewhere(g.kind, ask, core, still, &doc.format, px, goes)
-                }
-                _ => None,
-            })
-            .collect(),
-        zooms: plan
-            .groups
-            .iter()
-            .map(|g| match s.all_zoom[g.root] {
-                z if z > 0.0 && g.kind == GroupKind::Raster && plan.readers[g.root] > 1 => z,
-                _ => 1.0,
-            })
-            .collect(),
-        larger: plan.groups.iter().map(|g| s.all_larger[g.root]).collect(),
-        cuts,
-    };
-    if std::env::var_os("ULTRAFAST_DEBUG_REACH").is_some() {
-        for (gi, g) in plan.groups.iter().enumerate() {
-            if g.kind == GroupKind::Raster || out.regions[gi].is_some() {
-                eprintln!(
-                    "t={:.3} g{gi} {:?} {}: {:?}{}",
-                    times[0],
-                    g.kind,
-                    plan.nodes[g.root].id,
-                    s.all[g.root],
-                    if out.regions[gi].is_some() { " drawn there" } else { "" }
+
+    /// `what` of node `i` is read at the instant.
+    fn reads(&mut self, i: usize, what: &Asked) {
+        if let Some(now) = self.now.get_mut(self.place[i] as usize) {
+            now.join(what);
+        }
+    }
+
+    /// Where each group's output may be read at any of `times` (instants of the
+    /// frame at `frame_t`, that itself first). `px`: frame px per device texel.
+    /// `carried`: the groups that are not drawn at all of them, but moved.
+    /// `canvases`: those of the document. (Of a group that can't show then it
+    /// may say that nothing reads it.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn needs(
+        &mut self,
+        plan: &Plan,
+        doc: &Document,
+        canvases: &[Arc<Canvas>],
+        times: &[f64],
+        frame_t: f64,
+        px: f64,
+        carried: &Carried,
+    ) -> Reach {
+        self.find(plan, doc, canvases, frame_t);
+        self.all.clear();
+        self.all.resize(self.list.len(), Asked::NOTHING);
+        let n = plan.nodes.len();
+        let frame: Rect = [0.0, 0.0, doc.format.width as f64, doc.format.height as f64];
+        let kind = |i: Option<&usize>| Some(plan.groups.get(plan.group_of[*i?])?.kind);
+        let scenes = plan.groups.iter().any(|g| g.kind == GroupKind::Canvas);
+        // Each node read is looked up once for all the instants, and a camera's
+        // params found once (a long film's names are long, and a camera pushed
+        // down onto every layer is thousands of them, each read at every sample
+        // of the blur).
+        let mut looked: Vec<Option<(Option<&Node>, Option<ops::Transform>)>> = vec![None; self.list.len()];
+        // What is read of those that are moved, where they were drawn, and (`still`)
+        // what it would be if they weren't. They are looked at when they are drawn:
+        // those that are drawn the most times first, since they may show the
+        // others, and at last what is drawn at the frame's own time.
+        let mut was = match carried.any() {
+            true => vec![Asked::NOTHING; plan.groups.len()],
+            false => Vec::new(),
+        };
+        let mut when: Vec<(f64, usize)> = times[1..].iter().rev().map(|&t| (t, 0)).collect();
+        for k in carried.counts() {
+            when.extend(carried.times(k).iter().map(|&t| (t, k)));
+        }
+        when.extend(times.first().map(|&t| (t, 1)));
+        for (t, drawn) in when {
+            let t = At { t, frame: frame_t };
+            self.now.clear();
+            self.now.resize(self.list.len(), Asked::NOTHING);
+            if let Some(last) = n.checked_sub(1) {
+                let whole = Need::exact(frame);
+                self.reads(
+                    last,
+                    &Asked {
+                        all: whole,
+                        core: whole,
+                        still: whole,
+                        zoom: 1.0,
+                        larger: 1.0,
+                    },
                 );
             }
+            for (g, what) in was.iter().enumerate() {
+                if what.all != Need::UNREAD && carried.pieces(g) == drawn {
+                    self.reads(plan.groups[g].root, what);
+                }
+            }
+            // (Nodes come after what they read: each is looked at once all that
+            // reads it was.)
+            for at in 0..self.list.len() {
+                let what = self.now[at];
+                if what.all == Need::UNREAD {
+                    continue;
+                }
+                self.all[at].join(&what);
+                let (ask, core, still) = (what.all, what.core, what.still);
+                let i = self.list[at] as usize;
+                let pn = &plan.nodes[i];
+                let (node, moves) = looked[at].get_or_insert_with(|| {
+                    let node = doc.nodes.get(&pn.id);
+                    let camera = pn.def.form == Form::Warp && pn.def.name == "transform";
+                    let moves = node.filter(|_| camera).map(|n| ops::Transform::of(n, &doc.format));
+                    (node, moves)
+                });
+                let Some(node) = *node else {
+                    continue;
+                };
+                let (lt, on) = local_time(pn, t);
+                let spread = (pn.def.form == Form::Blur).then(|| Spread::of(pn, doc, t, num(node, "radius", lt, 8.0)));
+                // Where the node is evaluated: a fused group fills the frame, or
+                // where it is read; a blur draws as far past the frame as it
+                // spreads.
+                let root = plan.group_of.get(i).copied().filter(|&g| g < plan.groups.len());
+                let fused = root.is_some_and(|g| plan.groups[g].kind == GroupKind::Fused);
+                let stack = root.filter(|&g| matches!(plan.groups[g].kind, GroupKind::Stack | GroupKind::Canvas));
+                let (at, at_core, at_still) = match root.map(|g| plan.groups[g].kind) {
+                    Some(kind @ (GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas)) => {
+                        let goes = root.is_some_and(|g| carried.get(g).is_some());
+                        let r = Need::exact(elsewhere(kind, ask, core, still, &doc.format, px, goes).unwrap_or(frame));
+                        let at_frame = core != still && still.all().is_some_and(|r| in_frame(r, &doc.format));
+                        (r, r, if at_frame { Need::exact(frame) } else { r })
+                    }
+                    // (Out of its window it shows its source as it is.)
+                    Some(GroupKind::Blur) if on => {
+                        let reach = spread.expect("blur").reach();
+                        let asked = ask.drawn([0.0, 0.0], &doc.format);
+                        let of = kind(pn.inputs.first());
+                        let r = match window(asked, reach, of, None, &doc.format, px) {
+                            // Too much for any other picture; a vector layer is
+                            // drawn only as far as it goes.
+                            (_, false) if of.is_some_and(as_large_as_it_holds) => {
+                                let asked = asked.map(|r| grow(r, reach, reach));
+                                union(Some(near(reach, &doc.format)), asked).expect("a rect")
+                            }
+                            (r, _) => r,
+                        };
+                        (Need::exact(r), core, still)
+                    }
+                    _ => (ask, core, still),
+                };
+                // A fused group that only passes an input through now (a layer
+                // out of its window, an `over` with nothing to lay) is that
+                // input's texture as it is, past the frame too.
+                if fused {
+                    let mut cur = i;
+                    loop {
+                        let c = &plan.nodes[cur];
+                        let next = if c.gated && !local_time(c, t).1 {
+                            ops::passthrough(c.def, c.inputs.len())
+                        } else {
+                            (c.def.name == "over" && c.inputs.len() == 2).then_some(1)
+                        };
+                        let Some(k) = next else { break };
+                        cur = c.inputs[k];
+                        if plan.group_of[cur] < plan.groups.len() {
+                            self.reads(cur, &Asked { zoom: 0.0, ..what });
+                            break;
+                        }
+                    }
+                }
+                // What a kernel evaluates is drawn at the size the frame has.
+                let here = if fused || stack.is_some() { 1.0 } else { what.zoom };
+                // A stack or a canvas reads its pictures wherever it is drawn (what
+                // else is in it is looked at nowhere), but those it puts on quads:
+                // what of them that shows.
+                if let Some(g) = stack {
+                    // (What such a picture holds goes on past the quad's edges,
+                    // the frame's too: they are smoothed over a texel.)
+                    let past = margin(&doc.format, px);
+                    let own = plan.groups[g].canvas.as_ref();
+                    let own = own.and_then(|c| canvases.get(canvas::number(plan, doc, c.node)?));
+                    for (k, tex) in plan.groups[g].textures.iter().enumerate() {
+                        let TexSource::Group(from) = tex else { continue };
+                        let on_quads = own.and_then(|c| c.inputs.get(k)?.on_quads);
+                        let mut want = Asked {
+                            all: at,
+                            core: at_core,
+                            still: at_still,
+                            zoom: here,
+                            larger: what.larger,
+                        };
+                        if let Some(r) = on_quads {
+                            let all = Need::exact(grow(r, past, past));
+                            (want.all, want.core, want.still) = (all, all, all);
+                        }
+                        if let Some(back) = carried.back(*from, t.t, px) {
+                            // (Between its texels, so a little farther.)
+                            let of = |r: Rect| Need::exact(grow(carry::moved(&back, r), BETWEEN * px, BETWEEN * px));
+                            want.all = want.all.each(of);
+                            want.core = want.all;
+                            was[*from].join(&want);
+                            if carried.pieces(*from) != drawn {
+                                continue;
+                            }
+                            want = was[*from];
+                        }
+                        self.reads(plan.groups[*from].root, &want);
+                    }
+                    continue;
+                }
+                // Outside its window only the input it passes through shows.
+                let through = (pn.gated && !on).then(|| ops::passthrough(pn.def, pn.inputs.len()));
+                // A move is worked out once for all that depends on it here.
+                let moved = moves.as_ref().filter(|_| through.is_none()).map(|m| m.at(lt));
+                let back = moved.and_then(|m| m.inverse());
+                for (port, &src) in pn.inputs.iter().enumerate() {
+                    if let Some(k) = through
+                        && k != Some(port)
+                    {
+                        continue;
+                    }
+                    let (want, want_core, want_still) = match (through, spread) {
+                        (Some(_), _) => (at, at_core, at_still),
+                        (None, Some(spread)) => {
+                            let past = |n: Need, by: f64| n.each(|r| Need::exact(grow(r, by, by)));
+                            let room = source_reach(px);
+                            let core = |n: Need| match pn.under.is_empty() {
+                                true => n,
+                                false => past(n, spread.reach() + room),
+                            };
+                            // (The frame cuts it, there if what is blurred is
+                            // read a hair past its edge, and so much farther out
+                            // as that is moved.)
+                            let over = past_the_edge(at_still, &doc.format);
+                            let cut = |n: Need, by: f64| n.each(|r| Need::exact(without(r, over.map(|v| v + by))));
+                            let still = cut(at_still, 0.0);
+                            let mut shown = still;
+                            if at_core != at_still {
+                                shown.join(cut(at_core, BETWEEN * px));
+                            }
+                            (past(at, room), core(shown), core(still))
+                        }
+                        (None, None) => {
+                            let (form, name, fmt) = (pn.def.form, pn.def.name, &doc.format);
+                            let of = |n: Need| {
+                                n.each(|r| {
+                                    (scenes && form == Form::Warp)
+                                        .then(|| asks_of_a_scene(node, name, r, lt, fmt, px))
+                                        .flatten()
+                                        .unwrap_or_else(|| asks(node, form, name, port, r, lt, back, fmt))
+                                })
+                            };
+                            // A transition's own spread (its streaks, say) is cut
+                            // off at the frame.
+                            let core = |n: Need| match pn.def.form == Form::Custom && transitions::is_shader(node) {
+                                true => n,
+                                false => of(n),
+                            };
+                            let (want, want_core) = (of(at), core(at_core));
+                            let want_still = if at_still == at_core { want_core } else { core(at_still) };
+                            (want, want_core, want_still)
+                        }
+                    };
+                    let by = match (pn.def.form, moved) {
+                        (Form::Warp, Some(m)) => {
+                            let (most, least) = m.stretch();
+                            if ops::undoes(node) { least } else { most }
+                        }
+                        _ => 1.0,
+                    };
+                    let shows = match pn.def.form {
+                        Form::Map | Form::Displace => here,
+                        Form::Warp if matches!(pn.def.name, "wave" | "transform") => here * by,
+                        _ => 1.0,
+                    };
+                    let want = Asked {
+                        all: want,
+                        core: want_core,
+                        still: want_still,
+                        zoom: shows,
+                        larger: what.larger * by,
+                    };
+                    self.reads(src, &want);
+                }
+            }
         }
+        let at = |i: usize| self.all.get(self.place[i] as usize).copied().unwrap_or(Asked::NOTHING);
+        let mut cuts = vec![false; plan.groups.len()];
+        let out = Reach {
+            needs: plan
+                .groups
+                .iter()
+                .map(|g| {
+                    // (What looks around may look a frame away.)
+                    let past = match g.kind {
+                        GroupKind::Blur => [0.0, 0.0],
+                        _ => [frame[2], frame[3]],
+                    };
+                    at(g.root).all.drawn(past, &doc.format)
+                })
+                .collect(),
+            regions: plan
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(gi, g)| match g.kind {
+                    GroupKind::Fused | GroupKind::Stack | GroupKind::Canvas => {
+                        let goes = carried.get(gi).is_some();
+                        let what = at(g.root);
+                        // (A vector layer is there for a blur past the frame, too.)
+                        let own = g.canvas.as_ref().and_then(|c| doc.nodes.get(&plan.nodes[c.node].id));
+                        let (core, still) = match own.is_some_and(canvas::alone) {
+                            true => (what.all, what.all),
+                            false => (what.core, what.still),
+                        };
+                        let ask = what.all;
+                        cuts[gi] = ask != core && still.all().is_some_and(|r| in_frame(r, &doc.format));
+                        elsewhere(g.kind, ask, core, still, &doc.format, px, goes)
+                    }
+                    _ => None,
+                })
+                .collect(),
+            zooms: plan
+                .groups
+                .iter()
+                .map(|g| match at(g.root).zoom {
+                    z if z > 0.0 && g.kind == GroupKind::Raster && plan.readers[g.root] > 1 => z,
+                    _ => 1.0,
+                })
+                .collect(),
+            larger: plan.groups.iter().map(|g| at(g.root).larger).collect(),
+            cuts,
+        };
+        if std::env::var_os("ULTRAFAST_DEBUG_REACH").is_some() {
+            for (gi, g) in plan.groups.iter().enumerate() {
+                if g.kind == GroupKind::Raster || out.regions[gi].is_some() {
+                    eprintln!(
+                        "t={:.3} g{gi} {:?} {}: {:?}{}",
+                        times[0],
+                        g.kind,
+                        plan.nodes[g.root].id,
+                        at(g.root).all,
+                        if out.regions[gi].is_some() { " drawn there" } else { "" }
+                    );
+                }
+            }
+        }
+        out
     }
-    out
 }
 
 #[cfg(test)]

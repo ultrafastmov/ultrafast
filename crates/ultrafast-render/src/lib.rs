@@ -954,7 +954,7 @@ pub struct Renderer {
     /// nothing more read them, and their bytes (see [`Early`]).
     freed: Vec<(usize, u64)>,
     /// Per group, this frame: where its output may be read (frame px; see
-    /// [`reach::needs`]), or None for anywhere. Empty until the frame's
+    /// [`reach::Reach::needs`]), or None for anywhere. Empty until the frame's
     /// times are known.
     needs: reach::Reach,
     /// Exact renders wait for a group's fused kernel (default); without,
@@ -3299,7 +3299,9 @@ impl Renderer {
         let times: Vec<f64> = std::iter::once(t)
             .chain((0..n).map(|s| t - span / 2.0 + span * (s as f64 + 0.5) / n as f64))
             .collect();
-        self.needs = reach::needs(plan, doc, &times, self.frame_t, self.view.px as f64, &carried);
+        self.needs = self
+            .canvases
+            .needs(plan, doc, &times, self.frame_t, self.view.px as f64, &carried);
         report.mb_samples = n;
         report.mb_split = (0..ng).rev().find(|&g| sampled[g] && live[g]).unwrap_or(0);
         report.mb_once = (0..ng).filter(|&g| !sampled[g] && live[g]).count();
@@ -4537,7 +4539,8 @@ impl Renderer {
         report: &mut FrameReport,
     ) -> Result<Placed, RenderError> {
         let px = self.view.px as f64;
-        self.needs = reach::needs(&active.plan, doc, &[t], self.frame_t, px, &carry::Carried::default());
+        let carried = carry::Carried::default();
+        self.needs = self.canvases.needs(&active.plan, doc, &[t], self.frame_t, px, &carried);
         self.encode_groups_masked(active, doc, t, list, report, Pass::default())
     }
 

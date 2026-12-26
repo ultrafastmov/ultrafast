@@ -26,7 +26,7 @@ mod painter;
 
 pub(crate) use check::{give_up, works};
 pub use check::{gpu_gave_up_on_canvases, try_canvases, try_canvases_with};
-pub(crate) use draw::{Canvases, Onto};
+pub(crate) use draw::{Canvases, Onto, number};
 pub(crate) use paint::{stop, stops};
 
 use eval::Look;
@@ -405,9 +405,36 @@ struct Pin {
     moves: bool,
 }
 
+/// One of a canvas's inputs: a picture it shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Input {
+    /// What of it the quads show that it is put on (none: it is put on none).
+    pub on_quads: Option<ops::Rect>,
+    /// From when to when it may show: before and after that every layer that has
+    /// it is outside its window.
+    pub shows: (f64, f64),
+}
+
+impl Input {
+    fn new(on_quads: Option<ops::Rect>) -> Input {
+        Input {
+            on_quads,
+            shows: (f64::INFINITY, f64::NEG_INFINITY),
+        }
+    }
+
+    /// It may show in this time, too.
+    fn may_show(&mut self, (from, to): (f64, f64)) {
+        if from < to {
+            self.shows = (self.shows.0.min(from), self.shows.1.max(to));
+        }
+    }
+}
+
 /// A scene drawn in one go.
 #[derive(Debug)]
 pub(crate) struct Canvas {
+    pub inputs: Vec<Input>,
     steps: Vec<Step>,
     /// Timing chains; the first is none.
     clocks: Vec<Vec<Timing>>,
@@ -434,6 +461,44 @@ pub(crate) struct Canvas {
     /// How many layers that are faded, masked or changed as one may be in one
     /// another, at most.
     scopes: usize,
+}
+
+impl Canvas {
+    /// Notes when the pictures in the steps from `i` to `to` may show, all of which
+    /// do so from `on.0` to `on.1` at most.
+    fn find_when(&mut self, mut i: usize, to: usize, on: (f64, f64)) {
+        while i < to {
+            let step = self.steps[i];
+            i += 1;
+            // (Up to `front` it shows what is in it outside its window, too: a
+            // layer over another nothing, a mask its source, of two that are
+            // made one the lower.)
+            let (clock, front, end) = match step {
+                Step::Shape(_) | Step::Soft(_) | Step::Made(_) => continue,
+                Step::Picture(k) => {
+                    self.inputs[k as usize].may_show(on);
+                    continue;
+                }
+                Step::Pin(k) => {
+                    self.inputs[self.pins[k as usize].picture as usize].may_show(on);
+                    continue;
+                }
+                Step::Layer { clock, end, .. } | Step::Blend { clock, end, .. } => (clock, i as u32, end),
+                Step::Mask { clock, matte, end, .. } => (clock, matte, end),
+                Step::Both { clock, front, end, .. } => (clock, front, end),
+                Step::Fade { end, .. }
+                | Step::Move { end, .. }
+                | Step::Change { end, .. }
+                | Step::Light { end, .. } => (0, end, end),
+            };
+            let (from, past) = pushdown::window(&self.clocks[clock as usize]);
+            // (A little longer: a clock in others rounds.)
+            let inside = (on.0.max(from - 1e-3), on.1.min(past + 1e-3));
+            self.find_when(i, front as usize, on);
+            self.find_when(front as usize, end as usize, inside);
+            i = end as usize;
+        }
+    }
 }
 
 // -------------------------------------------------------------- which nodes
@@ -861,6 +926,7 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             sizes: &all,
             holds: &holds,
             canvas: Canvas {
+                inputs: Vec::new(),
                 steps: Vec::with_capacity(all[t].steps),
                 clocks: vec![Vec::new()],
                 moves: Vec::new(),
@@ -891,12 +957,14 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
         m.all(t);
         m.find_limbs();
         let Maker {
-            canvas,
+            mut canvas,
             inputs,
             reads,
             still,
             ..
         } = m;
+        canvas.inputs = reads.iter().map(|r| Input::new(*r)).collect();
+        canvas.find_when(0, canvas.steps.len(), pushdown::ALWAYS);
         let mut params: BTreeMap<String, Param> = [(NUMBER.to_string(), Param::Number(made.len() as f64))].into();
         if still {
             params.insert(ops::STILL.into(), Param::Bool(true));
@@ -1946,4 +2014,107 @@ fn outline(n: &Arc<Node>) -> Arc<Outline> {
     let o = new();
     *known = Arc::downgrade(&o);
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carry::Carried;
+    use crate::{plan, reach};
+    use serde_json::json;
+    use ultrafast_graph::Document;
+
+    /// A canvas of many shapes and a few pictures (blurred pairs of shapes, by
+    /// their names): `a` in a layer that is open from 1 s to 2 s, `b` in two that
+    /// are for a moment each; `c` is masked by `d` from 1 s on, and shows as it is
+    /// before.
+    fn scene() -> (Flat, Vec<Arc<Canvas>>) {
+        let mut nodes = json!({"bg": {"op": "solid"}});
+        let mut below = "bg".to_string();
+        let mut over = |nodes: &mut serde_json::Value, fg: &str, timing: serde_json::Value| {
+            let id = format!("over_{}", nodes.as_object().unwrap().len());
+            nodes[&id] = json!({"op": "over", "inputs": {"fg": fg, "bg": below}, "timing": timing});
+            below = id;
+        };
+        let shape = |x: usize| json!({"op": "path", "params": {"d": format!("M{x} 0h9v{}z", 5 + x)}});
+        for i in 0..FEWEST {
+            nodes[format!("s{i}")] = shape(i);
+            over(&mut nodes, &format!("s{i}"), json!({}));
+        }
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            let [low, high, two] = ["low", "high", "two"].map(|k| format!("{name}_{k}"));
+            nodes[&low] = shape(200 + i);
+            nodes[&high] = shape(220 + i);
+            nodes[&two] = json!({"op": "over", "inputs": {"fg": high, "bg": low}});
+            nodes[*name] = json!({"op": "blur", "inputs": {"source": two}, "params": {"radius": 3}});
+        }
+        nodes["cut"] = json!({"op": "mask", "inputs": {"source": "c", "matte": "d"}, "timing": {"in": 1}});
+        over(&mut nodes, "a", json!({"in": 1, "out": 2}));
+        over(&mut nodes, "b", json!({"in": 0.2, "out": 0.3}));
+        over(&mut nodes, "b", json!({"in": 1.5, "out": 1.6}));
+        over(&mut nodes, "cut", json!({}));
+        let doc = Document::from_json(
+            &json!({"version": 1, "output": below, "nodes": nodes, "format": {"width": 320, "height": 180,
+                "fps": 30, "duration": 3, "motion_blur": {"samples": 4, "shutter": 0.5}}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut flat = doc.flatten().unwrap();
+        let canvases = take(&mut flat, &mut geom::Fonts::new(), Path::new("."));
+        assert_eq!(canvases.len(), 1);
+        (flat, canvases)
+    }
+
+    #[test]
+    fn a_picture_may_show_while_a_layer_that_has_it_is_open() {
+        let (flat, canvases) = scene();
+        let of = &flat.doc.nodes[&flat.doc.output].inputs;
+        assert_eq!(of.len(), 4);
+        for (name, from, to) in [
+            ("a", 1.0, 2.0),
+            ("b", 0.2, 1.6),
+            ("c", f64::NEG_INFINITY, f64::INFINITY),
+            ("d", 1.0, f64::INFINITY),
+        ] {
+            let k = of.values().position(|id| id == name).unwrap();
+            let shows = canvases[0].inputs[k].shows;
+            let near = |a: f64, b: f64| a == b || (a - b).abs() < 0.01;
+            assert!(near(shows.0, from) && near(shows.1, to), "{name}: {shows:?}");
+            assert!(shows.0 <= from && shows.1 >= to, "{name}: {shows:?}");
+        }
+    }
+
+    /// Where a picture is read is found for those that may show, the same
+    /// whichever frames were before; the others are passed over.
+    #[test]
+    fn pictures_in_closed_layers_are_passed_over() {
+        let (flat, canvases) = scene();
+        let plan = plan::compile(&flat.doc, Some(&flat.chains)).unwrap();
+        let group = |name: &str| plan.groups.iter().position(|g| plan.nodes[g.root].id == name).unwrap();
+        let read = |reads: &mut reach::Reads, t: f64| {
+            let when = [t, t - 0.004, t + 0.004];
+            reads.needs(&plan, &flat.doc, &canvases, &when, t, 1.0, &Carried::default())
+        };
+        let mut going = reach::Reads::default();
+        for (t, shown) in [
+            (0.1, "c"),
+            (0.25, "bc"),
+            (0.5, "bc"),
+            (1.2, "abcd"),
+            (1.55, "abcd"),
+            (1.8, "acd"),
+            (2.5, "cd"),
+            (0.1, "c"),
+        ] {
+            let after = read(&mut going, t);
+            let alone = read(&mut reach::Reads::default(), t);
+            for name in ["a", "b", "c", "d"] {
+                let g = group(name);
+                let is = after.larger(g) > 0.0;
+                assert_eq!(is, shown.contains(name), "{name} at {t}");
+                assert_eq!(after.needs[g].is_some(), is, "{name} at {t}");
+                assert_eq!((after.needs[g], after.regions[g]), (alone.needs[g], alone.regions[g]));
+            }
+        }
+    }
 }

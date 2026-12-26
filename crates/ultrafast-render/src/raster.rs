@@ -380,7 +380,7 @@ impl Renderer {
 
     /// The region (in texels `px` frame px wide) a raster group draws: the
     /// geometry, even off-frame, as far as `need` (frame px; see
-    /// [`reach::needs`]) says anything reads it, or within a frame around the
+    /// [`reach::Reach::needs`]) says anything reads it, or within a frame around the
     /// frame when that is anywhere (content placed outside may be moved in by
     /// later warps or shaders). Of more than a texture takes (see
     /// [`reach::nine_frames`]) that can't be drawn coarser
