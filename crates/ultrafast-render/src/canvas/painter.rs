@@ -3,6 +3,7 @@
 use super::cuts::Cut;
 use super::paint::{Area, Packed, Scene, TILE};
 use super::*;
+use std::cell::LazyCell;
 use std::sync::LazyLock;
 
 /// Bytes one run may use for entries, pieces and marks: what needs more is
@@ -821,11 +822,14 @@ impl Painter {
             .sum()
     }
 
-    /// Bytes of one buffer a run may have, and of all of them together.
-    pub(super) fn most(&self, gpu: &Gpu) -> (u64, u64) {
-        let free = gpu.device.memory_state().free() + self.working();
-        let all = self.scratch.unwrap_or(SCRATCH).min((free / 3).max(LEAST_SCRATCH));
-        (gpu.largest(), all)
+    /// Whether a run may have buffers of so many bytes: the largest of them, and
+    /// all together.
+    pub(super) fn fits<'a>(&'a self, gpu: &'a Gpu) -> impl Fn((u64, u64)) -> bool + 'a {
+        let (largest, most) = (gpu.largest(), self.scratch.unwrap_or(SCRATCH));
+        // (Asked only where it matters: a driver may take longer to say what is
+        // left than a small canvas takes to be laid out.)
+        let left = LazyCell::new(|| (gpu.device.memory_state().free() + self.working()) / 3);
+        move |(one, all)| one <= largest && all <= most && (all <= LEAST_SCRATCH || all <= *left)
     }
 
     /// Puts a scene on the GPU as `packed` lays it out, and what it is drawn
@@ -1376,7 +1380,7 @@ impl Painter {
             origin: [0, 0],
             size: texels,
         };
-        let packed = all.pack(area, 1, self.most(gpu), false);
+        let packed = all.pack(area, 1, &self.fits(gpu), false);
         let mut ready = self.ready(gpu, &all, packed, list)?;
         ready.soft = true;
         let head = [0.0, 1.0, texels[0] as f32, texels[1] as f32];

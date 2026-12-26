@@ -532,8 +532,7 @@ impl Renderer {
                             }
                         }
                     };
-                    let most = c.painter.most(&gpu);
-                    let packed = scene.pack(area, each, most, !c.painter.plain);
+                    let packed = scene.pack(area, each, &c.painter.fits(&gpu), !c.painter.plain);
                     let laid = start.elapsed();
                     if std::env::var_os("ULTRAFAST_DEBUG_CANVAS").is_some() {
                         eprintln!(
@@ -763,7 +762,7 @@ impl Renderer {
             );
             let scene = look.scene(of, &now, None, &pictures, copies, all, 0)?;
             let on = scene.room(all);
-            let packed = scene.pack(on, 1, c.painter.most(&gpu), !c.painter.plain);
+            let packed = scene.pack(on, 1, &c.painter.fits(&gpu), !c.painter.plain);
             let ready = match c.painter.ready(&gpu, &scene, packed, list) {
                 Err(RenderError::TooMuchAtOnce(..)) => {
                     // (Then all of it is drawn at each sample after all.)

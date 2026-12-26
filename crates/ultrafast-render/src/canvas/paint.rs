@@ -926,9 +926,10 @@ impl Scene {
     }
 
     /// Laid out for the kernels, in as few bands as fit. `samples`: how many
-    /// are drawn at once. `most`: bytes of one buffer, and of all of them.
-    /// `steps`: each tile's steps are worked out first.
-    pub fn pack(&self, area: Area, samples: usize, most: (u64, u64), steps: bool) -> Packed {
+    /// are drawn at once. `fits`: whether there is room for buffers of so many
+    /// bytes (the largest, all together). `steps`: each tile's steps are worked
+    /// out first.
+    pub fn pack(&self, area: Area, samples: usize, fits: &dyn Fn((u64, u64)) -> bool, steps: bool) -> Packed {
         let steps = steps && samples <= STEPPED;
         let all: Vec<&Item> = self.items.iter().chain(&self.hidden).collect();
         let mut tiles_of: Vec<Option<[i64; 4]>> = all.iter().map(|i| self.touched(i, area)).collect();
@@ -975,11 +976,7 @@ impl Scene {
                 samples,
                 steps,
             };
-            let fits = rows.iter().all(|&r| {
-                let (largest, all) = cut.needs(r).bytes();
-                largest <= most.0 && all <= most.1
-            });
-            if fits || n >= th {
+            if n >= th || rows.iter().all(|&r| fits(cut.needs(r).bytes())) {
                 let mut out = Packed {
                     area: Some(area),
                     ..Default::default()
