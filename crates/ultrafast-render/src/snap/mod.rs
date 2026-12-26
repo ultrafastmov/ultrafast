@@ -262,9 +262,10 @@ fn named(n: &Node) -> impl Iterator<Item = (&String, &String)> {
     })
 }
 
-/// Whether a node is a list of holds, or names a point.
+/// Whether a node is a list of holds, names a point, or is a figure that takes a
+/// hand somewhere (with a name or without).
 pub(crate) fn used_by_node(n: &Node) -> bool {
-    snap::is_list(n) || named(n).next().is_some() || !in_formulas(n).is_empty()
+    snap::is_list(n) || named(n).next().is_some() || !in_formulas(n).is_empty() || rig::brings(&n.items)
 }
 
 /// Whether anything in `doc` is stuck, or should touch.

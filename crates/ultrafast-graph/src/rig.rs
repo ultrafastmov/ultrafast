@@ -674,6 +674,12 @@ pub fn goes(n: &Node) -> bool {
     n.items.iter().any(|i| matches!(does(i), Some(acts::Does::Go(_))))
 }
 
+/// Whether any of what a figure does takes a hand somewhere.
+pub fn brings(items: &[Item]) -> bool {
+    let does = |i: &Item| text(&i.params, "do").and_then(acts::Does::named);
+    items.iter().any(|i| does(i) == Some(acts::Does::Bring))
+}
+
 /// Params of what a figure does that may name a thing.
 const NAMES_THINGS: &[&str] = &["what", "to"];
 

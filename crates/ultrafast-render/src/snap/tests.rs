@@ -2754,6 +2754,49 @@ fn person_and_cup() -> Json {
         "cup": {"output": "c", "points": {"grip": [0, -2]}, "nodes": {"c": {"op": "shape", "params": {"size": [6, 6]}}}}})
 }
 
+/// A hand goes to a place that is said in px where nothing in the film has a name,
+/// too; and one too far for it is told.
+#[test]
+fn a_hand_goes_to_a_place_where_nothing_is_named() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    let person_and_cup = person_and_cup();
+    for (does, part) in [("bring", false), ("touch", false), ("bring", true), ("touch", true)] {
+        let film = |to: Json| {
+            let acts = json!([{"do": does, "to": to, "at": 2, "until": 4}]);
+            let man = match part {
+                true => json!({"op": "person", "params": {"position": [500, 800]}, "items": acts}),
+                false => person(json!([500, 800]), acts),
+            };
+            film(
+                json!({"dot": dot, "man": man, "out": {"op": "over", "inputs": ["man"]}}),
+                person_and_cup.clone(),
+            )
+        };
+        let (at, bone) = match part {
+            true => ("man/dot", "man/figure/hand_near"),
+            false => ("dot", "man/hand_near"),
+        };
+        let near = film(json!([560, 520]));
+        let flat = laid(&near);
+        let hand = |t: f64| lands_by(&flat, at, bone, [0.0, -176.0], t);
+        assert!(far(hand(0.5), [500.0, 624.0]) < 8.0, "{does} {part}: {:?}", hand(0.5));
+        for t in [2.0, 3.0, 4.0] {
+            assert!(
+                far(hand(t), [560.0, 520.0]) < 0.5,
+                "{does} {part} at {t}: {:?}",
+                hand(t)
+            );
+        }
+        let said = |doc: &Document| misses(doc, Path::new("."));
+        assert_eq!(said(&near), [], "{does} {part}");
+        let short = said(&film(json!([900, 520])));
+        assert!(
+            short.len() == 1 && short[0].node.starts_with("man"),
+            "{does} {part}: {short:?}"
+        );
+    }
+}
+
 /// Who is to go where there is nothing is told so, and is there as if nobody
 /// had asked: not at the frame's corner.
 #[test]
@@ -2767,8 +2810,9 @@ fn a_figure_that_is_sent_nowhere_stays_where_it_is() {
             json!({}),
         )
     };
-    let hand = |flat: &Flat, t: f64| lands(flat, "man/hand_near", [0.0, -176.0], t);
+    let hand = |flat: &Flat, t: f64| lands_by(flat, "dot", "man/hand_near", [0.0, -176.0], t);
     let alone = laid(&shot(json!([{"do": "bring", "to": [560, 520], "at": 3}])));
+    assert!(far(hand(&alone, 3.0), [560.0, 520.0]) < 0.5, "{:?}", hand(&alone, 3.0));
     for (act, said) in [
         (
             json!({"do": "walk", "to": "nowhere", "at": 1}),
