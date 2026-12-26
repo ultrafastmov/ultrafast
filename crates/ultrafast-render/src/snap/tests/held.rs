@@ -663,32 +663,68 @@ fn what_is_taken_and_left_does_not_jump() {
         ("rake", -150.0, [720.0, 880.0], 75.0),
         ("rake", -150.0, [830.0, 900.0], -12.0),
     ] {
-        let doc = film(
-            json!({
-                "it": {"op": thing},
-                "put": {"op": "transform", "inputs": {"source": "it"},
-                    "params": {"anchor": [0, 0], "position": at, "rotation": turned}},
-                "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
-                    {"do": "pick_up", "what": "put", "at": 1.5}, {"do": "put_down", "to": [820, 900], "at": 4}]},
-                "out": {"op": "over", "inputs": ["man", "put"]},
-            }),
-            parts.clone(),
-        );
-        let said = misses(&doc, Path::new("."));
-        assert!(said.is_empty(), "{thing} {turned}: {said:?}");
-        let flat = laid(&doc);
-        let ways = ["put/__held", "man/figure/__slot", "man/figure/before"];
-        // (Four times a frame: how fast it goes is no jump.)
-        let along: Vec<[P; 2]> = (240..1100)
-            .map(|k| {
-                let t = k as f64 / 240.0;
-                let way = ways.into_iter().find(|w| shows(&flat, "it/c", w, t)).unwrap();
-                [[0.0, grip], [0.0, 0.0]].map(|p| lands_by(&flat, "it/c", way, p, t))
-            })
-            .collect();
-        let steps = |k: usize| along.windows(2).map(move |w| far(w[0][k], w[1][k]));
-        let (grips, feet) = (steps(0).fold(0.0, f64::max), steps(1).fold(0.0, f64::max));
+        let (grips, feet) = jolts(&parts, thing, grip, at, turned, [820.0, 900.0]);
         assert!(grips < 8.0 && feet < 8.0, "{thing} {turned}: {grips} {feet}");
+    }
+}
+
+/// How far a thing that lies at `at`, turned, and that somebody picks up and
+/// puts down at `to`, goes at most in a quarter of a frame, by its grip and by
+/// its foot.
+fn jolts(parts: &Json, thing: &str, grip: f64, at: P, turned: f64, to: P) -> (f64, f64) {
+    let doc = film(
+        json!({
+            "it": {"op": thing},
+            "put": {"op": "transform", "inputs": {"source": "it"},
+                "params": {"anchor": [0, 0], "position": at, "rotation": turned}},
+            "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
+                {"do": "pick_up", "what": "put", "at": 1.5}, {"do": "put_down", "to": to, "at": 4}]},
+            "out": {"op": "over", "inputs": ["man", "put"]},
+        }),
+        parts.clone(),
+    );
+    let said = misses(&doc, Path::new("."));
+    assert!(said.is_empty(), "{thing} {turned}: {said:?}");
+    let flat = laid(&doc);
+    let ways = ["put/__held", "man/figure/__slot", "man/figure/before"];
+    // (Four times a frame: how fast it goes is no jump.)
+    let along: Vec<[P; 2]> = (240..1100)
+        .map(|k| {
+            let t = k as f64 / 240.0;
+            let way = ways.into_iter().find(|w| shows(&flat, "it/c", w, t)).unwrap();
+            [[0.0, grip], [0.0, 0.0]].map(|p| lands_by(&flat, "it/c", way, p, t))
+        })
+        .collect();
+    let steps = |k: usize| along.windows(2).map(move |w| far(w[0][k], w[1][k]));
+    (steps(0).fold(0.0, f64::max), steps(1).fold(0.0, f64::max))
+}
+
+/// Who reaches with the place of a pen in the hand, once it is to have one,
+/// takes and leaves the pen with that, who doesn't with the palm: it goes on
+/// from there, and doesn't jump.
+#[test]
+fn a_pen_is_taken_with_what_the_hand_reaches_with() {
+    for told in [false, true] {
+        let mut parts = parts();
+        let man = &mut parts["person"];
+        man["params"]["pen_near"] = json!(0);
+        man["points"]["pen_near"] = json!({"on": "figure#pen_near", "at": [22, -186], "angle": 0});
+        let figure = &mut man["nodes"]["figure"];
+        if told {
+            figure["params"]["reach_at_hand_near"] = json!({"expr": ["40 - 18 * $pen_near", "-190 + 4 * $pen_near"]});
+        }
+        let items = figure["items"].as_array_mut().unwrap();
+        let hand = items.iter().position(|i| i["id"] == "hand_near").unwrap();
+        items.insert(
+            hand + 1,
+            json!({"id": "pen_near", "parent": "hand_near", "pivot": [22, -186], "angle": 0}),
+        );
+        let slot = items.iter().position(|i| i["id"] == "in_near").unwrap();
+        items[slot]["slot"] = json!("grip_near hand_near pen_near");
+        parts["pen"] = json!({"output": "c", "nodes": {"c": art()}, "held": "pen",
+            "points": {"grip": {"at": [0, -10], "angle": -90}, "foot": [0, 0]}});
+        let (grips, feet) = jolts(&parts, "pen", -10.0, [780.0, 810.0], 80.0, [800.0, 815.0]);
+        assert!(grips < 8.0 && feet < 8.0, "told {told}: {grips} {feet}");
     }
 }
 

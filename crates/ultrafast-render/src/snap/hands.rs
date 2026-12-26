@@ -5,8 +5,10 @@
 //! held turns on its wrist for that to be upright ([`Upright`]).
 
 use super::places::{Scene, film_time, local};
+use super::solve::carried;
+use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Motion, Shared};
-use ultrafast_graph::rig::{Bringing, HOLDS, LEVEL, THINGS, bringings};
+use ultrafast_graph::rig::{Bringing, HOLDS, LEVEL, Rig, THINGS, bringings};
 use ultrafast_graph::snap::{Hold, Part, Span, Then, To, scoped, unscoped};
 use ultrafast_graph::used::{self, GRIP, part_of, placed, sided};
 use ultrafast_graph::{Document, Ease, Key, NodeId, Param, Timing};
@@ -404,6 +406,30 @@ impl Motion for Beside {
         let [dx, dy] = aside(&self.brings.shift, &self.list, &self.own, t);
         vec![c * x - s * y + dx, s * x + c * y + dy]
     }
+}
+
+/// What an arm takes and leaves things with ([`Rig::takes_by`]) as a point of its
+/// hand, on the clock of its figure.
+struct Takes {
+    rig: Arc<Rig>,
+    arm: usize,
+}
+
+impl Motion for Takes {
+    fn at(&self, t: f64) -> Vec<f64> {
+        let by = self.rig.takes_by(self.arm, t).zip(self.rig.last(self.arm));
+        let by = by.and_then(|((on, at), hand)| carried(&self.rig, on, at, hand, t));
+        by.unwrap_or_default().to_vec()
+    }
+}
+
+/// The same as a param.
+pub(super) fn takes(rig: Arc<Rig>, arm: usize) -> Param {
+    Param::Computed(Computed {
+        of: Shared::new(Takes { rig, arm }),
+        from: 0,
+        len: 2,
+    })
 }
 
 /// How far a hand stays off the place it goes to with nothing in it.

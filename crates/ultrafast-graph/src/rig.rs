@@ -1464,6 +1464,13 @@ impl Rig {
         }
     }
 
+    /// What an arm whose top is `arm` takes and leaves things with at `t`: a
+    /// point (at rest) of the bone that comes first. That is its palm, unless it
+    /// is told what it reaches with (where it has a pen, once it is to have one).
+    pub fn takes_by(&self, arm: usize, t: f64) -> Option<(usize, P)> {
+        self.brought_on(arm, t, true)
+    }
+
     /// Where on a line (a table's top, a bench) it does by itself what `act` is
     /// called, in what it stands in: where its hands get to most easily, before
     /// it, or right behind it to sit down there. None: in the middle.

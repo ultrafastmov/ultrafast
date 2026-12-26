@@ -1495,11 +1495,14 @@ fn solve(
             let faces_us = rig.as_ref().and_then(|rig| rig.faces_us());
             held.side = used::side(word, far, faces_us).unwrap_or(0.0);
             held.stands = used::stands(word);
-            // (By what it does itself, it takes it with its palm.)
+            // (By what it does itself, it takes it with its palm, or what it is
+            // told to reach with then.)
             held.palm = match &on.part {
                 Part::Item(at) => rig.as_ref().and_then(|rig| {
                     let hand = rig.hand(usize::from(far)).filter(|hand| hand != at)?;
-                    laid.point(*g, &on.node, &Part::Item(hand.into()), None).ok()
+                    let by = hands::takes(rig.clone(), arm.top);
+                    let by = Spot::new(&by, &scene.clock(arm.graph, &arm.rig));
+                    laid.point(*g, &on.node, &Part::Item(hand.into()), Some(by)).ok()
                 }),
                 Part::Point(_) | Part::Itself => None,
             };

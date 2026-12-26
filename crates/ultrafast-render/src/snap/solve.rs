@@ -94,8 +94,9 @@ pub(crate) struct Held {
     pub end: Option<Point>,
     /// It stands on the ground, or is above it: a staff.
     pub stands: bool,
-    /// The palm of the hand that takes it, when it is had elsewhere on that
-    /// arm (a shield): from there it goes to its place, and back to be left.
+    /// What the hand takes it with, when it is had elsewhere on that arm (a
+    /// shield, not in the palm): from there it goes to its place, and back to be
+    /// left.
     pub palm: Option<Point>,
     /// How a flat thing is turned to who has it so: its setting `side`.
     pub side: f64,
@@ -221,7 +222,7 @@ fn mixed(a: P, b: P, s: f64) -> P {
 
 /// A point of what is drawn on one bone, as one of what is drawn on another
 /// that moves with it.
-fn carried(rig: &Rig, from: usize, p: P, on: usize, t: f64) -> Option<P> {
+pub(super) fn carried(rig: &Rig, from: usize, p: P, on: usize, t: f64) -> Option<P> {
     if from == on {
         return Some(p);
     }
