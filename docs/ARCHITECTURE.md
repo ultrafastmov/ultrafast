@@ -337,9 +337,9 @@ fewer, and films without motion blur, are as fast drawn one by one, and are.
   and a canvas shows its picture where the transforms over it put that. So do a
   film's finishing looks and what lies under its lowest path, which are drawn
   once a frame anyway. Groups may be up to 180 deep in one another. Of those
-  that are faded, masked or changed as one, and not just laid over what is below
-  them, a canvas holds 15, each in the one before, and a picture of what is
-  deeper.
+  that are faded, masked or changed as one, and not just laid over what is
+  below them, a canvas holds 31, each in the one before, and a picture of what
+  is deeper.
 - **On the CPU, each frame** (`canvas/eval.rs`): where every layer is at the
   shutter's start, middle and end, and from those at each sample; which of them
   show, and in which part of the picture all that they are in does (`show` in
@@ -361,10 +361,12 @@ fewer, and films without motion blur, are as fast drawn one by one, and are.
   steps to paint it in; `canvas_masks` works out how much of each texel the
   shapes in them cover, exactly, as the path rasterizer does; `canvas_draw`
   goes through the steps and writes the average of the samples. What it keeps
-  for each texel decides how many tiles it works on at once, so there are nine
-  of it, and each tile goes to the smallest that will do. A tile that needs
-  more than any of them keeps is painted by `canvas_paint`, which has no limit
-  and goes through the layers for every texel. What is added up on several
+  for each texel decides how many tiles it works on at once, so there are
+  twelve of it, and each tile goes to the smallest that will do. A tile that
+  needs more than any of them keeps (more than 14 things drawn aside, each in
+  the one before) is painted by `canvas_paint`, which has no limit and goes
+  through the layers for every texel: that takes many times as long, so
+  `tests/canvas.rs` counts the tiles it gets. What is added up on several
   threads is added up in whole numbers, so a frame comes out the same whoever
   draws it, and whatever they drew before.
 - **When it can't be.** A scene the GPU has no room for in one go, or with more

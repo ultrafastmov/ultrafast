@@ -1,7 +1,9 @@
-// Paints tiles by their steps (canvas_steps.slang): one threadgroup each.
+// Paints tiles by their steps (canvas_steps.slang): one threadgroup each, or, by
+// a painter that keeps much of each texel, several (gid.y: which part of it).
 // Params: as for canvas_paint, [9] the first of its tiles. CLASS: which painter
-// this is. What it keeps for each texel decides how many tiles are painted at
-// once, so each can do no more than its tiles need (painter.rs):
+// this is. ACROSS: how many texels across and down a threadgroup paints. What
+// is kept for each texel decides how many tiles are painted at once, so each can
+// do no more than its tiles need (painter.rs):
 // ASIDE: how many things may be drawn aside, one in another. SHARED: how many
 // shares of what lies below may be put aside at a time. FRONTS: how many fronts
 // of pairs whose rest is drawn. SAMPLED: samples. FULLY: all that a step may lay,
@@ -261,7 +263,7 @@ struct Kept {
     float a;
 };
 #endif
-groupshared Kept g_kept[TILE * TILE * ASIDE];
+groupshared Kept g_kept[ACROSS * ACROSS * ASIDE];
 
 #ifdef MIXES
 // The nearest halves. (Rounded here to numbers a half holds: some drivers cut
@@ -306,15 +308,19 @@ Laid unpacked(Kept k) {
 #endif
 
 [shader("compute")]
-[numthreads(16, 16, 1)]
+[numthreads(ACROSS, ACROSS, 1)]
 void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: SV_GroupIndex) {
     uint tile = uint(B1[at_painted() + CLASS * n_tiles() + uint(P[9]) + gid.x]);
     int2 pix = int2(int(tile % tiles_w()), int(tile / tiles_w()));
     if (late(uint(pix.y))) return;
-    pix = pix * TILE + int2(ltid.xy) + int2(0, int(P[6]));
+    // (Which of its tile's texels it is.)
+    uint2 of = ltid.xy + uint2(gid.y % (TILE / ACROSS), gid.y / (TILE / ACROSS)) * ACROSS;
+    pix = pix * TILE + int2(of) + int2(0, int(P[6]));
     int2 frame = pix + origin();
     s_masks = at_masks();
     Laid now = laid_none(true);
+    // What a step holds for the next one.
+    float4 v = float4(0.0);
 #if ASIDE > 0
     // How many of its `g_kept` there are.
     uint pushed = 0;
@@ -322,82 +328,58 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: S
 #if SHARED > 0
     // Shares of what lies below that the scopes it is in put aside, the
     // innermost first.
-    Below aside[SHARED];
-    for (uint k = 0; k < SHARED; k++) aside[k] = all_of(false);
+    Below aside[SHARED > 1 ? SHARED + 1 : 1];
+    aside[0] = all_of(false);
 #endif
 #if SHARED > 1
     uint opened = 0;
+    // Which of them are something (a bit each).
+    uint some = 0;
+#else
+    static const uint opened = 0;
 #endif
 #ifdef SAMPLED
     // How much of what lies below showed before, and after the samples that are
-    // done; where this one's steps end (0: there are none), and what was aside
-    // before it.
+    // done; whether this is one of them, and what was aside before it.
     Below whole = now.b;
     Below after = all_of(false);
-    uint end = 0;
+    bool sampling = false;
     uint before = 0;
+    // Nothing more of this one shows.
+    bool gone = false;
 #endif
 #if FRONTS > 0
     // The front of a pair whose rest is being drawn, one in another.
     float4 front[FRONTS];
-    for (uint k = 0; k < FRONTS; k++) front[k] = float4(0.0);
+    uint fronts = 0;
 #endif
     uint i = B8[tile].x;
+    // All texels of a tile go through its steps side by side, also those that
+    // are done with a sample or where nothing shows: a card that works on many
+    // of them together would otherwise go through the steps once for each part
+    // of them that got ahead.
     for (;;) {
         uint4 w = B8[i];
         uint what = w.x & 15;
-        // (Most steps lay one thing.)
-        while (what == JUMP) {
+        if (what == JUMP) {
             i = w.y;
-            w = B8[i];
-            what = w.x & 15;
+            continue;
         }
         if (what == STOP) break;
         uint second = i + 1;
         i += places(w.x);
-        // What it shows, or what was drawn aside came to.
-        float4 v = float4(0.0);
         if (what <= THING) {
             // (What takes this one finds that nothing shows, too.)
+            v = float4(0.0);
             if (now.b.a == 0.0 && none(now.b)) continue;
-            v = shown(w, second, uint2(ltid.xy), pix, frame);
+            v = shown(w, second, of, pix, frame);
         } else {
-#if SHARED > 0
-            if (what == CLIP) {
-                uint by = how(w.x);
-                float k;
-                if (by < 4) {
-                    k = shows_by(color_of(w.zw) * cover_at(w.y, uint2(ltid.xy)) * share_of(w.x), by);
-                } else {
-                    k = by == 4 ? asfloat(w.z) : (by == 5 ? 0.0 : 1.0);
-                }
-#if SHARED > 1
-                if ((w.x & OPEN) != 0) {
-                    for (uint k = SHARED - 1; k > 0; k--) aside[k] = aside[k - 1];
-                    aside[0] = all_of(false);
-                    opened += 1;
-                }
-#endif
-                aside[0] = add(aside[0], part(now.b, 1.0 - k));
-                now.b = part(now.b, k);
-                continue;
-            }
-            if (what == CLOSE) {
-                now.b = add(now.b, aside[0]);
-#if SHARED > 1
-                for (uint k = 0; k + 1 < SHARED; k++) aside[k] = aside[k + 1];
-                opened -= 1;
-#else
-                aside[0] = all_of(false);
-#endif
-                continue;
-            }
-#endif
 #ifdef SAMPLED
             if (what == NEXT || what == BEGIN) {
                 if (what == BEGIN) {
                     whole = now.b;
                     after = all_of(false);
+                    sampling = true;
 #if SHARED > 1
                     before = opened << 8;
 #elif SHARED > 0
@@ -414,7 +396,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: S
                 }
                 now.b = part(whole, asfloat(w.z));
                 i = w.y;
-                end = w.w;
+                gone = false;
                 continue;
             }
             if (what == JOIN) {
@@ -423,7 +405,41 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: S
                 opened = before >> 8;
 #endif
                 i = w.y;
-                end = 0;
+                sampling = false;
+                gone = false;
+                continue;
+            }
+            if (gone) continue;
+#endif
+#if SHARED > 0
+            if (what == CLIP) {
+                uint by = how(w.x);
+                float k;
+                if (by < 4) {
+                    k = shows_by(color_of(w.zw) * cover_at(w.y, of) * share_of(w.x), by);
+                } else {
+                    k = by == 4 ? asfloat(w.z) : (by == 5 ? 0.0 : 1.0);
+                }
+                Below off = part(now.b, 1.0 - k);
+#if SHARED > 1
+                if ((w.x & OPEN) != 0) opened += 1;
+                else if ((some >> opened & 1) != 0) off = add(aside[opened], off);
+                aside[opened] = off;
+                some = none(off) ? some & ~(1u << opened) : some | 1u << opened;
+#else
+                aside[0] = add(aside[0], off);
+#endif
+                now.b = part(now.b, k);
+                continue;
+            }
+            if (what == CLOSE) {
+#if SHARED > 1
+                if ((some >> opened & 1) != 0) now.b = add(now.b, aside[opened]);
+                opened -= 1;
+#else
+                now.b = add(now.b, aside[0]);
+                aside[0] = all_of(false);
+#endif
                 continue;
             }
 #endif
@@ -441,66 +457,44 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: S
                 now = unpacked(g_kept[li * ASIDE + pushed]);
             }
 #endif
-        }
-        // What becomes of it. (Some steps leave it to the next one.)
-#if ASIDE > 0 || SHARED > 0 || FRONTS > 0 || defined(FULLY)
-        bool done = false;
-        while (what > THING || laid(w.x) == HOLD) {
-            if (what <= THING) {
-                v *= share_of(w.x);
-                w = B8[i];
-                if ((w.x & 15) == JUMP) {
-                    i = w.y;
-                    w = B8[i];
-                }
-                i += 1;
-                what = w.x & 15;
-            }
             uint by = how(w.x);
 #if SHARED > 0
             if (what == POP) {
                 // (Where nothing shows it may not have been worked out.)
                 float k = none(now.b) ? 0.0 : shows_by(v, by);
+                Below off = part(now.b, 1.0 - k);
 #if SHARED > 1
-                if ((w.x & OPEN) != 0) {
-                    for (uint k = SHARED - 1; k > 0; k--) aside[k] = aside[k - 1];
-                    aside[0] = all_of(false);
-                    opened += 1;
-                }
+                if ((w.x & OPEN) != 0) opened += 1;
+                else if ((some >> opened & 1) != 0) off = add(aside[opened], off);
+                aside[opened] = off;
+                some = none(off) ? some & ~(1u << opened) : some | 1u << opened;
+#else
+                aside[0] = add(aside[0], off);
 #endif
-                aside[0] = add(aside[0], part(now.b, 1.0 - k));
                 now.b = part(now.b, k);
-                done = true;
-                break;
+                continue;
             }
 #endif
 #if FRONTS > 0
             if (what == SIDE) {
-                for (uint k = FRONTS; k > 1; k--) front[k - 1] = front[k - 2];
-                front[0] = v;
+                front[fronts] = v;
+                fronts += 1;
                 if (w.y != 0 && v.a <= 0.0) now.b = all_of(false);
-                done = true;
-                break;
+                continue;
             }
             if (what == PAIR) {
                 float4 f = float4(0.0);
                 if (w.z != 0) {
-                    f = front[0];
-                    for (uint k = 0; k + 1 < FRONTS; k++) front[k] = front[k + 1];
+                    fronts -= 1;
+                    f = front[fronts];
                 }
-                if (none(now.b)) {
-                    done = true;
-                    break;
-                }
+                if (none(now.b)) continue;
                 v = joined(by, f, v, w.y);
             }
 #endif
 #ifdef FULLY
             if (what == TURN) {
-                if (none(now.b)) {
-                    done = true;
-                    break;
-                }
+                if (none(now.b)) continue;
                 Ctx x;
                 x.pos = float2(0.0);
                 x.px = 1.0;
@@ -508,20 +502,23 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: S
                 v = changed(by, v, x, w.y);
             }
 #endif
-            if (laid(w.x) != HOLD) break;
-            what = THING;
         }
-        if (done) continue;
-#endif
-        lay(now, v * share_of(w.x), laid(w.x));
+        v *= share_of(w.x);
+        // (The next step takes it.)
+        if (laid(w.x) == HOLD) continue;
+        lay(now, v, laid(w.x));
         // Nothing below shows: that was all, of this sample or at all.
         if (now.b.a != 0.0 || !none(now.b)) continue;
         bool rest = true;
 #if SHARED > 0
-        for (uint k = 0; k < SHARED; k++) rest = rest && none(aside[k]);
+#if SHARED > 1
+        rest = (some & (2u << opened) - 1) == 0;
+#else
+        rest = none(aside[0]);
+#endif
 #endif
 #ifdef SAMPLED
-        if (end != 0) {
+        if (sampling) {
 #if SHARED > 1
             rest = rest || opened == before >> 8;
 #elif SHARED > 0
@@ -530,7 +527,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint3 ltid: SV_GroupThreadID, uint li: S
 #if ASIDE > 0
             rest = rest && pushed == (before & 255);
 #endif
-            if (rest) i = end;
+            gone = rest;
             continue;
         }
 #endif

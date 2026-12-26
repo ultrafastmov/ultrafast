@@ -28,7 +28,6 @@ pub(crate) use check::{give_up, works};
 pub use check::{gpu_gave_up_on_canvases, try_canvases, try_canvases_with};
 pub(crate) use draw::{Canvases, Onto};
 pub(crate) use paint::{stop, stops};
-pub(crate) use painter::kernels;
 
 use eval::Look;
 use painter::Painter;
@@ -83,7 +82,7 @@ const SHAPE: u8 = 3;
 const DEEPEST: usize = 180;
 /// How many of those may be faded, masked or changed as one, each inside the
 /// one before: as many as the shaders have room for.
-const MOST_SCOPES: usize = 15;
+const MOST_SCOPES: usize = 31;
 
 /// Which documents are drawn on canvases (ULTRAFAST_CANVAS=0: none, 1: all
 /// that can be; for comparing the two ways).
@@ -430,6 +429,9 @@ pub(crate) struct Canvas {
     /// Transforms from a light over the canvas down to it, the outermost
     /// first: which of `moves`, on which clock.
     backs: Vec<Vec<(u32, u32)>>,
+    /// How many layers that are faded, masked or changed as one may be in one
+    /// another, at most.
+    scopes: usize,
 }
 
 // -------------------------------------------------------------- which nodes
@@ -870,6 +872,7 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
                 spans: Vec::new(),
                 endless: Vec::new(),
                 backs: Vec::new(),
+                scopes: all[t].scopes,
             },
             number: made.len(),
             clocks: HashMap::new(),

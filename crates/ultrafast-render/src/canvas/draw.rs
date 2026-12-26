@@ -93,6 +93,12 @@ impl Canvases {
         self.ready = Default::default();
     }
 
+    /// The kernels they are drawn with, for compiling ahead.
+    pub fn kernels(&self) -> Vec<(String, String)> {
+        let scopes = self.list.iter().map(|c| c.scopes).max();
+        scopes.map_or(Vec::new(), painter::kernels)
+    }
+
     /// Forgets what it shows.
     pub fn forget(&mut self) {
         self.list.clear();

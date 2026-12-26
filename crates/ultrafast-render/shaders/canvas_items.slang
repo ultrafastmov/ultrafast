@@ -22,29 +22,6 @@ float4 picture(uint b, int2 pix) {
     }
 }
 
-// One of its texels.
-float4 texel_of(uint b, int2 p) {
-    switch (b) {
-    case 0: return T0.Load(int3(p, 0));
-    case 1: return T1.Load(int3(p, 0));
-    case 2: return T2.Load(int3(p, 0));
-    case 3: return T3.Load(int3(p, 0));
-    case 4: return T4.Load(int3(p, 0));
-    case 5: return T5.Load(int3(p, 0));
-    case 6: return T6.Load(int3(p, 0));
-    case 7: return T7.Load(int3(p, 0));
-    case 8: return T8.Load(int3(p, 0));
-    case 9: return T9.Load(int3(p, 0));
-    case 10: return T10.Load(int3(p, 0));
-    case 11: return T11.Load(int3(p, 0));
-    case 12: return T12.Load(int3(p, 0));
-    case 13: return T13.Load(int3(p, 0));
-    case 14: return T14.Load(int3(p, 0));
-    case 15: return T15.Load(int3(p, 0));
-    default: return float4(0.0);
-    }
-}
-
 // Nothing hides more than all that lies below it, whatever a shader says.
 float4 at_most(float4 c) { return float4(c.rgb, min(c.a, 1.0)); }
 

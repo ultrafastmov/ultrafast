@@ -41,8 +41,9 @@ static const uint MASK = 128;         // words of a mask
 // aside, one in another; so many shares of what lies below put aside; so many
 // fronts of pairs whose rest is drawn (as many bits as that is); samples; more
 // than flat and lit shapes and gradients; blending with what lies below, where
-// all of that comes to an alpha of 1; or in any case. The last one, REST, is
-// `canvas_paint`: it needs no steps.
+// all of that comes to an alpha of 1; or in any case; more of the first three
+// than there are bits for; more than all but the last one keep. After those
+// comes REST, `canvas_paint`: it needs no steps, and takes many times as long.
 static const uint ASIDES = 0;
 static const uint SHARES = 4;
 static const uint PAIRS = 8;
@@ -50,10 +51,10 @@ static const uint SAMPLES = 1 << 11;
 static const uint THINGS = 1 << 12;
 static const uint BLENDS_IN = 1 << 13;
 static const uint BLENDS_ALL = 1 << 14;
-static const uint TOO_MUCH = 1 << 15;
+static const uint DEEPER = 1 << 15;
+static const uint DEEPEST = 1 << 16;
+static const uint TOO_MUCH = 1 << 17;
 static const uint REST = PAINTERS - 1;
-// So many of what may be `most`.
-uint many(uint n, uint what, uint most) { return n > most ? TOO_MUCH : ((1u << n) - 1) << what; }
 // Threadgroups that work out masks, besides the first one: they take turns.
 static const uint MASKERS = 8192;
 

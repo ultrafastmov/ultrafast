@@ -2097,7 +2097,7 @@ impl Renderer {
                 plan.groups
                     .iter()
                     .any(|g| g.kind == GroupKind::Canvas)
-                    .then(canvas::kernels)
+                    .then(|| self.canvases.kernels())
                     .into_iter()
                     .flatten(),
             )
@@ -4445,6 +4445,22 @@ impl Renderer {
     /// the two paint the same.
     pub fn set_canvas_steps(&mut self, on: bool) {
         self.canvases.painter.plain = !on;
+    }
+
+    /// From here on, adds up how many tiles of canvases are painted
+    /// ([`Self::canvas_tiles`]).
+    pub fn count_canvas_tiles(&mut self) -> Result<(), RenderError> {
+        Ok(self.canvases.painter.count_tiles(&self.device)?)
+    }
+
+    /// How many tiles of 16 by 16 texels the frames drawn since
+    /// [`Self::count_canvas_tiles`] have painted: by the steps worked out for
+    /// each, which is quick, and those that needed more than any painter of that
+    /// kind keeps track of, where each texel went through all there is.
+    pub fn canvas_tiles(&self) -> [u32; 2] {
+        let tiles = self.canvases.painter.tiles(&self.device);
+        let rest = tiles.last().copied().unwrap_or_default();
+        [tiles.iter().sum::<u32>() - rest, rest]
     }
 
     /// Whether the layers of a canvas that go as one are drawn once and moved

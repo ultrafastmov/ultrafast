@@ -355,7 +355,7 @@ impl Note {
     fn path(gpu: &str) -> Option<PathBuf> {
         let mut h = blake3::Hasher::new();
         h.update(gpu.as_bytes());
-        for (name, code) in kernels() {
+        for (name, code) in painter::kernels(MOST_SCOPES) {
             h.update(name.as_bytes());
             h.update(code.as_bytes());
         }
@@ -566,12 +566,52 @@ fn scene() -> Value {
     lay(&mut add, "soft");
     add("g", "path", dot(20.0, 80.0, 10.0, "#604010"), json!({}));
     let lit = lay(&mut add, "g");
+    // Groups in groups, faded, cut and changed in turns, each with one thing
+    // more than the one in it: the tiles in the middle have to do with all of
+    // them, those around with fewer, so every painter gets some.
+    let mut nest = add("core", "path", dot(80.0, 48.0, 9.0, "#d05070"), json!({}));
+    for (k, color) in [
+        "f0d060", "50a0c0", "a060d0", "70b050", "e08040", "4060b0", "c0c0d0", "d04090", "30a0a0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let i = k as f64;
+        let x = 80.0 + if k % 2 == 0 { -6.0 - 5.0 * i } else { 6.0 + 5.0 * i };
+        let ring = dot(x, 44.0 + 4.0 * (k % 3) as f64, 7.0 + i, &format!("#{color}"));
+        let ring = add(&format!("ring{k}"), "path", ring, json!({}));
+        let (fg, bg) = if k % 2 == 0 { (ring, nest) } else { (nest, ring) };
+        let both = add(&format!("both{k}"), "over", json!({}), json!({"fg": fg, "bg": bg}));
+        let id = format!("nest{k}");
+        nest = match k % 3 {
+            0 => add(&id, "adjust", json!({"exposure": 0.1}), json!({"source": both})),
+            1 => {
+                let hole = dot(80.0, 48.0, 40.0 - 2.0 * i, "#ffffff");
+                let hole = add(&format!("hole{k}"), "path", hole, json!({}));
+                add(&id, "mask", json!({}), json!({"source": both, "matte": hole}))
+            }
+            _ => add(&id, "opacity", json!({"opacity": 0.9}), json!({"source": both})),
+        };
+    }
+    let to = json!({"position": slide(80.0, 40.0, 20.0), "anchor": [80, 48]});
+    add("nested", "transform", to, json!({"source": nest}));
+    let lit = add("on_nested", "over", json!({}), json!({"fg": "nested", "bg": lit}));
     let out = add(
         "out",
         "blend",
         json!({"mode": "screen", "opacity": 0.5}),
         json!({"fg": "f", "bg": lit}),
     );
+    // Plain shapes over all that, for the painters that do the least: a corner
+    // of one, and on half of it two that are faded together.
+    let corner = json!({"kind": "path", "d": "M141 61 L170 61 L170 99 L141 99 Z", "color": "#e0b090"});
+    add("corner", "path", corner, json!({}));
+    add("high", "path", dot(150.0, 70.0, 4.0, "#306090"), json!({}));
+    add("low", "path", dot(152.0, 74.0, 4.0, "#903060"), json!({}));
+    add("two", "over", json!({}), json!({"fg": "high", "bg": "low"}));
+    add("faded", "opacity", json!({"opacity": 0.6}), json!({"source": "two"}));
+    add("plain", "over", json!({}), json!({"fg": "faded", "bg": "corner"}));
+    let out = add("all", "over", json!({}), json!({"fg": "plain", "bg": out}));
     json!({
         "version": 1,
         "format": {"width": 160, "height": 96, "fps": 10, "duration": 1,
@@ -590,11 +630,19 @@ mod tests {
         let device = Device::new().unwrap();
         let kernels = Arc::new(crate::kernels::Kernels::on_demand(device.clone()).unwrap());
         assert_eq!(draws_the_same(&device, &kernels), Found::Right);
-        // One of two shapes gone is far off, an edge a level off is not.
         let doc = Document::from_json(&scene().to_string()).unwrap();
         let mut r = Renderer::new_on_demand(device).unwrap();
+        // Every painter that goes by steps has a part in it.
+        r.count_canvas_tiles().unwrap();
+        TRYING.set(Some(None));
+        r.render_rgba8(&doc, AT).unwrap();
+        TRYING.take();
+        let tiles = r.canvases.painter.tiles(&r.device);
+        let (_, stepped) = tiles.split_last().unwrap();
+        assert!(!stepped.contains(&0), "{stepped:?}");
         r.set_whole(true);
         let right = r.render_rgba8(&doc, AT).unwrap().0;
+        // One of two shapes gone is far off, an edge a level off is not.
         let mut less = scene();
         less["nodes"]["g"]["params"]["radius"] = json!(1);
         let less = Document::from_json(&less.to_string()).unwrap();

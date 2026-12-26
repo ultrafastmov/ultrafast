@@ -99,9 +99,10 @@ float4 value(State u) { return float4(u.rgb, u.a); }
 
 // A scope: [0] what it does with what is in it (and, from 256 on, which
 // function), [1] the scope it is in, [2] how deep it is, [3], [4] its params,
-// [5], [6] the map to its own space. SCOPED is how deep they may be, and one
-// for the whole.
-static const uint SCOPE = 8;
+// [5], [6] the map to its own space, [7] below, [8] the first item in it (all
+// that are follow that one). SCOPED is how deep they may be, and one for the
+// whole.
+static const uint SCOPE = 9;
 static const uint FADE = 0;     // shows [0] of its params of it
 static const uint CHANGE = 1;   // a function of its colour
 static const uint BOTH = 2;     // a function of its front and the rest of it

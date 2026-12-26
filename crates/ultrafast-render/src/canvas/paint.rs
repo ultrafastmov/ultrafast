@@ -16,7 +16,7 @@ pub(super) use super::cuts::BLOCK;
 /// Words of the header, an item, a scope and a block (the shaders' own).
 const HEADER: usize = 32;
 const ITEM: usize = 16;
-const SCOPE: usize = 8;
+const SCOPE: usize = 9;
 const BLOCK_WORDS: usize = 6;
 // What an item is (canvas.slang).
 const SHAPE: u32 = 0;
@@ -43,7 +43,7 @@ const CHUNK: usize = 8;
 const MASK: usize = 128;
 pub(super) const STEPPED: usize = 16;
 /// How many painters there are, and threadgroups in a dispatch.
-pub(super) const PAINTERS: usize = 10;
+pub(super) const PAINTERS: usize = 13;
 pub(super) const RUN: usize = 65535;
 
 // How a block's lines are taken (canvas_lines.slang).
@@ -1262,7 +1262,19 @@ impl Cutting<'_> {
         let at_rows = data.len() - base;
         debug_assert_eq!(at_rows, at_blocks + (count[0] + count[1]) * BLOCK_WORDS);
         data.extend_from_slice(&rows);
-        // Scopes.
+        // Scopes. (What is in one follows its first item: that one tells it of
+        // all it is in that have none yet.)
+        let mut first = vec![painted as u32; s.scopes.len()];
+        for (id, (k, _)) in here[..painted].iter().enumerate() {
+            let mut x = self.all[*k].scope as usize;
+            while first[x] == painted as u32 {
+                first[x] = id as u32;
+                if x == 0 {
+                    break;
+                }
+                x = s.scopes[x].parent as usize;
+            }
+        }
         for (k, sc) in s.scopes.iter().enumerate() {
             let (params, step) = float(sc.params);
             let (map, map_step) = float(sc.map);
@@ -1275,6 +1287,7 @@ impl Cutting<'_> {
                 map,
                 map_step,
                 code(sc.stops, s.samples),
+                first[k],
             ];
             data[base + at_scopes + k * SCOPE..][..SCOPE].copy_from_slice(&w);
         }

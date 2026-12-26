@@ -10,29 +10,97 @@
 // A scope with one thing in it isn't drawn aside either: that is laid the way
 // the scope is.
 
+// Which words of each of its tiles' marks have any, a bit each. (The words
+// themselves are read where they are: each thread goes through another tile's,
+// and there is room here for more tiles that way.)
+groupshared uint g_some[SOME];
+// The items drawn for every sample in a tile: from the first, to before the
+// last. (None, where there is one sample: they are all the tile's.)
+groupshared uint g_first[SLOTS];
+groupshared uint g_last[SLOTS];
+
+uint somes() { return (n_words() + 31) >> 5; }   // of a tile
+
+// Looks through the marks of `n` tiles next to each other; the first one's are
+// at `marks`.
+void gather(uint marks, uint n, uint li) {
+    uint words = n_words();
+    if (li < SLOTS) {
+        g_first[li] = 0xffffffffu;
+        g_last[li] = 0;
+    }
+    for (uint k = li; k < SOME; k += GROUP) g_some[k] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint w = li; w < words * n; w += GROUP) {
+        uint t = w / words;
+        uint at = w - t * words;
+        uint v = B4[marks + w];
+        if (v == 0) continue;
+        uint k = t * somes() + (at >> 5);
+        if (k < SOME) InterlockedOr(g_some[k], 1u << (at & 31));
+        while (v != 0 && samples() > 1) {
+            uint i = at * 32 + uint(firstbitlow(v));
+            v &= v - 1;
+            uint it = item(i);
+            if ((fd(it + 3) & HELD) == 0) {
+                InterlockedMin(g_first[t], fd(it + 13));
+                InterlockedMax(g_last[t], fd(it + 14));
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// The topmost item marked in tile `t` of these (its marks are at `marks`)
+// below number `i`, plus one (0: none).
+uint below(uint marks, uint t, uint i) {
+    if (i == 0) return 0;
+    uint w = (i - 1) >> 5;
+    uint v = B4[marks + w] & (0xffffffffu >> (31 - ((i - 1) & 31)));
+    if (somes() > SOME) {
+        // (There is no room to say it of all of them.)
+        while (v == 0) {
+            if (w == 0) return 0;
+            w -= 1;
+            v = B4[marks + w];
+        }
+    }
+    if (v == 0) {
+        uint z = t * somes();
+        uint a = w >> 5;
+        uint m = g_some[z + a] & ((1u << (w & 31)) - 1);
+        while (m == 0) {
+            if (a == 0) return 0;
+            a -= 1;
+            m = g_some[z + a];
+        }
+        w = a * 32 + uint(firstbithigh(m));
+        v = B4[marks + w];
+    }
+    return w * 32 + uint(firstbithigh(v)) + 1;
+}
+
 static const uint LEVELS = DEEP + 1;
 static const uint LANES = GROUP;
-// Things drawn aside in one another that any painter keeps, shares of what lies
-// below, and fronts.
-static const uint MOST = 4;
 static const uint MANY = 100;
 static const uint UNKNOWN = 0xffffffffu;
 
-// Per thread, the scopes it is in, by how deep they are: which, and (from 16 on)
-// what is known of it.
-groupshared uint g_scopes[LANES * LEVELS];
+// The scopes a thread is in, by how deep they are: which, and (from 16 on) what
+// is known of it. (Its own: shared, they take twice as long on some cards.)
+static uint s_scopes[LEVELS];
 static const uint VOID = 1 << 16;     // nothing in it shows
 static const uint SHUT = 2 << 16;     // nothing more does: it is behind what was drawn
 static const uint OPENED = 4 << 16;   // a CLIP put a share of what is below it aside
 static const uint PUSHED = 8 << 16;   // it is drawn aside
 static const uint FADED = 16 << 16;   // that CLIP is how much of it shows
 static const uint FRONTED = 32 << 16; // it has the front it is a pair with
+static const uint FILLED = 64 << 16;  // and that has an alpha of 1 in all of the tile
 
 // And, for each scope whose first step it wrote, the innermost last: where that
 // is (times two, and one when nothing was laid before it in the one it is in),
 // and the sum before it.
-groupshared uint g_starts[LANES * LEVELS];
-groupshared uint2 g_before[LANES * LEVELS];
+static uint s_starts[LEVELS];
+static uint2 s_before[LEVELS];
 
 // What moves here starts below this item (0: it does not show), in the scope
 // that holds it all, so many of whose outer ones have a share aside. (Per tile,
@@ -52,10 +120,10 @@ groupshared uint g_count[LANES];
 // What the painter needs that all of them add up to, and where they blended.
 groupshared uint g_needs[SLOTS];
 groupshared uint g_mixed[SLOTS];
+groupshared uint g_added[SLOTS];
 groupshared uint g_high[SLOTS];
 
 struct Lane {
-    uint li;
     uint row;      // of tiles, in the band
     int2 tile;
     uint s;        // the sample
@@ -74,17 +142,19 @@ struct Lane {
     uint pushed;   // what is drawn aside, one in another
     uint fronts;   // fronts of pairs whose rest is still to come
     // For each of what is drawn aside, and for what isn't: whether something was
-    // blended there with what lies below (a bit), and how many things are drawn
-    // aside in it, one in another (four bits).
+    // multiplied there with what lies below (a bit), whether its alpha may be
+    // more than 1 (the same), and how many things are drawn aside in it, one in
+    // another (four bits).
     uint mixed;
-    uint2 high;
-    uint begun;    // how many scopes `g_starts` has
+    uint added;
+    uint high[LEVELS / 8 + 1];
+    uint begun;    // how many scopes `s_starts` has
     uint needs;    // what its painter has to do
 };
 
 // Where the steps of the scope it is in start, or (1) of the one around that.
 uint start(Lane l, uint n) {
-    return l.begun > n ? g_starts[l.li * LEVELS + l.begun - 1 - n] : UNKNOWN;
+    return l.begun > n ? s_starts[l.begun - 1 - n] : UNKNOWN;
 }
 
 uint2 mixed(uint2 h, uint v) {
@@ -131,9 +201,9 @@ void put_one(inout Lane l, uint4 w, uint own) {
 
 void put_one(inout Lane l, uint4 w) { put_one(l, w, w.y); }
 
-uint mode(Lane l, uint d) { return g_scopes[l.li * LEVELS + d]; }
+uint mode(Lane l, uint d) { return s_scopes[d]; }
 
-void know(Lane l, uint d, uint v) { g_scopes[l.li * LEVELS + d] |= v; }
+void know(Lane l, uint d, uint v) { s_scopes[d] |= v; }
 
 // What lies below in the scope at depth `d` shows less.
 void clip(inout Lane l, uint d, uint4 w, uint own) {
@@ -141,7 +211,7 @@ void clip(inout Lane l, uint d, uint4 w, uint own) {
         w.x |= OPEN;
         know(l, d, OPENED);
         l.clips += 1;
-        l.needs |= many(l.clips, SHARES, MOST);
+        l.needs |= many(l.clips, SHARES);
     }
     room(l, 1);
     write(l, w, own);
@@ -160,9 +230,8 @@ void hide(inout Lane l, uint d) {
 // The next step is the first one of a scope.
 void begin(inout Lane l) {
     room(l, 1);
-    uint k = l.li * LEVELS + l.begun;
-    g_starts[k] = l.at * 2 + (l.since == 0 ? 1 : 0);
-    g_before[k] = l.sum;
+    s_starts[l.begun] = l.at * 2 + (l.since == 0 ? 1 : 0);
+    s_before[l.begun] = l.sum;
     l.begun += 1;
 }
 
@@ -186,7 +255,7 @@ void put_whole(inout Lane l, uint4 w) {
 // As if it had never begun. (Where it did is known.)
 void undo(inout Lane l) {
     l.at = start(l, 0) >> 1;
-    l.sum = g_before[l.li * LEVELS + l.begun - 1];
+    l.sum = s_before[l.begun - 1];
 }
 
 // The step at `at` does nothing. (Others follow it.)
@@ -222,6 +291,13 @@ void instead(inout Lane l, uint by, float share) {
     }
 }
 
+// What it takes to keep so many things aside, or shares, or fronts.
+uint many(uint n, uint what) {
+    if (n > MOST[what / 4]) return TOO_MUCH;
+    if (n > OTHERS[what / 4]) return DEEPER | DEEPEST;
+    return n > (what == PAIRS ? 3 : 4) ? DEEPER : ((1u << n) - 1) << what;
+}
+
 // In what is drawn aside now (or isn't) there are `n` more, one in another.
 void raise(inout Lane l, uint n) {
     uint at = (l.pushed & 7) * 4;
@@ -234,22 +310,26 @@ uint raised(Lane l) { return l.high[l.pushed >> 3] >> (l.pushed & 7) * 4 & 15; }
 // What is laid is blended with what is below it, in the way `by`.
 void mix(inout Lane l, uint by) {
     l.needs |= BLENDS_IN;
-    // (One that adds to its alpha: that is no longer 1.)
-    if (by == 4) l.needs |= BLENDS_ALL;
-    l.mixed |= 1u << l.pushed;
+    if (by == 1) l.mixed |= 1u << l.pushed;
+    if (by == 4) l.added |= 1u << l.pushed;
 }
 
-// All that is blended in this one has gone by: whether what lies below it there
-// has an alpha of 1.
+// All that is multiplied with what lies below in this one has gone by: whether
+// that has an alpha of 1. (What a multiplied layer shows of its own goes by how
+// much of it has less, or more. Whatever else is blended is the same over
+// anything.)
 void blended(inout Lane l, uint known) {
-    if ((l.mixed >> l.pushed & 1) != 0 && (known & (SHUT | OPENED)) != SHUT) l.needs |= BLENDS_ALL;
-    l.mixed &= (1u << l.pushed) - 1;
+    uint here = 1u << l.pushed;
+    bool one = (known & (SHUT | OPENED)) == SHUT && (l.added & here) == 0;
+    if ((l.mixed & here) != 0 && !one) l.needs |= BLENDS_ALL;
+    l.mixed &= here - 1;
 }
 
 // What was drawn aside is over. `kept`: it still is.
 void popped(inout Lane l, bool kept) {
     uint n = raised(l) + (kept ? 1 : 0);
     l.high[l.pushed >> 3] &= (1u << (l.pushed & 7) * 4) - 1;
+    l.added &= (1u << l.pushed) - 1;
     l.pushed -= 1;
     raise(l, n);
 }
@@ -279,6 +359,32 @@ bool cuts(Lane l, uint o) {
     uint4 w = B8[l.last];
     uint other = LIT_SIDE | SHADE_SIDE | TEXTURE | PAINT;
     return (w.x & 15) == DRAW && (w.x & other) == 0 && w.z == 0x3c003c00 && w.w == 0x3c003c00;
+}
+
+// Whether function `by`, with its params at `f`, leaves an alpha of 1 as it is.
+bool keeps(uint by, uint f) {
+    if (by == 7) return false;
+    if (by != 2) return true;
+    // (Its fourth row: what alpha is made of.)
+    return ff(f + 15) == 0.0 && ff(f + 16) == 0.0 && ff(f + 17) == 0.0 && ff(f + 18) == 1.0 && ff(f + 19) == 0.0;
+}
+
+// Whether a pair has an alpha of 1 in all of the tile, by which of the two do:
+// its front, the rest.
+bool filled(uint by, uint f, bool front, bool rest) {
+    if (front && rest) {
+        uint how = uint(ff(f) + 0.5);
+        if (by == 0) return how == 0;
+        if (by == 1) return how != 1 && how != 3 && how != 4;
+        return true;
+    }
+    if (by == 1) {
+        uint how = uint(ff(f) + 0.5);
+        return rest ? how == 2 || how == 5 : front && how == 5;
+    }
+    if (by == 2) return rest || (front && ff(f + 1) == 1.0);
+    if (by == 3) return rest || (front && ff(f) == 1.0);
+    return false;
 }
 
 // Out of all scopes deeper than `to`. `last`: nothing is laid below them.
@@ -321,7 +427,7 @@ void leave(inout Lane l, uint to, bool last) {
                 over(l, true);
                 l.pushed -= 1;
                 l.since = l.since == 1 ? 0 : MANY;
-                g_scopes[l.li * LEVELS + d - 1] &= ~PUSHED;
+                s_scopes[d - 1] &= ~PUSHED;
                 if (w.y != ALL || (w.x & ~0xffffu) != OVER) {
                     clip(l, d - 1, uint4((w.x & 0xffffu << 16) | CLIP, w.yzw), cover);
                 }
@@ -337,9 +443,12 @@ void leave(inout Lane l, uint to, bool last) {
                 // follows is the rest.)
                 if (start(l, 0) != UNKNOWN) B8[start(l, 0) >> 1].y = l.at - 1;
                 l.since = 0;
+                if ((known & (SHUT | OPENED)) == SHUT) know(l, d - 1, FILLED);
+                bool more = (l.added >> l.pushed & 1) != 0;
                 popped(l, !one);
+                if (more) l.added |= 1u << l.pushed;
                 l.fronts += 1;
-                l.needs |= many(l.fronts, PAIRS, 3);
+                l.needs |= many(l.fronts, PAIRS);
                 know(l, d - 1, FRONTED);
             } else if (wants) {
                 know(l, d - 1, VOID);
@@ -360,7 +469,7 @@ void leave(inout Lane l, uint to, bool last) {
                     kept = false;
                 }
                 put_whole(l, uint4(x, f, space(l, o), 0));
-                fills = fills && by != 2 && by != 7;
+                fills = fills && keeps(by, f);
                 l.needs |= THINGS;
             } else if (what == BOTH) {
                 bool fronted = (known & FRONTED) != 0;
@@ -378,8 +487,8 @@ void leave(inout Lane l, uint to, bool last) {
                 }
                 put_whole(l, uint4(x, f, fronted ? 1 : 0, 0));
                 if (fronted) l.fronts -= 1;
-                fills = false;
-                l.needs |= many(1, PAIRS, 3);
+                fills = filled(by, f, (known & FILLED) != 0, fills);
+                l.needs |= many(1, PAIRS);
             } else {
                 // (Over nothing they all come to the same.)
                 by = what == BLEND && !last ? by : 0;
@@ -398,9 +507,11 @@ void leave(inout Lane l, uint to, bool last) {
                     put_whole(l, uint4(LAY | by << 13 | packHalf2x16(float2(ff(f), 0.0)) << 16, 0, 0, 0));
                 }
             }
+            bool more = (l.added >> l.pushed & 1) != 0;
             popped(l, kept);
             if (what == BLEND && by != 0) mix(l, by);
             if (fills) shut(l);
+            if (fills && more) l.added |= 1u << l.pushed;
         }
         if (what != MATTE) continue;
         if (!there) {
@@ -457,7 +568,7 @@ bool go(inout Lane l, uint to, uint next) {
             bool none = (kind & WANTS) != 0 && inner != FRONT && inner != MATTE;
             inner = kind & 127;
             if ((inner == FADE || inner == BLEND) && ff(factor(l, o)) == 0.0) none = true;
-            g_scopes[l.li * LEVELS + k] = x | (none ? VOID : 0);
+            s_scopes[k] = x | (none ? VOID : 0);
             x = fd(o + 1);
         }
         // (And all that is in it.)
@@ -468,6 +579,15 @@ bool go(inout Lane l, uint to, uint next) {
         l.scope = to;
     }
     return (mode(l, l.depth) & (VOID | SHUT)) == 0;
+}
+
+// How many items there are before the outermost scope it is in in which nothing
+// more shows, if there is one.
+uint before(Lane l) {
+    uint d = l.depth;
+    if ((mode(l, d) & (VOID | SHUT)) == 0) return UNKNOWN;
+    while (d > l.base && (mode(l, d - 1) & (VOID | SHUT)) != 0) d--;
+    return fd(scope_at(mode(l, d) & 0xffff) + 8);
 }
 
 // Writes the steps the scopes it is in start with.
@@ -491,7 +611,6 @@ void ready(inout Lane l) {
         begin(l);
         l.pushed += 1;
         know(l, d, PUSHED);
-        if (l.pushed >= LEVELS - 2) l.needs |= TOO_MUCH;
         put(l, uint4(PUSH, 0, 0, 0));
         l.since = 0;
     }
@@ -581,6 +700,18 @@ void want_all(uint edge, uint first, bool even_odd, int4 r) {
     }
 }
 
+// Whether picture `b` has an alpha of 1 in all of a tile that starts at its texel
+// `from`.
+bool opaque(uint b, int2 from, int2 size) {
+    if (any(from < 0) || any(from + TILE > size)) return false;
+    // (The corners first: most that isn't shows it there.)
+    for (int k = -4; k < TILE * TILE; k++) {
+        int2 p = k < 0 ? int2(-k & 1, -k >> 1 & 1) * (TILE - 1) : int2(k % TILE, k / TILE);
+        if (!(texel_of(b, from + p).a >= 1.0)) return false;
+    }
+    return true;
+}
+
 // Item `i`, below all it went through before.
 void lay(inout Lane l, uint i) {
     uint it = item(i);
@@ -651,6 +782,7 @@ void lay(inout Lane l, uint i) {
         if (lies) {
             uint x = THING | AS_IT_LIES << 8 | packHalf2x16(float2(ff(o), 0.0)) << 16;
             put_one(l, uint4(x, n, (uint(at.x) & 0xffff) | uint(at.y) << 16, uint(size.x) | uint(size.y) << 16));
+            if (ff(o) == 1.0 && opaque(n, l.tile * TILE + origin() - at, size)) shut(l);
             return;
         }
         put_one(l, uint4(THING | LOOKED_UP << 8 | OVER, it, flags, k));
@@ -709,7 +841,8 @@ uint list(uint tile, uint n) { return at_lists() + (tile * n_lists() + n) * CHUN
 [shader("compute")]
 [numthreads(GROUP, 1, 1)]
 void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
-    uint n = samples();
+    // (One sample is as what holds still.)
+    uint n = samples() > 1 ? samples() : 0;
     uint slots = uint(P[9]);
     // Which of its tiles this thread is for, and which of that one's it is;
     // the first one's place among all of them.
@@ -726,7 +859,6 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
     uint top = moving_scope();
     uint deep = fd(scope_at(top) + 2);
     Lane l;
-    l.li = li;
     l.row = gid.y;
     l.tile = int2(int(at_tile.x), int(gid.y + first_row()));
     l.s = 0;
@@ -743,18 +875,20 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
     l.pushed = 0;
     l.fronts = 0;
     l.mixed = 0;
-    l.high = uint2(0);
+    l.added = 0;
+    for (uint k = 0; k < LEVELS / 8 + 1; k++) l.high[k] = 0;
     l.begun = 0;
     l.needs = 0;
     uint i = 0;
     uint last = 0;
     bool first = used && me == 0;
-    g_scopes[li * LEVELS] = 0;
+    s_scopes[0] = 0;
     g_count[li] = 0;
     if (first) {
         g_from[t] = 0;
         g_needs[t] = 0;
         g_mixed[t] = 0;
+        g_added[t] = 0;
         g_high[t] = 0;
         i = below(marks, t, n_items());
         last = g_last[t];
@@ -783,7 +917,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
                 l.clips = g_clips[t];
                 l.pushed = g_pushed[t];
                 l.fronts = g_fronts[t];
-                g_scopes[li * LEVELS + deep] = top | g_open[t];
+                s_scopes[deep] = top | g_open[t];
                 // (A matte that has nothing at this sample still is one.)
                 uint next = inside_of(top, item(i - 1));
                 if (next != 0 && (fd(scope_at(next)) & 127) == MATTE) go(l, next, 0);
@@ -792,12 +926,12 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
         if (mine) {
             while (i > last && (l.needs & TOO_MUCH) == 0 && (mode(l, l.base) & (VOID | SHUT)) == 0) {
                 lay(l, i - 1);
-                i = below(marks, t, i - 1);
+                i = below(marks, t, min(i - 1, before(l)));
             }
         }
-        if (phase == 0 && first && i > g_first[t] && i <= g_last[t] && (l.needs & TOO_MUCH) == 0) {
+        if (phase == 0 && first && g_last[t] > 0 && i <= g_last[t] && (l.needs & TOO_MUCH) == 0) {
             // Into the scope of all that moves.
-            if ((mode(l, 0) & (VOID | SHUT)) == 0 && go(l, top, inside_of(top, item(i - 1)))) {
+            if (i > g_first[t] && (mode(l, 0) & (VOID | SHUT)) == 0 && go(l, top, inside_of(top, item(i - 1)))) {
                 ready(l);
                 if ((fd(scope_at(top) + 7) & MATTED) != 0) clip(l, deep, uint4(CLIP | WHOLE, ALL, 0, 0));
                 g_from[t] = i;
@@ -806,7 +940,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
                 g_pushed[t] = l.pushed;
                 g_fronts[t] = l.fronts;
             }
-            i = below(marks, t, g_first[t]);
+            i = min(i, below(marks, t, g_first[t]));
             last = 0;
         }
         if (phase == 1) {
@@ -816,6 +950,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
                 g_end[li] = l.at;
                 g_sum[li] = l.sum;
                 InterlockedOr(g_mixed[t], l.mixed);
+                InterlockedOr(g_added[t], l.added);
                 InterlockedMax(g_high[t], raised(l));
             }
             // (The tile's first thread writes where the others may have written
@@ -837,6 +972,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
             if (first && g_from[t] != 0) {
                 uint full = 1;
                 l.mixed |= g_mixed[t];
+                l.added |= g_added[t];
                 raise(l, g_high[t]);
                 if (g_count[k0 + 1] == n) {
                     full = g_full[k0 + 1];
@@ -872,7 +1008,7 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
     if (first) {
         leave(l, 0, true);
         blended(l, mode(l, 0));
-        l.needs |= many(raised(l), ASIDES, MOST);
+        l.needs |= many(raised(l), ASIDES);
     }
     InterlockedOr(g_needs[t], l.needs);
     GroupMemoryBarrierWithGroupSync();
@@ -880,13 +1016,15 @@ void ENTRY_POINT(uint3 gid: SV_GroupID, uint li: SV_GroupIndex) {
         B8[joined != 0 && l.at == list(tile, n + 1) ? joined : l.at] = uint4(STOP, 0, 0, 0);
         uint by = 0;
         while (by < REST && ((painters() >> by & 1) == 0 || (g_needs[t] & ~CAN[by]) != 0)) by++;
-        B8[tile] = uint4(head, by, g_needs[t], 0);
+        B8[tile] = uint4(head, by, 0, 0);
         give(by, tile);
         if (tile == 0) {
-            // Threadgroups are counted in one direction.
+            // Tiles are counted in one direction, the threadgroups it takes
+            // for each in the other.
             uint n = PAINTERS * n_runs();
             for (uint k = 0; k <= n; k++) {
-                B1[at_groups() + k * 3 + 1] = 1;
+                uint by = k / n_runs();
+                B1[at_groups() + k * 3 + 1] = by < REST ? int(PARTS[by]) : 1;
                 B1[at_groups() + k * 3 + 2] = 1;
             }
             InterlockedAdd(B1[at_groups() + n * 3], 1);

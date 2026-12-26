@@ -12,9 +12,9 @@
 // tile, from the top down, until nothing more shows, for every sample, and
 // writes down what is to be painted there, `canvas_masks` works out how much
 // of each texel the shapes in that cover, and `canvas_draw` paints it, the
-// average of the samples. Tiles with what that can't (layers blended with
-// those below them, say) are painted by `canvas_paint`, which looks at a
-// tile's items for each texel; so are soft pictures.
+// average of the samples. Tiles that need more than that keeps track of are
+// painted by `canvas_paint`, which looks at a tile's items for each texel; so
+// are soft pictures.
 //
 // A texel's coverage is the exact area of the shape in it, as the path
 // rasterizer works it out: the signed areas to the right of each edge, added
@@ -158,4 +158,27 @@ Ctx own_place(uint m, int2 pix) {
     c.pos = float2(ff(m) * p.x + ff(m + 2) * p.y + ff(m + 4), ff(m + 1) * p.x + ff(m + 3) * p.y + ff(m + 5));
     c.px = ff(m + 6);
     return c;
+}
+
+// A texel of picture `b`.
+float4 texel_of(uint b, int2 p) {
+    switch (b) {
+    case 0: return T0.Load(int3(p, 0));
+    case 1: return T1.Load(int3(p, 0));
+    case 2: return T2.Load(int3(p, 0));
+    case 3: return T3.Load(int3(p, 0));
+    case 4: return T4.Load(int3(p, 0));
+    case 5: return T5.Load(int3(p, 0));
+    case 6: return T6.Load(int3(p, 0));
+    case 7: return T7.Load(int3(p, 0));
+    case 8: return T8.Load(int3(p, 0));
+    case 9: return T9.Load(int3(p, 0));
+    case 10: return T10.Load(int3(p, 0));
+    case 11: return T11.Load(int3(p, 0));
+    case 12: return T12.Load(int3(p, 0));
+    case 13: return T13.Load(int3(p, 0));
+    case 14: return T14.Load(int3(p, 0));
+    case 15: return T15.Load(int3(p, 0));
+    default: return float4(0.0);
+    }
 }

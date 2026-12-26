@@ -770,6 +770,77 @@ fn the_deepest_scopes_match() {
     }
 }
 
+/// How many tiles of 16 by 16 texels `d` is painted in at `t`: by the steps
+/// worked out for each of them, and those left over that needed too much for
+/// that. Those take many times as long.
+fn painted(d: &Document, t: f64) -> [u32; 2] {
+    let mut r = renderer(true);
+    r.prepare(d).unwrap();
+    r.count_canvas_tiles().unwrap();
+    let (_, report) = r.render_rgba8(d, t).unwrap();
+    assert!(report.mb_samples > 1 && !report.by_layer);
+    r.canvas_tiles()
+}
+
+/// Tiles of a frame.
+const TILES: u32 = W.div_ceil(16) * H.div_ceil(16);
+
+/// However deep a film's layers are in one another, faded, changed, cut or
+/// blended as one: each tile is painted by its steps, and once. Leaving a few of
+/// them to a painter that goes through everything at each texel is enough to
+/// make a film several times slower, which no picture shows.
+#[test]
+fn scenes_deep_in_layers_are_painted_by_steps() {
+    let scope = |k: usize| match k % 4 {
+        0 => json!({"op": "opacity", "params": {"opacity": 0.96}}),
+        1 => json!({"op": "mask"}),
+        2 => json!({"op": "adjust", "params": {"exposure": 0.05}}),
+        _ => json!({"op": "mask", "params": {"mode": "luma"}}),
+    };
+    for n in [4, 6, 9, 13, 17, 21] {
+        let d = groups(n, |k| Some(scope(k)));
+        assert!(one_scene(&mut renderer(true), &d), "{n} deep");
+        assert_eq!(painted(&d, 0.5), [TILES, 0], "{n} deep");
+    }
+}
+
+/// Two versions of a scene, one fading into the other, behind a window they are
+/// both seen in.
+fn two_versions(deep: usize) -> Document {
+    let scope = |k: usize| match k % 3 {
+        0 => json!({"op": "opacity", "params": {"opacity": 0.96}}),
+        1 => json!({"op": "mask"}),
+        _ => json!({"op": "adjust", "params": {"exposure": -0.05}}),
+    };
+    let one = groups(deep, |k| Some(scope(k)));
+    let one: Value = serde_json::from_str(&one.to_json()).unwrap();
+    let mut nodes = one["nodes"].clone();
+    let day = one["output"].clone();
+    let fade = json!({"keys": [{"t": 0, "v": 0.2, "ease": "linear"}, {"t": 1, "v": 0.8}]});
+    nodes["night"] = json!({"op": "relight", "inputs": {"source": day}, "params": {"color": "#203060", "amount": 0.6}});
+    nodes["both"] = json!({"op": "mix", "inputs": {"a": day, "b": "night"}, "params": {"t": fade}});
+    nodes["pane"] = json!({"op": "path", "params": {"color": "#ffffff", "d": "M60 30L260 24L250 150L70 156Z"}});
+    nodes["seen"] = json!({"op": "mask", "inputs": {"source": "both", "matte": "pane"}});
+    nodes["glass"] = json!({"op": "blend", "inputs": {"fg": "seen", "bg": day}, "params": {"mode": "multiply"}});
+    doc(&nodes, "glass")
+}
+
+/// A scene shown in two versions at once, and seen through itself, is painted
+/// once and by its steps, and looks as it does layer by layer.
+#[test]
+fn a_scene_in_two_versions_is_painted_by_steps() {
+    for deep in [4, 9] {
+        let d = two_versions(deep);
+        assert!(one_scene(&mut renderer(true), &d), "{deep} deep");
+        assert_eq!(painted(&d, 0.5), [TILES, 0], "{deep} deep");
+        let (worst, off, _) = both(&d, 0.5, 4);
+        assert!(
+            worst <= 8 && off < 60,
+            "{deep} deep: worst {worst}, {off} off by more than 4"
+        );
+    }
+}
+
 /// The same frame drawn again is the same picture to the last bit, whatever the
 /// GPU does first. (Tiles share masks, as the light on a shape looks for its
 /// edges in the tiles around: where several asked for one at once, some got

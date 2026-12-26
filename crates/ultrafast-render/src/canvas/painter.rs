@@ -18,10 +18,12 @@ const TEXELS: usize = 1 << 20;
 const LARGE: usize = 64 << 20;
 /// Pictures of other groups a scene may show: a kernel's inputs.
 pub(super) const PICTURES: usize = 16;
-/// How deep scopes may be, and one. (Of each that is drawn aside, up to 16,
-/// canvas_tiles.slang counts what is drawn aside in it: `high`.)
-const DEEP: usize = MOST_SCOPES + 1;
-const _: () = assert!(DEEP <= 16);
+/// How deep scopes may be, and one, for the two of each kernel that keeps
+/// something of all that a tile or a texel is in: the second takes longer, and
+/// memory for each of the card's threads, so only scenes that deep get it.
+const LEVELS: [usize; 2] = [16, MOST_SCOPES + 1];
+// (canvas_tiles.slang has a bit for each in a word.)
+const _: () = assert!(LEVELS[0] < LEVELS[1] && LEVELS[1] <= 32);
 
 const BASE: &str = include_str!("../../shaders/canvas.slang");
 const PUT: &str = concat!(
@@ -72,26 +74,44 @@ static STEPS: LazyLock<String> = LazyLock::new(|| {
     let steps = include_str!("../../shaders/canvas_steps.slang");
     format!("#define PAINTERS {}\n{steps}", paint::PAINTERS)
 });
-/// Tiles that one threadgroup of `canvas_tiles` works on, at most: a thread for
-/// each sample of a tile, and one for what holds still there.
-const SLOTS: usize = 16;
-static TILES: LazyLock<String> = LazyLock::new(|| {
-    let marks = include_str!("../../shaders/canvas_marks.slang");
+/// Tiles that one threadgroup of `canvas_tiles` works on, at most, with a thread
+/// for each sample of a tile, and one for what holds still there. (More would
+/// find room, but hardly two tiles are alike, and threads that run together wait
+/// for each other.)
+const SLOTS: usize = 4;
+/// Words of which words of their marks have any.
+const SOME: usize = 128;
+const TILES_NAMES: [&str; 2] = ["canvas_tiles", "canvas_tiles_deep"];
+static TILES: LazyLock<[String; 2]> = LazyLock::new(|| LEVELS.map(tiles_code));
+fn tiles_code(deep: usize) -> String {
     let cover = include_str!("../../shaders/canvas_cover.slang");
     let state = include_str!("../../shaders/canvas_state.slang");
     let tiles = include_str!("../../shaders/canvas_tiles.slang");
-    let can = DRAWS.map(|d| d.can().to_string()).join(", ");
+    let each = |f: fn(Draw) -> u32| DRAWS.map(|d| f(d).to_string()).join(", ");
     format!(
-        "{BASE}\n#define GROUP 32\n#define SLOTS {SLOTS}\n#define DEEP {DEEP}\n{marks}{cover}{state}{}\n\
-         // What each of the others can do.\n\
-         static const uint CAN[REST] = {{ {can} }};\n{tiles}",
-        *STEPS
+        "{BASE}\n#define GROUP 32\n#define SLOTS {SLOTS}\n#define SOME {SOME}\n#define DEEP {deep}\n{cover}{state}{}\n\
+         // What each of the others can do, how many threadgroups of it paint a\n\
+         // tile, how much all but the last keep at most, and how much that one\n\
+         // does.\n\
+         static const uint CAN[REST] = {{ {} }};\n\
+         static const uint PARTS[REST] = {{ {} }};\n\
+         static const uint OTHERS[3] = {{ {} }};\n\
+         static const uint MOST[3] = {{ {} }};\n{tiles}",
+        *STEPS,
+        each(Draw::can),
+        each(|d| (TILE as u32 / d.side).pow(2)),
+        DEEPER.map(|n| n.to_string()).join(", "),
+        DEEPEST.map(|n| n.to_string()).join(", "),
     )
-});
+}
 static MASKS: LazyLock<String> = LazyLock::new(|| {
     let cover = include_str!("../../shaders/canvas_cover.slang");
     let masks = include_str!("../../shaders/canvas_masks.slang");
     format!("{BASE}{cover}{}{masks}", *STEPS)
+});
+static COUNT: LazyLock<String> = LazyLock::new(|| {
+    let count = include_str!("../../shaders/canvas_count.slang");
+    format!("{BASE}{}{count}", *STEPS)
 });
 const DRAW: &str = include_str!("../../shaders/canvas_draw.slang");
 
@@ -113,9 +133,16 @@ struct Draw {
     blends: bool,
     /// In any case.
     every: bool,
+    /// Texels a threadgroup paints, across and down: all of a tile's, or, where
+    /// what is kept of them is more than a threadgroup should share, a part's.
+    side: u32,
 }
 
-/// From the simplest on: a tile is painted by the first that can.
+/// From the simplest on: a tile is painted by the first that can. (Where more
+/// than one does all that a kind of film needs, that is for the time it takes:
+/// the less one keeps, the more of its threads a card runs at once. Tiles deep
+/// in layers have hundreds of steps, and one that keeps twice as much takes
+/// twice as long for each.)
 const DRAWS: [Draw; paint::PAINTERS - 1] = {
     const FLAT: Draw = Draw {
         name: "canvas_draw",
@@ -126,12 +153,19 @@ const DRAWS: [Draw; paint::PAINTERS - 1] = {
         things: false,
         blends: false,
         every: false,
+        side: TILE as u32,
     };
     const ONE: Draw = Draw {
         aside: 1,
         shares: 1,
         things: true,
         ..FLAT
+    };
+    const MIXED: Draw = Draw {
+        name: "canvas_draw_mixed",
+        samples: true,
+        blends: true,
+        ..ONE
     };
     [
         FLAT,
@@ -159,50 +193,74 @@ const DRAWS: [Draw; paint::PAINTERS - 1] = {
             fronts: 1,
             ..ONE
         },
-        Draw {
-            name: "canvas_draw_mixed",
-            samples: true,
-            blends: true,
-            ..ONE
-        },
+        MIXED,
         Draw {
             name: "canvas_draw_most",
             aside: 3,
             fronts: 2,
-            samples: true,
-            blends: true,
-            ..ONE
+            side: 8,
+            ..MIXED
         },
         Draw {
-            name: "canvas_draw_all",
+            name: "canvas_draw_more",
+            aside: 3,
+            shares: 3,
+            fronts: 2,
+            ..MIXED
+        },
+        Draw {
+            name: "canvas_draw_deep",
             aside: 4,
             shares: 4,
             fronts: 3,
-            samples: true,
-            blends: true,
+            side: 8,
+            ..MIXED
+        },
+        Draw {
+            name: "canvas_draw_deeper",
+            aside: DEEPER[0],
+            shares: DEEPER[1],
+            fronts: DEEPER[2],
+            side: 8,
+            ..MIXED
+        },
+        Draw {
+            name: "canvas_draw_all",
+            aside: DEEPEST[0],
+            shares: DEEPEST[1],
+            fronts: DEEPEST[2],
             every: true,
-            ..ONE
+            side: 8,
+            ..MIXED
         },
     ]
 };
+/// Things aside, shares and fronts that the last of them keeps, and that all
+/// others make do with.
+const DEEPEST: [u32; 3] = [14, 16, 15];
+const DEEPER: [u32; 3] = [6, 8, 8];
 
 impl Draw {
     /// What it can do, as canvas_steps.slang has it.
     fn can(self) -> u32 {
-        let many = |n: u32| (1 << n) - 1;
-        many(self.aside)
-            | many(self.shares) << 4
-            | many(self.fronts) << 8
+        let many = |n: u32, bits: u32| (1 << n.min(bits)) - 1;
+        let keeps = [self.aside, self.shares, self.fronts];
+        let more = |than: [u32; 3]| (0..3).any(|k| keeps[k] > than[k]) as u32;
+        many(self.aside, 4)
+            | many(self.shares, 4) << 4
+            | many(self.fronts, 3) << 8
             | (self.samples as u32) << 11
             | (self.things as u32) << 12
             | (self.blends as u32) << 13
             | (self.every as u32) << 14
+            | more([4, 4, 3]) << 15
+            | more(DEEPER) << 16
     }
 
     fn code(self, class: usize) -> String {
         let mut c = format!(
-            "#define CLASS {class}\n#define ASIDE {}\n#define SHARED {}\n#define FRONTS {}\n",
-            self.aside, self.shares, self.fronts
+            "#define CLASS {class}\n#define ACROSS {}\n#define ASIDE {}\n#define SHARED {}\n#define FRONTS {}\n",
+            self.side, self.aside, self.shares, self.fronts
         );
         for (on, name) in [
             (self.samples, "SAMPLED"),
@@ -219,22 +277,25 @@ impl Draw {
 }
 
 /// Each texel looks at its tile's items itself: those of all tiles, or
-/// (`left`) of those left by the painters that go by steps. Made of all that a
-/// scene may hold, however many scopes: one for every film, as it takes the
-/// longest to compile.
-static BY_TEXEL: LazyLock<[String; 2]> = LazyLock::new(|| {
+/// (`LEFT`) of those left by the painters that go by steps. Made of all that a
+/// scene may hold: the same for every film, as it takes the longest to compile.
+fn by_texel(left: bool, deep: usize) -> String {
     let marks = include_str!("../../shaders/canvas_marks.slang");
     let paint = include_str!("../../shaders/canvas_paint.slang");
-    let head = format!(
-        "#define SCOPED {DEEP}\n#define GROUP 256\n#define SLOTS 1\n{}{marks}",
+    let (left, steps) = match left {
+        true => ("#define LEFT 1\n", STEPS.as_str()),
+        false => ("", ""),
+    };
+    let of = LEVELS[deep];
+    format!(
+        "{left}#define SCOPED {of}\n#define GROUP 256\n#define SLOTS 1\n{}{marks}{steps}{paint}",
         *PAINT
-    );
-    [
-        format!("{head}{paint}"),
-        format!("#define LEFT 1\n{head}{}{paint}", *STEPS),
-    ]
-});
-const BY_TEXEL_NAMES: [&str; 2] = ["canvas_paint", "canvas_paint_left"];
+    )
+}
+const BY_TEXEL_NAMES: [[&str; 2]; 2] = [
+    ["canvas_paint", "canvas_paint_deep"],
+    ["canvas_paint_left", "canvas_paint_left_deep"],
+];
 /// What soft pictures are blurred from.
 static SHARP: LazyLock<String> = LazyLock::new(|| {
     let marks = include_str!("../../shaders/canvas_marks.slang");
@@ -244,13 +305,13 @@ static SHARP: LazyLock<String> = LazyLock::new(|| {
     format!("{BASE}#define GROUP 256\n#define SLOTS 1\n{WORDS}{textures}\n}}\n{cover}{marks}{sharp}")
 });
 
-/// The kernels canvases are drawn with, for compiling ahead.
-pub(crate) fn kernels() -> Vec<(String, String)> {
+/// The kernels canvases with so many scopes in one another are drawn with, for
+/// compiling ahead.
+pub(crate) fn kernels(scopes: usize) -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = [
         ("canvas_put", PUT),
         ("canvas_lines", CUT),
         ("canvas_rows", ROWS),
-        ("canvas_tiles", &TILES),
         ("canvas_masks", &MASKS),
         ("canvas_blur", BLUR),
         ("canvas_copy", COPY),
@@ -259,7 +320,11 @@ pub(crate) fn kernels() -> Vec<(String, String)> {
     ]
     .map(|(n, c)| (n.to_string(), c.to_string()))
     .into();
-    all.push((BY_TEXEL_NAMES[1].to_string(), BY_TEXEL[1].clone()));
+    // (Frames of a deep one may be less so.)
+    for k in 0..=(scopes >= LEVELS[0]) as usize {
+        all.push((TILES_NAMES[k].to_string(), TILES[k].clone()));
+        all.push((BY_TEXEL_NAMES[1][k].to_string(), by_texel(true, k)));
+    }
     all.extend(DRAWS.iter().enumerate().map(|(k, d)| (d.name.to_string(), d.code(k))));
     all
 }
@@ -288,7 +353,9 @@ fn takes(scene: &Scene) -> u32 {
         let (what, by) = (s.kind & 127, s.kind >> 8);
         let fades = matches!(what, paint::FADE | paint::BLEND) && by == 0 && !mixes[k];
         things |= what == paint::CHANGE;
-        let here = [!fades, fades || matted[k], what == paint::BOTH];
+        // (A pair may come to a shape that cuts out the rest, as a matte does.)
+        let cuts = what == paint::BOTH && by == paint::COMPOSITE;
+        let here = [!fades, fades || matted[k] || cuts, what == paint::BOTH];
         let outer = deep[s.parent as usize];
         deep[k] = [0, 1, 2].map(|n| outer[n] + here[n] as u32);
         most = [0, 1, 2].map(|n| most[n].max(deep[k][n]));
@@ -296,13 +363,14 @@ fn takes(scene: &Scene) -> u32 {
     let blended = mixes.contains(&true);
     let needs = Draw {
         name: "",
-        aside: most[0].min(4),
-        shares: most[1].min(4),
-        fronts: most[2].min(3),
+        aside: most[0],
+        shares: most[1],
+        fronts: most[2],
         samples: scene.samples > 1,
         things,
         blends: blended,
         every: blended,
+        side: 0,
     };
     // One is needed if none of those before it can do all that it can of that.
     let first = |of: u32| DRAWS.iter().position(|d| of & !d.can() == 0);
@@ -645,6 +713,8 @@ pub(crate) struct Ready {
     soft: bool,
     /// Which of the painters that go by steps it may take ([`takes`]).
     draws: u32,
+    /// Which of [`LEVELS`] its scopes need.
+    deep: usize,
     area: Area,
 }
 
@@ -663,6 +733,9 @@ pub(crate) struct Painter {
     /// No tile's steps are worked out first: each texel looks at its tile's
     /// items itself.
     pub plain: bool,
+    /// Where it adds up how many tiles each of [`DRAWS`] was given, and how many
+    /// were left ([`Self::count_tiles`]).
+    count: Option<Buffer>,
     lines: Option<Shelf>,
     /// Soft pictures: those with colors of their own, those that are one number
     /// a texel.
@@ -704,8 +777,27 @@ impl Painter {
             copies_most: self.copies_most,
             widest: self.widest,
             plain: self.plain,
+            count: self.count.take(),
             ..Default::default()
         };
+    }
+
+    /// From here on, adds up how many tiles each painter is given.
+    pub fn count_tiles(&mut self, device: &Device) -> Result<(), GpuError> {
+        let all = [0; paint::PAINTERS * 4];
+        self.count = Some(device.create_buffer(all.len(), Some(&all))?);
+        Ok(())
+    }
+
+    /// How many each was given since then: those of [`DRAWS`], from the simplest
+    /// on, and the one that is left the rest.
+    pub fn tiles(&self, device: &Device) -> Vec<u32> {
+        let Some(count) = &self.count else {
+            return Vec::new();
+        };
+        let bytes = device.read_buffer(count, count.len());
+        let each = bytes.chunks_exact(4);
+        each.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
     }
 
     /// GPU bytes held between frames.
@@ -780,6 +872,7 @@ impl Painter {
             copies: scene.copies.iter().copied().zip(copied).collect(),
             soft: false,
             draws,
+            deep: (scene.depth as usize >= LEVELS[0]) as usize,
             area,
         })
     }
@@ -891,7 +984,9 @@ impl Painter {
             DRAWS.len(),
             match ready.soft {
                 true => known("canvas_sharp", &|| SHARP.clone())?,
-                false => known(BY_TEXEL_NAMES[stepped as usize], &|| BY_TEXEL[stepped as usize].clone())?,
+                false => known(BY_TEXEL_NAMES[stepped as usize][ready.deep], &|| {
+                    by_texel(stepped, ready.deep)
+                })?,
             },
         ));
         let entries = room(gpu, &mut self.entries, band.entries)?;
@@ -951,14 +1046,15 @@ impl Painter {
         }
         if stepped {
             let tiles = [ready.area.size[0].div_ceil(TILE as u32), band.tile_rows as u32];
-            let tool = gpu.tool("canvas_tiles", &TILES)?;
-            // (As many as its threads are enough for, and the words of their
-            // marks that it keeps at hand.)
-            let slots = (32 / (count + 1)).min(16 / band.words.div_ceil(32)).clamp(1, SLOTS);
+            let tool = gpu.tool(TILES_NAMES[ready.deep], &TILES[ready.deep])?;
+            // (As many as its threads are enough for, and what it keeps of their
+            // marks. One sample is as what holds still.)
+            let threads = if count > 1 { count + 1 } else { 1 };
+            let slots = (32 / threads).min(SOME / band.words.div_ceil(32)).clamp(1, SLOTS);
             let mut p = paint.to_vec();
             p[9] = slots as f32;
             let grid = (tiles[0].div_ceil(slots as u32) * 32, tiles[1]);
-            list.dispatch_ex(&tool, gpu.placeholder, &[], &p, bind(grid, (32, 1), 9));
+            list.dispatch_ex(&tool, gpu.placeholder, tex, &p, bind(grid, (32, 1), 9));
             let tool = gpu.tool("canvas_masks", &MASKS)?;
             let counted = Some((&entries, band.groups + paint::PAINTERS * runs * 12));
             list.dispatch_ex(
@@ -971,13 +1067,31 @@ impl Painter {
                     ..bind((1, 1), (32, 1), 9)
                 },
             );
+            if let Some(count) = &self.count {
+                // (In place of the pieces.)
+                let buffers = [
+                    BufferBinding::Buffer(&entries),
+                    BufferBinding::Buffer(&ready.lines),
+                    BufferBinding::Buffer(count),
+                    BufferBinding::Buffer(&marks),
+                    BufferBinding::From(&ready.data, ready.at + band.at * 4),
+                ];
+                let b = Bindings {
+                    buffers: &buffers,
+                    grid: Some((1, 1)),
+                    threadgroup: Some((1, 1)),
+                    ..Default::default()
+                };
+                list.dispatch_ex(&gpu.tool("canvas_count", &COUNT)?, gpu.placeholder, &[], hdr, b);
+            }
         }
         let height = (ready.area.size[1] as i64 - band.first_row as i64 * TILE).min(band.tile_rows as i64 * TILE);
         let grid = (ready.area.size[0], height.max(1) as u32);
         let bound = if stepped { 9 } else { 7 };
         let softs = [&ready.softs[0], &ready.softs[1]];
-        let group = (TILE as u32, TILE as u32);
         for (n, (k, painter)) in painters.iter().enumerate() {
+            let side = DRAWS.get(*k).map_or(TILE as u32, |d| d.side);
+            let group = (side, side);
             if !stepped {
                 let b = Bindings {
                     more: &softs,
