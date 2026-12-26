@@ -680,11 +680,8 @@ fn a_frame_needs_little_more_for_more_large_layers() {
 }
 
 /// Large parts that hold still under a camera that moves over them (a wide
-/// blur keeps it off them): kept from frame to frame while there is room,
-/// given back as soon as nothing more reads them when there is none, and
-/// drawn the same either way.
-#[test]
-fn still_layers_are_kept_while_there_is_room() {
+/// blur keeps it off them).
+fn still_parts() -> Document {
     let mut n = json!({"bg": {"op": "solid", "params": {"color": "#182028"}}});
     let mut under = "bg".to_string();
     for f in 0..24 {
@@ -698,7 +695,15 @@ fn still_layers_are_kept_while_there_is_room() {
     }
     n["cam"] = json!({"op": "transform", "inputs": {"source": under}, "params": {"anchor": [0, 0],
         "position": {"keys": [{"t": 0, "v": [0, 0]}, {"t": 2, "v": [-200, -80]}]}}});
-    let d = doc(n, "cam", false);
+    doc(n, "cam", false)
+}
+
+/// Large parts that hold still are kept from frame to frame while there is
+/// room, given back as soon as nothing more reads them when there is none, and
+/// drawn the same either way.
+#[test]
+fn still_layers_are_kept_while_there_is_room() {
+    let d = still_parts();
     let run = |frugal: bool| {
         let mut r = Renderer::new(Device::new().unwrap()).unwrap();
         if frugal {
@@ -729,4 +734,34 @@ fn still_layers_are_kept_while_there_is_room() {
         let worst = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
         assert_eq!(worst, 0, "frame {k} differs by {worst}");
     }
+}
+
+/// Less of it is kept while the GPU is nearly full, whoever fills it, so that it
+/// doesn't run out for what may only make the next frame faster; and all of it
+/// again once there is room.
+#[test]
+fn still_layers_go_as_the_gpu_fills_up() {
+    let d = still_parts();
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let kept = |r: &mut Renderer, from: usize| {
+        let pictures: Vec<_> = (from..from + 3)
+            .map(|k| r.render_rgba8(&d, 0.5 + k as f64 / 30.0).unwrap().0)
+            .collect();
+        (r.raster_bytes(), pictures)
+    };
+    let (all, _) = kept(&mut r, 0);
+    // A sixteenth of the GPU is meant to stay free, and lacks half of that. (Their
+    // blurs are kept as well, so these alone need not make up for all of it.)
+    let total = 64 * all;
+    r.device().set_memory_limit(total);
+    let used = r.device().memory_state().used;
+    r.device().pretend_others(total - total / 16 + all / 2 - used);
+    let (few, full) = kept(&mut r, 3);
+    eprintln!("{} KiB kept, {} KiB as it fills up", all >> 10, few >> 10);
+    assert!(few <= all / 4 * 3, "{few} bytes of {all}");
+    r.device().pretend_others(0);
+    let (again, _) = kept(&mut r, 6);
+    assert_eq!(again, all);
+    let mut other = Renderer::new(Device::new().unwrap()).unwrap();
+    assert!(full == kept(&mut other, 3).1, "another picture");
 }

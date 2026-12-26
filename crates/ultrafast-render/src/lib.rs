@@ -87,7 +87,7 @@ pub use layouts::Layouts;
 use layouts::{Laid, Shots};
 use ops::ResourceInfo;
 use plan::{GroupKind, Plan, TexSource};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -674,12 +674,6 @@ struct Early {
     until: Vec<usize>,
     /// Per group: those whose `until` was this group when it was set.
     at: Vec<Vec<usize>>,
-    /// Bytes the groups' textures of their own hold now, and the most that
-    /// is kept for later frames: past it, what nothing more reads goes.
-    held: u64,
-    budget: u64,
-    /// The group being drawn, and what its own texture held before.
-    drawing: Option<(usize, u64)>,
     /// Per group: drawn again in this pass because what it shows changed,
     /// so the next frame draws it again too: what it holds is kept for
     /// nothing (the pool keeps the texture itself for the next frame).
@@ -699,21 +693,35 @@ fn own_bytes(raster: &[Option<Placed>], borrowed: &[bool], g: usize) -> u64 {
     }
 }
 
-impl Early {
-    /// Group `gi` is about to be drawn (after the last one is settled).
-    fn drawing(&mut self, gi: usize, raster: &[Option<Placed>], borrowed: &[bool]) {
-        self.settle(raster, borrowed);
-        self.drawing = Some((gi, own_bytes(raster, borrowed, gi)));
-    }
+/// What the groups of a frame keep for the next one though nothing more reads it
+/// in theirs.
+#[derive(Default)]
+struct Keeping {
+    groups: HashSet<usize>,
+    /// The bytes of all of it, and how many it may come to. (What a frame takes
+    /// besides doesn't count: a large scene draws more than that anew each time,
+    /// and has hundreds of small pictures that never change.)
+    bytes: u64,
+    most: u64,
+}
 
-    /// What the group drawn last holds now is counted.
-    fn settle(&mut self, raster: &[Option<Placed>], borrowed: &[bool]) {
-        if let Some((g, before)) = self.drawing.take() {
-            self.held = (self.held + own_bytes(raster, borrowed, g)).saturating_sub(before);
+impl Keeping {
+    /// Whether group `s` keeps the `bytes` it holds: while there is room.
+    fn keeps(&mut self, s: usize, bytes: u64) -> bool {
+        if self.groups.contains(&s) {
+            return true;
         }
+        let fits = self.bytes + bytes <= self.most;
+        if fits {
+            self.groups.insert(s);
+            self.bytes += bytes;
+        }
+        fits
     }
+}
 
-    fn of(plan: &Plan, out: usize, raster: &[Option<Placed>], borrowed: &[bool], budget: u64) -> Early {
+impl Early {
+    fn of(plan: &Plan, out: usize) -> Early {
         let ng = plan.groups.len();
         let mut until = vec![usize::MAX; ng];
         for (k, g) in plan.groups.iter().enumerate() {
@@ -738,9 +746,6 @@ impl Early {
         Early {
             until,
             at,
-            held: (0..raster.len()).map(|g| own_bytes(raster, borrowed, g)).sum(),
-            budget,
-            drawing: None,
             changes: vec![false; ng],
             shows: vec![None; ng],
             gone: vec![false; ng],
@@ -1064,6 +1069,8 @@ pub struct Renderer {
     mb_off: bool,
     /// Bytes of resident slot textures before unused ones are given back.
     slot_budget: u64,
+    /// What they keep from frame to frame of what they drew.
+    keeping: Keeping,
     /// What the program held as the last frame began, while a film is held to
     /// a limit of memory (see [`Renderer::room_near_limit`]).
     held_at: Option<u64>,
@@ -1311,6 +1318,10 @@ impl Renderer {
             memory_wait: std::time::Duration::ZERO,
             mb_off: false,
             slot_budget: 0,
+            keeping: Keeping {
+                most: u64::MAX,
+                ..Default::default()
+            },
             held_at: None,
             window: None,
             next_shots: false,
@@ -2652,6 +2663,16 @@ impl Renderer {
         let m = self.device.memory_state();
         let short = (m.total / 16).saturating_sub(m.free());
         let budget = self.slot_budget.min(held.saturating_sub(short));
+        // (No more than was kept while the GPU has little more room than that.)
+        let most = match short {
+            0 if m.free() > m.total / 8 => u64::MAX,
+            0 => self.keeping.most,
+            _ => self.keeping.bytes.saturating_sub(short),
+        };
+        self.keeping = Keeping {
+            most: most.min(self.slot_budget),
+            ..Default::default()
+        };
         if held <= budget {
             return;
         }
@@ -4648,7 +4669,7 @@ impl Renderer {
         }
         let content = bounds;
         let collect = self.mb_sample.is_some() && !self.mb_acc.is_empty();
-        let mut early = Early::of(plan, last, raster, borrowed, self.slot_budget);
+        let mut early = Early::of(plan, last);
         for (gi, g) in plan.groups.iter().enumerate() {
             // Motion blur: the group before, as its readers see it, joins
             // its average (before anything later can write its slot).
@@ -4657,7 +4678,6 @@ impl Renderer {
                 self.encoding = Some(gi - 1);
                 self.mb_collect(gi - 1, out, content[gi - 1], plan.groups[gi - 1].kind, doc, list)?;
             }
-            early.settle(raster, borrowed);
             if gi > 0 {
                 self.free_early(&mut early, gi - 1, plan, &live, last, raster, borrowed, drawn, cache);
             }
@@ -4665,7 +4685,6 @@ impl Renderer {
                 report.groups_skipped += 1;
                 continue;
             }
-            early.drawing(gi, raster, borrowed);
             self.encoding = Some(gi);
             content[gi] = ops::UNBOUNDED;
             // Resolve input textures (placed) and resource sizes.
@@ -5462,7 +5481,6 @@ impl Renderer {
             self.encoding = Some(gl - 1);
             self.mb_collect(gl - 1, out, content[gl - 1], plan.groups[gl - 1].kind, doc, list)?;
         }
-        early.settle(raster, borrowed);
         if gl > 0 {
             self.free_early(&mut early, gl - 1, plan, &live, last, raster, borrowed, drawn, cache);
         }
@@ -5491,15 +5509,6 @@ impl Renderer {
         }
         for s in std::mem::take(&mut early.at[k]) {
             let g = &plan.groups[s];
-            // Kept, while there is room, unless it is drawn anew each frame:
-            // a layer that changed, a blur or composite that isn't still.
-            let anew = match g.kind {
-                GroupKind::Raster | GroupKind::Canvas => early.changes[s] && !self.run_up,
-                _ => !g.is_static && self.ran[s],
-            };
-            if early.held <= early.budget && !anew {
-                continue;
-            }
             let crosses = self.mb_frame.as_ref().is_some_and(|f| f.crosses[s]);
             if early.until[s] != k
                 || s == out
@@ -5513,9 +5522,17 @@ impl Renderer {
             {
                 continue;
             }
+            // Kept, while there is room, unless it is drawn anew each frame:
+            // a layer that changed, a blur or composite that isn't still.
+            let anew = match g.kind {
+                GroupKind::Raster | GroupKind::Canvas => early.changes[s] && !self.run_up,
+                _ => !g.is_static && self.ran[s],
+            };
+            let bytes = own_bytes(raster, borrowed, s);
+            if !anew && self.keeping.keeps(s, bytes) {
+                continue;
+            }
             if let Some(p) = raster[s].take() {
-                let bytes = tex_bytes(p.tex.desc());
-                early.held = early.held.saturating_sub(bytes);
                 early.gone[s] = true;
                 self.freed.push((s, bytes));
                 self.pool.give_back_early(p.tex);

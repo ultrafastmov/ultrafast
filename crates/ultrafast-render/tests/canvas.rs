@@ -1193,20 +1193,28 @@ fn a_sheet_of_copies_is_not_drawn_again_as_a_camera_closes_in() {
     nodes["lit"] = json!({"op": "toon", "inputs": {"source": "cam"},
         "params": {"angle": -40, "lit_width": 3, "shade_width": 5}});
     let film = doc(&nodes, "lit");
-    let (mut r, mut anew) = (renderer(true), renderer(true));
-    anew.set_skip_redundant(false);
-    let mut kept = 0;
-    for k in 0..8 {
-        let t = 0.5 + k as f64 / 30.0;
-        let (drawn, report) = r.render_rgba8(&film, t).unwrap();
-        kept += usize::from(report.groups_cached > 0);
-        assert!(
-            drawn == anew.render_rgba8(&film, t).unwrap().0,
-            "frame {k} is another one"
+    // (What a frame takes besides doesn't count: the sheet is 128 KiB of the 900
+    // that its layers hold.)
+    for (budget, times) in [(None, 6), (Some(200 << 10), 6), (Some(100 << 10), 0)] {
+        let (mut r, mut anew) = (renderer(true), renderer(true));
+        budget.into_iter().for_each(|b| r.set_slot_budget(b));
+        anew.set_skip_redundant(false);
+        let mut kept = 0;
+        for k in 0..8 {
+            let t = 0.5 + k as f64 / 30.0;
+            let (drawn, report) = r.render_rgba8(&film, t).unwrap();
+            kept += usize::from(report.groups_cached > 0);
+            assert!(
+                drawn == anew.render_rgba8(&film, t).unwrap().0,
+                "frame {k} is another one"
+            );
+        }
+        assert!(canvases(&r) > 0);
+        assert_eq!(
+            kept, times,
+            "frames that took the sheet as it was, of 8 (budget {budget:?})"
         );
     }
-    assert!(canvases(&r) > 0);
-    assert_eq!(kept, 6, "frames that took the sheet as it was, of 8");
 }
 
 /// What is nowhere near the frame is left out of a canvas, without motion blur
@@ -2775,6 +2783,10 @@ fn scenes_put_together_at_random_do_not_depend_on_the_frames_before() {
         let (mut one, mut other) = (renderer(true), renderer(true));
         for r in [&mut one, &mut other] {
             r.set_canvas_plates(seed % 2 == 0);
+        }
+        // (Nor on whether there is room to keep anything.)
+        if seed % 3 == 0 {
+            other.set_slot_budget(0);
         }
         let (alone, _) = one.render_rgba8(&d, 0.5).unwrap();
         for before in [0.8, 0.2, 0.47] {
