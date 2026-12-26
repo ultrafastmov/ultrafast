@@ -4821,7 +4821,10 @@ impl Renderer {
                 Some(r) if g.kind == GroupKind::Fused && g.coarse.is_none() && gi != last => {
                     let r = match averaged {
                         true => self.mb_spots[gi].map_or(r, |b| intersect(r, b)),
-                        false => intersect(r, subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds)),
+                        false => {
+                            let b = subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds, &endless);
+                            intersect(r, b)
+                        }
                     };
                     Some(Region::on_grid(r, px))
                 }
@@ -4831,7 +4834,7 @@ impl Renderer {
                 // Within the frame: as much of it as it has content in, when
                 // that is much less than all.
                 None if may_draw_apart(g) && gi != last && !self.no_framed => {
-                    let b = subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds);
+                    let b = subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds, &endless);
                     let b = match self.needs.get(gi).copied().flatten() {
                         // (A still one is drawn once, wherever it is read.)
                         Some(n) if !g.is_static => intersect(b, n),
@@ -4850,6 +4853,10 @@ impl Renderer {
             self.scratch.clear();
             self.scratch.extend(header(doc, t, self.view));
             let mut run_headers: Vec<(usize, usize)> = Vec::new();
+            // Where its glows show anything, and its layers: the composite, where
+            // its params start, where its guard is.
+            let mut glows: HashMap<usize, ops::Rect> = HashMap::new();
+            let mut guards: Vec<(usize, usize, usize)> = Vec::new();
             for slot in &g.params {
                 match slot {
                     plan::ParamSlot::Node(ni) => {
@@ -4865,6 +4872,7 @@ impl Renderer {
                         // to frame (a shader that never reads time() still
                         // receives it).
                         let lt = if g.is_static { 0.0 } else { lt };
+                        let from = self.scratch.len();
                         ops::pack(
                             pn.def,
                             &pn.id,
@@ -4875,12 +4883,15 @@ impl Renderer {
                             &mut self.scratch,
                         )?;
                         self.hold_shader_clock(pn, &doc.nodes[&pn.id], g.is_static);
+                        if pn.def.func == "gradient_radial" {
+                            glows.insert(*ni, ops::shown(pn.def, &self.scratch[from..]));
+                        }
                         if pn.gated {
                             self.scratch.push(on as u8 as f32);
                         }
                         if ops::guarded(pn.def) {
-                            let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &res_info, &holds);
-                            self.scratch.extend(b.map(|v| v as f32));
+                            guards.push((*ni, from, self.scratch.len()));
+                            self.scratch.extend([0.0; 4]);
                         }
                         if let Some(tables) = &pn.tables {
                             self.scratch.extend_from_slice(tables);
@@ -4901,6 +4912,12 @@ impl Renderer {
                     }
                 }
             }
+            for (ni, from, at) in guards {
+                let pn = &plan.nodes[ni];
+                let glows = |n: usize| glows.get(&n).copied().filter(|_| linear(pn, &self.scratch[from..]));
+                let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &res_info, &holds, &glows);
+                self.scratch[at..at + 4].copy_from_slice(&b.map(|v| v as f32));
+            }
             for (r, at) in run_headers {
                 let run = &g.runs[r];
                 let start = self.scratch.len();
@@ -4913,7 +4930,7 @@ impl Renderer {
                     if !on {
                         continue;
                     }
-                    let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &res_info, &holds);
+                    let b = subtree_bounds(plan, g, pn.inputs[0], doc, when, &res_info, &holds, &endless);
                     if b[0] >= b[2] || b[1] >= b[3] {
                         continue;
                     }
@@ -4930,6 +4947,7 @@ impl Renderer {
                         &mut self.scratch,
                     )?;
                     self.hold_shader_clock(pn, &doc.nodes[&pn.id], g.is_static);
+                    let guard = self.scratch.len();
                     self.scratch.extend(b.map(|v| v as f32));
                     match layer {
                         codegen::LayerRef::Texture(binding) => {
@@ -4950,6 +4968,10 @@ impl Renderer {
                                 &mut self.scratch,
                             )?;
                             self.hold_shader_clock(gn, &doc.nodes[&gn.id], g.is_static);
+                            if linear(pn, &self.scratch[block + 1..]) {
+                                let b = intersect(b, ops::shown(gn.def, &self.scratch[guard + 4..]));
+                                self.scratch[guard..guard + 4].copy_from_slice(&b.map(|v| v as f32));
+                            }
                         }
                     }
                     self.scratch.resize(block + run.stride, 0.0);
@@ -4961,7 +4983,7 @@ impl Renderer {
             match g.kind {
                 GroupKind::Fused => {
                     content[gi] = intersect(
-                        subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds),
+                        subtree_bounds(plan, g, g.root, doc, when, &res_info, &holds, &endless),
                         region.map_or(frame_rect, |r| r.rect(px)),
                     )
                 }
@@ -6606,9 +6628,22 @@ fn u32_bytes(v: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
 }
 
+/// For [`subtree_bounds`] where a glow counts as without an end.
+pub(crate) fn endless(_: usize) -> Option<ops::Rect> {
+    None
+}
+
+/// Whether a composite (its params as packed) adds its layer to what is below
+/// as it is: where there is nothing of it, that stays the same to the last bit.
+fn linear(composite: &plan::PlanNode, params: &[f32]) -> bool {
+    params[composite.def.params - 1] == 0.0
+}
+
 /// Bounds of node `ni`'s output as seen inside group `g` (for guards).
 /// Nodes outside the group are textures: `of` says where the one it reads as
-/// its `i`-th shows anything.
+/// its `i`-th shows anything. `glows`: where a node that is a glow does
+/// ([`ops::shown`]).
+#[allow(clippy::too_many_arguments)]
 fn subtree_bounds(
     plan: &Plan,
     g: &plan::Group,
@@ -6617,6 +6652,7 @@ fn subtree_bounds(
     t: At,
     res_info: &HashMap<&str, ResourceInfo>,
     of: &dyn Fn(usize) -> ops::Rect,
+    glows: &dyn Fn(usize) -> Option<ops::Rect>,
 ) -> ops::Rect {
     if !plan.in_group(plan.group_of[g.root], ni) {
         let gs = plan.group_of[ni];
@@ -6629,14 +6665,14 @@ fn subtree_bounds(
     let heap: Vec<ops::Rect>;
     let ins: &[ops::Rect] = if pn.inputs.len() <= buf.len() {
         for (k, &c) in pn.inputs.iter().enumerate() {
-            buf[k] = subtree_bounds(plan, g, c, doc, t, res_info, of);
+            buf[k] = subtree_bounds(plan, g, c, doc, t, res_info, of, glows);
         }
         &buf[..pn.inputs.len()]
     } else {
         heap = pn
             .inputs
             .iter()
-            .map(|&c| subtree_bounds(plan, g, c, doc, t, res_info, of))
+            .map(|&c| subtree_bounds(plan, g, c, doc, t, res_info, of, glows))
             .collect();
         &heap
     };
@@ -6644,6 +6680,9 @@ fn subtree_bounds(
         return ops::passthrough(pn.def, ins.len())
             .map(|i| ins[i])
             .unwrap_or(ops::EMPTY);
+    }
+    if let Some(shown) = glows(ni) {
+        return shown;
     }
     let info = if ops::uses_resource(pn.def) {
         res_info.get(pn.variant.as_str()).copied()
@@ -6678,7 +6717,7 @@ fn passthrough_group(
     }
     if pn.def.name == "over" && pn.inputs.len() == 2 {
         let holds = |i: usize| holds(g, i, inputs, content);
-        let fg = subtree_bounds(plan, g, pn.inputs[0], doc, t, res_info, &holds);
+        let fg = subtree_bounds(plan, g, pn.inputs[0], doc, t, res_info, &holds, &endless);
         if fg[0] >= fg[2] || fg[1] >= fg[3] {
             return passthrough_group(plan, g, pn.inputs[1], doc, t, inputs, res_info, content);
         }

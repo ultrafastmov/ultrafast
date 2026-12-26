@@ -625,7 +625,7 @@ impl Renderer {
                 }
                 GroupKind::Fused => {
                     let none = HashMap::new();
-                    swept([0, 1, 2].map(|k| subtree_bounds(plan, gr, gr.root, doc, when(k), &none, &of)))
+                    swept([0, 1, 2].map(|k| subtree_bounds(plan, gr, gr.root, doc, when(k), &none, &of, &endless)))
                 }
                 _ => ops::UNBOUNDED,
             };

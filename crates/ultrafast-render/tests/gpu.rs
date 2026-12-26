@@ -650,6 +650,72 @@ fn looped_layer_stacks_render_like_unrolled_ones() {
     }
 }
 
+/// Glows over a background and one another, as a layer each or two in one,
+/// some moved and turned, added or shown for a while. `end`: the alpha past
+/// where they end.
+fn glows(end: f64) -> Document {
+    let mut nodes = serde_json::json!({
+        "bg": {"op": "gradient", "params": {"start": [0, 0], "end": [320, 180], "a": "#203050", "b": "#c0a080"}}});
+    let mut below = "bg".to_string();
+    for i in 0..18 {
+        let (x, y) = (15 + i % 6 * 57, 20 + i / 6 * 63);
+        let glow = |k: usize, r: f64| {
+            let c = [1.0, 0.8 - 0.1 * k as f64, 0.5, 0.7];
+            let last = [1.0, 1.0, 1.0, 1.0, end];
+            let stops: Vec<f64> = match (i + k) % 3 {
+                // Down to nothing at its very end, with a hard edge, before.
+                0 => [&[0.0], &c[..], &last[..]].concat(),
+                1 => [&[0.0], &c[..], &[0.8], &c[..], &[0.8], &last[1..], &last[..]].concat(),
+                _ => [&[0.0], &c[..], &[0.6], &last[1..], &last[..]].concat(),
+            };
+            let steps = [0, 0, 4][i % 3];
+            serde_json::json!({"op": "gradient", "params": {"kind": "radial", "center": [x, y], "radius": r,
+                "stops": stops, "steps": steps}})
+        };
+        nodes[&format!("g{i}")] = glow(0, 9.0 + 4.0 * i as f64);
+        let mut layer = format!("g{i}");
+        // (Six in a row that are nothing but glows, each for a while, go
+        // round a loop.)
+        if i < 6 {
+            nodes[&format!("h{i}")] = glow(1, 14.0);
+            nodes[&format!("two{i}")] =
+                serde_json::json!({"op": "over", "inputs": {"fg": format!("h{i}"), "bg": layer}});
+            nodes[&format!("put{i}")] = serde_json::json!({"op": "transform", "inputs": {"source": format!("two{i}")},
+                "params": {"anchor": [x, y], "position": [x + 7, y - 3], "rotation": 25 * i, "scale": [1.7, 0.6]}});
+            layer = format!("put{i}");
+        }
+        let (op, params) = match i % 4 {
+            2 if !(6..12).contains(&i) => ("blend", serde_json::json!({"mode": "add"})),
+            3 if i >= 12 => ("over", serde_json::json!({"space": "srgb"})),
+            _ => ("over", serde_json::json!({"opacity": 0.9})),
+        };
+        let id = format!("c{i}");
+        nodes[&id] = serde_json::json!({"op": op, "params": params, "inputs": {"fg": layer, "bg": below}});
+        if (6..12).contains(&i) {
+            nodes[&id]["timing"] = serde_json::json!({"in": 0.1, "out": 0.9});
+        }
+        below = id;
+    }
+    let d = serde_json::json!({"version": 1, "format": {"width": 320, "height": 180, "fps": 30, "duration": 1},
+        "output": below, "nodes": nodes});
+    Document::from_json(&d.to_string()).unwrap()
+}
+
+/// A glow is looked at only as far as it goes. That is all of it, to its very
+/// edge: next to nothing past it, which has no end, makes no difference.
+#[test]
+fn glows_laid_over_others_are_whole() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    r.set_wait_for_fused(true);
+    for t in [0.0, 0.5] {
+        let (ends, _) = r.render_rgba8(&glows(0.0), t).unwrap();
+        let (endless, _) = r.render_rgba8(&glows(1e-7), t).unwrap();
+        assert!(r.diagnostics().is_empty(), "{:?}", r.diagnostics());
+        let worst = ends.iter().zip(&endless).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(1), "t={t}: {worst:?}");
+    }
+}
+
 /// Text over nothing, then blurred by zero: transparent pixels carry no
 /// color (coverage a hair above zero once painted full color into them,
 /// seen as streaks by anything reading RGB alone).
