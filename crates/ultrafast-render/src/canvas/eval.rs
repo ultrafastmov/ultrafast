@@ -3389,10 +3389,13 @@ impl Build<'_> {
             // [`Look::color`].)
             let lt = if x.goes { look.local(m.clock, when.when()[s]) } else { t };
             let v = pack(lt, fades[s.min(fades.len() - 1)])?;
+            let r = match kind {
+                SHAPE => ops::bounds(op.def, &op.node, &look.fmt, lt, &[], None),
+                _ => ops::shown(op.def, &v[1..]),
+            };
+            bounds = ops::union(bounds, on_frame(r, &at));
             paints.extend(v);
             maps.extend(back_from(&at));
-            let r = ops::bounds(op.def, &op.node, &look.fmt, lt, &[], None);
-            bounds = ops::union(bounds, on_frame(r, &at));
         }
         let paint = self.scene.put_each(paints, n);
         let map = self.scene.put_each(maps, n);

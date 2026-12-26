@@ -832,6 +832,36 @@ pub fn bounds(def: &OpDef, node: &Node, fmt: &Format, t: f64, inputs: &[Rect], r
     }
 }
 
+/// Where a generator shows anything, `v` being its params as [`pack`] put
+/// them: a radial gradient whose last stops are clear, as a glow's are, ends
+/// with the first of those. (It is not in [`bounds`], as how far a layer without
+/// an end goes in a shutter is looked at all over the frame.)
+pub fn shown(def: &OpDef, v: &[f32]) -> Rect {
+    if def.func != "gradient_radial" {
+        return UNBOUNDED;
+    }
+    let n = (v[0].round() as usize).clamp(1, 8);
+    let at = |k: usize| v[6 + 5 * k];
+    let clear = |k: &usize| v[7 + 5 * k..11 + 5 * k] == [0.0; 4];
+    let end = match (0..n).rev().take_while(clear).last() {
+        Some(0) => return EMPTY,
+        // (All that is past the radius looks as it does there: where two stops
+        // meet, like the first of them.)
+        Some(k) if at(k) < 1.0 || at(k) == 1.0 && at(k) - at(k - 1) >= 1e-6 => at(k) as f64,
+        _ => return UNBOUNDED,
+    };
+    // Flat steps: the last of them is the last stop's.
+    let end = if v[46].round() >= 2.0 { 1.0 } else { end.max(0.0) };
+    let r = (v[4] as f64).max(1e-3) * end;
+    // (A little more: the GPU's numbers are coarser.)
+    let r = r * 1.0001 + 1.0;
+    let (x, y) = (v[2] as f64, v[3] as f64);
+    match (x + y + r).is_finite() {
+        true => [x - r, y - r, x + r, y + r],
+        false => UNBOUNDED,
+    }
+}
+
 /// `r` a little larger: all of it, or nothing, stays that.
 fn grown(r: Rect, x: f64, y: f64) -> Rect {
     match r[0] >= r[2] || r[1] >= r[3] || r[0] <= -1e8 {
@@ -1407,6 +1437,48 @@ mod tests {
         let m = homography(&square, &[[1e300, 0.0], [1e308, -1e308], [1e308, 1e308], [nan, 1e308]]);
         assert!(m.is_none_or(|m| m.iter().any(|v| !v.is_finite())));
         assert!(homography(&square, &square).is_some_and(|m| m.iter().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn a_glow_ends_where_it_is_clear() {
+        let of = |params: &str| {
+            let node: Node = serde_json::from_str(&format!(
+                r#"{{"op":"gradient","params":{{"center":[100,50],{params}}}}}"#
+            ))
+            .unwrap();
+            let def = resolve("g", &node).unwrap();
+            let fmt: Format = serde_json::from_str(r#"{"width":640,"height":360,"fps":30,"duration":1}"#).unwrap();
+            let mut v = Vec::new();
+            pack(def, "g", &node, &fmt, 0.0, None, &mut v).unwrap();
+            shown(def, &v)
+        };
+        let radial = |stops: &str| of(&format!(r#""kind":"radial","radius":40,"stops":"{stops}""#));
+        // So far from its center, or a little more.
+        let far = |r: Rect, end: f64| {
+            let sides = [100.0 - r[0], 50.0 - r[1], r[2] - 100.0, r[3] - 50.0];
+            sides.iter().all(|s| (end..end + 2.0).contains(s))
+        };
+        assert!(far(radial("0:#fff, 0.5:#ffffff80, 1:#ffffff00"), 40.0));
+        assert!(far(radial("0:#fff, 0.6:#ffffff00, 1:#ffffff00"), 24.0));
+        assert!(far(radial("0:#fff, 0.5:#fff, 0.5:#ffffff00"), 20.0));
+        // (Its last flat step begins short of that, and is clear.)
+        assert!(far(
+            of(r#""kind":"radial","radius":40,"steps":4,"stops":"0:#fff, 0.5:#ffffff00, 1:#ffffff00""#),
+            40.0
+        ));
+        let nothing = radial("0:#ffffff00, 1:#ffffff00");
+        assert!(nothing[0] > nothing[2]);
+        for all_over in [
+            "0:#fff, 1:#000",
+            "0:#ffffff00, 1:#fff",
+            // Past the radius it is as at it: white.
+            "0:#fff, 1:#fff, 1:#ffffff00",
+            "0:#fff, 1.5:#ffffff00",
+        ] {
+            assert_eq!(radial(all_over), UNBOUNDED, "{all_over}");
+        }
+        assert_eq!(of(r#""kind":"linear","stops":"0:#fff, 1:#ffffff00""#), UNBOUNDED);
+        assert_eq!(of(r#""kind":"conic","stops":"0:#fff, 1:#ffffff00""#), UNBOUNDED);
     }
 
     #[test]

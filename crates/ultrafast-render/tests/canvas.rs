@@ -955,6 +955,60 @@ fn the_rim_of_a_glow_shows() {
     }
 }
 
+/// Glows that go somewhere, stretched and turned, over shapes and one another.
+/// `end`: the alpha past where they end.
+fn glows(end: f64) -> Document {
+    let mut d = Dice(23);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..30 {
+        let stops = match i % 4 {
+            0 => json!([0, 1, 0.8, 0.5, 1, 1, 1, 0.8, 0.5, end]),
+            // One with a hard edge,
+            1 => json!([
+                0, 0.5, 0.8, 1, 0.8, 0.6, 0.5, 0.8, 1, 0.8, 0.6, 0.5, 0.8, 1, end, 1, 0.5, 0.8, 1, end
+            ]),
+            2 => json!([0, 1, 1, 1, 1, 0.4, 1, 0.5, 0.5, 0.9, 0.7, 1, 0.5, 0.5, end]),
+            // and one that has no end.
+            _ if i == 15 => json!([0, 0.2, 0.6, 0.4, 0.3, 1, 0.2, 0.6, 0.4, 0.3, 1, 0.2, 0.6, 0.4, end]),
+            _ => json!([0, 0.6, 0.4, 1, 0.6, 1, 0.9, 0.4, 1, end]),
+        };
+        let (steps, space) = ([0, 0, 0, 5, 2][i % 5], ["linear", "srgb"][i % 2]);
+        let (glow, put, shape) = (format!("glow{i}"), format!("put{i}"), format!("shape{i}"));
+        nodes[&glow] = json!({"op": "gradient", "params": {"kind": "radial", "stops": stops, "radius": d.of(6.0, 70.0),
+            "center": [d.of(-20.0, 20.0), d.of(-20.0, 20.0)], "steps": steps, "space": space}});
+        let (x, y) = (d.of(-20.0, W as f64 + 20.0), d.of(-20.0, H as f64 + 20.0));
+        let to = [x + d.of(-60.0, 60.0), y + d.of(-60.0, 60.0)];
+        let turn = d.of(0.0, 180.0) * (i / 4 % 2) as f64;
+        nodes[&put] = json!({"op": "transform", "inputs": {"source": glow}, "params": {"anchor": [0, 0],
+            "rotation": turn, "scale": [d.of(0.2, 2.0), d.of(0.2, 2.0)],
+            "position": {"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": to}]}}});
+        nodes[&shape] = json!({"op": "path", "params": {"color": color(&mut d), "d": polygon(&mut d, 5, x, y, 9.0)}});
+        layers.extend([put, shape]);
+    }
+    let out = pile(&mut nodes, &layers);
+    doc(&nodes, &out)
+}
+
+/// A glow is looked at only as far as it goes. That is all of it, to its very
+/// edge: next to nothing past it, which has no end, makes no difference.
+#[test]
+fn glows_are_whole() {
+    let draw = |end: f64, blurs: bool, t: f64| {
+        let mut film = glows(end);
+        film.format.motion_blur = film.format.motion_blur.filter(|_| blurs);
+        let mut r = renderer(true);
+        let (picture, report) = r.render_rgba8(&film, t).unwrap();
+        assert!(canvases(&r) > 0 && (report.mb_samples > 1) == blurs);
+        picture
+    };
+    for (blurs, t) in [(true, 0.2), (true, 0.7), (false, 0.2), (false, 0.7)] {
+        let (ends, endless) = (draw(0.0, blurs, t), draw(1e-7, blurs, t));
+        let worst = ends.iter().zip(&endless).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(1), "t={t}, blur {blurs}: {worst:?}");
+    }
+}
+
 /// Blurred shapes that are too many to be kept at once are drawn a blur step at
 /// a time, and coarser where a step alone has too many.
 #[test]
