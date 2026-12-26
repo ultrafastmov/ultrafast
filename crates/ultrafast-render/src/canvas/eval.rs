@@ -1808,7 +1808,10 @@ impl Outline {
         let cut = self.lines(&path, level, shape)?;
         let mut kept = self.kept.lock().unwrap();
         // (It is cut again only if it has curves.)
-        kept.path = (!cut.lines.straight).then_some((key, self.strike(level), path));
+        if !cut.lines.straight {
+            let most = if self.still { 1 } else { PATHS };
+            kept.path((key, self.strike(level), path), most);
+        }
         // Of one, the sizes it was seen at last (by all who draw), or its last
         // outlines.
         let most = if self.still { 24 } else { 4 };
@@ -1829,10 +1832,7 @@ impl Outline {
         shape: &NodeId,
     ) -> Result<Arc<BezPath>, RenderError> {
         let strike = self.strike(level);
-        let last = match &self.kept.lock().unwrap().path {
-            Some((k, s, p)) if *k == key && *s == strike => Some(p.clone()),
-            _ => None,
-        };
+        let last = self.kept.lock().unwrap().path_of(key, strike);
         let path = match last.or_else(|| self.glyphs.clone()) {
             Some(p) => p,
             None => Arc::new(
@@ -1860,7 +1860,7 @@ impl Outline {
 
     /// Its outlines `keys` at the shutter's start, its middle and end, its times
     /// `t`: of the same lines, if they can be.
-    fn bent(
+    pub(super) fn bent(
         &self,
         keys: [u64; 3],
         level: i32,
@@ -1868,8 +1868,11 @@ impl Outline {
         fmt: &ultrafast_graph::Format,
         shape: &NodeId,
     ) -> Result<Arc<Bent>, RenderError> {
-        let last = |b: &&(([u64; 3], i32), Arc<Bent>)| b.0 == (keys, level);
-        if let Some(b) = self.kept.lock().unwrap().bent.iter().find(last) {
+        // (One without curves is the same at every level.)
+        let made = |((k, at), b): &&(([u64; 3], i32), Arc<Bent>)| {
+            *k == keys && (*at == level || self.strike(*at) == self.strike(level) && b.is_for(level))
+        };
+        if let Some(b) = self.kept.lock().unwrap().bent.iter().find(made) {
             return Ok(b.1.clone());
         }
         let of = |k: usize| self.path(keys[k], level, t[k], fmt, shape);
@@ -1901,7 +1904,47 @@ impl Outline {
             kept.bent.remove(0);
         }
         kept.bent.push(((keys, level), bent.clone()));
+        if bent.cuts.iter().any(|c| !c.lines.straight) {
+            let strike = self.strike(level);
+            for (key, path) in keys.into_iter().zip(paths) {
+                kept.path((key, strike, path), PATHS);
+            }
+        }
         Ok(bent)
+    }
+}
+
+/// So many paths of an outline that changes are kept: those of a frame, for as
+/// many as draw the film at a time.
+const PATHS: usize = 3 * 8;
+
+impl Kept {
+    /// Its path `key`, for a half octave of sizes, if that is kept.
+    fn path_of(&self, key: u64, strike: i32) -> Option<Arc<BezPath>> {
+        let of = |p: &&(u64, i32, Arc<BezPath>)| (p.0, p.1) == (key, strike);
+        self.paths.iter().rev().find(of).map(|p| p.2.clone())
+    }
+
+    /// Keeps a path, and `most` of them.
+    fn path(&mut self, new: (u64, i32, Arc<BezPath>), most: usize) {
+        if self.path_of(new.0, new.1).is_none() {
+            let over = (self.paths.len() + 1).saturating_sub(most);
+            self.paths.drain(..over);
+            self.paths.push(new);
+        }
+    }
+}
+
+impl Bent {
+    /// Whether its lines, which were cut for another size, are those of `level`
+    /// too: it has no curves, and none are kept exactly that needn't be, or
+    /// other than they should.
+    fn is_for(&self, level: i32) -> bool {
+        self.cuts.iter().all(|c| {
+            let l = &c.lines;
+            let far = (l.half[0] + l.half[1]) * 2.0 * cuts::level_scale(level) > cuts::EXACT;
+            l.straight && level <= l.top && far != l.exact.is_empty()
+        })
     }
 }
 

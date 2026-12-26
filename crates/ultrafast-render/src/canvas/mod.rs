@@ -360,8 +360,9 @@ pub(crate) struct Outline {
 
 #[derive(Debug, Default)]
 struct Kept {
-    /// Its path last made: which it is, for which half octave of sizes.
-    path: Option<(u64, i32, Arc<BezPath>)>,
+    /// Its paths last made, of those with curves: which it is, for which half
+    /// octave of sizes.
+    paths: Vec<(u64, i32, Arc<BezPath>)>,
     /// Cuts of it: which it is, level.
     cuts: Vec<(u64, i32, Arc<Cut>)>,
     /// How it last changed while the shutter was open: which it was at its
@@ -1301,6 +1302,9 @@ struct Making {
     added: Vec<(NodeId, Node, Option<NodeId>)>,
     /// Where shapes are drawn that no light falls on.
     unlit: Vec<Unlit>,
+    /// The outlines that change, by node: canvases that show the same thing (a
+    /// figure, and the shadow it casts) cut them once.
+    change: HashMap<usize, Arc<Outline>>,
 }
 
 /// Where a shape is drawn that no light falls on.
@@ -1923,12 +1927,17 @@ impl Maker<'_> {
             let textured = texture::on(&n);
             let moves = animates(id, &n);
             let even_odd = ops::text(&n, "fill_rule") == Some("evenodd");
-            m.still &= !geom::outline_changes(&n);
+            let changes = geom::outline_changes(&n);
+            m.still &= !changes;
             let n = Arc::new(n);
+            let outline = match changes {
+                true => m.plan.change.entry(i).or_insert_with(|| outline(&n)).clone(),
+                false => outline(&n),
+            };
             m.canvas.shapes.push(Shape {
                 id: id.clone(),
                 clock,
-                outline: outline(&n),
+                outline,
                 place,
                 still,
                 moves,
@@ -2128,6 +2137,77 @@ mod tests {
             let near = |a: f64, b: f64| a == b || (a - b).abs() < 0.01;
             assert!(near(shows.0, from) && near(shows.1, to), "{name}: {shows:?}");
             assert!(shows.0 <= from && shows.1 >= to, "{name}: {shows:?}");
+        }
+    }
+
+    /// Shapes that change, and their shadow, soft and half as high: canvases that
+    /// show the same outlines cut them once.
+    #[test]
+    fn canvases_share_outlines_that_change() {
+        let mut nodes = json!({"none": {"op": "solid", "params": {"color": "#00000000"}}});
+        let mut below = "none".to_string();
+        for i in 0..FEWEST {
+            let (from, to) = (format!("M{i} 0h9v5z"), format!("M{i} 0h9v50z"));
+            nodes[format!("s{i}")] = json!({"op": "path", "params": {"d": from, "to": to, "morph": {"expr": "t"}}});
+            nodes[format!("o{i}")] = json!({"op": "over", "inputs": {"fg": format!("s{i}"), "bg": below}});
+            below = format!("o{i}");
+        }
+        nodes["lying"] = json!({"op": "transform", "inputs": {"source": below}, "params": {"scale": [1, 0.5]}});
+        nodes["shade"] = json!({"op": "blur", "inputs": {"source": "lying"}, "params": {"radius": 3}});
+        nodes["all"] = json!({"op": "over", "inputs": {"fg": below, "bg": "shade"}});
+        let doc = json!({"version": 1, "output": "all", "nodes": nodes,
+            "format": {"width": 320, "height": 180, "fps": 30, "duration": 1, "motion_blur": {"samples": 4, "shutter": 0.5}}});
+        let mut flat = Document::from_json(&doc.to_string()).unwrap().flatten().unwrap();
+        let canvases = take(&mut flat, &mut geom::Fonts::new(), Path::new("."));
+        let [a, b] = &canvases[..] else {
+            panic!("{}", canvases.len())
+        };
+        assert!(a.shapes.len() >= FEWEST && b.shapes.len() >= FEWEST);
+        for shape in &a.shapes {
+            let same = b.shapes.iter().find(|s| s.id == shape.id).unwrap();
+            assert!(!shape.outline.still && Arc::ptr_eq(&shape.outline, &same.outline));
+        }
+    }
+
+    /// What is known of an outline that was cut for one size is what it is cut
+    /// into for another.
+    #[test]
+    fn an_outline_that_changes_is_the_same_whatever_size_it_was_cut_for_before() {
+        let node = |params: serde_json::Value| {
+            let n: Node = serde_json::from_value(json!({"op": "path", "params": params})).unwrap();
+            Arc::new(n)
+        };
+        // (A hem over legs, in lines; curves; a stroke; and one so long that its
+        // lines are kept exactly from some size on.)
+        let legs = |a: f64| json!([0, 0, 70, a, a / 2.0, -a, 0, 0, 20, 10, 0, 1, 90, 1, 0, 10]);
+        let hangs = json!({"d": "M-20 -10L20 -10L24 100L-24 100Z",
+            "drape": {"keys": [{"t": 0, "v": legs(0.0)}, {"t": 1, "v": legs(1.0)}]}});
+        let round = json!({"d": "M0 0Q50 90 100 0T200 0Z", "to": "M0 0Q50 20 100 0T200 9Z", "morph": {"expr": "t"}});
+        let line = json!({"d": "M0 0Q50 90 100 0", "to": "M0 0Q50 20 100 0", "morph": {"expr": "t"},
+            "stroke": [1, 0, 0, 1], "stroke_width": 3});
+        let long = json!({"d": "M0 0L9000 0L0 9000Z", "to": "M0 0L9000 50L0 9000Z", "morph": {"expr": "t"}});
+        let fmt: ultrafast_graph::Format =
+            serde_json::from_value(json!({"width": 320, "height": 180, "fps": 30, "duration": 1})).unwrap();
+        let t = [0.2, 0.3, 0.45];
+        for (name, params) in [("hangs", hangs), ("round", round), ("line", line), ("long", long)] {
+            let n = node(params);
+            let keys = t.map(|t| geom::outline_key(&n, t));
+            assert!(geom::outline_changes(&n) && keys[0] != keys[1], "{name}");
+            let id = NodeId::from(name);
+            let (known, levels) = (outline(&n), [0, 7, 64, 200, 500, 300, 1]);
+            for level in levels {
+                let is = known.bent(keys, level, t, &fmt, &id).unwrap();
+                let alone = outline(&n).bent(keys, level, t, &fmt, &id).unwrap();
+                assert_eq!((is.alike, is.goes), (alone.alike, alone.goes), "{name} at {level}");
+                for (a, b) in is.cuts.iter().zip(&alone.cuts) {
+                    let of = |c: &cuts::Cut| format!("{:?} {:?} {}", c.lines, c.size, c.turned);
+                    assert_eq!(of(a), of(b), "{name} at {level}");
+                }
+            }
+            // (One in lines was cut twice at the most: with and without them as
+            // they are.)
+            let made = known.kept.lock().unwrap().bent.len();
+            assert_eq!(made <= 2, name == "hangs" || name == "long", "{name}: {made}");
         }
     }
 
