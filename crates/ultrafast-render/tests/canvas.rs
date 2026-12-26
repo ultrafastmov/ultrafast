@@ -1181,6 +1181,41 @@ fn a_lit_blur_from_past_the_frame_matches() {
     assert!(worst <= 4 && off < 40, "worst {worst}, {off} off by more than 2");
 }
 
+/// The light on a shape goes by where its edge is, also where a mask, or
+/// another shape it is seen in, lets only a part of it through that is nowhere
+/// near.
+#[test]
+fn a_light_looks_past_what_a_mask_shows() {
+    let sway = |x: f64, y: f64| json!({"keys": [{"t": 0, "v": [x - 50.0, y], "ease": "linear"}, {"t": 1, "v": [x + 50.0, y]}]});
+    let ways = [
+        json!({"op": "mask", "inputs": {"source": "lit", "matte": "pane"}}),
+        json!({"op": "composite", "inputs": {"fg": "lit", "bg": "pane"}, "params": {"operator": "in"}}),
+        json!({"op": "composite", "inputs": {"fg": "pane", "bg": "lit"}, "params": {"operator": "atop"}}),
+    ];
+    for way in ways {
+        for kind in ["directional", "point"] {
+            let mut nodes = json!({"seen": way.clone()});
+            nodes["shape"] = json!({"op": "path", "params": {"d": "M-140 -70L130 -80L145 75L-150 80Z", "color": "#c08040", "position": sway(160.0, 90.0)}});
+            nodes["lit"] = json!({"op": "toon", "inputs": {"source": "shape"},
+                "params": {"kind": kind, "angle": -30, "light": [20, 10], "lit_width": 45, "shade_width": 60}});
+            nodes["pane"] = json!({"op": "path", "params": {"d": "M-20 -16L22 -18L19 17L-18 20Z", "color": "#ffffff", "position": [168, 94]}});
+            let mut layers = Vec::new();
+            for i in 0..10 {
+                let id = format!("p{i}");
+                nodes[&id] = json!({"op": "path", "params": {"d": "M-6 -6H6V6H-6Z", "color": "#60a080", "position": sway(40.0 + 25.0 * f64::from(i), 20.0)}});
+                layers.push(id);
+            }
+            layers.push("seen".to_string());
+            let out = pile(&mut nodes, &layers);
+            let (worst, off, _) = both(&doc(&nodes, &out), 0.5, 3);
+            assert!(
+                worst <= 8 && off < 40,
+                "{kind}, {way}: worst {worst}, {off} off by more than 3"
+            );
+        }
+    }
+}
+
 /// What a scene holds past the frame's edges is there for a warp that reads it
 /// there: a quad's edges are smoothed over it, a twirl turns it in, a tile
 /// repeats it. The warp lies under all else, or over some of it.
@@ -2302,12 +2337,13 @@ impl Scenes {
             // Some of it a picture.
             17 => one("wave", json!({"amplitude": 6, "wavelength": 50})),
             18 | 19 => {
-                let kind = ["directional", "point"][self.pick(2)];
+                // (A band along the edges, or one that looks for them from afar.)
+                let (kind, wide) = [("directional", 5), ("point", 40)][self.pick(2)];
                 let angle = self.dice.of(-180.0, 180.0);
                 let angle = self.going(json!(angle), json!(angle + 90.0));
                 one(
                     "toon",
-                    json!({"kind": kind, "angle": angle, "light": [160, 40], "lit_width": 5, "shade_width": 9}),
+                    json!({"kind": kind, "angle": angle, "light": [160, 40], "lit_width": wide, "shade_width": 9}),
                 )
             }
             _ => {

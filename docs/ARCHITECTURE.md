@@ -342,14 +342,16 @@ fewer, and films without motion blur, are as fast drawn one by one, and are.
   deeper.
 - **On the CPU, each frame** (`canvas/eval.rs`): where every layer is at the
   shutter's start, middle and end, and from those at each sample; which of them
-  show; their outlines as lines, kept for as long as they don't change; their
-  paints and light. What moves less than half a texel is drawn at the frame's
-  time only, and samples in which a layer is all but in the same place share
-  it. Layers that a camera takes along as one are painted once and put where
-  they are at each sample, where that is less work (`canvas/eval/plates.rs`);
-  so is a picture on a canvas that goes no farther than its texture holds
-  (`carry.rs`). Those are read by a curve through their texels, which keeps
-  them sharp.
+  show, and in which part of the picture all that they are in does (`show` in
+  `canvas/paint.rs`: a mask that covers a corner leaves the rest of what it
+  masks out of the work); their outlines as lines, kept for as long as they
+  don't change; their paints and light. What moves less than half a texel is
+  drawn at the frame's time only, and samples in which a layer is all but in
+  the same place share it. Layers that a camera takes along as one are painted
+  once and put where they are at each sample, where that is less work
+  (`canvas/eval/plates.rs`); so is a picture on a canvas that goes no farther
+  than its texture holds (`carry.rs`). Those are read by a curve through their
+  texels, which keeps them sharp.
 - **On the GPU** (`shaders/canvas*.slang`, `canvas/painter.rs`): `canvas_lines`
   puts each line of an outline where it is at a sample, cuts it at the edges of
   tiles of 16 x 16 texels and hangs the pieces on those tiles. `canvas_rows`

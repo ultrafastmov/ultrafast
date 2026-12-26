@@ -508,9 +508,15 @@ pub(super) fn shows_in(
     scopes: impl Iterator<Item = (u32, u32)>,
     things: impl Iterator<Item = (u32, ops::Rect)>,
 ) -> ops::Rect {
+    shown(scopes, things)[0]
+}
+
+/// The same of each scope, with all that is in it.
+fn shown(scopes: impl Iterator<Item = (u32, u32)>, things: impl Iterator<Item = (u32, ops::Rect)>) -> Vec<ops::Rect> {
     // Per scope: where what is right in it is, and its front or its matte.
     let scopes: Vec<(u32, u32)> = scopes.collect();
     let mut all = vec![(ops::EMPTY, ops::EMPTY); scopes.len()];
+    let mut out = vec![ops::EMPTY; scopes.len()];
     for (s, b) in things {
         let a = &mut all[s as usize].0;
         *a = ops::union(*a, b);
@@ -520,23 +526,25 @@ pub(super) fn shows_in(
         let b = match (kind & WANTS != 0, kind & 127) {
             // (Nothing where that isn't.)
             (true, BOTH) => front,
-            (true, _) => [
-                rest[0].max(front[0]),
-                rest[1].max(front[1]),
-                rest[2].min(front[2]),
-                rest[3].min(front[3]),
-            ],
+            (true, _) => both(rest, front),
             (false, BOTH) => ops::union(rest, front),
             (false, _) => rest,
         };
-        let b = if b[0] <= b[2] && b[1] <= b[3] { b } else { ops::EMPTY };
+        out[k] = b;
         let into = &mut all[parent as usize];
         match kind & 127 {
             FRONT | MATTE => into.1 = ops::union(into.1, b),
             _ => into.0 = ops::union(into.0, b),
         }
     }
-    all[0].0
+    out[0] = all[0].0;
+    out
+}
+
+/// What is in both.
+fn both(a: ops::Rect, b: ops::Rect) -> ops::Rect {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    if r[0] <= r[2] && r[1] <= r[3] { r } else { ops::EMPTY }
 }
 
 impl Scene {
@@ -619,6 +627,28 @@ impl Scene {
         let tile =
             |v: f64, most: i64| ((v.clamp(-1e9, 1e9) / TILE as f64).floor() as i64).clamp(-more, most - 1 + more);
         Some([tile(b[0], tw), tile(b[1], th), tile(b[2], tw) + 1, tile(b[3], th) + 1])
+    }
+
+    /// Leaves out, of the tiles its items touch, those where a scope they are
+    /// in shows nothing of them. (A lit one's edges are looked at from as far
+    /// as its light reaches: there it stays.)
+    fn show(&self, tiles_of: &mut [Option<[i64; 4]>]) {
+        let tiles_of = &mut tiles_of[..self.items.len()];
+        let there = self.items.iter().zip(tiles_of.iter());
+        let things = there.filter_map(|(i, t)| Some((i.scope, t.as_ref()?.map(|v| v as f64))));
+        let mut shows = shown(self.scopes.iter().map(|s| (s.kind, s.parent)), things);
+        for k in 1..shows.len() {
+            shows[k] = both(shows[k], shows[self.scopes[k].parent as usize]);
+        }
+        for (i, t) in self.items.iter().zip(tiles_of) {
+            let [x0, y0, x1, y1] = shows[i.scope as usize];
+            let far = i.light.map_or(0.0, |l| (l.reach / TILE as f64).ceil());
+            *t = t.and_then(|t| {
+                let seen = [x0 - far, y0 - far, x1 + far, y1 + far];
+                let t = both(t.map(|v| v as f64), seen).map(|v| v as i64);
+                (t[0] < t[2] && t[1] < t[3]).then_some(t)
+            });
+        }
     }
 
     /// How far the light of what reads a hidden item looks.
@@ -901,7 +931,8 @@ impl Scene {
     pub fn pack(&self, area: Area, samples: usize, most: (u64, u64), steps: bool) -> Packed {
         let steps = steps && samples <= STEPPED;
         let all: Vec<&Item> = self.items.iter().chain(&self.hidden).collect();
-        let tiles_of: Vec<Option<[i64; 4]>> = all.iter().map(|i| self.touched(i, area)).collect();
+        let mut tiles_of: Vec<Option<[i64; 4]>> = all.iter().map(|i| self.touched(i, area)).collect();
+        self.show(&mut tiles_of);
         let spots: Vec<Vec<Spots>> = all
             .iter()
             .zip(&tiles_of)
