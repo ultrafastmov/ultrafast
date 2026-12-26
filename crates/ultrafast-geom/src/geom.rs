@@ -9,9 +9,9 @@
 use crate::{Affine, GeomError, text};
 use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Shape, Vec2};
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use ultrafast_graph::{Format, Node, Nums, Param};
 use unicode_script::{Script, UnicodeScript};
 
@@ -673,31 +673,63 @@ pub enum PathTrouble {
     Invalid(String),
 }
 
+/// What was made of some data last, by a keyed hash of all of it: other data
+/// can't pass for it, as the key is new in every program.
+struct Made<T> {
+    key: std::hash::RandomState,
+    /// And how many points all of it has.
+    all: Mutex<(HashMap<u64, T>, usize)>,
+}
+
+impl<T> Default for Made<T> {
+    fn default() -> Self {
+        Made {
+            key: Default::default(),
+            all: Default::default(),
+        }
+    }
+}
+
+impl<T: Clone> Made<T> {
+    /// How many points are remembered (of 16 to 56 bytes: some 30 MB at most),
+    /// and of how much data, before it starts again.
+    const POINTS: usize = 1 << 19;
+    const MOST: usize = 1 << 17;
+
+    fn all(&self) -> std::sync::MutexGuard<'_, (HashMap<u64, T>, usize)> {
+        self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, key: u64) -> Option<T> {
+        self.all().0.get(&key).cloned()
+    }
+
+    /// Remembers `v`, which has so many points (unless that is a lot).
+    fn keep(&self, key: u64, v: T, points: usize) {
+        if points > Self::POINTS / 4 {
+            return;
+        }
+        let mut all = self.all();
+        if all.1 + points > Self::POINTS || all.0.len() >= Self::MOST {
+            *all = Default::default();
+        }
+        all.1 += points;
+        all.0.insert(key, v);
+    }
+}
+
 /// Path data as a path. (Its numbers are looked at before it is read: an arc
 /// becomes curves as it is, as many as its radius asks for, and one of 1e48 is
 /// a hundred million of them.)
 ///
 /// A film reads the same path data again on every frame, and an outline that
 /// changes during the shutter at every sample, so what was read last is
-/// remembered by a keyed hash of all of it: other data can't pass for it, as
-/// the key is new in every program.
+/// remembered.
 pub fn read_path(d: &str) -> Result<BezPath, PathTrouble> {
-    use std::hash::BuildHasher;
-    use std::sync::{LazyLock, Mutex, PoisonError};
     /// Shorter data is as quick to read as to look up.
     const SHORT: usize = 64;
-    /// How many points it remembers (some 30 MB), and how many paths, before
-    /// it starts again.
-    const POINTS: usize = 1 << 19;
-    const PATHS: usize = 1 << 17;
-    /// The paths by their data's hash (none: it is too large), and how many
-    /// points they have.
-    #[derive(Default)]
-    struct Read {
-        paths: HashMap<u64, Option<Arc<BezPath>>>,
-        points: usize,
-    }
-    static READ: LazyLock<(std::hash::RandomState, Mutex<Read>)> = LazyLock::new(Default::default);
+    // (None: it is too large.)
+    static READ: LazyLock<Made<Option<Arc<BezPath>>>> = LazyLock::new(Default::default);
     let read = || match ultrafast_graph::path_text::beyond(d, LARGEST) {
         true => Err(PathTrouble::Endless),
         false => BezPath::from_svg(d).map_err(|e| PathTrouble::Invalid(e.to_string())),
@@ -705,31 +737,16 @@ pub fn read_path(d: &str) -> Result<BezPath, PathTrouble> {
     if d.len() < SHORT {
         return read();
     }
-    let key = READ.0.hash_one(d);
-    let known = READ
-        .1
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .paths
-        .get(&key)
-        .cloned();
-    if let Some(path) = known {
+    let key = READ.key.hash_one(d);
+    if let Some(path) = READ.get(key) {
         return path.map_or(Err(PathTrouble::Endless), |p| Ok(BezPath::clone(&p)));
     }
     let path = read();
-    let keep = match &path {
-        Ok(p) if p.elements().len() > POINTS / 4 => return path,
-        Ok(p) => Some(Arc::new(p.clone())),
-        Err(PathTrouble::Endless) => None,
-        Err(PathTrouble::Invalid(_)) => return path,
-    };
-    let mut all = READ.1.lock().unwrap_or_else(PoisonError::into_inner);
-    let more = keep.as_ref().map_or(0, |p| p.elements().len());
-    if all.points + more > POINTS || all.paths.len() >= PATHS {
-        *all = Read::default();
+    match &path {
+        Ok(p) => READ.keep(key, Some(Arc::new(p.clone())), p.elements().len()),
+        Err(PathTrouble::Endless) => READ.keep(key, None, 0),
+        Err(PathTrouble::Invalid(_)) => {}
     }
-    all.points += more;
-    all.paths.insert(key, keep);
     path
 }
 
@@ -3268,10 +3285,80 @@ fn paired(a: &BezPath, b: &BezPath, same: bool) -> [Vec<Vec<Point>>; 2] {
     }
 }
 
-/// Morphs `a` into `b` at `m` (0..1): contours are paired (see [`paired`];
-/// missing partners grow from a point), resampled to matching point counts,
-/// wound the same way and rotated to line up, then blended. `same`: they are
-/// written with the same commands.
+/// Two contours that become one another, a point of each to each of the other's.
+type Lined = Vec<[Point; 2]>;
+
+/// The contours of `a` and `b`, paired (see [`paired`]; missing partners grow
+/// from a point), resampled to matching point counts, wound the same way and
+/// rotated to line up. (That is a lot of work, and the same at every moment of
+/// a morph: the last ones are remembered.)
+fn lined_up(a: &BezPath, b: &BezPath, same: bool) -> Arc<Vec<Lined>> {
+    static LINED: LazyLock<Made<Arc<Vec<Lined>>>> = LazyLock::new(Default::default);
+    let mut key = LINED.key.build_hasher();
+    for path in [a, b] {
+        path.elements().len().hash(&mut key);
+        for e in path.elements() {
+            std::mem::discriminant(e).hash(&mut key);
+            let points: &[Point] = match e {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => &[*p],
+                PathEl::QuadTo(p, q) => &[*p, *q],
+                PathEl::CurveTo(p, q, r) => &[*p, *q, *r],
+                PathEl::ClosePath => &[],
+            };
+            points.iter().for_each(|p| [p.x, p.y].map(f64::to_bits).hash(&mut key));
+        }
+    }
+    // (One that is too large for this thread is nothing.)
+    (same, may_come_to()).hash(&mut key);
+    let key = key.finish();
+    if let Some(known) = LINED.get(key) {
+        return known;
+    }
+    let [ca, cb] = paired(a, b, same);
+    let centroid = |c: &[Point]| {
+        let n = c.len().max(1) as f64;
+        Point::new(
+            c.iter().map(|p| p.x).sum::<f64>() / n,
+            c.iter().map(|p| p.y).sum::<f64>() / n,
+        )
+    };
+    let line_up = |i: usize| {
+        let (pa, pb) = match (ca.get(i), cb.get(i)) {
+            (Some(x), Some(y)) => (x.clone(), y.clone()),
+            (Some(x), None) => (x.clone(), vec![centroid(x); 3]),
+            (None, Some(y)) => (vec![centroid(y); 3], y.clone()),
+            (None, None) => unreachable!(),
+        };
+        let perim = |c: &[Point]| (0..c.len()).map(|k| c[k].distance(c[(k + 1) % c.len()])).sum::<f64>();
+        let n = ((perim(&pa).max(perim(&pb)) / 3.0) as usize).clamp(48, 600);
+        let ra = resample(&pa, n);
+        let mut rb = resample(&pb, n);
+        if signed_area(&ra) * signed_area(&rb) < 0.0 {
+            rb.reverse();
+        }
+        // The rotation of b that best lines up with a.
+        let step = (n / 120).max(1);
+        let cost = |o: usize| {
+            (0..n)
+                .step_by(step)
+                .map(|k| ra[k].distance_squared(rb[(k + o) % n]))
+                .sum::<f64>()
+        };
+        let best = (0..n)
+            .step_by(step)
+            .map(|o| (cost(o), o))
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map_or(0, |b| b.1);
+        (0..n).map(|k| [ra[k], rb[(k + best) % n]]).collect::<Lined>()
+    };
+    let all: Arc<Vec<Lined>> = Arc::new((0..ca.len().max(cb.len())).map(line_up).collect());
+    LINED.keep(key, all.clone(), all.iter().map(|c| 2 * c.len()).sum());
+    all
+}
+
+/// Morphs `a` into `b` at `m` (0..1): their contours line up (see
+/// [`lined_up`]), and are blended. `same`: they are written with the same
+/// commands.
 pub fn morph(a: &BezPath, b: &BezPath, m: f64, same: bool) -> BezPath {
     if m <= 0.0 {
         return a.clone();
@@ -3298,45 +3385,10 @@ pub fn morph(a: &BezPath, b: &BezPath, m: f64, same: bool) -> BezPath {
         }
         return out;
     }
-    let [ca, cb] = paired(a, b, same);
-    let centroid = |c: &[Point]| {
-        let n = c.len().max(1) as f64;
-        Point::new(
-            c.iter().map(|p| p.x).sum::<f64>() / n,
-            c.iter().map(|p| p.y).sum::<f64>() / n,
-        )
-    };
     let mut out = BezPath::new();
-    for i in 0..ca.len().max(cb.len()) {
-        let (pa, pb) = match (ca.get(i), cb.get(i)) {
-            (Some(x), Some(y)) => (x.clone(), y.clone()),
-            (Some(x), None) => (x.clone(), vec![centroid(x); 3]),
-            (None, Some(y)) => (vec![centroid(y); 3], y.clone()),
-            (None, None) => unreachable!(),
-        };
-        let perim = |c: &[Point]| (0..c.len()).map(|k| c[k].distance(c[(k + 1) % c.len()])).sum::<f64>();
-        let n = ((perim(&pa).max(perim(&pb)) / 3.0) as usize).clamp(48, 600);
-        let ra = resample(&pa, n);
-        let mut rb = resample(&pb, n);
-        if signed_area(&ra) * signed_area(&rb) < 0.0 {
-            rb.reverse();
-        }
-        // The rotation of b that best lines up with a.
-        let step = (n / 120).max(1);
-        let best = (0..n)
-            .step_by(step)
-            .min_by(|&x, &y| {
-                let cost = |o: usize| {
-                    (0..n)
-                        .step_by(step)
-                        .map(|k| ra[k].distance_squared(rb[(k + o) % n]))
-                        .sum::<f64>()
-                };
-                cost(x).total_cmp(&cost(y))
-            })
-            .unwrap_or(0);
-        for k in 0..n {
-            let p = ra[k].lerp(rb[(k + best) % n], m);
+    for contour in lined_up(a, b, same).iter() {
+        for (k, [p, q]) in contour.iter().enumerate() {
+            let p = p.lerp(*q, m);
             if k == 0 {
                 out.move_to(p);
             } else {
@@ -4717,6 +4769,44 @@ mod tests {
         );
         // One without a partner grows from a point.
         near(halfway(two, "M0 0H40V40H0Z"), &[(0.0, 40.0), (107.5, 122.5)]);
+    }
+
+    /// Which points become which is found once for two outlines: halfway through a
+    /// morph they are where they would be if it had begun there, and another
+    /// outline's points are its own.
+    #[test]
+    fn a_morph_goes_on_as_it_began() {
+        let round = |r: f64| read_path(&format!("M{r} 0A{r} {r} 0 1 0 {} 0A{r} {r} 0 1 0 {r} 0Z", -r)).unwrap();
+        let shape = |last: f64| read_path(&format!("M0 0H40V40L-3 {last}Z")).unwrap();
+        // (Neither was seen before: found now, and then remembered.)
+        let first = morph(&round(20.0), &shape(17.0), 0.25, false);
+        let going: Vec<BezPath> = [0.25, 0.5, 0.75]
+            .map(|m| morph(&round(20.0), &shape(17.0), m, false))
+            .into();
+        assert_eq!(first, going[0]);
+        let points = |p: &BezPath| -> Vec<Point> {
+            let on = |e: &PathEl| match e {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            };
+            p.elements().iter().filter_map(on).collect()
+        };
+        let [a, b, c] = [0, 1, 2].map(|k| points(&going[k]));
+        assert!(a.len() > 8 && a.len() == b.len() && b.len() == c.len());
+        for ((a, b), c) in a.iter().zip(&b).zip(&c) {
+            assert!(a.midpoint(*c).distance(*b) < 1e-9);
+        }
+        let other = morph(&round(20.0), &shape(17.5), 0.25, false);
+        assert_ne!(first, other);
+        assert_ne!(first, morph(&shape(17.0), &round(20.0), 0.25, false));
+        // (Too much to be kept is worked out again.)
+        let made = Made::<u8>::default();
+        made.keep(1, 7, Made::<u8>::POINTS);
+        assert_eq!(made.get(1), None);
+        for k in 0..5 {
+            made.keep(k, k as u8, Made::<u8>::POINTS / 4);
+        }
+        assert_eq!([0, 3, 4].map(|k| made.get(k)), [None, None, Some(4)]);
     }
 
     /// Path data that was looked at once is answered for again from memory, and
