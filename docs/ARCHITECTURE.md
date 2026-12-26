@@ -676,7 +676,10 @@ rasters). Two things use it:
   and none in what `uf estimate` says a film needs. Nothing a frame shows
   depends on it: `ULTRAFAST_ORDER=in-turn` runs one command after the other,
   to compare (as on Macs without a GPU of Apple's own), and `backwards`
-  records those of a step the last one first, for tests.
+  records those of a step the last one first, for tests. What new textures
+  need first (their layout, their upload) isn't part of a list: it goes ahead
+  of whatever is submitted next, so they are ready for any of several threads
+  that share a `Device`.
 - **Group slots**: a plan can name thousands of frame-sized outputs (the
   flagship: 2,089, 32 GiB at 1080p half float). A slot gets a texture the
   first time a live group needs it; slots and kept raster textures share a
@@ -712,9 +715,9 @@ rasters). Two things use it:
   `GpuError::OutOfMemory`. A frame that runs out lets go of everything kept
   from earlier frames and is recorded again; if it still doesn't fit, the
   error names the layer being drawn. What an abandoned command list had
-  recorded is submitted (and textures it would have set up are handed to the
-  next list), so caches stay truthful. Memory blocks start at 32 MiB and an
-  allocation that finds no room for a block takes memory of its own size.
+  recorded is submitted, so caches stay truthful. Memory blocks start at
+  32 MiB and an allocation that finds no room for a block takes memory of its
+  own size.
 - **Text and geometry caches**: see Vector paths and text. Outlines are
   rasterized at the size they are drawn, and the raster kept while its
   geometry and paint stay the same, rather than kept as atlas pages; only

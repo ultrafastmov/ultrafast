@@ -256,10 +256,12 @@ impl Untouched {
 struct Slot {
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
-    /// For the later pieces of long lists.
+    /// For the later pieces of long lists, and what gets new textures ready
+    /// ahead of them.
     more: Vec<vk::CommandBuffer>,
     fence: vk::Fence,
-    /// When each piece started and ended.
+    /// When each piece started and ended, and then when the first textures
+    /// to be got ready were.
     queries: vk::QueryPool,
     arena: RawBuffer,
     generation: u64,
@@ -413,8 +415,9 @@ struct Lane {
     draws: usize,
     ring: Mutex<(usize, Vec<Slot>)>,
     /// Work new textures need before first use (layout setup, uploads),
-    /// recorded at the front of this lane's next command list instead of
-    /// a submit-and-wait of its own per texture.
+    /// done ahead of what this lane hands the GPU next instead of by a
+    /// submit-and-wait of its own per texture. (Locked until it is handed
+    /// over: another list may use them, too.)
     pending: Mutex<Vec<Pending>>,
     /// See [`Device::set_order`].
     order: Mutex<Order>,
@@ -437,15 +440,6 @@ impl Pending {
 }
 
 impl Lane {
-    /// Records pending setup and uploads into `cb`, followed by a barrier;
-    /// returns them: the command buffer must keep their resources alive,
-    /// and hand them back ([`Lane::restore`]) if it never executes.
-    fn flush(&self, cb: vk::CommandBuffer) -> Vec<Pending> {
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        self.set_up(cb, &pending);
-        pending
-    }
-
     /// Records these into `cb`, followed by a barrier.
     fn set_up(&self, cb: vk::CommandBuffer, pending: &[Pending]) {
         if pending.is_empty() {
@@ -488,15 +482,6 @@ impl Lane {
             }
         }
         self.inner.full_barrier(cb);
-    }
-
-    /// Takes back setup whose command buffer never executed: the next
-    /// list does it, before anything newer.
-    fn restore(&self, setup: Vec<Pending>) {
-        if !setup.is_empty() {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.splice(0..0, setup);
-        }
     }
 }
 
@@ -799,7 +784,7 @@ impl Inner {
             self.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2 * MAX_PIECES),
+                    .query_count(2 * MAX_PIECES + 2),
                 None,
             )
         }
@@ -2051,7 +2036,6 @@ impl Device {
             device: self.clone(),
             slot,
             failed: None,
-            setup: Vec::new(),
             cb,
             fresh: 0,
             arena_ptr: arena.0,
@@ -2065,13 +2049,14 @@ impl Device {
             buffers: Vec::new(),
             reads: Vec::new(),
             writes: Vec::new(),
-            new: Vec::new(),
             busy: false,
             order: *self.lane.order.lock().unwrap(),
             queries,
             commands: 0,
+            more: 0,
             handed: 0,
             pieces: 0,
+            ahead: false,
             drawn: 0,
             turn: None,
             away: None,
@@ -2099,9 +2084,12 @@ impl Device {
             )
         })?;
         let d = &self.inner.device;
-        let mut keep = Vec::new();
+        // (No list may use what is got ready here before it is.)
+        let mut pending = Some(self.lane.pending.lock().unwrap()).filter(|p| !p.is_empty());
         let copied = self.inner.oneshot(|cb| unsafe {
-            keep = self.lane.flush(cb);
+            if let Some(pending) = &pending {
+                self.lane.set_up(cb, pending);
+            }
             self.inner.full_barrier(cb);
             let region = [buffer_image_region(desc.width, desc.height)];
             d.cmd_copy_image_to_buffer(cb, tex.inner.image, vk::ImageLayout::GENERAL, staging.buffer, &region);
@@ -2112,10 +2100,11 @@ impl Device {
             unsafe { std::ptr::copy_nonoverlapping(staging.ptr, out.as_mut_ptr(), len) };
         }
         self.inner.destroy_buffer(&mut staging);
-        if let Err(e) = copied {
-            self.lane.restore(keep);
-            return Err(e);
+        copied?;
+        if let Some(pending) = &mut pending {
+            pending.clear();
         }
+        drop(pending);
         Counters::add(&self.inner.counters.readbacks, 1);
         Counters::add(&self.inner.counters.readback_bytes, len as u64);
         Ok(out)
@@ -2610,17 +2599,19 @@ pub struct CommandList {
     /// What the next one reads and writes.
     reads: Vec<Use>,
     writes: Vec<Use>,
-    /// Texture setup to be recorded before them.
-    new: Vec<Pending>,
     /// Something was recorded since the last barrier.
     busy: bool,
     order: Order,
     queries: vk::QueryPool,
-    /// Commands recorded since the GPU was last handed some, how many pieces
-    /// it was handed, and how many of them had their time taken.
+    /// Commands recorded since the GPU was last handed some, how many command
+    /// buffers it took besides its first, how many pieces the GPU was handed,
+    /// how many of them had their time taken, and whether what got new
+    /// textures ready had.
     commands: usize,
+    more: usize,
     handed: usize,
     pieces: u32,
+    ahead: bool,
     /// How often it drew on another queue than its own, and what the next
     /// piece it hands to its own waits for.
     drawn: usize,
@@ -2635,8 +2626,6 @@ pub struct CommandList {
     /// not executed (what is left of it, when the GPU was handed pieces),
     /// and waiting for it gives this.
     failed: Option<GpuError>,
-    /// Texture setup this list does (layouts, uploads).
-    setup: Vec<Pending>,
     retained: Vec<Retained>,
     /// Window images to show once this list is submitted.
     #[cfg(windows)]
@@ -3004,11 +2993,11 @@ impl CommandList {
                 self.time_between(next);
             }
             match wait {
-                false => self.hand(None, vk::Fence::null()),
+                false => self.hand(None, &[], vk::Fence::null()),
                 true => {
                     let fence = self.device.lane.ring.lock().unwrap().1[self.slot].fence;
                     d.reset_fences(&[fence])
-                        .and_then(|()| self.hand(None, fence))
+                        .and_then(|()| self.hand(None, &[], fence))
                         .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX))
                 }
             }
@@ -3022,16 +3011,17 @@ impl CommandList {
         self.failed.is_none()
     }
 
-    /// The command buffer after this one, begun.
+    /// Another command buffer for this list's own queue, begun.
     fn next_piece(&mut self) -> ash::prelude::VkResult<vk::CommandBuffer> {
         let inner = &self.device.inner;
         let mut ring = self.device.lane.ring.lock().unwrap();
         let s = &mut ring.1[self.slot];
-        if s.more.len() <= self.handed {
+        if s.more.len() <= self.more {
             s.more.push(new_command_buffer(&inner.device, s.pool)?);
         }
-        let next = s.more[self.handed];
+        let next = s.more[self.more];
         unsafe { inner.device.begin_command_buffer(next, &once())? };
+        self.more += 1;
         Ok(next)
     }
 
@@ -3047,19 +3037,51 @@ impl CommandList {
         }
     }
 
-    /// Hands the GPU what was recorded so far, on this list's own queue. Those
-    /// that wait for `turn` go on then.
-    unsafe fn hand(&mut self, turn: Option<Turn>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
-        let inner = self.device.inner.clone();
-        let on = &inner.queues[self.device.lane.queue];
+    /// Hands the GPU what was recorded so far, on this list's own queue, and
+    /// ahead of it what gets the lane's new textures ready: they may be used
+    /// here, or by another list that comes later. Those that wait for `turn`
+    /// go on then.
+    unsafe fn hand(
+        &mut self,
+        turn: Option<Turn>,
+        signals: &[vk::Semaphore],
+        fence: vk::Fence,
+    ) -> ash::prelude::VkResult<()> {
+        let (inner, lane) = (self.device.inner.clone(), self.device.lane.clone());
+        let mut pending = lane.pending.lock().unwrap();
+        let mut cbs = Vec::with_capacity(2);
+        if !pending.is_empty() {
+            cbs.push(self.next_piece()?);
+            unsafe { self.set_up(cbs[0], &pending)? };
+        }
+        cbs.push(self.cb);
+        let on = &inner.queues[lane.queue];
         unsafe {
             inner.device.end_command_buffer(self.cb)?;
-            submit(&inner.device, on, &[self.cb], self.turn.take(), turn, &[], fence)?;
+            submit(&inner.device, on, &cbs, self.turn.take(), turn, signals, fence)?;
         }
         self.handed += 1;
-        let setup = std::mem::take(&mut self.setup);
-        self.retained.extend(setup.into_iter().map(Retained::Setup));
+        self.retained.extend(pending.drain(..).map(Retained::Setup));
         Ok(())
+    }
+
+    /// Records into `cb`, and ends it, what gets these ready. (The first time
+    /// takes its time, too: that is when pictures come.)
+    unsafe fn set_up(&mut self, cb: vk::CommandBuffer, pending: &[Pending]) -> ash::prelude::VkResult<()> {
+        let first = !std::mem::replace(&mut self.ahead, true);
+        let d = &self.device.inner.device;
+        let start = 2 * MAX_PIECES;
+        unsafe {
+            if first {
+                d.cmd_reset_query_pool(cb, self.queries, start, 2);
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, start);
+            }
+            self.device.lane.set_up(cb, pending);
+            if first {
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, start + 1);
+            }
+            d.end_command_buffer(cb)
+        }
     }
 
     /// Before something is drawn by a list whose queue only computes: what
@@ -3102,7 +3124,7 @@ impl CommandList {
             if timed {
                 self.time_between(cb);
             }
-            self.hand(Some(there), vk::Fence::null())
+            self.hand(Some(there), &[], vk::Fence::null())
                 .map_err(|e| vk_err(&inner, "submitting part of a frame", e))?;
         }
         self.pieces += timed as u32;
@@ -3151,9 +3173,6 @@ impl CommandList {
     /// Puts a command after those before it, which reads and writes what
     /// `self.reads` and `self.writes` say. `beside`: see [`Bindings::beside`].
     fn queue(&mut self, fresh: u64, beside: bool, what: What) {
-        // (Textures made since the one before may be first used here: this
-        // list sets them up.)
-        self.new.append(&mut self.device.lane.pending.lock().unwrap());
         let step = match self.order {
             Order::InTurn => self.queued.len() as u32 + 1,
             _ => self.steps.next(&self.reads, &self.writes, beside),
@@ -3185,13 +3204,6 @@ impl CommandList {
     /// each step after the one before it.
     fn record(&mut self) {
         self.steps.forget();
-        let setup = std::mem::take(&mut self.new);
-        if !setup.is_empty() && self.failed.is_none() {
-            self.come_back();
-            self.device.lane.set_up(self.cb, &setup);
-            self.busy = false;
-        }
-        self.setup.extend(setup);
         let queued = std::mem::take(&mut self.queued);
         let images = std::mem::take(&mut self.images);
         let buffers = std::mem::take(&mut self.buffers);
@@ -3481,7 +3493,6 @@ impl CommandList {
     /// ran out of memory, the driver refused it) is the error of waiting
     /// for it.
     pub fn submit(mut self) -> Submitted {
-        self.new.append(&mut self.device.lane.pending.lock().unwrap());
         self.record();
         self.come_back();
         if self.failed.is_some() {
@@ -3492,8 +3503,7 @@ impl CommandList {
         self.barrier_all();
         let inner = self.device.inner.clone();
         let lane = self.device.lane.clone();
-        let mut ring = lane.ring.lock().unwrap();
-        let s = &mut ring.1[self.slot];
+        let fence = lane.ring.lock().unwrap().1[self.slot].fence;
         let submitted = unsafe {
             let d = &inner.device;
             let done = self.pieces * 2 + 1;
@@ -3502,26 +3512,20 @@ impl CommandList {
             let signals = surface::signals(&self.presents);
             #[cfg(not(windows))]
             let signals: [vk::Semaphore; 0] = [];
-            let on = &inner.queues[lane.queue];
-            d.end_command_buffer(self.cb)
-                .and_then(|()| d.reset_fences(&[s.fence]))
-                .and_then(|()| submit(d, on, &[self.cb], self.turn.take(), None, &signals, s.fence))
-                .inspect(|()| {
-                    #[cfg(windows)]
-                    surface::present(&inner, *on.handle.lock().unwrap(), &self.presents);
-                })
+            d.reset_fences(&[fence]).and_then(|()| self.hand(None, &signals, fence))
         };
         if let Err(e) = submitted {
-            drop(ring);
             self.failed = Some(vk_err(&inner, "submitting a frame", e));
             return self.abandon();
         }
+        #[cfg(windows)]
+        surface::present(&inner, *inner.queues[lane.queue].handle.lock().unwrap(), &self.presents);
         crate::host::taking(self.fresh);
+        let mut ring = lane.ring.lock().unwrap();
+        let s = &mut ring.1[self.slot];
         s.pending = true;
         s.recording = false;
         s.retained = std::mem::take(&mut self.retained);
-        s.retained
-            .extend(std::mem::take(&mut self.setup).into_iter().map(Retained::Setup));
         self.submitted = true;
         Submitted {
             device: inner.clone(),
@@ -3531,6 +3535,7 @@ impl CommandList {
             fence: s.fence,
             queries: s.queries,
             pieces: self.pieces + 1,
+            ahead: self.ahead,
             failed: None,
         }
     }
@@ -3549,6 +3554,7 @@ impl CommandList {
             fence,
             queries: self.queries,
             pieces: 0,
+            ahead: false,
             failed: self.failed.take(),
         }
         // Dropped here: its slot's fence is signaled again.
@@ -3566,10 +3572,6 @@ impl Drop for CommandList {
         surface::abandon(&self.presents);
         let inner = self.device.inner.clone();
         let lane = self.device.lane.clone();
-        // Textures it would have set up still need it.
-        let mut setup = std::mem::take(&mut self.setup);
-        setup.append(&mut self.new);
-        lane.restore(setup);
         let mut ring = lane.ring.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut ring.1[self.slot];
         s.recording = false;
@@ -3607,6 +3609,7 @@ pub struct Submitted {
     fence: vk::Fence,
     queries: vk::QueryPool,
     pieces: u32,
+    ahead: bool,
     /// It never executed, and why.
     failed: Option<GpuError>,
 }
@@ -3617,16 +3620,17 @@ impl Submitted {
         if ring.1[self.slot].generation != self.generation {
             return GpuTiming::default();
         }
-        let mut ts = vec![[0u64; 2]; self.pieces as usize];
-        let ok = unsafe {
-            self.device.device.get_query_pool_results(
-                self.queries,
-                0,
-                ts.as_flattened_mut(),
-                vk::QueryResultFlags::TYPE_64,
-            )
+        let times = |from: u32, ts: &mut [[u64; 2]]| unsafe {
+            let (d, whole) = (&self.device.device, vk::QueryResultFlags::TYPE_64);
+            d.get_query_pool_results(self.queries, from, ts.as_flattened_mut(), whole)
         };
-        match ok {
+        let mut ts = vec![[0u64; 2]; self.pieces as usize + self.ahead as usize];
+        let (pieces, ahead) = ts.split_at_mut(self.pieces as usize);
+        let taken = times(0, pieces).and_then(|()| match ahead.is_empty() {
+            true => Ok(()),
+            false => times(2 * MAX_PIECES, ahead),
+        });
+        match taken {
             Ok(()) => GpuTiming {
                 gpu_ms: busy(ts) as f64 * self.device.timestamp_period / 1e6,
             },
