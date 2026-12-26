@@ -921,6 +921,12 @@ fn filled(
     let Some(n) = flat.doc.nodes.get(id) else {
         return ops::EMPTY;
     };
+    // (A light, which isn't drawn itself, shows on what is there.)
+    if let ("toon", Some(on)) = (n.op.as_str(), n.inputs.get("source")) {
+        let r = filled(flat, on, t, fonts, base, known);
+        known.insert(id.to_string(), r);
+        return r;
+    }
     let fmt = &flat.doc.format;
     let Ok(def) = ops::resolve(id, n) else {
         return ops::UNBOUNDED;

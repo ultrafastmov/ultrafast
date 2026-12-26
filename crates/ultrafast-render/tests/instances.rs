@@ -64,6 +64,26 @@ fn copies_are_the_layer_itself() {
     assert_eq!(at(&a, 60, 100)[0], 0xd0);
 }
 
+/// So are those of a layer with a light of its own: all of it is copied, not only
+/// what of it is on the frame where it is drawn.
+#[test]
+fn copies_of_a_lit_layer_are_the_layer_itself() {
+    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+    let lit = with(figure(), json!({"lit": {"op": "toon", "inputs": {"source": "man"}}}));
+    let copies = with(
+        lit.clone(),
+        json!({"o": {"op": "instances", "inputs": {"source": "lit"}, "params": {"points": [60, 120, 200, 160], "scale": 1.5}}}),
+    );
+    let put = |x: i32, y: i32| json!({"op": "transform", "inputs": {"source": "lit"}, "params": {"anchor": [0, 0], "position": [x, y], "scale": 1.5}});
+    let by_hand = with(
+        lit,
+        json!({"a": put(60, 120), "b": put(200, 160), "o": {"op": "over", "inputs": ["a", "b"]}}),
+    );
+    let (a, b) = (draw(&mut r, copies, 0.0), draw(&mut r, by_hand, 0.0));
+    assert!(off(&a, &b) < 0.004, "{}", off(&a, &b));
+    assert!(at(&a, 60, 100)[0] > 0x90);
+}
+
 /// A crowd of crowds beside another crowd of the same figure, seen closer.
 #[test]
 fn copies_of_copies_are_the_layer_itself() {
