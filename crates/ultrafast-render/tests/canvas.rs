@@ -1643,6 +1643,33 @@ fn a_canvas_that_needs_too_much_is_drawn_layer_by_layer() {
     }
 }
 
+/// Pictures that are others at every blur step, more of them than the GPU takes
+/// for all steps at once, are drawn and read a step at a time: the scene is still
+/// drawn in one go at each of them.
+#[test]
+fn pictures_that_change_at_every_step_are_read_a_step_at_a_time() {
+    let mut film = full_of_pictures(20);
+    // (Small ones, next to the frame.)
+    (film.format.width, film.format.height) = (1280, 720);
+    let sway = json!({"keys": [{"t": 0, "v": 0, "ease": "linear"}, {"t": 2, "v": 4000}]});
+    for (id, n) in &mut film.nodes {
+        if id.starts_with("small") {
+            n.params
+                .insert("phase".into(), serde_json::from_value(sway.clone()).unwrap());
+        } else if id.as_str() == "cam" {
+            n.params.insert("anchor".into(), Param::Vector(vec![0.0, 0.0]));
+        }
+    }
+    let mut r = renderer(true);
+    // (Room for one step's, not for those of all.)
+    r.set_canvas_copies(1_000_000);
+    let (got, report) = r.render_rgba8(&film, 0.5).unwrap();
+    assert!(report.mb_samples > 2 && !report.by_layer, "{report:?}");
+    let want = averaged(&film, 0.5, report.mb_samples);
+    let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(worst <= Some(2), "{worst:?}");
+}
+
 /// Outlines that change all the time: another one at every blur step, and
 /// more steps than outlines are kept for.
 #[test]

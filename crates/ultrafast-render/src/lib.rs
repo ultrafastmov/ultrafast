@@ -3596,6 +3596,7 @@ impl Renderer {
             self.keep_sample(active, &from, &only, s + 1 == n, t, &mut kept, list)?;
             s += 1;
         }
+        let mut late = vec![false; ng];
         for g in after {
             let own: HashMap<usize, Vec<Placed>> = active.plan.groups[g]
                 .textures
@@ -3608,11 +3609,34 @@ impl Renderer {
                 // (One that is the same at all of them is one picture.)
                 .filter(|(_, all)| all.iter().any(|p| p.tex.id() != all[0].tex.id()))
                 .collect();
-            self.mb_acc[g] = None;
-            self.blur_stack(active, g, doc, times, &own, list, report, installed)?;
+            let acc = self.mb_acc[g].take();
+            match self.blur_stack(active, g, doc, times, &own, list, report, installed) {
+                Err(RenderError::TooMuchAtOnce(..)) => late[g] = acc.is_some(),
+                drawn => drawn?,
+            }
         }
         for tex in kept.back {
             self.pool.give_back(tex);
+        }
+        // Those that read more than the GPU does at once, with the pictures of
+        // all samples, are drawn a sample at a time after all, and what they
+        // read again with them.
+        if late.contains(&true) {
+            let own = late.iter().map(|&l| l.then(MbAccum::default)).collect();
+            let done = std::mem::replace(&mut self.mb_acc, own);
+            let again = (0..ng).map(|g| only[g] || late[g]).collect();
+            self.wave(
+                active,
+                doc,
+                (t, span),
+                times,
+                again,
+                Vec::new(),
+                list,
+                report,
+                installed,
+            )?;
+            self.mb_acc = done;
         }
         for g in 0..ng {
             if let Some(acc) = self.mb_acc[g].take() {

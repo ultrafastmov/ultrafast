@@ -369,17 +369,19 @@ fewer, and films without motion blur, are as fast drawn one by one, and are.
   `tests/canvas.rs` counts the tiles it gets. What is added up on several
   threads is added up in whole numbers, so a frame comes out the same whoever
   draws it, and whatever they drew before.
-- **When it can't be.** A scene the GPU has no room for in one go, or with more
-  in it than the kernels count, is drawn layer by layer, by the same renderer.
-  So is a film with a limb (see Flat light) that is lit on several canvases.
-  Canvases take kernels with 256 threads in a group and 32 KB between them, and
-  a GPU of its own: one that is part of a processor never draws them, Apple's
-  aside. Before the first one on a GPU, a process of its own draws a small
-  scene with a bit of everything both ways (a driver may crash over large
-  kernels), and what comes of it is kept in the cache directory (`canvases/`)
-  until the driver or the kernels change. If it comes out wrong, or the GPU
-  gives up on a canvas later (the command then starts again by itself), films
-  are drawn layer by layer on that GPU, and a line on stderr says so.
+- **When it can't be.** A canvas that shows pictures which change at every
+  sample is drawn from all of them at once, or, without room for that, a sample
+  at a time. A scene the GPU has no room for in one go, or with more in it than
+  the kernels count, is drawn layer by layer, by the same renderer. So is a
+  film with a limb (see Flat light) that is lit on several canvases. Canvases
+  take kernels with 256 threads in a group and 32 KB between them, and a GPU of
+  its own: one that is part of a processor never draws them, Apple's aside.
+  Before the first one on a GPU, a process of its own draws a small scene with
+  a bit of everything both ways (a driver may crash over large kernels), and
+  what comes of it is kept in the cache directory (`canvases/`) until the
+  driver or the kernels change. If it comes out wrong, or the GPU gives up on a
+  canvas later (the command then starts again by itself), films are drawn layer
+  by layer on that GPU, and a line on stderr says so.
 - `ULTRAFAST_CANVAS=0` draws everything layer by layer, and `1` all that can be
   on canvases, few layers or many, blurred or not (`draw_all_on_canvases` for a
   program of your own). `ULTRAFAST_DEBUG_CANVAS=1` prints what each canvas of a
