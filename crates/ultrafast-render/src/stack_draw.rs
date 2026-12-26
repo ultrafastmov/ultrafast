@@ -380,7 +380,8 @@ impl Kept {
         let last: HashMap<usize, usize> = wanted.iter().enumerate().map(|(i, w)| (w.shape, i)).collect();
         type Made = Result<(Option<Arc<BezPath>>, Arc<Cut>), RenderError>;
         let shapes = &self.shapes;
-        let one = |(i, w): &(usize, &Wanted)| -> Made {
+        let one = |i: usize| -> Made {
+            let w = &wanted[i];
             // (What is told to stop cuts no more.)
             ultrafast_gpu::may_go_on()?;
             // (One drawing comes to no more than that.)
@@ -416,30 +417,10 @@ impl Kept {
                 return Err(too_many(w.shape));
             }
             // (It is cut again only if it has curves.)
-            let again = last[&w.shape] == *i && !lines.straight;
+            let again = last[&w.shape] == i && !lines.straight;
             Ok((again.then_some(outline), Cut::new(lines)))
         };
-        let threads = match wanted.len() {
-            0..32 => 1,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
-        };
-        let all: Vec<(usize, &Wanted)> = wanted.iter().enumerate().collect();
-        let made: Vec<Made> = match threads {
-            1 => all.iter().map(one).collect(),
-            _ => {
-                let part = all.len().div_ceil(threads);
-                std::thread::scope(|s| {
-                    let parts: Vec<_> = all
-                        .chunks(part)
-                        .map(|c| s.spawn(|| c.iter().map(one).collect::<Vec<Made>>()))
-                        .collect();
-                    parts
-                        .into_iter()
-                        .flat_map(|p| p.join().expect("cutting outlines"))
-                        .collect()
-                })
-            }
-        };
+        let made: Vec<Made> = helpers::each_outline(wanted.len(), one);
         for (w, m) in wanted.iter().zip(made) {
             let (outline, cut) = m?;
             let k = &mut self.shapes[w.shape];

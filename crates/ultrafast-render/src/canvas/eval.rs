@@ -1993,30 +1993,6 @@ enum Lines {
     Bent(Arc<Bent>),
 }
 
-/// Runs `f` over `n` things, on several threads when there are many.
-fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = match n {
-        0..48 => 1,
-        _ => std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
-    };
-    if threads == 1 {
-        return (0..n).map(f).collect();
-    }
-    let part = n.div_ceil(threads);
-    std::thread::scope(|s| {
-        let parts: Vec<_> = (0..threads)
-            .map(|k| {
-                let f = &f;
-                s.spawn(move || (k * part..((k + 1) * part).min(n)).map(f).collect::<Vec<T>>())
-            })
-            .collect();
-        parts
-            .into_iter()
-            .flat_map(|p| p.join().expect("cutting outlines"))
-            .collect()
-    })
-}
-
 impl Look {
     /// The color a shape has itself at the instant `t`. (That is the frame's
     /// time for one that holds still, which so gives way to another between two
@@ -2181,7 +2157,7 @@ impl Look {
                 wait.push((i, *which));
             }
         }
-        let made = each(new.len(), |n| -> Result<Lines, RenderError> {
+        let made = helpers::each_outline(new.len(), |n| -> Result<Lines, RenderError> {
             let x = &look.things[new[n]];
             let s = look.outlined(x).expect("an outline");
             ultrafast_gpu::may_go_on()?;

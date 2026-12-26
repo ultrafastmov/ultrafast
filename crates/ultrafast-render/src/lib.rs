@@ -42,6 +42,7 @@ mod expand_tests;
 mod flat3d;
 mod glyph_atlas;
 mod hand;
+mod helpers;
 pub mod images;
 mod instances;
 pub mod kernels;
