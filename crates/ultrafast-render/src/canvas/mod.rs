@@ -363,11 +363,22 @@ struct Kept {
     /// Its paths last made, of those with curves: which it is, for which half
     /// octave of sizes.
     paths: Vec<(u64, i32, Arc<BezPath>)>,
-    /// Cuts of it: which it is, level.
-    cuts: Vec<(u64, i32, Arc<Cut>)>,
+    /// Cuts of it: which it is, for which sizes, and as how manieth it was asked
+    /// for last.
+    cuts: HashMap<(u64, Sizes), (u64, Arc<Cut>)>,
+    asked: u64,
     /// How it last changed while the shutter was open: which it was at its
     /// start, its middle and end, for which level.
     bent: Vec<(([u64; 3], i32), Arc<Bent>)>,
+}
+
+/// The sizes that one cut of an outline is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Sizes {
+    /// This level.
+    One(i32),
+    /// Those of a stroke this fine, or all: it has no curves.
+    Any(i32),
 }
 
 /// How an outline changes while the shutter is open.
@@ -2209,6 +2220,49 @@ mod tests {
             let made = known.kept.lock().unwrap().bent.len();
             assert_eq!(made <= 2, name == "hangs" || name == "long", "{name}: {made}");
         }
+    }
+
+    /// Many shapes have one outline, each at a size of its own: all these are kept from
+    /// one frame to the next, and however many there are, what is still drawn with.
+    #[test]
+    fn the_sizes_a_crowd_has_of_an_outline_are_kept() {
+        // (No other test's: those who have the same one share it.)
+        let n = json!({"op": "path", "params": {"d": "M0 0Q50 91.75 100 0T200 0Z"}});
+        let n: Node = serde_json::from_value(n).unwrap();
+        let of = outline(&Arc::new(n));
+        assert!(of.still && Arc::strong_count(&of) == 1);
+        let fmt: ultrafast_graph::Format =
+            serde_json::from_value(json!({"width": 320, "height": 180, "fps": 30, "duration": 1})).unwrap();
+        let cut = |level: i32| of.cut(0, level, 0.0, &fmt, &NodeId::from("one")).unwrap();
+        let sizes = || of.kept.lock().unwrap().cuts.len();
+        let crowd = vec![of.clone(); 60];
+        let frame = |f: i32| (0..60).map(|k| cut(60 * f + k).id).collect::<Vec<u64>>();
+        // Again and again the same frame: nothing is cut twice.
+        let first = frame(0);
+        assert_eq!((sizes(), frame(0), frame(0)), (60, first.clone(), first.clone()));
+        // Then each at another size, while the first frame's are still drawn.
+        let held: Vec<_> = (0..60).map(cut).collect();
+        for f in 1..9 {
+            assert_ne!(frame(f), first);
+        }
+        assert!((60..=122).contains(&sizes()) && frame(0) == first, "{}", sizes());
+        // Those that were asked for last are there; what nobody draws goes.
+        drop(held);
+        let last = frame(8);
+        assert_eq!(last, frame(8));
+        frame(7);
+        assert_ne!(frame(0), first);
+        // Alone it has as many as one that is zoomed at needs.
+        drop(crowd);
+        for level in 600..650 {
+            cut(level);
+        }
+        assert!((12..=24).contains(&sizes()), "{}", sizes());
+        // One without curves has one cut for them all.
+        let n = json!({"op": "path", "params": {"d": "M0 0L50 91.75L100 3Z"}});
+        let flat = outline(&Arc::new(serde_json::from_value::<Node>(n).unwrap()));
+        let ids = [0, 90, 400].map(|l| flat.cut(0, l, 0.0, &fmt, &NodeId::from("flat")).unwrap().id);
+        assert!(ids[0] == ids[1] && ids[1] == ids[2] && flat.kept.lock().unwrap().cuts.len() == 1);
     }
 
     /// Where a picture is read is found for those that may show, the same

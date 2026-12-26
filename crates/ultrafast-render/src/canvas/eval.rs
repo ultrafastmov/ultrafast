@@ -1783,18 +1783,22 @@ impl Outline {
 
     /// The lines of its outline `key` for a size, if they are kept.
     fn known(&self, key: u64, level: i32) -> Option<Arc<Cut>> {
-        let kept = self.kept.lock().unwrap();
+        let mut kept = self.kept.lock().unwrap();
+        let Kept { cuts, asked, .. } = &mut *kept;
         // (One without curves is the same at every level.)
-        let made = |c: &&(u64, i32, Arc<Cut>)| {
-            c.0 == key && (c.1 == level || c.2.lines.straight && self.strike(c.1) == self.strike(level))
+        let (at, cut) = match cuts.get_mut(&(key, Sizes::One(level))) {
+            None => cuts.get_mut(&(key, Sizes::Any(self.strike(level))))?,
+            Some(made) => made,
         };
-        kept.cuts.iter().find(made).map(|c| c.2.clone())
+        *asked += 1;
+        *at = *asked;
+        Some(cut.clone())
     }
 
     /// The lines of its outline `key` (0: the only one), at its time `t`, for
     /// a size.
-    fn cut(
-        &self,
+    pub(super) fn cut(
+        self: &Arc<Self>,
         key: u64,
         level: i32,
         t: f64,
@@ -1808,18 +1812,24 @@ impl Outline {
         let cut = self.lines(&path, level, shape)?;
         let mut kept = self.kept.lock().unwrap();
         // (It is cut again only if it has curves.)
-        if !cut.lines.straight {
-            let most = if self.still { 1 } else { PATHS };
-            kept.path((key, self.strike(level), path), most);
-        }
-        // Of one, the sizes it was seen at last (by all who draw), or its last
-        // outlines.
-        let most = if self.still { 24 } else { 4 };
-        if kept.cuts.len() >= most {
-            kept.cuts.remove(0);
-        }
-        kept.cuts.push((key, level, cut.clone()));
-        Ok(cut)
+        let sizes = match cut.lines.straight {
+            true => Sizes::Any(self.strike(level)),
+            false => {
+                let most = if self.still { 1 } else { PATHS };
+                kept.path((key, self.strike(level), path), most);
+                Sizes::One(level)
+            }
+        };
+        // Of one, the sizes it was seen at last (by all who draw): in a crowd many
+        // shapes have it, each at its own. Or its last outlines.
+        kept.room(match self.still {
+            true => (2 * Arc::strong_count(self)).max(24),
+            false => 4,
+        });
+        kept.asked += 1;
+        let cut = (kept.asked, cut);
+        // (Another may have cut it meanwhile: then all draw with that one.)
+        Ok(kept.cuts.entry((key, sizes)).or_insert(cut).1.clone())
     }
 
     /// Its outline `key`, at its time `t`, as a filled path for a size.
@@ -1835,12 +1845,14 @@ impl Outline {
         let last = self.kept.lock().unwrap().path_of(key, strike);
         let path = match last.or_else(|| self.glyphs.clone()) {
             Some(p) => p,
-            None => Arc::new(
-                match geom::filled_outline(shape, &self.node, fmt, t, geom::strike_size(strike)) {
+            None => {
+                let size = geom::strike_size(strike);
+                let made = geom::filled_outline(shape, &self.node, fmt, t, size);
+                Arc::new(match made {
                     Err(GeomError::Endless(_)) => return Err(RenderError::Endless(shape.clone())),
                     made => made?,
-                },
-            ),
+                })
+            }
         };
         // (Zoomed until its numbers are too large.)
         match level > geom::top_step(geom::reach(&path)) {
@@ -1900,8 +1912,12 @@ impl Outline {
             cuts: bent.0,
         });
         let mut kept = self.kept.lock().unwrap();
-        if kept.bent.len() >= 4 {
-            kept.bent.remove(0);
+        // (What is still drawn with takes no more room for being kept.)
+        let idle = |b: &Arc<Bent>| Arc::strong_count(b) == 1 && !b.cuts.iter().any(is_held);
+        while kept.bent.len() >= 4
+            && let Some(k) = kept.bent.iter().position(|(_, b)| idle(b))
+        {
+            kept.bent.remove(k);
         }
         kept.bent.push(((keys, level), bent.clone()));
         if bent.cuts.iter().any(|c| !c.lines.straight) {
@@ -1918,7 +1934,29 @@ impl Outline {
 /// many as draw the film at a time.
 const PATHS: usize = 3 * 8;
 
+/// Whether a cut that is kept is drawn with, too.
+fn is_held(cut: &Arc<Cut>) -> bool {
+    Arc::strong_count(cut) > 1
+}
+
 impl Kept {
+    /// Makes room for one more of its cuts where `most` are kept: lets go of those
+    /// that nobody asked for the longest. (Not of what is still drawn with: that
+    /// takes no more room for being kept.)
+    fn room(&mut self, most: usize) {
+        let over = (self.cuts.len() + 1).saturating_sub(most);
+        if over == 0 {
+            return;
+        }
+        let idle = self.cuts.iter().filter(|(_, (_, cut))| !is_held(cut));
+        let mut idle: Vec<_> = idle.map(|(which, (at, _))| (*at, *which)).collect();
+        idle.sort_unstable_by_key(|(at, _)| *at);
+        // (Some more than that: looking for them takes a while where there are many.)
+        for (_, which) in idle.into_iter().take(over + most / 8) {
+            self.cuts.remove(&which);
+        }
+    }
+
     /// Its path `key`, for a half octave of sizes, if that is kept.
     fn path_of(&self, key: u64, strike: i32) -> Option<Arc<BezPath>> {
         let of = |p: &&(u64, i32, Arc<BezPath>)| (p.0, p.1) == (key, strike);

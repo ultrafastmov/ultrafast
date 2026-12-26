@@ -347,8 +347,9 @@ without motion blur, though the large ones would take less time on canvases.
   show where the canvas is read (nothing else is drawn), and in which part of
   the picture all that they are in does (`show` in `canvas/paint.rs`: a mask
   that covers a corner leaves the rest of what it masks out of the work); their
-  outlines as lines, kept for as long as they don't change; their paints and
-  light. What moves less than half a texel is drawn at the frame's time only,
+  outlines as lines, kept for as long as they don't change, at as many sizes as
+  shapes have them (the figures of a crowd share theirs, each at a size of its
+  own); their paints and light. What moves less than half a texel is drawn at the frame's time only,
   and samples in which a layer is all but in the same place share it. Layers
   that a camera takes along as one are painted once and put where they are at
   each sample, where that is less work (`canvas/eval/plates.rs`); so is a
