@@ -588,6 +588,9 @@ impl Atlas {
             self.loose_at.clear();
         }
         let [wide, tall] = across_down(&self.tex);
+        if things.iter().any(|t| t.size[0] > wide) {
+            return None;
+        }
         let mut out = vec![([0; 2], false); things.len()];
         for k in tallest_first(things) {
             let t = &things[k];

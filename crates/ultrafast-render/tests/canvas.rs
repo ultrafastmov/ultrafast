@@ -1309,6 +1309,44 @@ fn blurred_shapes_do_not_depend_on_the_frames_before() {
     }
 }
 
+/// One that is wider than what those before it are kept in is whole. (Here its
+/// right end shows, once small ones are gone. It is drawn twice as fine as the
+/// frame.)
+#[test]
+fn a_blurred_shape_wider_than_those_before_it_is_whole() {
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    for i in 0..13 {
+        let (d, color) = match i {
+            12 => ("M-2700 60h3000v50h-3000z".to_string(), "#802010"),
+            i => (format!("M{} 9h15v20h-15z", 25 * i), "#204080"),
+        };
+        nodes[format!("p{i}")] = json!({"op": "path", "params": {"d": d, "color": color}});
+        nodes[format!("b{i}")] =
+            json!({"op": "blur", "inputs": {"source": format!("p{i}")}, "params": {"radius": 1.5}});
+        layers.push(format!("b{i}"));
+    }
+    let out = pile(&mut nodes, &layers);
+    for i in 0..13 {
+        nodes[format!("over{i}")]["timing"] = if i == 12 {
+            json!({"in": 0.5})
+        } else {
+            json!({"out": 0.5})
+        };
+    }
+    let film = doc(&nodes, &out);
+    let mut going = renderer(true);
+    going.render_rgba8(&film, 0.2).unwrap();
+    let (after, _) = going.render_rgba8(&film, 1.0).unwrap();
+    assert!(canvases(&going) > 0);
+    let (alone, _) = renderer(true).render_rgba8(&film, 1.0).unwrap();
+    assert!(after == alone);
+    // (Along its middle.)
+    let at = |x: u32| &after[(85 * W + x) as usize * 4..][..4];
+    assert_eq!(at(100), at(280));
+    assert_ne!(at(280), at(315));
+}
+
 /// `n` curved shapes around the frame, each a color of its own, one over the
 /// other with the words `text` going across them, one after another: a canvas
 /// drawn blur step by step. Returns the top layer.
