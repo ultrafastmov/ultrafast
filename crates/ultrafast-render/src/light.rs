@@ -463,6 +463,17 @@ fn scale_of(a: &ops::Affine) -> f64 {
     a.det().abs().sqrt()
 }
 
+/// How many px of its own space a texel is to a light that is drawn `scale` times
+/// as large, which only a lamp (`point`) that reaches so far and no farther is
+/// asked for. (0 for all others: a layer they shine on would seem to be another
+/// one at every moment that a camera closes in.)
+pub(crate) fn per_texel(point: bool, reach: f32, scale: f64) -> f32 {
+    match point && reach > 0.0 {
+        true => (1.0 / scale) as f32,
+        false => 0.0,
+    }
+}
+
 /// A path's light at a moment, in the pixels it is drawn in.
 pub(crate) struct Paint {
     /// What [`Renderer::encode_lit`] sends from param 9 on, colors excepted.
@@ -620,6 +631,7 @@ impl Paint {
             let outer = to_device.mul(product(under, doc, when));
             limb.push((p.id.clone(), outer, plt, keys.geometry(n, plt, &outer)));
         }
+        let reach = num(light, "reach", lt, 0.0).max(0.0) as f32;
         let mut paint = Paint {
             kind: point as u8 as f32,
             at: at.map(|v| v as f32),
@@ -629,8 +641,8 @@ impl Paint {
                 unit(num(light, "lit", lt, 1.0) * waver),
                 unit(num(light, "shade", lt, 1.0)),
             ],
-            reach: num(light, "reach", lt, 0.0).max(0.0) as f32,
-            per_texel: (1.0 / light_scale) as f32,
+            reach,
+            per_texel: per_texel(point, reach, light_scale),
             tones,
             texture: None,
             limb,

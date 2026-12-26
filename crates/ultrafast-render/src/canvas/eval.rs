@@ -3844,7 +3844,7 @@ impl Build<'_> {
                 strengths[0],
                 strengths[1],
                 reach,
-                (1.0 / light_scale) as f32,
+                light::per_texel(point, reach, light_scale),
             ]);
         }
         let edge = match x.limb {

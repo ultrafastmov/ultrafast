@@ -1100,6 +1100,43 @@ fn a_scene_that_is_as_it_was_is_not_drawn_again() {
     }
 }
 
+/// Nor is a sheet that copies are stamped from, for as long as a camera that closes
+/// in on them takes them from the same one: the light on all of it is the same, too.
+#[test]
+fn a_sheet_of_copies_is_not_drawn_again_as_a_camera_closes_in() {
+    let mut nodes = json!({"blade0": {"op": "path", "params": {"d": "M0 0L0 -34", "stroke": 3, "color": "#3d6b33"}}});
+    let mut tuft = "blade0".to_string();
+    for i in 1..12 {
+        let (x, up) = (4 * i - 24, 30 + 7 * i % 5);
+        nodes[&format!("blade{i}")] = json!({"op": "path", "params": {"color": "#5a8f4a",
+            "d": format!("M0 0c-9 -14 {x} -{up} {x} -{up}c4 10 9 20 0 {up}Z")}});
+        nodes[&format!("tuft{i}")] = json!({"op": "over", "inputs": {"fg": format!("blade{i}"), "bg": tuft}});
+        tuft = format!("tuft{i}");
+    }
+    nodes["field"] = json!({"op": "instances", "inputs": {"source": tuft},
+        "params": {"count": 60, "scatter": [0, 20, 320, 160], "scale": [0.6, 1.0], "seed": 4}});
+    let out = pile(&mut nodes, &["field".to_string()]);
+    nodes["cam"] = json!({"op": "transform", "inputs": {"source": out}, "params": {"anchor": [160, 90],
+        "scale": {"keys": [{"t": 0, "v": [1.0], "ease": "linear"}, {"t": 2, "v": [1.1]}]}}});
+    nodes["lit"] = json!({"op": "toon", "inputs": {"source": "cam"},
+        "params": {"angle": -40, "lit_width": 3, "shade_width": 5}});
+    let film = doc(&nodes, "lit");
+    let (mut r, mut anew) = (renderer(true), renderer(true));
+    anew.set_skip_redundant(false);
+    let mut kept = 0;
+    for k in 0..8 {
+        let t = 0.5 + k as f64 / 30.0;
+        let (drawn, report) = r.render_rgba8(&film, t).unwrap();
+        kept += usize::from(report.groups_cached > 0);
+        assert!(
+            drawn == anew.render_rgba8(&film, t).unwrap().0,
+            "frame {k} is another one"
+        );
+    }
+    assert!(canvases(&r) > 0);
+    assert_eq!(kept, 6, "frames that took the sheet as it was, of 8");
+}
+
 /// What is nowhere near the frame is left out of a canvas, without motion blur
 /// (drafts, single frames) as with it: that takes no part of what drawing it
 /// takes, which no picture shows.
