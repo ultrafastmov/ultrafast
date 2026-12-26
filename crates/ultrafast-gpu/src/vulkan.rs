@@ -29,7 +29,7 @@ use gpu_allocator::{AllocationError, MemoryLocation};
 use std::ffi::{CStr, CString};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(windows)]
 #[path = "vulkan_surface.rs"]
@@ -372,6 +372,17 @@ struct Inner {
     cache_compile_us: std::sync::atomic::AtomicU64,
 }
 
+/// Held while an instance is made and its GPUs are listed: one device starts at
+/// a time. The loader scans the drivers then, and NVIDIA's isn't safe to scan from
+/// two threads at once (two renderers starting together crashed in its X11
+/// probe). And llvmpipe goes through all the instances there are to say how much
+/// memory is held, also one that is half made or half gone (Mesa 26.3 crashed
+/// so): it is asked, and its instances end, under this lock.
+fn loader() -> MutexGuard<'static, ()> {
+    static LOADER: Mutex<()> = Mutex::new(());
+    LOADER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // SAFETY: Vulkan handles are plain identifiers; every externally
 // synchronized object (queue, command pools, ring) is behind a Mutex.
 unsafe impl Send for Inner {}
@@ -393,6 +404,7 @@ impl Drop for Inner {
             d.destroy_descriptor_set_layout(self.set_layout, None);
             ManuallyDrop::drop(&mut self.allocator.lock().unwrap_or_else(|e| e.into_inner()));
             d.destroy_device(None);
+            let _others = self.cpu.then(loader);
             self.instance.destroy_instance(None);
         }
     }
@@ -1005,10 +1017,12 @@ impl Inner {
         }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        let others = self.cpu.then(loader);
         unsafe {
             self.instance
                 .get_physical_device_memory_properties2(self.pdev, &mut props)
         };
+        drop(others);
         MemoryState {
             total: size,
             used: device_heaps().map(|i| budget.heap_usage[i]).sum(),
@@ -1108,12 +1122,7 @@ impl Device {
     }
 
     unsafe fn create(lanes: usize) -> Result<Self, GpuError> {
-        // The loader scans the drivers in the calls below, and NVIDIA's
-        // isn't safe to scan from two threads at once (two renderers
-        // starting together crashed in its X11 probe): one device starts
-        // at a time, until its instance and GPUs are listed.
-        static LOADER: Mutex<()> = Mutex::new(());
-        let scan = LOADER.lock().unwrap_or_else(|e| e.into_inner());
+        let scan = loader();
         let entry = load_entry()?;
         let app = CString::new("ultrafast").unwrap();
         let app_info = vk::ApplicationInfo::default()
@@ -3668,7 +3677,31 @@ impl Submitted {
 
 #[cfg(test)]
 mod tests {
-    use super::{bindings_key, busy, count_lane, queues_for_one_more, vk};
+    use super::{Device, bindings_key, busy, count_lane, queues_for_one_more, vk};
+
+    /// One asks how much memory there is while others start and end. (The driver
+    /// that draws on the CPU counts what all of them hold.)
+    #[test]
+    fn memory_is_asked_for_while_others_start() {
+        let Some(one) = Device::new().ok().filter(Device::is_cpu) else {
+            return;
+        };
+        let others = 4;
+        let ended = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..others {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        assert!(Device::new().unwrap().memory_state().total > 0);
+                    }
+                    ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            while ended.load(std::sync::atomic::Ordering::Relaxed) < others {
+                assert!(one.memory_state().total > 0);
+            }
+        });
+    }
 
     /// The first lane draws where it submits. Others submit where there is
     /// only computing, each to a queue of its own as long as there is one:
