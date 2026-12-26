@@ -950,9 +950,16 @@ impl Encoder {
         // fast as the engines together, the same size and picture (on an
         // RTX 5090 a 1080x1920 frame at P4 takes 0.7 ms in three strips,
         // 1.7 ms whole). One engine, or none asked: the driver's choice.
+        // (Of an HEVC frame of 193 to 256 rows, four rows of its blocks, in
+        // three strips an engine reads past the end, and the driver ends the
+        // program: 620.85. Two are right.)
         let strips = match split {
             Some(n) => n,
-            None => (cap(sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_ENCODER_ENGINES).clamp(1, 3)) as u32,
+            None => {
+                let engines = cap(sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_ENCODER_ENGINES).clamp(1, 3) as u32;
+                let four = codec == Codec::Hevc && self.height.div_ceil(64) == 4;
+                if four { engines.min(2) } else { engines }
+            }
         };
         if split.is_some() || strips >= 2 {
             init.set_splitEncodeMode(match strips {

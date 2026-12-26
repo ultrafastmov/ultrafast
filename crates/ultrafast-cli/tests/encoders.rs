@@ -11,6 +11,7 @@ ultrafast_test_cache::own!();
 mod common;
 
 use common::*;
+use serde_json::json;
 use std::process::Command;
 
 const COLORS: [&str; 4] = ["#c03030", "#30c030", "#3030c0", "#c0c030"];
@@ -116,4 +117,29 @@ fn a_film_that_is_mended_without_an_encoder_is_a_clear_error() {
     assert!(said1.contains("360 of 480 frames are there already"), "{said1}");
     s.run(&["export", "film.json", "fresh.mp4", "--fresh"]);
     same_frames(&s.path("film.mp4"), &s.path("fresh.mp4"));
+}
+
+/// Films of any small size are encoded, by the GPU's encoder: in three strips an
+/// HEVC frame of 193 to 256 rows ended the program.
+#[test]
+fn small_films_are_encoded() {
+    let s = Scratch::new("small-films");
+    let small = |w: u32, h: u32| {
+        let mut film = shots(&COLORS[..1]);
+        film["format"] = json!({"width": w, "height": h, "fps": 30, "duration": 1});
+        s.film(&film);
+    };
+    small(640, 360);
+    if !nvenc(&s) {
+        return;
+    }
+    for (w, h) in [(300, 250), (640, 256), (320, 194), (160, 192), (640, 258), (970, 90)] {
+        small(w, h);
+        for codec in ["hevc", "h264"] {
+            let out = format!("{w}x{h}-{codec}.mp4");
+            let said = s.run(&["export", "film.json", &out, "--codec", codec]);
+            assert!(said.contains(" 0 readbacks"), "{out}: {said}");
+            assert_eq!(frames(&s.path(&out)).len(), 30, "{out}");
+        }
+    }
 }

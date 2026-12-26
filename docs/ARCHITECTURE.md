@@ -803,8 +803,9 @@ and zero uploads beyond uniforms**.
   held by the encoder, keeps the GPU rendering ahead of the encoder; zero
   readbacks. Each frame is encoded in strips, one per encoder engine the
   GPU has (up to three: 0.7 ms for a 1080x1920 frame at P4 on an RTX 5090,
-  against 1.7 ms whole). HEVC has three B-frames; H.264 has none, because
-  NVENC's H.264 B-frames leave blocks stale where motion stops (a block an
+  against 1.7 ms whole; an HEVC frame of 193 to 256 rows in two at most, as
+  the driver faults on it in three). HEVC has three B-frames; H.264 has none,
+  because NVENC's H.264 B-frames leave blocks stale where motion stops (a block an
   in-between frame drew wrong is never coded again until the next key
   frame), and its key frames are coded 3 QP finer than the rate control
   picks, as libx264 weighs them. Frames come out in decode order, each naming the frame it
