@@ -699,32 +699,74 @@ fn jolts(parts: &Json, thing: &str, grip: f64, at: P, turned: f64, to: P) -> (f6
     (steps(0).fold(0.0, f64::max), steps(1).fold(0.0, f64::max))
 }
 
-/// Who reaches with the place of a pen in the hand, once it is to have one,
-/// takes and leaves the pen with that, who doesn't with the palm: it goes on
-/// from there, and doesn't jump.
+/// A pen, and a person who has a place for one in the hand and reaches with
+/// that once it is to have one, if `told`, else with the palm.
+fn pens(told: bool) -> Json {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    man["params"]["pen_near"] = json!(0);
+    man["points"]["pen_near"] = json!({"on": "figure#pen_near", "at": [22, -186], "angle": 0});
+    let figure = &mut man["nodes"]["figure"];
+    if told {
+        figure["params"]["reach_at_hand_near"] = json!({"expr": ["40 - 18 * $pen_near", "-190 + 4 * $pen_near"]});
+    }
+    let items = figure["items"].as_array_mut().unwrap();
+    let hand = items.iter().position(|i| i["id"] == "hand_near").unwrap();
+    items.insert(
+        hand + 1,
+        json!({"id": "pen_near", "parent": "hand_near", "pivot": [22, -186], "angle": 0}),
+    );
+    let slot = items.iter().position(|i| i["id"] == "in_near").unwrap();
+    items[slot]["slot"] = json!("grip_near hand_near pen_near");
+    parts["pen"] = json!({"output": "c", "nodes": {"c": art()}, "held": "pen",
+        "points": {"grip": {"at": [0, -10], "angle": -90}, "tip": [0, 0], "foot": [0, 0]}});
+    parts
+}
+
+/// A pen is taken and left with what the hand reaches with: it goes on to its
+/// place from there, and doesn't jump.
 #[test]
 fn a_pen_is_taken_with_what_the_hand_reaches_with() {
     for told in [false, true] {
-        let mut parts = parts();
-        let man = &mut parts["person"];
-        man["params"]["pen_near"] = json!(0);
-        man["points"]["pen_near"] = json!({"on": "figure#pen_near", "at": [22, -186], "angle": 0});
-        let figure = &mut man["nodes"]["figure"];
-        if told {
-            figure["params"]["reach_at_hand_near"] = json!({"expr": ["40 - 18 * $pen_near", "-190 + 4 * $pen_near"]});
-        }
-        let items = figure["items"].as_array_mut().unwrap();
-        let hand = items.iter().position(|i| i["id"] == "hand_near").unwrap();
-        items.insert(
-            hand + 1,
-            json!({"id": "pen_near", "parent": "hand_near", "pivot": [22, -186], "angle": 0}),
-        );
-        let slot = items.iter().position(|i| i["id"] == "in_near").unwrap();
-        items[slot]["slot"] = json!("grip_near hand_near pen_near");
-        parts["pen"] = json!({"output": "c", "nodes": {"c": art()}, "held": "pen",
-            "points": {"grip": {"at": [0, -10], "angle": -90}, "foot": [0, 0]}});
-        let (grips, feet) = jolts(&parts, "pen", -10.0, [780.0, 810.0], 80.0, [800.0, 815.0]);
+        let (grips, feet) = jolts(&pens(told), "pen", -10.0, [780.0, 810.0], 80.0, [800.0, 815.0]);
         assert!(grips < 8.0 && feet < 8.0, "told {told}: {grips} {feet}");
+    }
+}
+
+/// A hand that still goes where it brought something, once another has that,
+/// needn't be there.
+#[test]
+fn a_hand_whose_pen_is_taken_from_it_is_not_short_of_a_place() {
+    for told in [false, true] {
+        let film = |to: P, takes: bool| {
+            let mut bob = json!({"op": "person", "params": {"position": [930, 900], "flip": true}});
+            if takes {
+                bob["items"] = json!([{"do": "pick_up", "what": "put", "at": 3}]);
+            }
+            let doc = film(
+                json!({
+                    "it": {"op": "pen"},
+                    "put": {"op": "transform", "inputs": {"source": "it"},
+                        "params": {"anchor": [0, 0], "position": [780, 810]}},
+                    "ann": {"op": "person", "params": {"position": [700, 900]}, "items": [
+                        {"do": "pick_up", "what": "put", "at": 1}, {"do": "bring", "to": to, "at": 2.4, "until": 4}]},
+                    "bob": bob,
+                    "out": {"op": "over", "inputs": ["ann", "bob", "put"]},
+                }),
+                pens(told),
+            );
+            misses(&doc, Path::new("."))
+        };
+        for takes in [false, true] {
+            let said = film([815.0, 760.0], takes);
+            assert!(said.is_empty(), "told {told}, {takes}: {said:?}");
+            // (As long as it has it, it is told how far it is off.)
+            let said = film([1015.0, 500.0], takes);
+            assert!(
+                said.iter().any(|p| p.message.contains("can't bring")),
+                "told {told}, {takes}: {said:?}"
+            );
+        }
     }
 }
 

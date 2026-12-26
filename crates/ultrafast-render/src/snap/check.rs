@@ -319,7 +319,7 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
     let mut jobs: Vec<Job> = holds.touches.iter().map(Job::Touch).collect();
     for m in &holds.movers {
         if m.numbers.cell.solved.get().is_some() {
-            jobs.extend((0..m.lines.len()).map(|k| Job::Line(m, k)));
+            jobs.extend((0..m.lines.len()).map(|k| Job::Line(&holds.movers, m, k)));
         }
     }
     for g in 0..holds.scene.graphs.len() {
@@ -404,8 +404,8 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
 /// Something to look at.
 enum Job<'a> {
     Touch(&'a Line),
-    /// A line of something that is moved.
-    Line(&'a Mover, usize),
+    /// A line of something that is moved, one of all these.
+    Line(&'a [Mover], &'a Mover, usize),
     /// A figure whose limbs were told where to reach, but for these.
     Figure(usize, &'a String, Vec<usize>),
     /// A figure that steps as it travels, and the lines that move all of it.
@@ -416,7 +416,7 @@ impl Job<'_> {
     fn look(&self, laid: &Laid) -> Vec<Problem> {
         match self {
             Job::Touch(l) => touch(laid, l),
-            Job::Line(m, k) => line(laid, m, *k),
+            Job::Line(all, m, k) => line(laid, all, m, *k),
             Job::Figure(g, id, lines) => figure(laid, *g, id, lines),
             Job::Walk(g, id, lines) => walks(laid, *g, id, lines),
         }
@@ -593,7 +593,7 @@ fn gap(frames: &[u64], fps: f64) -> u64 {
     step.max((fps * 0.1).round() as u64)
 }
 
-fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
+fn line(laid: &Laid, all: &[Mover], m: &Mover, k: usize) -> Vec<Problem> {
     let l = &m.lines[k];
     let Some(solved) = m.numbers.cell.solved.get() else {
         return Vec::new();
@@ -618,6 +618,19 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     let frames = pair.frames();
     let counts = |f: &u64| solved.holding(When::at(fmt.time_of(*f))) == Stand::On(i);
     let told = told(&l.hold.what);
+    // (A hand has to be where it brings something for as long as it has that.)
+    let brought = l.brings.as_ref().and_then(|b| {
+        let at = (b.at).unwrap_or_else(|| places::film_time(&pair.list, l.hold.when.from));
+        let (g, thing) = laid.scene.moved(l.graph, &b.held.0).ok()?;
+        let mut things = all.iter().filter(|m| m.kind == Kind::Drawing);
+        let thing = things.find(|m| (m.graph, &m.id) == (g, &thing.node))?;
+        let solved = thing.numbers.cell.solved.get()?;
+        Some((solved, solved.holding(When::at(at))))
+    });
+    let has = |f: &u64| {
+        let same = |(thing, by): &(&Solved, Stand)| thing.holding(When::at(fmt.time_of(*f))) == *by;
+        brought.as_ref().is_none_or(same)
+    };
     // (A second hand is there only when it gets near.)
     let there = |f: u64| match pair.slides {
         Some(_) => solved.taken(i, When::at(fmt.time_of(f))).1,
@@ -625,7 +638,7 @@ fn line(laid: &Laid, m: &Mover, k: usize) -> Vec<Problem> {
     };
     let apart: Vec<(u64, f64)> = frames
         .iter()
-        .filter(|f| !told && counts(f) && there(**f) > 0.5)
+        .filter(|f| !told && counts(f) && has(f) && there(**f) > 0.5)
         .filter_map(|f| Some((*f, pair.apart(When::at(fmt.time_of(*f)))?)))
         .collect();
     let mut off = stretches(&apart, near(&fmt), gap(&frames, fps));
