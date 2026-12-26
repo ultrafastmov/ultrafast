@@ -1089,7 +1089,10 @@ impl Painter {
         let grid = (ready.area.size[0], height.max(1) as u32);
         let bound = if stepped { 9 } else { 7 };
         let softs = [&ready.softs[0], &ready.softs[1]];
-        for (n, (k, painter)) in painters.iter().enumerate() {
+        // (Those that keep most aside first: the quick ones fill up what these
+        // leave free. The other way around, some frames took an RTX 5090 1.6
+        // times as long.)
+        for (n, (k, painter)) in painters.iter().rev().enumerate() {
             let side = DRAWS.get(*k).map_or(TILE as u32, |d| d.side);
             let group = (side, side);
             if !stepped {
