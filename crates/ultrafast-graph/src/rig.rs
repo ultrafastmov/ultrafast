@@ -487,6 +487,19 @@ struct Pose {
     leans: Option<Param>,
 }
 
+/// How much poses have a figure at a moment: which of them do, in their order.
+type Weights = Arc<[(usize, f64)]>;
+
+/// Where those are kept, for the last moments asked for. None: something else
+/// that moves has a say in them, and that may wait for the figure.
+fn weights_kept(poses: &[Pose]) -> Option<Arc<computed::Moments<Weights>>> {
+    let mut asks = false;
+    for w in poses.iter().flat_map(|p| &p.weight) {
+        w.each(&mut |p| asks |= matches!(p, Param::Computed(_)));
+    }
+    (!asks).then(|| Arc::new(computed::Moments::new()))
+}
+
 /// What is worked out when bones are placed.
 #[derive(Clone, Copy, Default)]
 struct How<'a> {
@@ -527,6 +540,8 @@ pub struct Rig {
     /// Which bones are its arms, legs and spine.
     parts: Parts,
     poses: Vec<Pose>,
+    /// See [`Rig::weights`].
+    weights: Option<Arc<computed::Moments<Weights>>>,
     /// What it does, by when.
     acts: Vec<Act>,
     params: BTreeMap<String, Param>,
@@ -1019,6 +1034,7 @@ impl Rig {
             order,
             child,
             parts: Parts::default(),
+            weights: weights_kept(&poses),
             poses,
             acts,
             params: n.params.clone(),
@@ -2076,6 +2092,21 @@ impl Rig {
         high / plan.leg_metres() * self.leg_length() * plan.vigor(t).min(1.0)
     }
 
+    /// How much each pose has it at `t`, of those that do: worked out once, for
+    /// all that ask how it is posed.
+    fn weights(&self, t: f64) -> Weights {
+        let known = self.weights.as_ref().and_then(|w| w.get(t.to_bits()));
+        known.unwrap_or_else(|| {
+            let of = |p: &Pose| p.weight.as_ref()?.eval(t)?.first().copied();
+            let all = self.poses.iter().map(|p| of(p).unwrap_or(0.0)).enumerate();
+            let all: Weights = all.filter(|(_, w)| *w != 0.0).collect();
+            if let Some(weights) = &self.weights {
+                weights.put(t.to_bits(), all.clone());
+            }
+            all
+        })
+    }
+
     /// A body by its poses and its joints' own params, at `t`.
     fn posed(&self, t: f64) -> Body {
         let mut body = Body::new(self.bones.len());
@@ -2095,6 +2126,7 @@ impl Rig {
         // then, and by the poses that turn anything of it far.
         let (mut taken, mut busy) = ([0.0; 2], [0.0; 2]);
         let mut leans = 0.0;
+        let weights = self.weights(t);
         for (yields, rest) in [(false, false), (false, true), (true, false)] {
             if rest {
                 let posed = |a: usize| posed_arm(turn[a], self.child[a].map_or(0.0, |l| turn[l]));
@@ -2103,11 +2135,9 @@ impl Rig {
                     *b = b.max(f64::min(*taken, 1.0));
                 }
             }
-            for p in (self.poses.iter()).filter(|p| p.yields == yields && (yields || p.rest == rest)) {
-                let w = p.weight.as_ref().map_or(0.0, num);
-                if w == 0.0 {
-                    continue;
-                }
+            let has = |(k, w): &(usize, f64)| (&self.poses[*k], *w);
+            let now = |p: &Pose| p.yields == yields && (yields || p.rest == rest);
+            for (p, w) in weights.iter().map(has).filter(|(p, _)| now(p)) {
                 for (arm, taken) in taken.iter_mut().enumerate().filter(|_| !yields) {
                     let its = p.angles.iter().filter(|(b, _)| self.arm_with(*b) == Some(arm));
                     let far = its.map(|(_, a)| num(a).abs()).fold(0.0, f64::max);
@@ -2245,16 +2275,10 @@ impl Rig {
     fn own_turn(&self, b: usize, t: f64, stands: bool) -> f64 {
         let num = |p: &Param| p.eval(t).and_then(|v| v.first().copied()).unwrap_or(0.0);
         let mut a = self.bones[b].turn.as_ref().map_or(0.0, num);
-        for p in self.poses.iter().filter(|p| stands || !p.rest) {
-            let w = p.weight.as_ref().map_or(0.0, num);
-            if w != 0.0 {
-                a += p
-                    .angles
-                    .iter()
-                    .filter(|(k, _)| *k == b)
-                    .map(|(_, v)| w * num(v))
-                    .sum::<f64>();
-            }
+        for (k, w) in self.weights(t).iter() {
+            let pose = Some(&self.poses[*k]).filter(|p| stands || !p.rest);
+            let its = pose.iter().flat_map(|p| &p.angles).filter(|(k, _)| *k == b);
+            a += its.map(|(_, v)| w * num(v)).sum::<f64>();
         }
         a
     }
@@ -3807,6 +3831,39 @@ mod tests {
         }
         let (_, bad) = Rig::of(&person(r#""long_nose":0.5"#));
         assert!(bad[0].why.contains("no bone `nose`"), "{bad:?}");
+    }
+
+    /// How much poses have a figure is kept for the moments asked for last: it is
+    /// the same at each, whichever were asked for before, and between them. What
+    /// another motion has a say in is asked every time: it may not be known yet.
+    #[test]
+    fn how_poses_weigh_is_what_it_is_at_each_moment() {
+        let keyed = r#""pose_strike":{"keys":[[0,0],[1,1]]},"pose_sit":{"expr":"max(0, sin(3 * t))"}"#;
+        let going = rig(keyed);
+        assert!(going.weights.is_some());
+        for t in [0.0, 0.25, 0.25, 0.5, 1.0, 2.0, 0.25] {
+            assert_eq!(going.at(t), rig(keyed).at(t), "at {t}");
+            let strikes = t.min(1.0);
+            let sits = f64::max(0.0, (3.0 * t).sin());
+            let want: Vec<(usize, f64)> = [(0, strikes), (1, sits)].into_iter().filter(|w| w.1 != 0.0).collect();
+            assert_eq!(going.weights(t)[..], want, "at {t}");
+        }
+        struct Says(Arc<std::sync::atomic::AtomicU64>);
+        impl Motion for Says {
+            fn at(&self, _: f64) -> Vec<f64> {
+                computed::guessed();
+                vec![self.0.load(std::sync::atomic::Ordering::Relaxed) as f64]
+            }
+        }
+        let said = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let mut n = person("");
+        let of = computed::Shared::new(Says(said.clone()));
+        let says = Param::Computed(computed::Computed { of, from: 0, len: 1 });
+        n.params.insert("pose_strike".into(), says);
+        let r = Rig::of(&n).0.unwrap();
+        assert_eq!(r.weights(0.5)[..], [(0, 1.0)]);
+        said.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(r.weights(0.5).is_empty());
     }
 
     #[test]

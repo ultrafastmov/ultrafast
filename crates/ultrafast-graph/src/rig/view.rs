@@ -552,8 +552,7 @@ impl Rig {
     /// Whether it does nothing at `t` that shows from the front: it stands.
     fn stands_still(&self, t: f64, reach: bool) -> bool {
         let steps = !matches!(self.gait, Gait::None | Gait::Idle);
-        let leans = |p: &Pose| p.weight.as_ref().and_then(|w| w.eval(t)).is_some_and(|w| w[0] != 0.0);
-        self.acts.is_empty() && !steps && !self.poses.iter().any(leans) && !(reach && self.reaches_out())
+        self.acts.is_empty() && !steps && self.weights(t).is_empty() && !(reach && self.reaches_out())
     }
 
     /// A body at `t` as it looks from here. hands: with where what it does has
@@ -879,11 +878,11 @@ impl Rig {
 
     /// 0..1, how much poses have an arm, how it stands aside.
     fn arm_taken(&self, arm: usize, t: f64) -> f64 {
-        let (low, weight) = (self.child[arm], |p: &Pose| {
-            p.weight.as_ref().and_then(|w| w.eval(t)).map_or(0.0, |w| w[0].abs())
-        });
-        let has = |p: &&Pose| !p.rest && p.angles.iter().any(|(b, _)| *b == arm || Some(*b) == low);
-        self.poses.iter().filter(has).map(weight).sum::<f64>().min(1.0)
+        let low = self.child[arm];
+        let has = |p: &Pose| !p.rest && p.angles.iter().any(|(b, _)| *b == arm || Some(*b) == low);
+        let weights = self.weights(t);
+        let all = weights.iter().filter(|(k, _)| has(&self.poses[*k]));
+        all.map(|(_, w)| w.abs()).sum::<f64>().min(1.0)
     }
 
     /// An arm as it swings toward us and away, or as what it does points it:

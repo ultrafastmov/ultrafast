@@ -169,10 +169,10 @@ const KEPT: usize = 192;
 const PARTS: usize = 8;
 
 /// Something about the last few moments it was asked for.
-struct Moments<T>([Mutex<VecDeque<(u64, T)>>; PARTS]);
+pub(crate) struct Moments<T>([Mutex<VecDeque<(u64, T)>>; PARTS]);
 
 impl<T: Clone> Moments<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Moments(std::array::from_fn(|_| Mutex::new(VecDeque::new())))
     }
 
@@ -182,12 +182,12 @@ impl<T: Clone> Moments<T> {
         self.0[k as usize].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn get(&self, key: u64) -> Option<T> {
+    pub(crate) fn get(&self, key: u64) -> Option<T> {
         let part = self.part(key);
         part.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
     }
 
-    fn put(&self, key: u64, v: T) {
+    pub(crate) fn put(&self, key: u64, v: T) {
         let mut part = self.part(key);
         // (Another may have found it out meanwhile.)
         if part.iter().any(|(k, _)| *k == key) {
