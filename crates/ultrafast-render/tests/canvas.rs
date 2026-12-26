@@ -916,6 +916,45 @@ fn blurred_shapes_that_leave_the_frame_match() {
     }
 }
 
+/// The very last of a glow shows at the edge of the frame when all that glows is
+/// past it: a frame that goes on there has the same.
+#[test]
+fn the_rim_of_a_glow_shows() {
+    let wide = W + 64;
+    for (radius, size) in [(8.0, 80.0), (16.0, 80.0), (40.0, 170.0)] {
+        for past in 0..9 {
+            let x = f64::from(W + past) + 3.0 * radius;
+            let mut nodes = json!({
+                "lamp": {"op": "path", "params": {"color": "#ffffff",
+                    "d": format!("M{x} {}h{size}v{}h-{size}Z", 90.0 - size, 2.0 * size)}},
+                "glow": {"op": "blur", "inputs": {"source": "lamp"}, "params": {"radius": radius}}});
+            let mut layers = vec!["glow".to_string()];
+            // (They go somewhere: what holds still is drawn farther than the frame.)
+            for i in 0..12 {
+                let keys = json!({"keys": [{"t": 0, "v": [0, 0], "ease": "linear"}, {"t": 2, "v": [i * 9, 0]}]});
+                let d = format!("M9 {}h9v9h-9Z", 9 + 12 * i);
+                layers.push(format!("mote{i}"));
+                nodes[&layers[i + 1]] = json!({"op": "path", "params": {"color": "#808080", "d": d, "position": keys}});
+            }
+            let out = pile(&mut nodes, &layers);
+            nodes["bg"]["params"]["color"] = json!("#000000");
+            let film = doc(&nodes, &out);
+            let mut wider = film.clone();
+            wider.format.width = wide;
+            let draw = |d: &Document| {
+                let mut r = renderer(true);
+                let (picture, _) = r.render_rgba8(d, 0.5).unwrap();
+                assert!(canvases(&r) > 0);
+                picture
+            };
+            let (a, b) = (draw(&film), draw(&wider));
+            let rows = a.chunks((W * 4) as usize).zip(b.chunks((wide * 4) as usize));
+            let off = rows.filter(|(a, b)| *a != &b[..a.len()]).count();
+            assert_eq!(off, 0, "rows of a blur of {radius} that is {past} px past the frame");
+        }
+    }
+}
+
 /// Blurred shapes that are too many to be kept at once are drawn a blur step at
 /// a time, and coarser where a step alone has too many.
 #[test]

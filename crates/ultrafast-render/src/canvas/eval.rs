@@ -2089,9 +2089,13 @@ impl Look {
     fn is_seen(&self, x: &Thing) -> bool {
         let Some(b) = self.boxes(x) else { return true };
         let all = b.into_iter().fold(cuts::NOWHERE, ops::union);
+        // (What is blurred fades out in up to three texels of its own picture
+        // more, twice as large ones where that is drawn coarser.)
+        let texel = |s: Softly| x.at.iter().map(|m| m.mul(s.back).stretch().0).fold(0.0, f64::max) / s.density;
+        let rim = x.soft.map_or(0.0, |s| 6.0 * texel(s));
         // (Smooth as it goes, it may be a little out of the way between these.)
-        let more = |k: usize| 2.0 + 0.25 * ((all[k + 2] - all[k]) - (b[1][k + 2] - b[1][k])).max(0.0);
-        self.seen.near(all, [more(0), more(1)]).is_some()
+        let bend = |k: usize| 0.25 * ((all[k + 2] - all[k]) - (b[1][k + 2] - b[1][k])).max(0.0);
+        self.seen.near(all, [0, 1].map(|k| 2.0 + rim + bend(k))).is_some()
     }
 
     /// Where a thing is at the shutter's start, its middle and end; none when
