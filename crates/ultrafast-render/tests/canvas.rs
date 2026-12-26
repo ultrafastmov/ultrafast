@@ -1100,6 +1100,24 @@ fn a_scene_that_is_as_it_was_is_not_drawn_again() {
     }
 }
 
+/// A frame that is timed when only the one before it was drawn is given what that
+/// showed, as it is in an export.
+#[test]
+fn a_frame_takes_from_the_one_before_it_what_it_does_in_an_export() {
+    let film = a_camera_that_stands();
+    let frame = |r: &mut Renderer, k: usize| r.render_rgba8(&film, k as f64 / 30.0).unwrap();
+    for run_up in [false, true] {
+        let mut r = renderer(true);
+        frame(&mut r, 2);
+        r.set_run_up(run_up);
+        frame(&mut r, 14);
+        r.set_run_up(false);
+        let (picture, report) = frame(&mut r, 15);
+        assert_eq!(report.groups_cached > 0, run_up);
+        assert!(picture == frame(&mut renderer(true), 15).0);
+    }
+}
+
 /// Nor is a sheet that copies are stamped from, for as long as a camera that closes
 /// in on them takes them from the same one: the light on all of it is the same, too.
 #[test]

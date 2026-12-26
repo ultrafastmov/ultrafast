@@ -1079,6 +1079,8 @@ pub struct Renderer {
     /// Frames are rendered once each, in order (an export): no seeking
     /// back, so simulations keep no checkpoints.
     pub(crate) sequential: bool,
+    /// See [`Renderer::set_run_up`].
+    run_up: bool,
     /// The output size asked for (None: each document's own).
     out_size: Option<(u32, u32)>,
     /// This frame's view.
@@ -1314,6 +1316,7 @@ impl Renderer {
             next_shots: false,
             frame_took: 0,
             sequential: false,
+            run_up: false,
             out_size: None,
             view: View { px: 1.0, w: 1, h: 1 },
         };
@@ -1378,6 +1381,13 @@ impl Renderer {
     /// export), so state kept only for seeking back can be skipped.
     pub fn set_sequential(&mut self, on: bool) {
         self.sequential = on;
+    }
+
+    /// Declares that a frame is drawn only to come to the one after it as an
+    /// export does: that one may show again whatever this shows, though it wasn't
+    /// there in the frame drawn before, so all of it is kept.
+    pub fn set_run_up(&mut self, on: bool) {
+        self.run_up = on;
     }
 
     /// Lets go of everything held for the current document (plan, group
@@ -5484,7 +5494,7 @@ impl Renderer {
             // Kept, while there is room, unless it is drawn anew each frame:
             // a layer that changed, a blur or composite that isn't still.
             let anew = match g.kind {
-                GroupKind::Raster | GroupKind::Canvas => early.changes[s],
+                GroupKind::Raster | GroupKind::Canvas => early.changes[s] && !self.run_up,
                 _ => !g.is_static && self.ran[s],
             };
             if early.held <= early.budget && !anew {

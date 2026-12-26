@@ -610,6 +610,7 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
             Ok(())
         };
         for (frame, timed_frame) in plan {
+            renderer.set_run_up(!timed_frame);
             let (sub, _) = renderer
                 .submit_frame(doc, time_of(frame), false)
                 .map_err(|e| e.to_string())?;
@@ -633,6 +634,7 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
         }
         Ok((first_byte, Some((gpu_ms / timed as f64, timed))))
     })();
+    renderer.set_run_up(false);
     let memory = match (&result, opts.memory) {
         (Ok(_), true) => Some(measure_memory(
             renderer,
