@@ -7,6 +7,7 @@ use super::*;
 use crate::carry::{Carried, Carry, Motion};
 use crate::moves::Moves;
 use crate::stack_draw::Run;
+use ultrafast_graph::Format;
 
 /// The frame canvases are looked at for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +42,9 @@ pub(crate) struct Canvases {
     looks: HashMap<usize, Arc<Look>>,
     /// Those of the frame before: they may show the same at this one.
     last: HashMap<usize, Arc<Look>>,
+    /// Those found for this frame that nobody has asked for yet, and whether each
+    /// shows what it did.
+    ahead: HashMap<usize, (Arc<Look>, bool)>,
     /// The document's transforms over them.
     over: HashMap<NodeId, Arc<Over>>,
     /// How many of `looks` are those of the frame before.
@@ -69,6 +73,9 @@ const ALWAYS: i64 = 1 << 23;
 /// when a sample alone has too many of them.
 const COARSE: i32 = 6;
 
+/// How many layers there are to look at for it to be worth another thread.
+const WORTH: usize = 400;
+
 /// Which canvas plan node `i` shows.
 pub(crate) fn number(plan: &Plan, doc: &Document, i: usize) -> Option<usize> {
     match doc.nodes.get(&plan.nodes[i].id)?.params.get(NUMBER)? {
@@ -94,6 +101,7 @@ impl Canvases {
                 self.over.clear();
             }
             self.when = Some(when);
+            self.ahead.clear();
             if !self.looks.is_empty() {
                 self.last = std::mem::take(&mut self.looks);
             }
@@ -130,6 +138,7 @@ impl Canvases {
         self.list.clear();
         self.looks.clear();
         self.last.clear();
+        self.ahead.clear();
         self.over.clear();
         self.drew.clear();
         (self.when, self.read) = (None, None);
@@ -141,6 +150,58 @@ impl Canvases {
             return Ok(l.clone());
         }
         let when = self.when.expect("a frame");
+        if self.looks.is_empty() {
+            self.look_ahead(plan, doc, when)?;
+        }
+        let (look, holds) = match self.ahead.remove(&i) {
+            Some(found) => found,
+            None => self.ask(plan, doc, i, when).answer(doc.format, when)?,
+        };
+        self.held += usize::from(holds);
+        self.looks.insert(i, look.clone());
+        Ok(look)
+    }
+
+    /// Looks at what the frame before showed, side by side where that is a lot: most
+    /// of it shows in this one, too. (What goes wrong is said when the one it goes
+    /// wrong with is asked for.)
+    fn look_ahead(&mut self, plan: &Plan, doc: &Document, when: When) -> Result<(), RenderError> {
+        let shows = |i: usize| plan.nodes.get(i).is_some_and(|n| n.def.form == Form::Canvas);
+        let mut all: Vec<(usize, usize)> = (self.last.iter())
+            .filter(|(i, _)| shows(**i))
+            .map(|(i, l)| (l.work(), *i))
+            .collect();
+        // (The largest first: what is left at the end is little.)
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        let sum: usize = all.iter().map(|a| a.0).sum();
+        let most = all.first().map_or(0, |a| a.0).max(WORTH);
+        let threads = sum.div_ceil(most);
+        if threads < 2 {
+            return Ok(());
+        }
+        let asks: Vec<_> = (all.iter())
+            .map(|&(_, i)| Mutex::new(Some(self.ask(plan, doc, i, when))))
+            .collect();
+        let fmt = doc.format;
+        let got = helpers::each(asks.len(), 1, (threads - 1).min(helpers::most()), |k| {
+            let ask = asks[k].lock().unwrap().take();
+            ask.expect("asked once").answer(fmt, when)
+        });
+        for (&(_, i), found) in all.iter().zip(got) {
+            match found {
+                Ok(found) => {
+                    self.ahead.insert(i, found);
+                }
+                // (Told to stop: whoever asks draws nothing more.)
+                Err(e @ RenderError::Gpu(GpuError::Halted(_))) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// What has to be known to look at the canvas at plan node `i`.
+    fn ask(&mut self, plan: &Plan, doc: &Document, i: usize, when: When) -> Ask {
         let seen = self.seen(plan, doc, plan.owner[i], when);
         let canvas = number(plan, doc, i).and_then(|n| self.list.get(n)).expect("a canvas");
         let over = plan.groups.get(plan.owner[i]).and_then(|g| g.canvas.as_ref());
@@ -158,21 +219,12 @@ impl Canvases {
                 }
             });
         }
-        let px = when.view.px as f64;
-        let mut last = self.last.remove(&i);
-        let again = |l: &mut Look| l.again(canvas, &outer, px, seen, when.at);
-        let holds = last.as_mut().and_then(Arc::get_mut).is_some_and(again);
-        let look = match last.filter(|_| holds) {
-            Some(l) => {
-                #[cfg(debug_assertions)]
-                assert!(l.is_as(&Look::at(canvas, outer, doc.format, px, seen, when.at)?));
-                l
-            }
-            None => Arc::new(Look::at(canvas, outer, doc.format, px, seen, when.at)?),
-        };
-        self.held += usize::from(holds);
-        self.looks.insert(i, look.clone());
-        Ok(look)
+        Ask {
+            canvas: canvas.clone(),
+            outer,
+            seen,
+            last: self.last.remove(&i),
+        }
     }
 
     /// How many times larger than it is drawn the frame shows group `g`.
@@ -285,6 +337,39 @@ impl Canvases {
         };
         let all = (0..plan.groups.len()).filter(|&g| shown[g]).filter_map(of);
         all.fold(0.0, f64::max)
+    }
+}
+
+/// A canvas to be looked at: what moves it as a whole (the outermost first),
+/// where it is read, and what it showed at the frame before.
+struct Ask {
+    canvas: Arc<Canvas>,
+    outer: Vec<Arc<Over>>,
+    seen: Seen,
+    last: Option<Arc<Look>>,
+}
+
+impl Ask {
+    /// What it shows, and whether that is what it showed before.
+    fn answer(self, fmt: Format, when: When) -> Result<(Arc<Look>, bool), RenderError> {
+        let Ask {
+            canvas,
+            outer,
+            seen,
+            mut last,
+        } = self;
+        let px = when.view.px as f64;
+        let again = |l: &mut Look| l.again(&canvas, &outer, px, seen, when.at);
+        let holds = last.as_mut().and_then(Arc::get_mut).is_some_and(again);
+        let look = match last.filter(|_| holds) {
+            Some(l) => {
+                #[cfg(debug_assertions)]
+                assert!(l.is_as(&Look::at(&canvas, outer, fmt, px, seen, when.at)?));
+                l
+            }
+            None => Arc::new(Look::at(&canvas, outer, fmt, px, seen, when.at)?),
+        };
+        Ok((look, holds))
     }
 }
 
@@ -899,5 +984,80 @@ impl Renderer {
             out.of.push(p);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Many shapes that go, over their shadow; that grows without end past half a
+    /// second.
+    fn two() -> (Flat, Plan, Vec<Arc<Canvas>>) {
+        let mut nodes = json!({"none": {"op": "solid", "params": {"color": "#00000000"}}});
+        let mut below = "none".to_string();
+        for i in 0..WORTH + 10 {
+            let place = json!({"expr": [format!("{} + 40 * t", i % 40 * 7), format!("{} - 9 * t", i / 40 * 9)]});
+            let params = json!({"d": format!("M{} 0h9v{}q-9 4 -9 -9z", i % 3, 5 + i % 7), "position": place});
+            nodes[format!("s{i}")] = json!({"op": "path", "params": params});
+            nodes[format!("o{i}")] = json!({"op": "over", "inputs": {"fg": format!("s{i}"), "bg": below}});
+            below = format!("o{i}");
+        }
+        let grows = json!({"expr": ["1 + max(0, t - 0.5) * 1e12", "0.5"]});
+        nodes["lying"] = json!({"op": "transform", "inputs": {"source": below}, "params": {"scale": grows}});
+        nodes["shade"] = json!({"op": "blur", "inputs": {"source": "lying"}, "params": {"radius": 3}});
+        nodes["all"] = json!({"op": "over", "inputs": {"fg": below, "bg": "shade"}});
+        let doc = json!({"version": 1, "output": "all", "nodes": nodes,
+            "format": {"width": 320, "height": 180, "fps": 30, "duration": 1, "motion_blur": {"samples": 4, "shutter": 0.5}}});
+        let mut flat = Document::from_json(&doc.to_string()).unwrap().flatten().unwrap();
+        let canvases = take(&mut flat, &mut geom::Fonts::new(), std::path::Path::new("."));
+        let plan = plan::compile(&flat.doc, Some(&flat.chains)).unwrap();
+        (flat, plan, canvases)
+    }
+
+    /// What large canvases show is found for all of them when the first is asked for,
+    /// the same as for each alone; what is wrong with one is said of that one only;
+    /// and one that nobody asked for isn't looked at any more in the next frame.
+    #[test]
+    fn large_canvases_are_looked_at_side_by_side() {
+        let (flat, plan, list) = two();
+        let doc = &flat.doc;
+        let all: Vec<usize> = (0..plan.nodes.len())
+            .filter(|i| number(&plan, doc, *i).is_some())
+            .collect();
+        let [shade, shapes] = all[..] else { panic!("{all:?}") };
+        let canvases = || Canvases {
+            list: list.clone(),
+            ..Default::default()
+        };
+        let mut going = canvases();
+        // (When, whether the shadow is known once the shapes are asked for, and
+        // whether it is asked for.)
+        let frames = [
+            (0.1, false, true),
+            (0.13, true, true),
+            (0.4, true, true),
+            (0.6, false, true),
+            (0.2, false, true),
+            (0.23, true, false),
+            (0.26, false, false),
+            (0.3, false, true),
+        ];
+        for (t, ahead, asked) in frames {
+            let begin = |c: &mut Canvases| c.begin(doc, View::native(doc), (t, 0.01), false);
+            begin(&mut going);
+            for i in if asked { vec![shapes, shade] } else { vec![shapes] } {
+                let look = going.look(&plan, doc, i);
+                let mut alone = canvases();
+                begin(&mut alone);
+                match (look, alone.look(&plan, doc, i)) {
+                    (Ok(a), Ok(b)) => assert!(a.is_as(&b) && a.work() >= WORTH, "{i} at {t}"),
+                    (Err(a), Err(b)) => assert!(a.to_string() == b.to_string() && (i, t) == (shade, 0.6)),
+                    (a, b) => panic!("{i} at {t}: {:?}, {:?}", a.err(), b.err()),
+                }
+                assert_eq!(going.ahead.contains_key(&shade), ahead && i == shapes, "{i} at {t}");
+            }
+        }
     }
 }

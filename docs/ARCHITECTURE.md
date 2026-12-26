@@ -349,14 +349,16 @@ without motion blur, though the large ones would take less time on canvases.
   that covers a corner leaves the rest of what it masks out of the work); their
   outlines as lines, kept for as long as they don't change, at as many sizes as
   shapes have them (the figures of a crowd share theirs, each at a size of its
-  own); their paints and light. What moves less than half a texel is drawn at the frame's time only,
-  and samples in which a layer is all but in the same place share it. Layers
-  that a camera takes along as one are painted once and put where they are at
-  each sample, where that is less work (`canvas/eval/plates.rs`); so is a
-  picture on a canvas that goes no farther than its texture holds (`carry.rs`).
-  Those are read by a curve through their texels, which keeps them sharp. A
-  canvas on which all of this comes to the same as in the last frame (its camera
-  stands still, say) is not drawn again.
+  own); their paints and light. What moves less than half a texel is drawn at
+  the frame's time only, and samples in which a layer is all but in the same
+  place share it. Layers that a camera takes along as one are painted once and
+  put where they are at each sample, where that is less work
+  (`canvas/eval/plates.rs`); so is a picture on a canvas that goes no farther
+  than its texture holds (`carry.rs`). Those are read by a curve through their
+  texels, which keeps them sharp. A canvas on which all of this comes to the
+  same as in the last frame (its camera stands still, say) is not drawn again.
+  Other threads help where there is much of it (`helpers.rs`): with the
+  outlines, and by looking at the large canvases of a frame side by side.
 - **On the GPU** (`shaders/canvas*.slang`, `canvas/painter.rs`): `canvas_lines`
   puts each line of an outline where it is at a sample, cuts it at the edges of
   tiles of 16 x 16 texels and hangs the pieces on those tiles. `canvas_rows`

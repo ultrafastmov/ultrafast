@@ -637,7 +637,7 @@ impl Look {
     }
 
     /// Whether it is all that `new`, worked out for the same frame, is.
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn is_as(&self, new: &Look) -> bool {
         let all = |l: &Look| {
             let things = l.things.iter().map(|x| Thing {
@@ -675,6 +675,15 @@ impl Look {
     /// How many layers it has.
     pub fn layers_shown(&self) -> usize {
         self.shown().count()
+    }
+
+    /// How many layers it takes to find what it shows at the next frame. (Nearly
+    /// nothing if it has held still.)
+    pub fn work(&self) -> usize {
+        match self.holds {
+            None => self.things.len(),
+            Some(_) => 0,
+        }
     }
 
     /// Whether any of it moves enough to be blurred.
