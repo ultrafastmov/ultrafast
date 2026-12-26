@@ -597,10 +597,15 @@ impl Zoom {
 }
 
 impl Motion for Zoom {
-    /// The sheet's scale, then each picture's middle: by whole frames, so all
-    /// moments a frame's motion blur looks at are stamped from one sheet.
+    /// Whole frames, so all moments a frame's motion blur looks at are stamped
+    /// from one sheet.
+    fn moment(&self, t: f64) -> f64 {
+        (t * self.fmt.fps).round() / self.fmt.fps
+    }
+
+    /// The sheet's scale, then each picture's middle.
     fn at(&self, t: f64) -> Vec<f64> {
-        let s = self.scale((t * self.fmt.fps).round() / self.fmt.fps);
+        let s = self.scale(self.moment(t));
         let mut out = vec![s, s, -s, s];
         for k in 0..self.sheet.pictures {
             out.extend(self.sheet.center(k, s));

@@ -14,6 +14,11 @@ pub trait Motion: Send + Sync {
     /// that read it).
     fn at(&self, t: f64) -> Vec<f64>;
 
+    /// The moment it is worked out at for `t`, when it is the same for a while.
+    fn moment(&self, t: f64) -> f64 {
+        t
+    }
+
     /// What it is when it would wait for itself: worked out without what
     /// other motions say.
     fn rest(&self, _t: f64) -> Vec<f64> {
@@ -218,6 +223,7 @@ impl Shared {
     }
 
     pub fn at(&self, t: f64) -> Arc<Vec<f64>> {
+        let t = self.motion.moment(t);
         let key = t.to_bits();
         let me = std::ptr::from_ref(self);
         // (No lock is held while it is worked out: that may ask other motions,
