@@ -1155,18 +1155,8 @@ fn a_spoon_goes_to_a_mouth_from_the_front() {
     }
 }
 
-/// From the front a cup is before the mouth of who drinks from it, upright, the
-/// middle of its rim at the lips (a fruit its own middle); from the side its
-/// edge is at them. To somebody else's mouth it goes by its edge.
-#[test]
-fn a_cup_is_before_the_mouth_of_one_who_faces_us() {
-    let mut parts = parts();
-    parts["glass"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup",
-        "points": {"grip": {"at": [0, -30], "angle": -90}, "foot": [0, 0], "middle": [0, -30],
-            "rim": [0, -60], "mouth": {"at": [12, -60], "angle": 0}}});
-    parts["fruit"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup",
-        "points": {"grip": {"at": [0, -10], "angle": -90}, "middle": [0, -14], "mouth": [9, -16]}});
-    // (200 px tall, its hands beside its hips.)
+/// A figure that faces us, 200 px tall, its hands beside its hips.
+fn faces() -> Json {
     let mut items = vec![
         json!({"id": "torso", "source": "body", "pivot": [0, -100], "tip": [0, -150]}),
         json!({"id": "head", "parent": "torso", "source": "skull", "pivot": [0, -157]}),
@@ -1199,8 +1189,24 @@ fn a_cup_is_before_the_mouth_of_one_who_faces_us() {
         "grip_near": {"on": "figure#hand_near", "at": [-21, -87], "angle": 0},
         "grip_far": {"on": "figure#hand_far", "at": [21, -87], "angle": 180},
         "mouth": {"on": "figure#head", "at": [0, -165]},
+        "elbow_near": {"on": "figure#fore_near", "at": [-20, -122]},
+        "wrist_far": {"on": "figure#hand_far", "at": [21, -95]},
     });
-    parts["faces"] = faces;
+    faces
+}
+
+/// From the front a cup is before the mouth of who drinks from it, upright, the
+/// middle of its rim at the lips (a fruit its own middle); from the side its
+/// edge is at them. To somebody else's mouth it goes by its edge.
+#[test]
+fn a_cup_is_before_the_mouth_of_one_who_faces_us() {
+    let mut parts = parts();
+    parts["glass"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup",
+        "points": {"grip": {"at": [0, -30], "angle": -90}, "foot": [0, 0], "middle": [0, -30],
+            "rim": [0, -60], "mouth": {"at": [12, -60], "angle": 0}}});
+    parts["fruit"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup",
+        "points": {"grip": {"at": [0, -10], "angle": -90}, "middle": [0, -14], "mouth": [9, -16]}});
+    parts["faces"] = faces();
     let drinks = json!([{"do": "bring", "to": "mouth", "at": 2, "until": 3}]);
     let doc = film(
         json!({
@@ -1717,6 +1723,40 @@ fn same_whoever_asks(doc: &Document) {
                 });
             }
         });
+    }
+}
+
+/// From the front each hand goes to the other arm, one on its way back as the other
+/// goes there: how each is turned waits for where the other is at many moments. That
+/// comes to an end, and only one that sets off while the other is still there is told
+/// that they wait for each other.
+#[test]
+fn a_hand_goes_to_the_arm_whose_hand_comes_from_its_own() {
+    let mut parts = parts();
+    parts["faces"] = faces();
+    for (at, waits) in [(3.1, true), (3.4, false)] {
+        let nodes = json!({
+            "a": {"op": "faces", "params": {"position": [900, 900], "scale": 2}, "items": [
+                {"do": "touch", "at": 1, "until": 2.6, "arm": "near", "to": "wrist_far"},
+                {"do": "touch", "at": at, "until": 3.7, "arm": "far", "to": "elbow_near"}]},
+            "out": {"op": "over", "inputs": ["a"]},
+        });
+        let mut doc = film(nodes, parts.clone());
+        doc.format.duration = 4.0;
+        let (done, came) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if !waits {
+                same_whoever_asks(&doc);
+            }
+            done.send(misses(&doc, Path::new(".")))
+        });
+        let said = came.recv_timeout(std::time::Duration::from_secs(120)).expect("no end");
+        let of_that = said.iter().filter(|p| p.message.contains("wait for each other"));
+        assert_eq!(
+            (of_that.count(), said.len()),
+            (usize::from(waits), usize::from(waits)),
+            "{said:?}"
+        );
     }
 }
 

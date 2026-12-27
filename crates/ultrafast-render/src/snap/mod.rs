@@ -494,7 +494,7 @@ impl Holds {
 const POINT: (usize, usize) = (0, 2);
 const MUCH: (usize, usize) = (2, 1);
 /// How much an arm or leg reaches, and how much its body leans for that.
-const REACHES: (usize, usize) = (2, 2);
+const REACHES: (usize, usize) = (solve::REACHES, 2);
 const ROTATION: (usize, usize) = (2, 1);
 const SKEW: (usize, usize) = (3, 1);
 const SCALE: (usize, usize) = (4, 2);

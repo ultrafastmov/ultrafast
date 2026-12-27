@@ -15,6 +15,9 @@ use ultrafast_graph::{Computed, Format, NodeId, Param, Timing, used};
 /// go, when its hold doesn't say.
 const LIMB: f64 = 0.3;
 
+/// Which of a limb's numbers is how much it reaches.
+pub(super) const REACHES: usize = 2;
+
 /// What holds move.
 pub(crate) enum Moves {
     /// A drawing: a transform over it. Numbers: x, y, rotation, skew, scale.
@@ -1068,6 +1071,19 @@ impl Solved {
         }
     }
 
+    /// How much a limb reaches at `t`, where that is told by when its holds are and
+    /// by nothing that is somewhere.
+    fn reaches(&self, t: f64) -> Option<f64> {
+        let Moves::Limb { .. } = self.moves else { return None };
+        let now = self.now(self.when(t));
+        let of = |s: Stand| match s {
+            Stand::Free => self.own.is_none().then_some(0.0),
+            Stand::On(i) | Stand::Left(i) => self.holds[i].slides.is_none().then_some(1.0),
+        };
+        let (from, to) = (of(now.from)?, of(now.to)?);
+        Some(from + (to - from) * now.u)
+    }
+
     /// Where something turns or reaches, how much, and how much of that is
     /// where it goes (the rest is where it comes from).
     fn reach(&self, now: &Now, when: When, t: f64) -> (P, f64, f64) {
@@ -1611,6 +1627,10 @@ impl Motion for Late {
             Some(s) => s.moves.rest(),
             None => self.0.rest.clone(),
         }
+    }
+
+    fn alone(&self, k: usize, t: f64) -> Option<f64> {
+        self.0.solved.get().filter(|_| k == REACHES)?.reaches(t)
     }
 
     fn gives_way(&self) -> bool {

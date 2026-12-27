@@ -44,6 +44,12 @@ pub trait Motion: Send + Sync {
         Vec::new()
     }
 
+    /// Its `k`th number at `t`, when that is known without the others: they may
+    /// wait for who asks.
+    fn alone(&self, _k: usize, _t: f64) -> Option<f64> {
+        None
+    }
+
     /// Whether it is what gives way in a ring: the rest of the ring is worked
     /// out with it, and it with the rest as it is without it.
     fn gives_way(&self) -> bool {
@@ -511,6 +517,13 @@ pub struct Computed {
 }
 
 impl Computed {
+    /// The first of its numbers, without the others where that is known.
+    pub fn first(&self, t: f64) -> f64 {
+        let motion = &self.of.motion;
+        let alone = motion.alone(self.from, motion.moment(t));
+        alone.unwrap_or_else(|| self.of.at(t).get(self.from).copied().unwrap_or(0.0))
+    }
+
     pub fn eval(&self, t: f64) -> Vals {
         let all = self.of.at(t);
         Vals::from_fn(self.len, |i| all.get(self.from + i).copied().unwrap_or(0.0))

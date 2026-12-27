@@ -3266,9 +3266,11 @@ impl Rig {
 
     /// How much an arm goes where it is told to reach.
     fn reached(&self, arm: usize, t: f64) -> f64 {
-        let w = self.bones[arm].reach.as_ref().map(|(_, mix)| {
-            let w = mix.as_ref().and_then(|m| m.eval(t));
-            w.map_or(1.0, |v| v[0])
+        let w = self.bones[arm].reach.as_ref().map(|(_, mix)| match mix {
+            // (Where that is may wait for this arm.)
+            Some(Param::Computed(c)) => c.first(t),
+            Some(m) => m.eval(t).map_or(1.0, |v| v[0]),
+            None => 1.0,
         });
         w.map_or(0.0, |w| w.clamp(0.0, 1.0))
     }

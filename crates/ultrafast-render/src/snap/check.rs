@@ -391,7 +391,8 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
                 message: match names.as_slice() {
                     [one] => format!("{one} waits for itself: it is stuck to something that moves with it"),
                     _ => format!(
-                        "{} wait for each other: leave one of their lines out, or give them different times",
+                        "{} wait for each other: leave one of their lines out, or put more time between them (each sets \
+                         off before it gets there)",
                         names.join(" and ")
                     ),
                 },
