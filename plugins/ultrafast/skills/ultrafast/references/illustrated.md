@@ -188,9 +188,10 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
   on it closes the fingers the right way.
   A finer word goes after a dot: `"held": "cup.mug"` is held as a cup, and
   `mug_near` is 1 too, for a figure whose fingers go through a mug's ear. With a
-  bone or a point of that name, the thing is there and not in the palm. Of who
-  faces us, that bone of the hand on the right says `"mirrored": true`: a mug
-  drawn with its ear at the left has it at that hand there.
+  bone or a point of that name, the thing is there and not in the palm. What is
+  had so by a handle at its side (`cup.handle`) has that to the hand, whichever
+  side it is drawn at. Of who faces us the bone of the hand on the right says
+  `"mirrored": true`: its handle is to that hand, too.
   `has_near` and `has_far` are 1 while that hand has anything, whatever its word.
 - A thing is told, too, by settings it has: `in_hand` is 1 while a hand has it (a
   bucket's handle goes up), `turned_by` the degrees that turns it (what a jug

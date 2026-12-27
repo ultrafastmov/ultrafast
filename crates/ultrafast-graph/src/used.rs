@@ -59,20 +59,29 @@ pub fn upright(held: &str) -> bool {
 /// reads it, a shield away from who has it, and a jug its handle to the hand. What
 /// turns with the hand is as that has it.)
 pub fn either_way(held: &str, c: &Component) -> bool {
-    let at = |p: &str| c.points.get(p).map(|p| p.at);
-    let handle = || {
-        let Some((grip, foot)) = at(GRIP).zip(at(FOOT)) else {
-            return false;
-        };
-        let (beside, up) = ((grip[0] - foot[0]).abs(), (foot[1] - grip[1]).abs());
-        let half = c.bounds.map_or(0.0, |b| 0.5 * (b[2] - b[0]));
-        beside > 0.5 * up.max(half)
-    };
     match kind(held) {
         "page" | "shield" => false,
-        "cup" => !handle(),
+        "cup" => handle(c).is_none(),
         _ => upright(held),
     }
+}
+
+/// How far to the right of a thing, as it is drawn, it is had by a handle at its
+/// side; none when it has none there.
+fn handle(c: &Component) -> Option<f64> {
+    let at = |p: &str| c.points.get(p).map(|p| p.at);
+    let (grip, foot) = at(GRIP).zip(at(FOOT))?;
+    let (beside, up) = (grip[0] - foot[0], (foot[1] - grip[1]).abs());
+    let half = c.bounds.map_or(0.0, |b| 0.5 * (b[2] - b[0]));
+    (beside.abs() > 0.5 * up.max(half)).then_some(beside)
+}
+
+/// Whether what is held by a handle at its side (`cup.handle`, or another finer word
+/// of a cup) is drawn with that at its right. A hand has it to itself, and the rest
+/// ahead of it, whichever side that is.
+pub fn handle_ahead(held: &str, c: &Component) -> Option<bool> {
+    let by_it = kind(held) == "cup" && held != "cup";
+    handle(c).filter(|_| by_it).map(|side| side > 0.0)
 }
 
 /// Whether what is held so stands on the ground beside its holder: it neither
@@ -588,6 +597,15 @@ mod tests {
         assert!(either("cup", [0.0, -30.0]) && either("cup.small", [4.0, -2.0]));
         assert!(either("bag", [6.0, -60.0]) && either("load", [-20.0, -20.0]) && either("staff", [0.0, -60.0]));
         assert!(!either("cup.handle", [30.0, -30.0]));
+        let ahead = |held: &str, x| handle_ahead(held, &part(held, [x, -30.0]));
+        assert_eq!(
+            [ahead("cup.handle", 30.0), ahead("cup.pan", -30.0)],
+            [Some(true), Some(false)]
+        );
+        assert_eq!(
+            [ahead("cup.handle", 2.0), ahead("cup", 30.0), ahead("load.case", 30.0)],
+            [None; 3]
+        );
         assert!(!either("page.book", [0.0, -30.0]) && !either("shield", [0.0, -30.0]));
         // (Those turn with the hand.)
         assert!(!either("tool", [0.0, -30.0]) && !either("pen", [0.0, -30.0]));

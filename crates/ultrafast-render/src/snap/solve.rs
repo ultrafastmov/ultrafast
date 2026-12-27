@@ -120,6 +120,8 @@ pub(crate) struct Held {
     /// What it has stays the way round it was: a bag that is passed on, a cup that
     /// is put down.
     pub keeps: bool,
+    /// What has a handle at its side has it drawn at its right: that is to the hand.
+    pub ahead: Option<bool>,
     /// It has it by its foot: that stands there.
     pub on_foot: bool,
     /// Whether that is seen mirrored from when it is taken.
@@ -162,6 +164,7 @@ impl Held {
             gripped: false,
             worn: false,
             keeps: false,
+            ahead: None,
             on_foot: false,
             eases: false,
             tips: None,
@@ -647,10 +650,19 @@ impl Solved {
     }
 
     /// Whether hold `i` by itself has it seen mirrored: as who or what has it is, or
-    /// the other way round on a place that says so.
+    /// the other way round.
     fn mirrors(&self, i: usize, when: When) -> bool {
         let mirrored = || self.figure(i, when).unwrap_or_else(|| self.onto(i, when)).det() < 0.0;
-        self.turns(i) && mirrored() != places::mirrors(&self.holds[i].to.steps)
+        self.turns(i) && mirrored() != self.turned_about(i, product(&self.holds[i].by.steps, &self.fmt, when))
+    }
+
+    /// Whether who has it has it the other way round than itself: on a place that
+    /// says so, and what is drawn with its handle away from that hand. `own`: how it
+    /// moves by itself.
+    fn turned_about(&self, i: usize, own: Affine) -> bool {
+        let h = &self.holds[i];
+        let away = h.ahead.is_some_and(|ahead| ahead != (own.det() < 0.0));
+        places::mirrors(&h.to.steps) != away
     }
 
     /// Whether it stands until the first hand `k` takes it. (What is stuck by
@@ -828,14 +840,14 @@ impl Solved {
             };
             // As if it were drawn on it: turned, and mirrored, with it.
             let onto = self.onto(i, when);
-            let across = places::mirrors(&h.to.steps);
+            let about = self.turned_about(i, own);
             // (Kept upright: as the figure is, not as its hand is. What isn't is
             // so where the hand brings it, however far a wrist turns.)
             let much = |tips: &Tips| if h.upright { 1.0 } else { tips.there(when.t) };
             let kept = h.tips.as_ref().map(|tips| (tips, much(tips))).filter(|k| k.1 > 0.0);
             let kept = kept.zip(h.by.angle).and_then(|((tips, much), by)| {
                 let figure = self.figure(i, when)?;
-                let side = if across { -1.0 } else { 1.0 };
+                let side = if about { -1.0 } else { 1.0 };
                 let (to, from) = (upright(own, by) + side * tips.at(when.t), way(own, by));
                 let s = match h.hold.size {
                     true => h.fit().unwrap_or(1.0),
@@ -865,7 +877,7 @@ impl Solved {
                 let on_it = turns(onto).mul(Affine::rotate(to + extra - from));
                 return there(on_it.mul(Affine::scale(fit, fit)));
             }
-            let flip = if (onto.det() < 0.0) != across { -1.0 } else { 1.0 };
+            let flip = if (onto.det() < 0.0) != about { -1.0 } else { 1.0 };
             let (to, from) = match h.to.angle.zip(h.by.angle) {
                 Some((to, by)) => (way(onto, to), way(own, by)),
                 None => (way(onto, 0.0), 0.0),
@@ -1414,6 +1426,9 @@ pub(crate) struct Turned {
     pub cell: Arc<Cell>,
     /// The clock of who asks.
     pub chain: Vec<Timing>,
+    /// It is drawn the other way round in itself (its setting `flip`): turned
+    /// clockwise, it is so the other way there.
+    pub flipped: bool,
 }
 
 impl Turned {
@@ -1434,7 +1449,7 @@ impl Motion for Turned {
         };
         let t = film_time(&self.chain, t);
         let [turn, mirrored] = Turned::of(s.seen(t));
-        vec![turn, mirrored, s.side(t)]
+        vec![if self.flipped { -turn } else { turn }, mirrored, s.side(t)]
     }
 
     fn rest(&self, _: f64) -> Vec<f64> {

@@ -49,8 +49,8 @@ const TOUCHES: [&str; 6] = [
 /// is and however they have it.
 const HAS: [&str; 2] = ["has_near", "has_far"];
 /// The setting of a part that is how far what has it turns it: degrees
-/// clockwise in the picture, as it is drawn before it is mirrored. A jug's
-/// stream still falls straight down.
+/// clockwise in the picture, as it is drawn before it is mirrored, by that or by
+/// its own setting `flip`. A jug's stream still falls straight down.
 const TURNED: &str = "turned_by";
 /// The setting of a part that is 1 while what has it shows it mirrored, as a
 /// figure does that faces the other way: letters on it are turned back.
@@ -270,6 +270,7 @@ pub(super) fn turned(d: &mut Document, scene: &Scene, movers: &[Mover]) {
             let of = Shared::new(Turned {
                 cell: m.numbers.cell.clone(),
                 chain,
+                flipped: hands::mirrored(scene, m.graph, id),
             });
             let told = (0..).zip(TOLD).filter(|(_, k)| own.contains(k));
             let told = told.map(|(from, k)| {

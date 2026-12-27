@@ -1985,6 +1985,58 @@ fn the_other_hand_of_one_who_faces_us_has_a_jug_the_other_way_round() {
     }
 }
 
+/// A thing had by a handle at its side has that to the hand and the rest ahead of
+/// it, whichever side it is drawn at, and however a film has turned it round: so it
+/// stands until it is taken, too.
+#[test]
+fn a_handle_is_to_the_hand_whichever_side_it_is_drawn_at() {
+    let mut parts = parts();
+    for (name, side) in [("pan", 1.0), ("jug", -1.0)] {
+        parts[name] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup.handle", "bounds": [-30, -20, 30, 0],
+            "points": {"grip": {"at": [side * 40.0, -12], "angle": -90}, "foot": [0, 0], "lip": [side * -30.0, -20]}});
+    }
+    for ((name, drawn), left, flipped) in [("pan", 1.0), ("jug", -1.0)]
+        .iter()
+        .flat_map(|p| [(p, false, false), (p, false, true), (p, true, false), (p, true, true)])
+    {
+        let ahead = if left { -1.0 } else { 1.0 };
+        let doc = film(
+            json!({
+                "it": {"op": name},
+                "put": {"op": "transform", "inputs": {"source": "it"},
+                    "params": {"anchor": [0, 0], "position": [900.0 + ahead * 100.0, 720], "scale": [if flipped { -1 } else { 1 }, 1]}},
+                "a": {"op": "person", "params": {"position": [900, 900], "flip": left}, "items": [
+                    {"do": "pick_up", "what": "put", "at": 1},
+                    {"do": "bring", "what": "put", "by": "lip", "to": [900.0 + ahead * 130.0, 640], "at": 2.4, "until": 4}]},
+                "out": {"op": "over", "inputs": ["a", "put"]},
+            }),
+            parts.clone(),
+        );
+        let said = misses(&doc, Path::new("."));
+        assert!(said.is_empty(), "{name} {left} {flipped}: {said:?}");
+        let flat = laid(&doc);
+        let ways = ["a/figure/__slot7", "put/__held"];
+        let at = |p: P, t: f64| lands_by(&flat, "it/c", shown_by(&flat, "it/c", &ways, t), p, t);
+        for t in [0.2, 1.0, 1.7, 5.0] {
+            let [grip, foot] = [[drawn * 40.0, -12.0], [0.0, 0.0]].map(|p| at(p, t));
+            let there = [grip[0] - foot[0], grip[1] - foot[1]];
+            assert!(
+                far(there, [-ahead * 40.0, -12.0]) < 0.01,
+                "{name} {left} {flipped} at {t}: {there:?}"
+            );
+        }
+        // (It tips over what its lip is brought to, away from who has it.)
+        let [lip, grip] = [[drawn * -30.0, -20.0], [drawn * 40.0, -12.0]].map(|p| at(p, 3.2));
+        assert!(
+            far(lip, [900.0 + ahead * 130.0, 640.0]) < 0.5,
+            "{name} {left} {flipped}: {lip:?}"
+        );
+        let down = (lip[1] - grip[1]).atan2(ahead * (lip[0] - grip[0])).to_degrees();
+        assert!((down - 58.48).abs() < 0.01, "{name} {left} {flipped}: {down}");
+        same_whoever_asks(&doc);
+    }
+}
+
 /// People in a row, each with a hand on the next one's and that one's on his: each
 /// waits for all others. Looking for what went wrong with that comes to an end, and
 /// says so.
@@ -2149,9 +2201,20 @@ fn a_thing_knows_how_far_it_is_turned() {
     parts["jug"] = jug(back("drops"));
     parts["falls"] = json!({"output": "s", "params": {"turned_by": 0}, "nodes": {"d": art(), "s": back("d")}});
     parts["can"] = jug(json!({"op": "falls", "params": {"turned_by": "$turned_by"}}));
+    // (Or it is drawn the other way round in itself.)
+    parts["round"] = jug(back("drops"));
+    parts["round"]["params"]["flip"] = json!(false);
+    parts["round"]["output"] = json!("all");
+    parts["round"]["nodes"]["all"] = json!({"op": "transform", "inputs": {"source": "both"}, "params": {
+        "anchor": [0, 0], "position": [0, 0], "scale": {"expr": ["1 - 2 * $flip", "1"]}}});
     let doc = film(
         json!({
             "jug1": {"op": "jug", "timing": {"offset": 0.5}}, "can1": {"op": "can"},
+            "jug6": {"op": "round", "params": {"flip": true}}, "jug7": {"op": "round", "params": {"flip": true}},
+            "fifth": {"op": "person", "inputs": {"holds": "jug6"},
+                "params": {"position": [500, 900], "turn_arm_near": {"keys": [[0, 0], [4, -100]]}}},
+            "sixth": {"op": "person", "inputs": {"holds": "jug7"},
+                "params": {"position": [600, 900], "flip": true, "turn_arm_near": {"keys": [[0, 0], [4, -100]]}}},
             "jug2": {"op": "jug", "params": {"turned_by": 30}}, "jug3": {"op": "jug"}, "jug4": {"op": "jug"},
             "man": {"op": "person", "inputs": {"holds": "jug1", "holds_far": "can1"},
                 "params": {"position": [700, 900], "scale": 1.5, "flip": true,
@@ -2166,7 +2229,7 @@ fn a_thing_knows_how_far_it_is_turned() {
                 {"do": "pick_up", "what": "can2", "at": 0.8},
                 {"do": "bring", "to": [1750, 650], "at": 2, "until": 3, "turn": 70}]},
             "jug5": {"op": "jug"}, "can2": {"op": "can", "params": {"position": [1660, 880]}},
-            "far": {"op": "over", "inputs": {"in0": "man", "in1": "other", "in2": "third", "in3": "fourth"}},
+            "far": {"op": "over", "inputs": {"in0": "man", "in1": "other", "in2": "third", "in3": "fourth", "in4": "fifth", "in5": "sixth"}},
             "own": {"op": "over", "inputs": {"in0": "far", "in1": "jug2", "in2": "jug3", "in3": "jug4", "in4": "jug5",
                 "in5": "can2"}},
             "out": {"op": "opacity", "inputs": {"source": "own"}},
@@ -2195,6 +2258,8 @@ fn a_thing_knows_how_far_it_is_turned() {
             ("jug3/c", "jug3/drops"),
             ("jug5/c", "jug5/drops"),
             ("can2/c", "can2/stream/d"),
+            ("jug6/c", "jug6/drops"),
+            ("jug7/c", "jug7/drops"),
         ] {
             most.entry(jug)
                 .and_modify(|m| *m = down(jug, t).abs().max(*m))

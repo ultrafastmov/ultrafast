@@ -1648,6 +1648,7 @@ fn solve(
                 held.tips = Some(hands::Tips::of(tips, scene, &arm));
                 held.upright = used::upright(word);
                 held.keeps = part.is_some_and(|c| used::either_way(word, c));
+                held.ahead = part.and_then(|c| used::handle_ahead(word, c));
             }
         }
         // (A second hand has it where it gets to, as near to its own place as

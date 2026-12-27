@@ -88,17 +88,25 @@ fn faces(scene: &Scene, g: usize, id: &str, part: &Part, depth: usize) -> Option
     faces(scene, g, n.inputs.get("source")?, part, depth + 1)
 }
 
-/// Whether a hand has what is on that place of it the other way round: a jug's
-/// handle is to the other hand of somebody who faces us, too.
-fn across(scene: &Scene, hand: &Arm) -> bool {
-    scene
-        .rig(hand.graph, &hand.rig)
-        .is_some_and(|rig| rig.mirrors(hand.bone))
+/// Whether a hand has a thing (its graph and node) the other way round than its
+/// figure is: on a place that says so, and what is drawn with its handle away from
+/// it (as `Solved` has it).
+fn turned_about(scene: &Scene, hand: &Arm, (g, id): (usize, &str)) -> bool {
+    let away = ahead(scene, (g, id)).is_some_and(|ahead| ahead != mirrored(scene, g, id));
+    let rig = scene.rig(hand.graph, &hand.rig);
+    rig.is_some_and(|rig| rig.mirrors(hand.bone)) != away
+}
+
+/// Whether a thing is drawn with the handle it is had by at its right
+/// ([`used::handle_ahead`]).
+fn ahead(scene: &Scene, (g, id): (usize, &str)) -> Option<bool> {
+    let part = part_of(&scene.doc, scene.nodes(g), id)?;
+    used::handle_ahead(part.held.as_deref()?, part)
 }
 
 /// Whether the thing node `id` shows is drawn mirrored by itself: a part's
 /// setting `flip`, a scale below 0.
-fn mirrored(scene: &Scene, g: usize, id: &str) -> bool {
+pub(super) fn mirrored(scene: &Scene, g: usize, id: &str) -> bool {
     let nodes = scene.nodes(g);
     let first = |p: &Param| p.eval(0.0).unwrap_or_default();
     let (mut at, mut mirrored) = (id, false);
@@ -159,6 +167,12 @@ impl Kept {
 }
 
 impl Read {
+    /// Whether its hand has the thing the other way round.
+    fn about(&self, scene: &Scene) -> bool {
+        let both = self.hand.as_ref().zip(self.thing.as_ref());
+        both.is_some_and(|(hand, (g, id))| turned_about(scene, hand, (*g, id)))
+    }
+
     /// How `hand` with `what` in it, by its point `by`, is turned for that to be
     /// upright, when it says how it is held and both know how they face.
     fn turn(scene: &Scene, g: usize, hold: &Hold, hand: &Arm) -> Option<Kept> {
@@ -170,7 +184,7 @@ impl Read {
         let held = c.held.as_ref().filter(|_| hold.turn.is_none())?;
         let to = faces(scene, k, &on.node, &on.part, 0)?;
         let way = c.points.get(by)?.angle?;
-        let way = if mirrored(scene, at, &thing.node) != across(scene, hand) {
+        let way = if mirrored(scene, at, &thing.node) != turned_about(scene, hand, (at, &thing.node)) {
             180.0 - way
         } else {
             way
@@ -524,8 +538,8 @@ pub(super) struct Inside {
     figure: (usize, NodeId),
     /// It is drawn at the figure's size.
     sized: bool,
-    /// The hand has it the other way round ([`across`]).
-    across: bool,
+    /// The hand has it the other way round ([`turned_about`]).
+    about: bool,
     brings: Brought,
     list: Vec<Timing>,
 }
@@ -547,7 +561,7 @@ impl Inside {
         let size = m[2].hypot(m[3]).max(1e-9);
         let k = if self.sized { 1.0 } else { 1.0 / size };
         let mirrored = m[0] * m[3] < m[1] * m[2];
-        let [x, y] = [if self.across { -from[0] } else { from[0] }, from[1]];
+        let [x, y] = [if self.about { -from[0] } else { from[0] }, from[1]];
         let of = Beside {
             from: [k * (m[0] * x + m[2] * y), k * (m[1] * x + m[3] * y)],
             mirrored,
@@ -782,15 +796,19 @@ impl Hands {
                 let faces = part.and_then(|c| c.points.get(point)?.angle);
                 let there = same.as_deref().filter(|p| *p == point).and(meets);
                 let mirrored = (r.thing.as_ref()).is_some_and(|(k, thing)| mirrored(scene, *k, thing));
+                // (By its handle it is had as if that were drawn at its left.)
+                let ahead = (r.thing.as_ref()).and_then(|(k, thing)| ahead(scene, (*k, thing)));
+                let round = |way: f64| if ahead == Some(true) { 180.0 - way } else { way };
+                let (faces, eats, mirrored) = (faces.map(round), eats.map(round), mirrored && ahead.is_none());
                 let own = used::tips(word, point, faces, eats, there, mirrored);
                 let own = match rig.arm_out(side).filter(|_| point == "ear" && there.is_some()) {
                     Some(out) => used::tips_beside(own, out),
                     None => own,
                 };
-                // (Said as the figure is drawn: what it has the other way round tips the
-                // other way.)
-                let over = r.hand.as_ref().is_some_and(|hand| across(scene, hand));
-                let own = if over { -own } else { own };
+                // (Said as the figure is drawn: on a place that has it the other way round it
+                // tips the other way.)
+                let across = r.hand.as_ref().is_some_and(|hand| rig.mirrors(hand.bone));
+                let own = if across { -own } else { own };
                 b.turn.clone().unwrap_or(Param::Number(own))
             };
             let turns = r.turn.as_ref().map(|kept| brought(tips(&kept.word), kept));
@@ -806,7 +824,7 @@ impl Hands {
                 inside: turns.clone().map(|brings| Inside {
                     figure: (g, id.clone()),
                     sized: r.hold.size,
-                    across: r.hand.as_ref().is_some_and(|hand| across(scene, hand)),
+                    about: r.about(scene),
                     brings,
                     list,
                 }),
