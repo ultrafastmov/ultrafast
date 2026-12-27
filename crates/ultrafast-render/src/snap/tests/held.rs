@@ -2822,7 +2822,7 @@ fn how_much_a_hand_goes_there_is_told_by_the_time() {
         let (_flat, holds) = x.laid_out(&doc).unwrap();
         let movers = holds.iter().flat_map(|h| &h.movers);
         let hands: Vec<_> = movers
-            .map(|m| m.numbers.cell.solved.get().unwrap())
+            .map(|m| m.numbers.solved().unwrap())
             .filter(|s| s.reaches(0.0).is_some())
             .collect();
         assert_eq!(hands.len(), 1, "{who} {out}");
@@ -2835,4 +2835,33 @@ fn how_much_a_hand_goes_there_is_told_by_the_time() {
             }
         }
     }
+}
+
+/// A film is freed with all it was worked out from once nobody has it any more: a
+/// thing and the hand that has it ask each other where they are, and so do people who
+/// take it from each other.
+#[test]
+fn a_film_is_freed_with_what_is_in_its_hands() {
+    let flat = laid(&stage(json!({
+        "cup1": {"op": "cup"}, "hat1": {"op": "hat"}, "bag": {"op": "sack", "params": {"position": [800, 750]}},
+        "table1": {"op": "table", "params": {"position": [800, 900]}},
+        "man": {"op": "person", "params": {"position": [700, 900], "look": "other.head"}, "inputs": {"holds_far": "cup1", "on_head": "hat1"},
+            "items": [{"do": "pick_up", "what": "bag", "at": 1}]},
+        "other": {"op": "person", "params": {"position": [900, 900], "flip": true}, "items": [
+            {"do": "pick_up", "what": "bag", "at": 2}, {"do": "put_down", "to": "table1.top", "at": 4}]},
+        "out": {"op": "over", "inputs": ["table1", "man", "other", "bag"]},
+    })));
+    let mut kept = Vec::new();
+    for n in flat.doc.nodes.values() {
+        for p in n.params.values().chain(n.items.iter().flat_map(|i| i.params.values())) {
+            assert!(matches!(p, Param::Text(_)) || p.eval(2.0).is_some() || matches!(p, Param::Bool(_)));
+            if let Param::Computed(c) = p {
+                kept.push(Arc::downgrade(&c.of));
+            }
+        }
+    }
+    assert!(kept.len() > 20, "{} numbers are worked out", kept.len());
+    drop(flat);
+    let left = kept.iter().filter(|w| w.strong_count() > 0).count();
+    assert_eq!(left, 0, "of {}", kept.len());
 }

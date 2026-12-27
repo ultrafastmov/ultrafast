@@ -40,7 +40,7 @@ pub use computed::Computed;
 pub use cues::{Cues, Time};
 pub use curve::{Ease, Interp, Key, KeySpace};
 pub use edit::{Change, Edit, EditError, parse_edits};
-pub use flatten::{Component, Flat};
+pub use flatten::{Component, Flat, Keeps};
 pub use items::{Item, ItemRef, names_apart};
 pub use mix::Mix;
 pub use nodes::Nodes;

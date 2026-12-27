@@ -319,7 +319,7 @@ pub(super) fn all(flat: &Flat, holds: &Holds) -> Vec<Problem> {
     // What each line says of itself is worked out side by side.
     let mut jobs: Vec<Job> = holds.touches.iter().map(Job::Touch).collect();
     for m in &holds.movers {
-        if m.numbers.cell.solved.get().is_some() {
+        if m.numbers.solved().is_some() {
             jobs.extend((0..m.lines.len()).map(|k| Job::Line(&holds.movers, m, k)));
         }
     }
@@ -597,7 +597,7 @@ fn gap(frames: &[u64], fps: f64) -> u64 {
 
 fn line(laid: &Laid, all: &[Mover], m: &Mover, k: usize) -> Vec<Problem> {
     let l = &m.lines[k];
-    let Some(solved) = m.numbers.cell.solved.get() else {
+    let Some(solved) = m.numbers.solved() else {
         return Vec::new();
     };
     // (What is looked at isn't touched.)
@@ -636,7 +636,7 @@ fn line(laid: &Laid, all: &[Mover], m: &Mover, k: usize) -> Vec<Problem> {
         let (g, thing) = laid.scene.moved(l.graph, &b.held.0).ok()?;
         let mut things = all.iter().filter(|m| m.kind == Kind::Drawing);
         let thing = things.find(|m| (m.graph, &m.id) == (g, &thing.node))?;
-        let solved = thing.numbers.cell.solved.get()?;
+        let solved = thing.numbers.solved()?;
         Some((solved, solved.holding(When::at(at))))
     });
     let has = |f: &u64| {

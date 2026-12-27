@@ -2216,7 +2216,7 @@ fn a_figure_stands_the_same_without_what_it_takes_in_another_shot() {
             // (Every number is known: one that isn't is worked out again for
             // each bone.)
             let movers = holds.iter().flat_map(|h| &h.movers);
-            let known = { movers }.all(|m| m.numbers.cell.solved.get().is_some());
+            let known = { movers }.all(|m| m.numbers.solved().is_some());
             (flat, known)
         };
         let (dot, bone) = match part {

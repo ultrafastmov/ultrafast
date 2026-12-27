@@ -17,7 +17,9 @@ use crate::snap::{may_name, scoped, unscoped};
 use crate::timing::Timing;
 use crate::{Document, DocumentError, Node, NodeId, Nodes, Param, Point, outside};
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Component {
@@ -76,6 +78,25 @@ pub struct Flat {
     /// Nodes that are parts of packs which aren't there, and why; nothing is
     /// in their place.
     pub missing: Vec<(NodeId, String)>,
+    pub keeps: Keeps,
+}
+
+/// What computed numbers of a film laid out are worked out from, there for as long
+/// as that is. (A thing in a hand and the hand ask each other where they are: did
+/// they have each other, neither would ever be freed.)
+#[derive(Clone, Default)]
+pub struct Keeps(Vec<Arc<dyn Any + Send + Sync>>);
+
+impl Keeps {
+    pub fn add(&mut self, what: Arc<dyn Any + Send + Sync>) {
+        self.0.push(what);
+    }
+}
+
+impl std::fmt::Debug for Keeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Keeps({})", self.0.len())
+    }
 }
 
 /// The most nodes a document may stand for: components that hold one another
@@ -169,6 +190,7 @@ impl Document {
             chains,
             cue_problems: cues.problems,
             missing: cues.missing,
+            keeps: Keeps::default(),
         })
     }
 

@@ -5,7 +5,7 @@ use super::hands::Tips;
 use super::held::Closes;
 use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
 use crate::ops::Affine;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use ultrafast_graph::computed::{Known, Motion, Shared, guessed};
 use ultrafast_graph::rig::Rig;
 use ultrafast_graph::snap::{self, EARLY, Hold, Now, Span, Stand, Then, Turn};
@@ -1468,7 +1468,7 @@ pub(crate) fn shown(cell: &Arc<Cell>, place: Place) -> Vec<(String, Param)> {
         cell: cell.clone(),
         place,
     };
-    let still = cell.solved.get().is_some_and(|s| !s.changes());
+    let still = cell.solved.get().and_then(Weak::upgrade).is_some_and(|s| !s.changes());
     let of = |from: usize, len: usize, numbers: &Numbered| match numbers {
         Numbered::Still(v) if len == 1 => Param::Number(v[from]),
         Numbered::Still(v) => Param::Vector(v[from..from + len].to_vec()),
@@ -1588,12 +1588,16 @@ pub(crate) struct Leaves {
 }
 
 impl Motion for Leaves {
-    fn at(&self, _: f64) -> Vec<f64> {
-        let by = match self.cell.known() {
-            Some(s) => s.leaves(&self.figure, self.film, self.held, self.left),
-            None => [self.held[0] - self.left[0], self.held[1] - self.left[1]],
+    fn at(&self, t: f64) -> Vec<f64> {
+        let Some(s) = self.cell.known() else {
+            return self.rest(t);
         };
+        let by = s.leaves(&self.figure, self.film, self.held, self.left);
         vec![self.more[0] + by[0], self.more[1] + by[1]]
+    }
+
+    fn rest(&self, _: f64) -> Vec<f64> {
+        (0..2).map(|k| self.more[k] + (self.held[k] - self.left[k])).collect()
     }
 }
 
@@ -1601,7 +1605,8 @@ impl Motion for Leaves {
 pub(crate) struct Cell {
     /// What messages call it.
     pub name: String,
-    pub solved: OnceLock<Solved>,
+    /// (The film has them, [`ultrafast_graph::Keeps`].)
+    solved: OnceLock<Weak<Solved>>,
     /// Set once the film is laid out: from then on, what isn't solved stays as
     /// it is without holds.
     pub laid: OnceLock<()>,
@@ -1614,11 +1619,15 @@ pub(crate) struct Cell {
 impl Cell {
     /// What holds give, if any do. (While the film is still being laid out,
     /// that isn't known.)
-    fn known(&self) -> Option<&Solved> {
-        let solved = self.solved.get();
-        if solved.is_none() && self.laid.get().is_none() {
-            guessed();
-        }
+    fn known(&self) -> Option<Arc<Solved>> {
+        let Some(solved) = self.solved.get() else {
+            if self.laid.get().is_none() {
+                guessed();
+            }
+            return None;
+        };
+        let solved = solved.upgrade();
+        assert!(solved.is_some(), "{}: its film is gone", self.name);
         solved
     }
 }
@@ -1634,14 +1643,12 @@ impl Motion for Late {
     }
 
     fn rest(&self, _: f64) -> Vec<f64> {
-        match self.0.solved.get() {
-            Some(s) => s.moves.rest(),
-            None => self.0.rest.clone(),
-        }
+        let solved = self.0.solved.get().and_then(Weak::upgrade);
+        solved.map_or_else(|| self.0.rest.clone(), |s| s.moves.rest())
     }
 
     fn alone(&self, k: usize, t: f64) -> Option<f64> {
-        self.0.solved.get().filter(|_| k == REACHES)?.reaches(t)
+        self.0.solved.get().filter(|_| k == REACHES)?.upgrade()?.reaches(t)
     }
 
     fn gives_way(&self) -> bool {
@@ -1667,6 +1674,7 @@ pub(crate) struct Numbers {
     pub cell: Arc<Cell>,
     pub shared: Arc<Shared>,
     brought: Arc<Shared>,
+    solved: OnceLock<Arc<Solved>>,
 }
 
 impl Numbers {
@@ -1682,7 +1690,20 @@ impl Numbers {
             shared: Shared::new(Late(cell.clone())),
             brought: Shared::new(Brought(cell.clone())),
             cell,
+            solved: OnceLock::new(),
         }
+    }
+
+    /// Now they are known, for as long as who gets this has it.
+    pub fn set(&self, solved: Solved) -> Arc<Solved> {
+        let solved = self.solved.get_or_init(|| Arc::new(solved));
+        let _ = self.cell.solved.set(Arc::downgrade(solved));
+        solved.clone()
+    }
+
+    /// What holds give, once that is worked out.
+    pub fn solved(&self) -> Option<&Solved> {
+        self.solved.get().map(|s| &**s)
     }
 
     pub fn param(&self, from: usize, len: usize) -> Param {

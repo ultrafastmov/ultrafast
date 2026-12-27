@@ -442,11 +442,8 @@ impl Holds {
     /// Whether some thing is to go into a slot of a figure (see [`in_slots`]).
     pub(crate) fn fills_slots(&self) -> bool {
         let slot = |m: &Mover| {
-            m.numbers
-                .cell
-                .solved
-                .get()
-                .is_some_and(|s| s.holds.iter().any(|h| h.slot))
+            let solved = m.numbers.solved();
+            solved.is_some_and(|s| s.holds.iter().any(|h| h.slot))
         };
         self.movers.iter().any(|m| m.kind == Kind::Drawing && slot(m))
     }
@@ -470,7 +467,7 @@ impl Holds {
                 continue;
             };
             let what = (self.scene.graphs[m.graph].component.as_deref(), &m.id, act);
-            match m.numbers.cell.solved.get() {
+            match m.numbers.solved() {
                 Some(s) if !s.holds.is_empty() => found.insert(what),
                 None if self.lost.contains(&at) => lost.insert(what),
                 _ => false,
@@ -1065,6 +1062,7 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
     let mut films: Vec<NodeId> = Vec::new();
     let mut lost: Vec<usize> = Vec::new();
     let mut apart: BTreeMap<NodeId, Apart> = BTreeMap::new();
+    let mut keeps = std::mem::take(&mut flat.keeps);
     {
         let mut figures: Figures = HashMap::new();
         let held = held_things(holds);
@@ -1084,7 +1082,7 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
                 still.push((me.clone(), solved.at(0.0)));
             }
             apart.insert(me, more);
-            let _ = m.numbers.cell.solved.set(solved);
+            keeps.add(m.numbers.set(solved));
         }
         // (What no line of counts for is known now, too: asked for as if it
         // weren't, it would be worked out again by all that asks for it.)
@@ -1097,6 +1095,7 @@ pub(crate) fn attach(flat: &mut Flat, holds: &mut Holds) {
             }
         }
     }
+    flat.keeps = keeps;
     // Its transform is on the film's clock: what it follows may be on any.
     for id in films {
         flat.chains.remove(&id);
@@ -1195,7 +1194,7 @@ pub(crate) fn in_slots(flat: &mut Flat, holds: &Holds) {
     type Shown<'a> = (NodeId, Vec<(String, Param)>, &'a [NodeId]);
     let mut there: BTreeMap<NodeId, Vec<Shown>> = BTreeMap::new();
     for m in holds.movers.iter().filter(|m| m.kind == Kind::Drawing) {
-        let Some(solved) = m.numbers.cell.solved.get() else {
+        let Some(solved) = m.numbers.solved() else {
             continue;
         };
         if !solved.holds.iter().any(|h| h.slot) {
