@@ -4,7 +4,8 @@
 //! nothing jumps as it changes hands. One that has a thing that says how it is
 //! held turns on its wrist for that to be upright ([`Upright`]).
 
-use super::places::{Scene, film_time, local};
+use super::held::is_given;
+use super::places::{Scene, Spot, When, film_time, local};
 use super::solve::carried;
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Motion, Shared};
@@ -189,6 +190,9 @@ struct Has {
     turns: bool,
     /// It puts it down: that is upright again then.
     puts: bool,
+    /// As much as the film says from moment to moment that it has it, by its
+    /// figure's setting for that.
+    said: Option<Spot>,
 }
 
 /// When a hand brings what it has somewhere, on the same clock.
@@ -282,11 +286,18 @@ struct Upright {
     has: Vec<Has>,
     brings: Vec<Brought>,
     tilt: Option<Param>,
+    own: Vec<Timing>,
 }
 
 impl Upright {
     /// How much a hand keeps to how a thing wants it, by when it has it.
-    fn much(h: &Has, t: f64) -> f64 {
+    fn much(&self, h: &Has, t: f64) -> f64 {
+        let said = |s: &Spot| s.num(When::at(film_time(&self.own, t))).clamp(0.0, 1.0);
+        Upright::keeps(h, t) * h.said.as_ref().map_or(1.0, said)
+    }
+
+    /// The same as far as its lines say when that is.
+    fn keeps(h: &Has, t: f64) -> f64 {
         // (It is turned right a little before it takes it, and until a little
         // after it leaves it.)
         let come = match h.from.is_finite() {
@@ -383,7 +394,7 @@ impl Motion for Upright {
         let (mut turn, mut all, mut much) = (0.0, 0.0, 0.0);
         let tilt = leans(&self.tilt, t);
         for h in &self.has {
-            let w = Upright::much(h, t);
+            let w = self.much(h, t);
             turn += w * (h.turn + if h.always { tilt } else { 0.0 });
             all += w;
             much = f64::max(much, w);
@@ -626,7 +637,18 @@ impl Hands {
                 let quick = o.hold.when.before.is_none_or(|b| b <= 0.0);
                 o.graph == r.graph && o.hand.is_none() && quick && (o.hold.when.from - r.hold.when.until).abs() < 1e-3
             });
+            // (What a figure is given is in its slot all the while, though the film may
+            // say that it has it, and show it, only at times.)
+            let given = r.hold.id.rsplit_once('#').is_some_and(|(list, _)| is_given(list));
+            let said = || {
+                let (up, at) = scene.graphs[g].of.as_ref().filter(|_| given)?;
+                let params = &scene.node(*up, at)?.params;
+                let mut words = used::places(&word, ["near", "far"][side]);
+                let said = words.find_map(|name| params.get(&name))?;
+                Some(Spot::new(said, &scene.graphs[g].chain)).filter(Spot::moves)
+            };
             Some(Has {
+                said: said(),
                 from: there(r, r.hold.when.from),
                 until: there(r, r.hold.when.until),
                 turn,
@@ -819,11 +841,16 @@ impl Hands {
             arm: (g, id.clone(), top),
             brings: all.clone(),
             tilt: tilt.clone(),
-            own,
+            own: own.clone(),
         });
         let top = rig.name(top).to_string();
         let level = Param::Computed(Computed {
-            of: Shared::new(Upright { has, brings: all, tilt }),
+            of: Shared::new(Upright {
+                has,
+                brings: all,
+                tilt,
+                own,
+            }),
             from: 0,
             len: 2,
         });

@@ -127,6 +127,49 @@ fn what_a_figure_is_given_is_in_its_hand_and_on_its_head() {
     }
 }
 
+/// A figure that is given a cup has it in its slot from start to end. Said by the
+/// film to have it for a while only (which shows it only then), its wrist turns for
+/// it then, and is as it was before and after.
+#[test]
+fn a_wrist_turns_for_what_the_film_says_it_has_then() {
+    let doc = |cup: Json, has: Json| {
+        stage(json!({
+            "cup1": {"op": "cup"},
+            "man": with(json!({"op": "person", "params": {"position": [700, 900], "scale": 1.5, "cup_near": has,
+                "turn_fore_near": {"keys": [[0, -35], [4, -55]]}}}), cup),
+            "out": {"op": "opacity", "inputs": {"source": "man"}},
+        }))
+    };
+    let held = json!({"inputs": {"holds": "cup1"}});
+    let keys = json!({"keys": [[1.0, 0], [1.3, 1], [3.0, 1], [3.3, 0]]});
+    let (with_it, without) = (laid(&doc(held.clone(), keys.clone())), laid(&doc(json!({}), keys)));
+    let (never, always) = (laid(&doc(held.clone(), json!(0))), laid(&doc(held, json!(1))));
+    let fingers = |flat: &Flat, t: f64| lands(flat, "man/hand", [40.0, -160.0], t);
+    // (The thumb along the cup, up.)
+    let turned = |flat: &Flat, t: f64| {
+        let (back, thumb) = (
+            lands(flat, "man/hand", [0.0, 0.0], t),
+            lands(flat, "man/hand", [10.0, 0.0], t),
+        );
+        far([thumb[0] - back[0], thumb[1] - back[1]], [0.0, -15.0]) < 1e-6
+    };
+    let mut before = [fingers(&with_it, 0.0), fingers(&without, 0.0)];
+    for k in 0..240 {
+        let t = k as f64 / 60.0;
+        let (is, plain) = (fingers(&with_it, t), fingers(&without, t));
+        if !(1.0..3.3).contains(&t) {
+            assert!(far(is, plain) < 1e-6, "at {t}: {is:?}, not {plain:?}");
+        }
+        assert_eq!(turned(&with_it, t), (1.3..=3.0).contains(&t), "at {t}");
+        // (It goes there and back with the arm, and doesn't jump.)
+        let more = far(is, before[0]) - far(plain, before[1]);
+        assert!(more < 6.0, "at {t}: {is:?} after {before:?}");
+        before = [is, plain];
+        // Said once for all, it is turned for it, whatever that is.
+        assert!(turned(&never, t) && turned(&always, t), "at {t}");
+    }
+}
+
 /// A thing it is told to hold is in its hand as one it is given is, though only
 /// its component says how that hand faces, not the figure's bone.
 #[test]
