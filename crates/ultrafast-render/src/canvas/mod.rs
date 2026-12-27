@@ -35,14 +35,14 @@ use painter::Painter;
 use super::*;
 use crate::bench::Place;
 use crate::carry::Three;
-use cuts::Cut;
+use cuts::{Cut, Patch};
 use kernels::Kernels as KernelCache;
 use kurbo::BezPath;
 use ops::Form;
 use std::cell::LazyCell;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use ultrafast_gpu::{GpuError, Kernel};
 use ultrafast_graph::changes::{Changes, Meanwhile};
 use ultrafast_graph::{Flat, Node, Nums, Param, Timing};
@@ -349,6 +349,8 @@ pub(crate) struct Outline {
     /// What is known of it, if it changes in nothing but how it hangs.
     hangs: Option<geom::Hanging>,
     stroked: bool,
+    /// Its line, if there is a lot of that: see [`Outline::large`].
+    large: OnceLock<Option<geom::Large>>,
     kept: Mutex<Kept>,
 }
 
@@ -357,13 +359,13 @@ struct Kept {
     /// Its paths last made, of those with curves: which it is, for which half
     /// octave of sizes.
     paths: Vec<(u64, i32, Arc<BezPath>)>,
-    /// Cuts of it: which it is, for which sizes, and as how manieth it was asked
-    /// for last.
-    cuts: HashMap<(u64, Sizes), (u64, Arc<Cut>)>,
+    /// Cuts of it: which it is, for which sizes, where it is seen if it is cut only
+    /// there, and as how manieth it was asked for last.
+    cuts: HashMap<(u64, Sizes, Option<Patch>), (u64, Arc<Cut>)>,
     asked: u64,
     /// How it last changed while the shutter was open: which it was at its
-    /// start, its middle and end, for which level.
-    bent: Vec<(([u64; 3], i32), Arc<Bent>)>,
+    /// start, its middle and end, for which level, and where it is seen.
+    bent: Vec<(([u64; 3], i32, Option<Patch>), Arc<Bent>)>,
 }
 
 /// The sizes that one cut of an outline is for.
@@ -1880,6 +1882,7 @@ impl Maker<'_> {
                     still: true,
                     hangs: None,
                     stroked: false,
+                    large: OnceLock::new(),
                     kept: Default::default(),
                 }),
                 place: place.clone(),
@@ -2006,20 +2009,7 @@ static OUTLINES: Mutex<Option<HashMap<u64, std::sync::Weak<Outline>>>> = Mutex::
 
 /// Params of a path that say nothing of its outline.
 fn paints(k: &str) -> bool {
-    matches!(
-        k,
-        "color"
-            | "opacity"
-            | "fill_rule"
-            | "toon"
-            | "tones"
-            | "tones_in"
-            | "warm_shade"
-            | "lit_width"
-            | "shade_width"
-            | "limb"
-            | light::COPY_OF
-    ) || k.starts_with("texture")
+    geom::paints(k) || k == light::COPY_OF
 }
 
 /// Params that place a path rather than outline it.
@@ -2045,6 +2035,7 @@ fn outline(n: &Arc<Node>) -> Arc<Outline> {
             still,
             hangs: geom::Hanging::of(n),
             stroked: n.params.contains_key("stroke"),
+            large: OnceLock::new(),
             kept: Default::default(),
         })
     };
@@ -2203,11 +2194,11 @@ mod tests {
             let id = NodeId::from(name);
             let (known, levels) = (outline(&n), [0, 7, 64, 200, 500, 300, 1]);
             for level in levels {
-                let is = known.bent(keys, level, t, &fmt, &id).unwrap();
-                let alone = outline(&n).bent(keys, level, t, &fmt, &id).unwrap();
+                let is = known.bent(keys, level, t, &fmt, &id, None).unwrap();
+                let alone = outline(&n).bent(keys, level, t, &fmt, &id, None).unwrap();
                 assert_eq!((is.alike, is.goes), (alone.alike, alone.goes), "{name} at {level}");
                 for (a, b) in is.cuts.iter().zip(&alone.cuts) {
-                    let of = |c: &cuts::Cut| format!("{:?} {:?} {}", c.lines, c.size, c.turned);
+                    let of = |c: &cuts::Cut| format!("{:?} {:?} {}", c.lines, c.size(), c.turned);
                     assert_eq!(of(a), of(b), "{name} at {level}");
                 }
             }
@@ -2229,7 +2220,7 @@ mod tests {
         assert!(of.still && Arc::strong_count(&of) == 1);
         let fmt: ultrafast_graph::Format =
             serde_json::from_value(json!({"width": 320, "height": 180, "fps": 30, "duration": 1})).unwrap();
-        let cut = |level: i32| of.cut(0, level, 0.0, &fmt, &NodeId::from("one")).unwrap();
+        let cut = |level: i32| of.cut(0, level, 0.0, &fmt, &NodeId::from("one"), None).unwrap();
         let sizes = || of.kept.lock().unwrap().cuts.len();
         let crowd = vec![of.clone(); 60];
         let frame = |f: i32| (0..60).map(|k| cut(60 * f + k).id).collect::<Vec<u64>>();
@@ -2257,7 +2248,7 @@ mod tests {
         // One without curves has one cut for them all.
         let n = json!({"op": "path", "params": {"d": "M0 0L50 91.75L100 3Z"}});
         let flat = outline(&Arc::new(serde_json::from_value::<Node>(n).unwrap()));
-        let ids = [0, 90, 400].map(|l| flat.cut(0, l, 0.0, &fmt, &NodeId::from("flat")).unwrap().id);
+        let ids = [0, 90, 400].map(|l| flat.cut(0, l, 0.0, &fmt, &NodeId::from("flat"), None).unwrap().id);
         assert!(ids[0] == ids[1] && ids[1] == ids[2] && flat.kept.lock().unwrap().cuts.len() == 1);
     }
 

@@ -412,7 +412,7 @@ impl Kept {
             if w.level > geom::top_step(geom::reach(&outline)) {
                 return Err(too_many(w.shape));
             }
-            let lines = geom::cut(&outline, level_scale(w.level), room, EXACT);
+            let lines = geom::cut(&outline, level_scale(w.level), room, EXACT, None);
             if lines.lines.len() >= room {
                 return Err(too_many(w.shape));
             }

@@ -21,6 +21,7 @@ mod lap;
 pub mod lru;
 pub mod markup;
 pub mod rough;
+mod stroke;
 
 use ultrafast_graph::{Node, NodeId, Param};
 

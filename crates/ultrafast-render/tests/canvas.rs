@@ -1626,6 +1626,73 @@ fn a_moving_picture_on_a_canvas_matches() {
     assert!(worst <= 4 && off < 200, "worst {worst}, {off} off by more than 2");
 }
 
+/// A coast of `n` curves around (x, y).
+fn coast(d: &mut Dice, n: usize, x: f64, y: f64, size: f64) -> String {
+    let mut at = |i: usize, near: f64| {
+        let a = std::f64::consts::TAU * i as f64 / (2 * n) as f64;
+        let r = size * near * d.of(0.8, 1.0);
+        format!("{:.2} {:.2}", x + r * a.cos(), y + r * a.sin())
+    };
+    let first = at(0, 1.0);
+    let mut s = format!("M{first}");
+    for i in 0..n {
+        s += &format!("Q{} ", at(2 * i + 1, 1.05));
+        s += &if i + 1 == n { first.clone() } else { at(2 * i + 2, 1.0) };
+    }
+    s + "Z"
+}
+
+/// A world far larger than the frame, whose lines keep their width while a camera
+/// closes in on a place in it: only what is seen of it is cut, and it looks as if all
+/// of it were. So does what is somewhere else at an instant of the shutter than at
+/// its start, its middle and end.
+#[test]
+fn a_world_seen_in_part_matches() {
+    let mut dice = Dice(73);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    // (As wide on the frame at any time, or nearly.)
+    let wide = |w: f64| json!({"expr": format!("{w} * pow(2, 0 - 3 * t)")});
+    for i in 0..12 {
+        // (All pass the place the camera goes to.)
+        let (y, x) = (0.5 * i as f64).sin_cos();
+        let d = coast(&mut dice, 400, 40.0 + 380.0 * x, 30.0 + 380.0 * y, 420.0);
+        let more = match i % 6 {
+            0 => json!({}),
+            1 => json!({"stroke": "#2b2320", "stroke_width": wide(3.0), "join": "round"}),
+            2 => {
+                json!({"stroke": "#f0e8d8", "stroke_width": wide(8.0), "dash": [9, 4], "dash_offset": {"expr": "20 * t"}})
+            }
+            3 => json!({"stroke": "#803020", "stroke_width": 0.4, "cap": "round"}),
+            4 => json!({"stroke": "#103040", "stroke_width": wide(2.0), "trim_end": {"expr": "0.4 + t / 4"}}),
+            _ => {
+                json!({"stroke": "#a0c0d0", "stroke_width": wide(1.0), "position": {"expr": ["1500 * (sin(188.5 * t) + 1)", "0"]}})
+            }
+        };
+        let mut p = json!({"d": d, "color": if i % 3 == 0 { color(&mut dice) } else { "#00000000".into() }});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let id = format!("land{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let world = pile(&mut nodes, &layers);
+    nodes["seen"] = json!({"op": "transform", "inputs": {"source": world}, "params": {
+        "anchor": [40, 30], "position": [160, 90], "scale": {"expr": "2 * pow(2, 3 * t)"}}});
+    let d = doc(&nodes, "seen");
+    let mut film = renderer(true);
+    for t in [0.1, 0.4, 0.75] {
+        let (worst, off, report) = both(&d, t, 1);
+        assert!(report.mb_samples > 1, "at {t}");
+        assert!(
+            worst <= 3 && off < 40,
+            "at {t}: worst {worst}, {off} off by more than 1"
+        );
+        let (alone, _) = renderer(true).render_rgba8(&d, t).unwrap();
+        let (drawn, _) = film.render_rgba8(&d, t).unwrap();
+        assert!(alone == drawn, "after other frames, at {t}");
+    }
+}
+
 /// A picture stretched until a frame of it is one color goes by many frames when
 /// it is stretched from another place a moment later: further than a picture of it
 /// holds. Its color is what shows, for all of the shutter.
