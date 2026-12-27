@@ -1307,6 +1307,24 @@ fn whose(scene: &Scene, m: &Mover, l: &Line) -> Option<((usize, NodeId), f64)> {
     Some(((m.graph, m.id.clone()), if film.is_finite() { film } else { 0.0 }))
 }
 
+/// What shows the figure that does what the line `l` says, when that is in another
+/// picture than `me` is: a place it is told (to put something down, to throw it to) is
+/// one where it is drawn, as where it walks to is.
+fn who_is_told(laid: &Laid, l: &Line, me: &str) -> Option<NodeId> {
+    let (list, _) = l.hold.id.rsplit_once('#')?;
+    let id = list.strip_prefix(laid.scene.graphs[l.graph].prefix.as_str())?;
+    let figure = laid
+        .scene
+        .node(l.graph, id)
+        .filter(|n| n.op == "rig")
+        .map(|_| laid.top(l.graph, id))?;
+    let (clock, fmt) = (&laid.scene.graphs[l.graph].chain, &laid.scene.doc.format);
+    let when = || places::moments(&l.hold, clock, fmt);
+    let mut beside = (laid.top_first(me).into_iter()).filter_map(|way| laid.beside(me, way, &figure, &when));
+    let apart = beside.any(|b| !(b.mine.is_empty() && b.theirs.is_empty()));
+    apart.then_some(figure)
+}
+
 /// The step to where a hand has a thing the line `l` takes it to by the point
 /// `part` of `id` (in graph `g`), when that is one a hand has it by: it may have it
 /// the other way round.
@@ -1491,7 +1509,7 @@ fn solve(
             }
         };
         let found = match &l.hold.to {
-            To::Place(p) => Ok((solve::place(p, clock), None, None)),
+            To::Place(p) => Ok((solve::place(p, clock), who_is_told(laid, l, me), None)),
             To::Named(s) => scene.find(l.graph, s).and_then(|(g, n)| {
                 if (g, &n.node) == (m.graph, &m.id) && m.kind == Kind::Drawing {
                     return Err("a thing can't be stuck to itself".into());

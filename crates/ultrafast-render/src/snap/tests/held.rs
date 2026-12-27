@@ -2908,3 +2908,43 @@ fn a_film_is_freed_with_what_is_in_its_hands() {
     let left = kept.iter().filter(|w| w.strong_count() > 0).count();
     assert_eq!(left, 0, "of {}", kept.len());
 }
+
+/// Where somebody puts a thing down or throws it to, in numbers, is a place in the
+/// picture they are in, as where they walk to is: the thing gets to where the hand
+/// does, though it is in another picture.
+#[test]
+fn a_place_is_one_in_the_picture_of_who_is_told_it() {
+    // (What is put into the room is a little smaller, and somewhere else.)
+    let room = |scale: f64| json!({"op": "transform", "inputs": {"source": "both"}, "params": {"anchor": [0, 0], "position": [100, 200], "scale": scale}});
+    for (does, inside, scale) in ["put_down", "throw"]
+        .iter()
+        .flat_map(|does| [("man", 0.6), ("it", 0.6), ("man", 1.0)].map(|(i, s)| (*does, i, s)))
+    {
+        let there = |p: P| [100.0 + scale * p[0], 200.0 + scale * p[1]];
+        // (Both stand side by side in the film.)
+        let (it, to) = match inside {
+            "man" => (there([800.0, 900.0]), there([780.0, 880.0])),
+            _ => ([700.0 / scale, 700.0 / scale], [780.0, 880.0]),
+        };
+        let flat = laid(&stage(json!({
+            "it": {"op": "cup", "params": {"position": it}},
+            "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
+                {"do": "pick_up", "what": "it", "at": 1}, {"do": does, "to": [780, 880], "at": 3}]},
+            "stone1": {"op": "stone"},
+            "both": {"op": "over", "inputs": ["stone1", inside]},
+            "room": room(scale),
+            "out": {"op": "over", "inputs": ["room", if inside == "man" { "it" } else { "man" }]},
+        })));
+        let foot = |t: f64| {
+            let way = shown_by(&flat, "it/c", &["man/figure/__slot", "it/__held"], t);
+            lands_by(&flat, "it/c", way, [0.0, 0.0], t)
+        };
+        let (is, left) = (foot(5.0), foot(2.999));
+        assert!(far(is, to) < 1e-6, "{does}, {inside} at {scale}: {is:?}, not {to:?}");
+        // (It is put down there.)
+        assert!(
+            does == "throw" || far(left, to) < 2.0,
+            "{inside} at {scale}: {left:?}, then {to:?}"
+        );
+    }
+}
