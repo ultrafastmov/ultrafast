@@ -3038,6 +3038,8 @@ export interface RigParams {
   wrist_near?: Param<number>;
   /** Keys matching `^grip_.+$`: grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself. */
   [key: `grip_${string}`]: Param<number>;
+  /** Keys matching `^level_.+$`: level_<arm>: [hand angle in degrees, weight from 0 to 1]. Keeps the hand turned that way as the arm moves, as far as the wrist bends */
+  [key: `level_${string}`]: Param<number | [number, number]>;
   /** Keys matching `^long_.+$`: long_<bone>: how long it looks, of its length: less for one that points toward us or away (an arm held out to us: .5); a pose may say it too. Default: 1. */
   [key: `long_${string}`]: Param<number>;
   /** Keys matching `^move_.+$`: move_<bone>: px, with all it holds. Default: [0,0]. */

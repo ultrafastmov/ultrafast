@@ -395,7 +395,7 @@ impl Rig {
             of("reach_mix_") || of("reach_")
         };
         let mine = |k: &str| {
-            let begins = OF_BONES.iter().chain(&[LEVEL, self::super::HANGS, OF_POSES]);
+            let begins = OF_BONES.iter().chain(&[self::super::HANGS, OF_POSES]);
             own.contains(&k) || !reaches(k) && begins.into_iter().any(|p| k.starts_with(p))
         };
         let given = n.params.iter().filter(|(k, _)| !mine(k));

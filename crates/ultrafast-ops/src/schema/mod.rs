@@ -1365,6 +1365,29 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_hand_level_is_an_angle_and_a_weight_on_a_named_arm() {
+        let doc = Document::from_json(
+            r#"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":1},"output":"r",
+            "nodes":{"r":{"op":"rig","params":{"view":"front",
+                "level_arm_near":{"expr":["-90","0.5"]},"level_arm_far":[45,1],"level_missing":[0,1]},
+                "items":[{"id":"body","pivot":[0,0]},
+                    {"id":"arm_near","arm":"near","parent":"body","pivot":[1,2],"tip":[1,4]},
+                    {"id":"arm_far","arm":"far","parent":"body","pivot":[3,2],"tip":[3,4]}]}}}"#,
+        )
+        .unwrap();
+        let issues = check(&doc);
+        for p in ["level_arm_near", "level_arm_far"] {
+            assert_eq!(op_param(find("rig").unwrap(), p).unwrap().1, "vec2");
+            assert!(!is_point("rig", p));
+            assert!(!issues.iter().any(|i| i.message.contains(p)), "{issues:?}");
+        }
+        assert!(
+            issues.iter().any(|i| i.message.contains("no bone `missing`")),
+            "{issues:?}"
+        );
+    }
+
     /// What a figure in a component is asked to do is checked as what one in
     /// the film does.
     #[test]

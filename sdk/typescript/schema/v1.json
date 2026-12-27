@@ -16702,6 +16702,32 @@
                     ],
                     "description": "grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself."
                   },
+                  "^level_.+$": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "level_<arm>: [hand angle in degrees, weight from 0 to 1]. Keeps the hand turned that way as the arm moves, as far as the wrist bends"
+                  },
                   "^long_.+$": {
                     "anyOf": [
                       {

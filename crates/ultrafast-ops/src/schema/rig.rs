@@ -163,6 +163,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it",
             ),
             (
+                "level_*",
+                "vec2",
+                "",
+                "level_<arm>: [hand angle in degrees, weight from 0 to 1]. Keeps the hand turned that way as the arm moves, as far as the wrist bends",
+            ),
+            (
                 "look",
                 "vec2",
                 "",

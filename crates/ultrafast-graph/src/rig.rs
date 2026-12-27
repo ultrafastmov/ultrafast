@@ -680,7 +680,16 @@ const BONE_KEYS: &[&str] = &[
 pub const SLOT: &str = "slot";
 const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle", "leans", "near_on", "far_on"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
-const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_", LONG];
+const OF_BONES: &[&str] = &[
+    "reach_mix_",
+    "reach_at_",
+    "reach_",
+    "turn_",
+    "move_",
+    "grip_",
+    LONG,
+    LEVEL,
+];
 /// Before a bone's name, among the params or in a pose: how long it looks, of
 /// its length (one that points toward us, or away, is shorter to us).
 const LONG: &str = "long_";
