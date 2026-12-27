@@ -461,7 +461,7 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "pose",
-                "enum(rest|type|point|press|flat|grip|fist|pinch|write|hold|open)",
+                "enum(rest|type|point|press|flat|grip|fist|pinch|write|hold|open|together|thumb_up|two|three|four|ok)",
                 "rest",
                 "its pose until an item says another; a closed pose's thumb rests on its finger",
             ),

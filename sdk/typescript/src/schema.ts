@@ -3096,7 +3096,7 @@ export interface HandParams {
   /** the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, where it holds a pen (between the tips of its thumb and index), or a fingertip. Default: wrist. */
   point?: Param<"wrist" | "palm" | "grip" | "pen" | "thumb" | "index" | "middle" | "ring" | "little">;
   /** its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest. */
-  pose?: Param<"rest" | "type" | "point" | "press" | "flat" | "grip" | "fist" | "pinch" | "write" | "hold" | "open">;
+  pose?: Param<"rest" | "type" | "point" | "press" | "flat" | "grip" | "fist" | "pinch" | "write" | "hold" | "open" | "together" | "thumb_up" | "two" | "three" | "four" | "ok">;
   /** where its `point` is px (with `touch` items and none: where they put it). Default: [0,0]. */
   position?: Param<number | [number, number] | PointName>;
   /** as `index` */

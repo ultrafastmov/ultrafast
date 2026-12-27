@@ -266,6 +266,8 @@ lines where fingers touch, nails that face the camera).
   `{"what": "rh.position", "to": "machine.key_t", "from": 1.2}` with
   `"point": "index"` puts the index on that key.
 - Poses: rest, type, point, press, flat, grip, fist, pinch, write, hold, open.
+  To show something: together (flat, the fingers side by side: palms joined, a
+  hand held out to stop), thumb_up, two, three, four, ok.
   A `pose` item reaches its pose by `at`. A finger's own param bends it further
   (`"index": 0.5`) or gives its angles.
 - A hand the shot is about, seen close: `"folds": true`. It has a line wherever

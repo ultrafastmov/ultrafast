@@ -2755,8 +2755,14 @@ fn preset_path(r: &Reader, kind: &str, fmt: &Format) -> Result<BezPath, GeomErro
             if let Some(Param::Number(corners)) = r.node.params.get(APART) {
                 let one = |c: &&[f64]| c.chunks_exact(2).any(|xy| xy != &c[..2]);
                 for c in pts.chunks_exact((*corners as usize).max(1) * 2).filter(one) {
-                    p.move_to((c[0], c[1]));
-                    c.chunks_exact(2).skip(1).for_each(|xy| p.line_to((xy[0], xy[1])));
+                    // (All the same way round: where two overlap both are there.)
+                    let mut at: Vec<Point> = c.chunks_exact(2).map(|xy| Point::new(xy[0], xy[1])).collect();
+                    let around = |k: usize| at[k].to_vec2().cross(at[(k + 1) % at.len()].to_vec2());
+                    if (0..at.len()).map(around).sum::<f64>() < 0.0 {
+                        at.reverse();
+                    }
+                    p.move_to(at[0]);
+                    at[1..].iter().for_each(|q| p.line_to(*q));
                     p.close_path();
                 }
                 return Ok(p);
@@ -5314,6 +5320,17 @@ mod tests {
         assert_eq!(
             bounds,
             [kurbo::Rect::new(0., 0., 10., 10.), kurbo::Rect::new(20., 0., 30., 10.)]
+        );
+        // One the other way round over another: both are there, not neither.
+        let doc = r#"{"op": "path", "params": {"kind": "polygon_points", "_apart": 4,
+            "points": [0,0, 10,0, 10,10, 0,10, 5,0, 5,10, 15,10, 15,0]}}"#;
+        let node: Node = serde_json::from_str(doc).unwrap();
+        assert_eq!(
+            local_path("p", &node, &picture(), 0.0)
+                .unwrap()
+                .winding(Point::new(7., 5.))
+                .abs(),
+            2
         );
     }
 

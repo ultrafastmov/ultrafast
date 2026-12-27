@@ -292,6 +292,80 @@ const POSES: &[(&str, Pose, Option<On>)] = &[
         ),
         None,
     ),
+    // Those a hand shows something with: palms together or held out, well done, two to
+    // four, just so.
+    (
+        "together",
+        pose4(
+            [2., 4., 2., -0.45],
+            [2., 4., 2., 0.],
+            [2., 4., 2., 0.45],
+            [3., 5., 3., 1.],
+            [22., 8., 10., 10., 8.],
+            [4., 0.],
+        ),
+        None,
+    ),
+    (
+        "thumb_up",
+        pose4(
+            [86., 100., 60., -0.3],
+            [88., 102., 60., -0.3],
+            [90., 100., 58., -0.3],
+            [90., 96., 54., -0.3],
+            [70., 0., 0., -4., -18.],
+            [6., 0.],
+        ),
+        None,
+    ),
+    (
+        "two",
+        pose4(
+            [3., 5., 3., 0.45],
+            [3., 5., 3., -0.35],
+            [90., 100., 58., -0.3],
+            [90., 96., 54., -0.3],
+            [18., 60., -36., 36., 60.],
+            [6., 0.],
+        ),
+        None,
+    ),
+    (
+        "three",
+        pose4(
+            [3., 5., 3., 0.45],
+            [3., 5., 3., 0.],
+            [4., 6., 3., -0.35],
+            [90., 96., 54., -0.3],
+            [8., 58., -44., 44., 44.],
+            [6., 0.],
+        ),
+        None,
+    ),
+    (
+        "four",
+        pose4(
+            [3., 5., 3., 0.4],
+            [3., 5., 3., 0.1],
+            [4., 6., 3., -0.2],
+            [6., 8., 4., -0.5],
+            [10., 40., -30., 44., 46.],
+            [6., 0.],
+        ),
+        None,
+    ),
+    (
+        "ok",
+        pose4(
+            [50., 62., 24., 0.],
+            [16., 22., 10., 0.],
+            [9., 14., 7., -0.1],
+            [5., 9., 5., -0.4],
+            [26., 61., -51., 31., 32.],
+            [8., 0.],
+        ),
+        None,
+    ),
 ];
 
 /// The names of the poses.
@@ -570,6 +644,8 @@ struct Bones {
     nails: [Nail; 5],
     /// Each finger's points, the thumb's last (as [`finger_of`]).
     fingers: [[V3; 4]; 5],
+    /// What fills a closed hand ([`INSIDE`]).
+    inside: [Cap; 4],
     /// The way the forearm runs from the wrist.
     forearm: V3,
 }
@@ -626,7 +702,27 @@ fn bones(p: &Pose, arm: f64) -> Bones {
         b: web_end,
         w: 13.0,
     };
+    let mut inside = [none; 4];
     if p.folds {
+        let crosses = smooth((p.thumb[1] - 30.0) / 20.0);
+        for (f, c) in inside.iter_mut().take(3).enumerate() {
+            // (From the middle of its curl to just under the thumb: no farther out than
+            // the index is.)
+            let curl = mul(finger_chain(p, f).0.into_iter().fold([0.0; 3], add), 0.25);
+            let curl = add(curl, [0.0, if f == 0 { -6.0 } else { 0.0 }, 0.0]);
+            *c = Cap {
+                a: curl,
+                b: lerp3(lerp3(tp[1], tp[2], 0.4), curl, 0.2),
+                w: INSIDE * crosses * smooth((p.fingers[f][0] + p.fingers[f][1] - 110.0) / 50.0),
+            };
+        }
+        // (And between the roots of that and of its index.)
+        let root = [42.0, 20.0, -6.0];
+        inside[3] = Cap {
+            a: root,
+            b: lerp3(tp[1], root, 0.15),
+            w: 26.0 * crosses,
+        };
         // (As far out, and wider to the thumb's root: no hole is left there.)
         let c = &mut caps[9];
         let back = unit(add(CMC, mul(add(c.a, c.b), -0.5)));
@@ -671,6 +767,7 @@ fn bones(p: &Pose, arm: f64) -> Bones {
         caps,
         nails,
         fingers,
+        inside,
         forearm: fa,
     }
 }
@@ -681,6 +778,7 @@ struct Seen {
     caps: [Cap; 24],
     nails: [Nail; 5],
     fingers: [[V3; 4]; 5],
+    inside: [Cap; 4],
     forearm: V3,
     /// How wide (mm) a gap between a finger and the next is closed ([`GAP`]).
     closes: [f64; 3],
@@ -695,12 +793,14 @@ fn seen(p: &Pose, arm: f64, mirror: f64, r: &[V3; 3]) -> Seen {
         let s = apply(r, [v[0], v[1] * mirror, v[2]]);
         [s[0], s[1], -s[2]]
     };
+    let cap = |c: Cap| Cap {
+        a: to(c.a),
+        b: to(c.b),
+        w: c.w,
+    };
     Seen {
-        caps: b.caps.map(|c| Cap {
-            a: to(c.a),
-            b: to(c.b),
-            w: c.w,
-        }),
+        caps: b.caps.map(cap),
+        inside: b.inside.map(cap),
         nails: b.nails.map(|n| Nail {
             a: to(n.a),
             b: to(n.b),
@@ -957,61 +1057,95 @@ const ROOT: f64 = 0.3;
 /// that is seen close: nothing shows through a closed hand. (Straight ones are
 /// apart from where they are.)
 const GAP: f64 = 3.0;
-/// Points of the stroke that does it, up between two fingers.
-const WEB: usize = 5;
+/// How wide (mm) a stroke does it, and points of that from the knuckles up.
+const WEB: (f64, usize) = (9.0, 5);
+/// How wide (mm) what fills a closed hand is, from inside each curled finger to the
+/// thumb that lies over them: nor does anything show between those.
+const INSIDE: f64 = 30.0;
+/// How many polygons all that is, and the corners of each.
+const FILLS: usize = 3 * (WEB.1 - 1) + 4;
+const CORNERS: usize = 12;
 
-/// The middle of the gaps between its fingers, from their knuckles to where they are
-/// apart: up and down again between each two, as one line.
-fn webs(s: &Seen, drawn: &[bool; 24]) -> Vec<[f64; 2]> {
-    const LAST: f64 = 2.8;
-    let mut out: Vec<[f64; 2]> = Vec::with_capacity(3 * (2 * WEB - 1));
+/// What closes the gaps of a hand that is seen close, under its pieces: those between
+/// bent fingers, from their knuckles to where they are apart, and what is inside a
+/// closed hand. (One that isn't there has all its corners in one place.)
+fn fills(s: &Seen, drawn: &[bool; 24]) -> Vec<[[f64; 2]; CORNERS]> {
+    let mut out = Vec::with_capacity(FILLS);
     for f in 0..3 {
-        let least = s.closes[f];
-        let (a_pts, b_pts) = (&s.fingers[f], &s.fingers[f + 1]);
-        let half = |f: usize, u: f64| s.caps[bone(f, (u as usize).min(2))].w / 2.0;
-        // The middle of the gap beside a place of the first one, and how wide it is.
-        let beside = |u: f64| {
-            let i = (u as usize).min(2);
-            let a = lerp3(a_pts[i], a_pts[i + 1], u - i as f64);
-            let (mut dist, mut b, mut rb) = (f64::INFINITY, a, 0.0);
-            for k in 0..3 {
-                let (d, v) = seg_dist(&a, &b_pts[k], &b_pts[k + 1]);
-                if d < dist {
-                    (dist, b, rb) = (d, lerp3(b_pts[k], b_pts[k + 1], v), half(f + 1, k as f64));
-                }
-            }
-            let ra = half(f, u);
-            let way = if dist > 1e-6 {
-                (dist + ra - rb) / (2.0 * dist)
-            } else {
-                0.0
-            };
-            ([a[0] + (b[0] - a[0]) * way, a[1] + (b[1] - a[1]) * way], dist - ra - rb)
+        let up = gap(s, drawn, f);
+        for k in 1..WEB.1 {
+            let (a, b) = (up[k - 1], up[k]);
+            let long = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let half = if long > 1e-6 { WEB.0 / 2.0 / long } else { 0.0 };
+            let out_ = [-(b[1] - a[1]) * half, (b[0] - a[0]) * half];
+            let at = |p: [f64; 2], side: f64| [p[0] + side * out_[0], p[1] + side * out_[1]];
+            let four = [at(a, -1.0), at(b, -1.0), at(b, 1.0), at(a, 1.0)];
+            out.push(std::array::from_fn(|i| four[i * four.len() / CORNERS]));
+        }
+    }
+    // (As long as all of what is round it is drawn: a layer may be over what it holds.)
+    let thumb = (8..=11).all(|k| drawn[k]);
+    for (f, c) in s.inside.iter().enumerate() {
+        let r = if thumb && (f == 3 || (0..3).all(|i| drawn[bone(f, i)])) {
+            c.w / 2.0
+        } else {
+            0.0
         };
-        // (What isn't drawn has none: its layer may be over what the hand holds.)
-        let both = |i: usize| drawn[bone(f, i)] && drawn[bone(f + 1, i)];
-        let from = (0..3).find(|i| both(*i)).unwrap_or(3) as f64;
-        let mut to = from.min(LAST);
-        let mut was = beside(to).1;
-        while was <= least && to < LAST && both(to as usize) {
-            let next = (to + 0.1).min(LAST);
-            let gap = beside(next).1;
-            if gap > least {
-                to += (next - to) * ((least - was) / (gap - was));
-                break;
-            }
-            (to, was) = (next, gap);
-        }
-        if from > LAST {
-            // (It stays where the last one ended.)
-            let at = out.last().copied().unwrap_or([0.0, 0.0]);
-            out.extend([at; 2 * WEB - 1]);
-            continue;
-        }
-        let up = |k: usize| beside(from + (to - from) * k as f64 / (WEB - 1) as f64).0;
-        out.extend((0..WEB).map(up).chain((0..WEB - 1).rev().map(up)));
+        let way = (c.b[1] - c.a[1]).atan2(c.b[0] - c.a[0]);
+        out.push(std::array::from_fn(|i| {
+            // (Half of them round each end.)
+            let half = CORNERS / 2;
+            let end = if i < half { c.b } else { c.a };
+            let turn = way + PI * (i / half) as f64 - PI / 2.0 + PI * (i % half) as f64 / (half - 1) as f64;
+            let end = if r > 0.0 { end } else { c.a };
+            [end[0] + r * turn.cos(), end[1] + r * turn.sin()]
+        }));
     }
     out
+}
+
+/// The middle of the gap between a finger and the next, from their knuckles to where
+/// they are apart.
+fn gap(s: &Seen, drawn: &[bool; 24], f: usize) -> [[f64; 2]; WEB.1] {
+    const LAST: f64 = 2.8;
+    let least = s.closes[f];
+    let (a_pts, b_pts) = (&s.fingers[f], &s.fingers[f + 1]);
+    let half = |f: usize, u: f64| s.caps[bone(f, (u as usize).min(2))].w / 2.0;
+    // The middle of the gap beside a place of the first one, and how wide it is.
+    let beside = |u: f64| {
+        let i = (u as usize).min(2);
+        let a = lerp3(a_pts[i], a_pts[i + 1], u - i as f64);
+        let (mut dist, mut b, mut rb) = (f64::INFINITY, a, 0.0);
+        for k in 0..3 {
+            let (d, v) = seg_dist(&a, &b_pts[k], &b_pts[k + 1]);
+            if d < dist {
+                (dist, b, rb) = (d, lerp3(b_pts[k], b_pts[k + 1], v), half(f + 1, k as f64));
+            }
+        }
+        let ra = half(f, u);
+        let way = if dist > 1e-6 {
+            (dist + ra - rb) / (2.0 * dist)
+        } else {
+            0.0
+        };
+        ([a[0] + (b[0] - a[0]) * way, a[1] + (b[1] - a[1]) * way], dist - ra - rb)
+    };
+    // (What isn't drawn has none: its layer may be over what the hand holds.)
+    let both = |i: usize| drawn[bone(f, i)] && drawn[bone(f + 1, i)];
+    let Some(from) = (0..3).find(|i| both(*i)).map(|i| i as f64) else {
+        return [[0.0; 2]; WEB.1];
+    };
+    let (mut to, mut was) = (from, beside(from).1);
+    while was <= least && to < LAST && both(to as usize) {
+        let next = (to + 0.1).min(LAST);
+        let gap = beside(next).1;
+        if gap > least {
+            to += (next - to) * ((least - was) / (gap - was));
+            break;
+        }
+        (to, was) = (next, gap);
+    }
+    std::array::from_fn(|k| beside(from + (to - from) * k as f64 / (WEB.1 - 1) as f64).0)
 }
 
 /// How much of a nail shows: as it faces the camera, and not behind another
@@ -1854,7 +1988,7 @@ impl Hand {
         out.push((-fa[1]).atan2(-fa[0]).to_degrees());
         out.extend([sz * fa[0].hypot(fa[1]).max(0.15), sz * self.mirror]);
         if folds {
-            out.extend(webs(s, &self.drawn).iter().flat_map(|p| px(p)));
+            out.extend(fills(s, &self.drawn).iter().flatten().flat_map(|p| px(p)));
             out.extend(lines::lines(s, &self.drawn).iter().flatten().flat_map(|p| px(p)));
         }
         out
@@ -1899,7 +2033,7 @@ impl Hand {
         lens.extend([4, 1].repeat(5));
         lens.extend([2, 1, 2]);
         if folds {
-            lens.extend([3 * (2 * WEB - 1) * 2, lines::MOST * lines::EACH]);
+            lens.extend([FILLS * CORNERS * 2, lines::MOST * lines::EACH]);
         }
         let (moves, drawn) = (self.moves, self.drawn);
         let hand = std::sync::Arc::new(self);
@@ -1944,7 +2078,6 @@ impl Hand {
         let widths: Vec<f64> = (caps.iter().map(|c| c.w))
             .chain([1.5].repeat(seams))
             .chain(nail_w.iter().map(|w| w * 0.56))
-            .chain([9.0].into_iter().filter(|_| folds))
             .collect();
         let strokes = if hand.size.animated() {
             let hand = hand.clone();
@@ -1959,16 +2092,14 @@ impl Hand {
         };
         let mut strokes = strokes.into_iter();
         let mut stroke = || strokes.next().unwrap_or(Param::Number(0.0));
-        let skin = |stroke: Param| {
-            let mut extra = vec![
+        let skin = |line: Vec<(&'static str, Param)>| {
+            let mut extra = line;
+            extra.extend([
                 ("color", hand.skin.clone()),
-                ("stroke", stroke),
-                ("cap", Param::Text("round".into())),
-                ("join", Param::Text("round".into())),
                 ("limb", limb.clone()),
                 ("lit_width", hand.lit_width.clone()),
                 ("shade_width", hand.shade_width.clone()),
-            ];
+            ]);
             for (k, v) in [("tones", &hand.tones), ("tones_in", &hand.tones_in)] {
                 extra.extend(v.clone().map(|v| (k, v)));
             }
@@ -1981,7 +2112,9 @@ impl Hand {
                 continue;
             }
             let key = key_of(name);
-            out.insert(key.clone(), path("line", points, skin(stroke)));
+            let round = |k| (k, Param::Text("round".into()));
+            let line = vec![("stroke", stroke), round("cap"), round("join")];
+            out.insert(key.clone(), path("line", points, skin(line)));
             layers.push(key);
         }
         for (fa, fb) in SEAMS.into_iter().take(seams) {
@@ -2022,32 +2155,33 @@ impl Hand {
             layers.push(key);
         }
         let (position, rotation, scale) = (next(), next(), next());
-        // Seen close: what closes the gaps between its fingers, under them, and its
-        // lines, over them and under their nails.
+        // Seen close: what closes its gaps, under its pieces, and its lines, over them
+        // and under its nails.
         if folds {
+            let apart = |corners: usize| (geom::APART, Param::Number(corners as f64));
             let over = layers
                 .iter()
                 .take_while(|l| PIECES.iter().any(|p| **l == key_of(p)))
                 .count();
-            let (gaps, wide) = (next(), stroke());
-            let points = next();
+            let (gaps, points) = (next(), next());
             if (3..24).any(|k| drawn[k]) {
                 let key = key_of("lines");
                 let extra = vec![
                     ("color", hand.line.clone()),
                     ("toon", Param::Bool(false)),
                     ("opacity", Param::Number(0.9)),
-                    (geom::APART, Param::Number((lines::EACH / 2) as f64)),
+                    apart(lines::EACH / 2),
                 ];
                 out.insert(key.clone(), path("polygon_points", points, extra));
                 layers.insert(over, key);
             }
             if (0..3).any(|f| (0..3).any(|i| drawn[bone(f, i)] && drawn[bone(f + 1, i)])) {
-                let key = key_of("webs");
-                out.insert(key.clone(), path("polyline", gaps, skin(wide)));
+                let key = key_of("fills");
+                out.insert(key.clone(), path("polygon_points", gaps, skin(vec![apart(CORNERS)])));
                 layers.insert(0, key);
             }
         }
+
         // What rides the forearm: its own sleeve, and one given.
         let mut riding: Vec<NodeId> = Vec::new();
         if let Some(color) = &hand.sleeve
@@ -2146,7 +2280,7 @@ impl Hand {
             // Over the skin, under the seams and nails.
             let skin = layers
                 .iter()
-                .take_while(|l| PIECES.iter().chain(&["webs"]).any(|p| **l == key_of(p)))
+                .take_while(|l| PIECES.iter().chain(&["fills"]).any(|p| **l == key_of(p)))
                 .count();
             layers.insert(skin, key);
         }
@@ -2763,6 +2897,73 @@ mod tests {
         }
     }
 
+    /// Whichever way a closed hand that is seen close is turned, it has no holes, and what
+    /// fills it doesn't stick out of it.
+    #[test]
+    fn nothing_shows_through_a_closed_hand() {
+        // Places 1.5 mm apart: within the hand or not.
+        const SIZE: usize = 200;
+        let at = |k: usize| [(k % SIZE) as f64 * 1.5 - 100.0, (k / SIZE) as f64 * 1.5 - 150.0];
+        let drawn = |s: &Seen, filled: bool| -> Vec<bool> {
+            let fills = if filled { fills(s, &[true; 24]) } else { Vec::new() };
+            let around = |c: &[[f64; 2]; CORNERS], q: [f64; 2]| {
+                let crossed = |(k, a): (usize, &[f64; 2])| {
+                    let b = c[(k + 1) % CORNERS];
+                    (a[1] > q[1]) != (b[1] > q[1]) && q[0] < a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1])
+                };
+                c.iter().enumerate().filter(|c| crossed(*c)).count() % 2 == 1
+            };
+            let cap = |c: &Cap, q: [f64; 2]| {
+                let r = c.w / 2.0;
+                let beside = |i: usize| c.a[i].min(c.b[i]) - r <= q[i] && q[i] <= c.a[i].max(c.b[i]) + r;
+                beside(0) && beside(1) && seg_dist(&q, &c.a, &c.b).0 <= r
+            };
+            let one = |q: [f64; 2]| s.caps.iter().any(|c| cap(c, q)) || fills.iter().any(|c| around(c, q));
+            (0..SIZE * SIZE).map(|k| one(at(k))).collect()
+        };
+        // How many of them have the hand all round, and how many are of it or have.
+        let holes = |mut full: Vec<bool>| {
+            let empty = full.iter().filter(|f| !**f).count();
+            let (mut open, mut reached) = (vec![0], 1);
+            full[0] = true;
+            while let Some(k) = open.pop() {
+                let (x, y) = (k % SIZE, k / SIZE);
+                let near = [
+                    (x > 0, k.wrapping_sub(1)),
+                    (x + 1 < SIZE, k + 1),
+                    (y > 0, k.wrapping_sub(SIZE)),
+                    (y + 1 < SIZE, k + SIZE),
+                ];
+                for (_, n) in near.into_iter().filter(|n| n.0) {
+                    if !std::mem::replace(&mut full[n], true) {
+                        reached += 1;
+                        open.push(n);
+                    }
+                }
+            }
+            (empty - reached, SIZE * SIZE - reached)
+        };
+        let mut told = Vec::new();
+        for name in ["fist", "point", "thumb_up"] {
+            for roll in (0..360).step_by(45) {
+                for pitch in [-50.0, 0.0, 50.0] {
+                    let p = made_pose(name, &BTreeMap::new(), 0.0, true).unwrap();
+                    let s = seen(&p, 60.0, 1.0, &turned(0.0, pitch, roll as f64));
+                    let ((hole, all), (_, bare)) = (holes(drawn(&s, true)), holes(drawn(&s, false)));
+                    let mm = |n: usize| n as f64 * 1.5 * 1.5;
+                    if mm(hole) > 25.0 || mm(all - bare) > 120.0 {
+                        told.push(format!(
+                            "{name}, roll {roll}, pitch {pitch}: a hole of {} mm², {} mm² out",
+                            mm(hole),
+                            mm(all - bare)
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    }
+
     /// The thumb of a closed one lies over its fingers with its nail to us, and is a
     /// line over them; one that isn't seen close has it as it had.
     #[test]
@@ -2793,6 +2994,45 @@ mod tests {
         }
     }
 
+    /// A hand shows as many fingers as its pose says, side by side where it is flat.
+    #[test]
+    fn a_hand_counts_on_its_fingers() {
+        let up = |name: &str| {
+            let p = pose(name);
+            let straight = |f: &usize| {
+                let pts = finger_chain(&p, *f).0;
+                dist3(pts[0], pts[3]) > 0.9 * BONES[*f].iter().sum::<f64>()
+            };
+            (0..4).filter(straight).collect::<Vec<_>>()
+        };
+        assert_eq!(up("point"), [0]);
+        assert_eq!(up("two"), [0, 1]);
+        assert_eq!(up("three"), [0, 1, 2]);
+        assert_eq!(up("four"), [0, 1, 2, 3]);
+        assert!(up("fist").is_empty() && up("thumb_up").is_empty());
+        // Its thumb out of its fist, across its hand.
+        let tip = thumb_chain(&pose("thumb_up").thumb, 1.0).0[3];
+        assert!(tip[1] > 100.0 && tip[0] < 60.0, "{tip:.0?}");
+        // (In the others it is before the palm.)
+        for name in ["two", "three", "four"] {
+            let tip = thumb_chain(&pose(name).thumb, 1.0).0[3];
+            assert!(tip[1] < 25.0 && tip[2] < -20.0, "{name}: {tip:.0?}");
+        }
+        let flat = pose("together");
+        let tips: Vec<V3> = (0..4).map(|f| finger_chain(&flat, f).0[3]).collect();
+        for f in 0..3 {
+            let apart = tips[f][1] - tips[f + 1][1];
+            assert!(
+                (WIDTH[f][2] - 1.0..WIDTH[f][2] + 5.0).contains(&apart),
+                "{f}: {apart:.1} mm"
+            );
+        }
+        // Its index's tip and its thumb's meet.
+        let p = pose("ok");
+        let gap = dist3(finger_chain(&p, 0).0[3], thumb_chain(&p.thumb, 1.0).0[3]);
+        assert!(gap < 20.0, "{gap:.0} mm");
+    }
+
     #[test]
     fn one_seen_close_has_one_node_for_its_lines() {
         let doc = |more: &str| -> Document {
@@ -2816,11 +3056,11 @@ mod tests {
             "the gaps, its pieces, its sleeve, its lines, its nails"
         );
         let at = |name: &str| close.iter().position(|n| n.ends_with(name)).unwrap();
-        assert_eq!(at("webs"), 0);
+        assert_eq!(at("fills"), 0);
         assert!(at("little_2") < at("sleeve") && at("sleeve") < at("lines") && at("lines") < at("nail_thumb"));
         // Those in front of what it holds have the lines of their edges.
         let front = drawn(r#", "folds": true, "layer": "in_front", "in_front": "thumb index_2""#);
-        assert!(front.iter().any(|n| n.ends_with("lines")) && !front.iter().any(|n| n.ends_with("webs")));
+        assert!(front.iter().any(|n| n.ends_with("lines")) && !front.iter().any(|n| n.ends_with("fills")));
     }
 
     /// The hands the films were first drawn with (a script of their own)

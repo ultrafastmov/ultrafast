@@ -1367,7 +1367,7 @@ class HandParams(TypedDict, total=False):
     nail: Union[Color, Animated, ComponentParam]  # its nails. Default: #f1c9b8.
     pitch: Union[float, Animated, ComponentParam]  # degrees the fingers tip away from the camera, into the picture. Default: 0.
     point: Union[Literal['wrist', 'palm', 'grip', 'pen', 'thumb', 'index', 'middle', 'ring', 'little'], Animated, ComponentParam]  # the point of the hand `position` puts: its wrist, the middle of its palm, inside a closed hand, where it holds a pen (between the tips of its thumb and index), or a fingertip. Default: wrist.
-    pose: Union[Literal['rest', 'type', 'point', 'press', 'flat', 'grip', 'fist', 'pinch', 'write', 'hold', 'open'], Animated, ComponentParam]  # its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest.
+    pose: Union[Literal['rest', 'type', 'point', 'press', 'flat', 'grip', 'fist', 'pinch', 'write', 'hold', 'open', 'together', 'thumb_up', 'two', 'three', 'four', 'ok'], Animated, ComponentParam]  # its pose until an item says another; a closed pose's thumb rests on its finger. Default: rest.
     position: Union[float, Vec2, Animated, ComponentParam, PointName]  # where its `point` is px (with `touch` items and none: where they put it). Default: [0,0].
     ring: Union[float, Numbers, Animated, ComponentParam]  # as `index`
     roll: Union[float, Animated, ComponentParam]  # degrees it turns about the forearm: 90 the thumb side to the camera, 180 the palm. Default: 0.

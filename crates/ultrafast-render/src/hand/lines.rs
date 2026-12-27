@@ -23,6 +23,8 @@ const BEYOND: f64 = 3.5;
 /// Lines this long (mm) with all they touch don't show yet; three times as long ones
 /// show all.
 const LEAST: f64 = 2.5;
+/// How far behind all else what fills it is, mm.
+const DEEP: f64 = 200.0;
 /// How long a line's pieces are at most, mm.
 const PIECE: f64 = 3.0;
 /// Where the thumb is among the fingers, and the palm.
@@ -162,9 +164,15 @@ const NONE: u8 = u8::MAX;
 
 impl<'a> Grid<'a> {
     fn of(s: &'a Seen, drawn: &[bool; 24]) -> Grid<'a> {
-        let parts: Vec<Part> = (s.caps.iter().enumerate())
+        let mut parts: Vec<Part> = (s.caps.iter().enumerate())
             .map(|(k, c)| Part::of(k, c, s, drawn[k]))
             .collect();
+        // (What fills a closed hand is deep inside it, whichever way that is turned.)
+        parts.extend(s.inside.iter().filter(|c| c.w > 0.0).map(|c| {
+            let mut inside = Part::of(0, c, s, false);
+            inside.a[2] -= DEEP;
+            inside
+        }));
         // (Round its fingers: nothing else has lines.)
         let (mut from, mut to) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for p in parts.iter().filter(|p| p.finger != PALM) {

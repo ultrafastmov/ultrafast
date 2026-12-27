@@ -18017,7 +18017,13 @@
                           "pinch",
                           "write",
                           "hold",
-                          "open"
+                          "open",
+                          "together",
+                          "thumb_up",
+                          "two",
+                          "three",
+                          "four",
+                          "ok"
                         ]
                       },
                       {
