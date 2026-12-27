@@ -2077,7 +2077,12 @@ fn the_frame_cuts_what_spreads_still_or_moving() {
             eprintln!("{op} of what goes {goes}, {by} px past the frame: worst {worst}, {off} off by more than 4");
             // (A trace more of it, as far out as it comes in from; and off a
             // moved outline's own edge a texel's row.)
-            bad |= worst > 16 && by == 0.0 || off > 3500 * k as usize;
+            if op == "blur" && by == 0.0 {
+                // The cut at the frame stays put while the scene moves.
+                bad |= worst > 4;
+            } else {
+                bad |= worst > 16 && by == 0.0 || off > 3500 * k as usize;
+            }
         }
     }
     assert!(!bad, "see above");
