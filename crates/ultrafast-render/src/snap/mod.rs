@@ -32,7 +32,7 @@ pub(crate) use check::wanted;
 
 use crate::looks::{clear, node};
 use crate::schema::{self, may_name};
-use places::{Beside, Goes, Laid, P, Point, Scene, Spot, Stuck, When};
+use places::{Beside, Goes, Laid, P, Point, Scene, Spot, Step, Stuck, When};
 use solve::{Held, Moves, Numbers, Place, Solved, Touching, Windows};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1281,13 +1281,54 @@ pub(crate) fn in_slots(flat: &mut Flat, holds: &Holds) {
 }
 
 /// Things with a transform of their own over them.
-fn held_things(holds: &Holds) -> HashSet<(usize, NodeId)> {
-    holds
-        .movers
-        .iter()
-        .filter(|m| m.kind == Kind::Drawing)
-        .map(|m| (m.graph, m.id.clone()))
+fn held_things(holds: &Holds) -> places::Held {
+    let things = holds.movers.iter().filter(|m| m.kind == Kind::Drawing);
+    things
+        .map(|m| ((m.graph, m.id.clone()), m.numbers.cell.clone()))
         .collect()
+}
+
+/// The figure whose hand a line moves or says where it goes, and the moment of the
+/// film that is for: when it takes what is there, leaves something there, or has it
+/// from.
+fn whose(scene: &Scene, m: &Mover, l: &Line) -> Option<((usize, NodeId), f64)> {
+    let (own, list) = (|| scene.clock(m.graph, &m.id), &scene.graphs[l.graph].chain);
+    let film = match &m.kind {
+        Kind::Param(k) if k.starts_with(GOES) => {
+            let (at, _) = done_at(scene.node(m.graph, &m.id)?, k)?;
+            places::film_time(&own(), at)
+        }
+        Kind::Limb(_) => {
+            let Span { from, until, .. } = l.hold.when;
+            let at = if from.is_finite() { from } else { until };
+            places::film_time(list, at)
+        }
+        _ => return None,
+    };
+    Some(((m.graph, m.id.clone()), if film.is_finite() { film } else { 0.0 }))
+}
+
+/// The step to where a hand has a thing the line `l` takes it to by the point
+/// `part` of `id` (in graph `g`), when that is one a hand has it by: it may have it
+/// the other way round.
+fn round(laid: &Laid, m: &Mover, l: &Line, (g, id): (usize, &str), part: &Part) -> Option<Step> {
+    let Part::Point(point) = part else { return None };
+    let (whose, film) = whose(laid.scene, m, l).filter(|_| sided(point).0 == GRIP)?;
+    let (at, thing) = match laid.held.contains_key(&(g, id.to_string())) {
+        true => (g, id.to_string()),
+        // (What places it is moved.)
+        false => {
+            let (at, thing) = laid.scene.moved(g, &format!("{id}.{point}")).ok()?;
+            (at, thing.node)
+        }
+    };
+    let cell = laid.held.get(&(at, thing.clone()))?.clone();
+    let own = laid.own_point(at, &thing, part, None, 0).ok()?.steps;
+    Some(Step::Round(Arc::new(solve::Round {
+        cell,
+        own,
+        whose: solve::Whose::Hand(whose, film),
+    })))
 }
 
 /// The node, laid out, whose place in the picture says what a mover's numbers
@@ -1350,9 +1391,9 @@ fn apart(mut ways: Vec<Windows>) -> Vec<Windows> {
     ways
 }
 
-/// From the point a thing is left by to the point it is held by, as it is
-/// when it is let go (`at`, on the clock of graph `g`'s lists).
-fn between(laid: &Laid, g: usize, b: &hands::Brings, at: f64) -> Result<P, String> {
+/// The points a thing is held and left by, as it is by itself when it is let go
+/// (`at`, on the clock of graph `g`'s lists), and what says where it is had.
+fn between(laid: &Laid, g: usize, b: &hands::Brings, at: f64) -> Result<(P, P, Option<Arc<solve::Cell>>), String> {
     let scene = laid.scene;
     let clock = &scene.graphs[g].chain;
     let when = When::at(b.at.unwrap_or_else(|| places::film_time(clock, at)));
@@ -1365,8 +1406,9 @@ fn between(laid: &Laid, g: usize, b: &hands::Brings, at: f64) -> Result<P, Strin
             p.at.at(when),
         ))
     };
-    let (held, left) = (at(&b.held)?, at(&b.left)?);
-    Ok([held[0] - left[0], held[1] - left[1]])
+    let cell = scene.moved(g, &b.held.0).ok();
+    let cell = cell.and_then(|(g, name)| laid.held.get(&(g, name.node)).cloned());
+    Ok((at(&b.held)?, at(&b.left)?, cell))
 }
 
 /// How far along a line (when it leads to one) what a figure does goes, by what
@@ -1459,7 +1501,8 @@ fn solve(
                 if laid.seen(&top) == 0 {
                     return Err(format!("`{}` is not in the picture: nothing shows it", n.node));
                 }
-                let to = laid.point(g, &n.node, &n.part, spot(&l.hold.to_at))?;
+                let mut to = laid.point(g, &n.node, &n.part, spot(&l.hold.to_at))?;
+                to.steps.extend(round(laid, m, l, (g, &n.node), &n.part));
                 let look = match m.kind {
                     Kind::Look => Some(
                         look_at(laid, m, &top, &|| places::moments(&l.hold, clock, &scene.doc.format))
@@ -1478,13 +1521,33 @@ fn solve(
                 let mut hold = l.hold.clone();
                 if let Some(b) = &l.brings {
                     match between(laid, l.graph, b, hold.when.from) {
-                        Ok(v) if b.inside.is_some() => {
+                        Ok((held, left, _)) if b.inside.is_some() => {
+                            let v = [held[0] - left[0], held[1] - left[1]];
                             hold.offset = b.inside.as_ref().map(|i| i.offset(scene, v));
                         }
-                        Ok(v) => {
+                        Ok((held, left, cell)) => {
                             let d = hold.offset.as_ref().and_then(|p| p.eval(0.0)).unwrap_or_default();
-                            let d = [d.first().copied().unwrap_or(0.0), d.get(1).copied().unwrap_or(0.0)];
-                            hold.offset = Some(Param::Vector(vec![d[0] + v[0], d[1] + v[1]]));
+                            let more = [d.first().copied().unwrap_or(0.0), d.get(1).copied().unwrap_or(0.0)];
+                            // (It stands there as that hand had it: which way round
+                            // isn't known yet.)
+                            let of = cell
+                                .zip(whose(scene, m, l))
+                                .map(|(cell, (figure, film))| solve::Leaves {
+                                    cell,
+                                    figure,
+                                    film,
+                                    held,
+                                    left,
+                                    more,
+                                });
+                            hold.offset = Some(match of {
+                                Some(of) => Param::Computed(Computed {
+                                    of: Shared::new(of),
+                                    from: 0,
+                                    len: 2,
+                                }),
+                                None => Param::Vector((0..2).map(|k| more[k] + held[k] - left[k]).collect()),
+                            });
                         }
                         Err(why) => {
                             bad(format!("`what`: {why}"));
@@ -1566,6 +1629,7 @@ fn solve(
             if held.hold.turn.is_none() {
                 held.tips = Some(hands::Tips::of(tips, scene, &arm));
                 held.upright = used::upright(word);
+                held.keeps = part.is_some_and(|c| used::either_way(word, c));
             }
         }
         // (A second hand has it where it gets to, as near to its own place as
@@ -1573,7 +1637,12 @@ fn solve(
         if let (Kind::Limb(_), Some((g, on))) = (&m.kind, &on)
             && matches!(&on.part, Part::Point(p) if p == GRIP_FAR)
         {
-            let point = |name: &str| laid.point(*g, &on.node, &Part::Point(name.into()), None).ok();
+            let point = |name: &str| {
+                let part = Part::Point(name.into());
+                let mut p = laid.point(*g, &on.node, &part, None).ok()?;
+                p.steps.extend(round(laid, m, line, (*g, &on.node), &part));
+                Some(p)
+            };
             held.slides = point(GRIP);
             let part = part_of(&scene.doc, scene.nodes(*g), &on.node);
             if let (Kind::Limb(top), true) = (&m.kind, part.and_then(|c| c.held.as_deref()).is_some_and(used::stands)) {
@@ -1599,6 +1668,11 @@ fn solve(
     }
     if holds.is_empty() && !spared {
         return None;
+    }
+    // (What hands have by its grip stays the way round it is wherever it is put.)
+    let taken = holds.iter().any(|h| h.eases);
+    for h in holds.iter_mut().filter(|h| taken && !h.eases) {
+        h.keeps = !h.worn && h.to.bone.is_none() && !matches!(h.hold.turn, Some(snap::Turn::With(_)));
     }
     let f = &scene.doc.format;
     let spans: Vec<Span> = holds

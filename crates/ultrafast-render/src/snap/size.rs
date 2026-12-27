@@ -10,7 +10,7 @@
 
 use super::places::{self, Laid, Scene, Shows, Step, When, film_time};
 use crate::looks::clear;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Motion, Shared};
 use ultrafast_graph::{Component, Document, Flat, Format, Node, Param, Timing, resolve_chain_at};
@@ -210,7 +210,7 @@ impl Sizes {
     /// Those of a film laid out ([`around`]).
     pub fn of(doc: Document, flat: &Flat) -> Sizes {
         let scene = Scene::of(doc);
-        let laid = Laid::of(&scene, flat, HashSet::new());
+        let laid = Laid::of(&scene, flat, Default::default());
         let mut all: BTreeMap<String, Arc<Size>> = BTreeMap::new();
         let mut known: Vec<Arc<Size>> = Vec::new();
         for g in &scene.graphs {

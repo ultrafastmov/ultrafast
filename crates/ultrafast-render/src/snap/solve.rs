@@ -60,6 +60,8 @@ impl Moves {
 /// Seconds in which a thing turns to how a hand has it, and from that: where
 /// who takes it stands, and where that one has bent down for it.
 const TURNS: (f64, f64) = (0.28, 0.8);
+/// The least of that for what turns far: it lay there, or turns round.
+const TURNS_FAR: f64 = 0.45;
 
 /// A hold, with where its two ends are.
 pub(crate) struct Held {
@@ -112,8 +114,13 @@ pub(crate) struct Held {
     pub gripped: bool,
     /// It is in a slot that is for it: a hat on a head, by its `head`.
     pub worn: bool,
-    /// Whether it is seen mirrored from when it is taken.
+    /// What it has stays the way round it was: a bag that is passed on, a cup that
+    /// is put down.
+    pub keeps: bool,
+    /// Whether that is seen mirrored from when it is taken.
     mirrored: Known<bool>,
+    /// Whether it has that the other way round than it would by itself.
+    other: Known<bool>,
     /// Where it has what it moves when it lets go.
     left: Known<Affine>,
     /// How much (0..1) a hand had it then.
@@ -149,6 +156,7 @@ impl Held {
             aside: 0.0,
             gripped: false,
             worn: false,
+            keeps: false,
             eases: false,
             tips: None,
             upright: false,
@@ -160,6 +168,7 @@ impl Held {
             palm: None,
             side: 0.0,
             mirrored: Known::default(),
+            other: Known::default(),
             left: Known::default(),
             had: Known::default(),
             taken: Known::default(),
@@ -169,6 +178,11 @@ impl Held {
             size: Known::default(),
             scaled: Known::default(),
         }
+    }
+
+    /// The point of what it has that this stands on, or is stuck by.
+    fn stands_on(&self) -> &Point {
+        self.foot.as_ref().unwrap_or(&self.by)
     }
 
     /// Everything that moves one of its ends against the other.
@@ -434,8 +448,32 @@ impl Solved {
                 }),
                 _ => 0.0,
             };
-            (TURNS.0 + (TURNS.1 - TURNS.0) * bent).min(0.5 * (until - from))
+            let least = TURNS.0 + (TURNS_FAR - TURNS.0) * self.far(i, taken);
+            (least + (TURNS.1 - least) * bent).min(0.5 * (until - from))
         })
+    }
+
+    /// Whether what hold `i` has turns far for that as it is taken, or from that as
+    /// it is left: 0 a little, 1 by more than 60 degrees or so.
+    fn far(&self, i: usize, taken: bool) -> f64 {
+        let Span { from, until, .. } = self.spans[i];
+        let film = film_time(&self.list, if taken { from } else { until });
+        let (when, next) = match taken {
+            true => (When::at(film), When::just_before(film)),
+            false => (When::just_before(film), When::at(film)),
+        };
+        let other = self.now(next).to;
+        // (Passed on, it turns once the other hand has it.)
+        if matches!(other, Stand::On(k) | Stand::Left(k) if k == i || !taken && self.holds[k].eases) {
+            return 0.0;
+        }
+        let (was, has) = (self.faced(other, when), self.faced(Stand::On(i), when));
+        if (was.det() < 0.0) != (has.det() < 0.0) {
+            return 1.0;
+        }
+        let by = numbers(has)[2] - numbers(was)[2];
+        let x = ((((by + 180.0).rem_euclid(360.0) - 180.0).abs() - 30.0) / 40.0).clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
     }
 
     /// How a hand has what hold `i` moves once that is turned to it (or until it
@@ -445,7 +483,8 @@ impl Solved {
             let (Span { from, until, .. }, long) = (self.spans[i], self.turning(i, taken));
             let when = When::at(film_time(&self.list, if taken { from + long } else { until - long }));
             let back = self.figure(i, when).and_then(|f| turns(f).inverse());
-            back.unwrap_or(Affine::IDENTITY).mul(turns(self.hung(i, when)))
+            let own = product(&self.holds[i].by.steps, &self.fmt, when);
+            back.unwrap_or(Affine::IDENTITY).mul(self.faces(i, when, own))
         })
     }
 
@@ -582,7 +621,126 @@ impl Solved {
 
     /// Where hold `i` has a drawing, as a transform over it.
     fn put(&self, i: usize, when: When) -> Affine {
-        self.stood(i, when, self.hung(i, when))
+        let m = self.stood(i, when, self.hung(i, when));
+        self.round(i, when).map_or(m, |round| m.mul(round))
+    }
+
+    /// The first hand to have it by its grip.
+    fn taker(&self) -> Option<usize> {
+        self.holds.iter().position(|h| h.eases)
+    }
+
+    /// Whether hold `i` by itself has it seen mirrored: as who or what has it is.
+    fn mirrors(&self, i: usize, when: When) -> bool {
+        self.turns(i) && self.figure(i, when).unwrap_or_else(|| self.onto(i, when)).det() < 0.0
+    }
+
+    /// Whether it is seen mirrored until the first hand `k` takes it: it stands as
+    /// that will have it, its handle to a figure that faces the other way too, so
+    /// that it doesn't turn round as it is taken.
+    fn waits_mirrored(&self, k: usize) -> bool {
+        let from = self.spans[k].from;
+        let taken = || self.mirrors(k, When::at(film_time(&self.list, from)));
+        from.is_finite() && self.holds[k].mirrored.or(taken)
+    }
+
+    /// Whether hold `i` has it the other way round than it would by itself.
+    ///
+    /// Which way round a thing is seen is its own: that stays as it is whoever
+    /// takes it, passes it on, puts it down or throws it, and only changes with who
+    /// has it, when that turns round.
+    fn other(&self, i: usize) -> bool {
+        let first = self.taker().filter(|k| self.holds[i].keeps && *k != i);
+        let Some(first) = first else { return false };
+        self.holds[i].other.or(|| {
+            if i < first {
+                return self.waits_mirrored(first) != self.mirrors(i, self.end(i));
+            }
+            let from = self.spans[i].from;
+            if !from.is_finite() {
+                return false;
+            }
+            let film = film_time(&self.list, from);
+            self.came_mirrored(i, first, film) != self.mirrors(i, When::at(film))
+        })
+    }
+
+    /// Whether it is seen mirrored just before hold `i` has it, at `film`.
+    fn came_mirrored(&self, i: usize, first: usize, film: f64) -> bool {
+        let when = When::just_before(film);
+        let (t, frame) = (local(&self.list, when.t), local(&self.list, when.frame));
+        let now = snap::now(&self.spans[..=i], t, frame, true, 0.0);
+        // (On its way there it comes from where it was.)
+        let was = if now.to == Stand::On(i) { now.from } else { now.to };
+        match was {
+            Stand::On(k) if k < i => self.mirrors(k, when) != self.other(k),
+            Stand::Left(k) => self.mirrors(k, self.end(k)) != self.other(k),
+            _ => self.waits_mirrored(first),
+        }
+    }
+
+    /// What turns what hold `i` has round, when it has that the other way round
+    /// than it would: its image in the line up through its foot, or through what a
+    /// place has it by. (Its hand is where it always is.)
+    pub fn round(&self, i: usize, when: When) -> Option<Affine> {
+        let h = &self.holds[i];
+        self.other(i).then(|| self.image(h.stands_on(), when))
+    }
+
+    /// The image of what is moved in the line up through a point of it.
+    fn image(&self, p: &Point, when: When) -> Affine {
+        let own = product(&p.steps, &self.fmt, when);
+        let at = apply(own, p.at.at(when));
+        let turn = numbers(turns(own))[2].to_radians();
+        Affine::translate(at[0], at[1])
+            .mul(Affine::rotate(turn))
+            .mul(Affine::scale(-1.0, 1.0))
+            .mul(Affine::rotate(-turn))
+            .mul(Affine::translate(-at[0], -at[1]))
+    }
+
+    /// The point of it that hold `i` sticks, in what is moved: by the other side of
+    /// it when that has it the other way round.
+    fn stuck(&self, i: usize, when: When) -> P {
+        let p = self.free(i, when);
+        self.round(i, when).map_or(p, |round| apply(round, p))
+    }
+
+    /// The way the point that hold `i` sticks faces, in what is moved.
+    fn line(&self, i: usize, when: When) -> Option<f64> {
+        let by = &self.holds[i].by;
+        let (s, c) = by.angle?.to_radians().sin_cos();
+        let d = apply(turns(product(&by.steps, &self.fmt, when)), [c, s]);
+        Some(d[1].atan2(d[0]))
+    }
+
+    /// The hold by which a hand of `figure` (its graph and node) has it nearest to
+    /// the moment `film`.
+    pub fn had_by(&self, figure: &(usize, NodeId), film: f64) -> Option<usize> {
+        let t = local(&self.list, film);
+        let off = |i: &usize| (self.spans[*i].from - t).max(t - self.spans[*i].until).max(0.0);
+        let mine = |i: &usize| {
+            let h = &self.holds[*i];
+            let on = h.to.bone.as_ref().filter(|_| h.eases);
+            on.is_some_and(|b| (b.graph, &b.rig_id) == (figure.0, &figure.1))
+        };
+        let all = (0..self.holds.len()).filter(mine);
+        all.min_by(|a, b| off(a).total_cmp(&off(b)))
+    }
+
+    /// From the point a thing is left by (`left`) to the one a hand of `figure` has
+    /// it by (`held`), both as it is by itself, once it is where that hand puts it
+    /// nearest to the moment `film`.
+    pub fn leaves(&self, figure: &(usize, NodeId), film: f64, held: P, left: P) -> P {
+        let by = |held: P| [held[0] - left[0], held[1] - left[1]];
+        let Some(i) = self.had_by(figure, film) else {
+            return by(held);
+        };
+        let when = self.end(i);
+        let d = by(self.round(i, when).map_or(held, |round| apply(round, held)));
+        let next = Some(i + 1).filter(|k| *k < self.holds.len() && !self.holds[*k].eases);
+        let round = next.and_then(|k| self.round(k, when));
+        round.map_or(d, |round| apply(turns(round), d))
     }
 
     /// `m`, a staff in a hand, with its foot on the ground its holder stands on
@@ -622,8 +780,14 @@ impl Solved {
 
     /// Where the hand or place of hold `i` has it.
     fn hung(&self, i: usize, when: When) -> Affine {
+        let own = product(&self.holds[i].by.steps, &self.fmt, when);
+        self.at_spot(i, when, own, self.faces(i, when, own))
+    }
+
+    /// How that has it turned, mirrored and sized, wherever it is. `own`: how it
+    /// moves by itself.
+    fn faces(&self, i: usize, when: When, own: Affine) -> Affine {
         let h = &self.holds[i];
-        let own = product(&h.by.steps, &self.fmt, when);
         if self.turns(i) {
             let extra = match &h.hold.turn {
                 Some(Turn::With(d)) => d.eval(local(&self.list, when.t)).and_then(|v| v.first().copied()),
@@ -651,14 +815,11 @@ impl Solved {
                 Some((on_it.mul(Affine::scale(s, s)), much))
             });
             if let Some((stands, 1.0..)) = kept {
-                return self.at_spot(i, when, own, stands);
+                return stands;
             }
-            let there = |turn: Affine| {
-                let turn = match kept {
-                    Some((stands, much)) => turned_between(turn, stands, much),
-                    None => turn,
-                };
-                self.at_spot(i, when, own, turn)
+            let there = |turn: Affine| match kept {
+                Some((stands, much)) => turned_between(turn, stands, much),
+                None => turn,
             };
             let extra = (extra.unwrap_or(0.0) + h.aside).to_radians();
             if h.hold.size {
@@ -686,7 +847,7 @@ impl Solved {
             return there(turn.mul(Affine::scale(s, s)));
         }
         let s = self.size(i, when);
-        self.at_spot(i, when, own, Affine::scale(s, s))
+        Affine::scale(s, s)
     }
 
     /// How far below the hand of `arm` (its figure's graph and node, and its
@@ -782,31 +943,22 @@ impl Solved {
             .mul(left)
     }
 
-    /// The transform over a drawing nothing has yet: it stands as it will be
-    /// had, its handle to a figure that faces the other way too, so that it
-    /// doesn't turn round as that takes it.
+    /// How it is turned, mirrored and sized there, wherever that is.
+    fn faced(&self, s: Stand, when: When) -> Affine {
+        let (i, at) = match s {
+            Stand::Free => return turns(self.lies(when)),
+            Stand::On(i) => (i, when),
+            Stand::Left(i) => (i, self.end(i)),
+        };
+        let own = product(&self.holds[i].by.steps, &self.fmt, at);
+        let round = self.round(i, at).map_or(Affine::IDENTITY, turns);
+        turns(self.since(i, at, when)).mul(self.faces(i, at, own)).mul(round)
+    }
+
+    /// The transform over a drawing nothing has yet.
     fn lies(&self, when: When) -> Affine {
-        let Some((h, span)) = self.holds.first().zip(self.spans.first()) else {
-            return Affine::IDENTITY;
-        };
-        let Some(foot) = h.foot.as_ref().filter(|_| span.from.is_finite()) else {
-            return Affine::IDENTITY;
-        };
-        let mirrored = h.mirrored.or(|| {
-            let taken = When::at(film_time(&self.list, span.from));
-            self.figure(0, taken).is_some_and(|f| f.det() < 0.0)
-        });
-        if !mirrored {
-            return Affine::IDENTITY;
-        }
-        let own = product(&foot.steps, &self.fmt, when);
-        let at = apply(own, foot.at.at(when));
-        let turn = numbers(turns(own))[2].to_radians();
-        Affine::translate(at[0], at[1])
-            .mul(Affine::rotate(turn))
-            .mul(Affine::scale(-1.0, 1.0))
-            .mul(Affine::rotate(-turn))
-            .mul(Affine::translate(-at[0], -at[1]))
+        let first = self.taker().filter(|k| self.waits_mirrored(*k));
+        first.map_or(Affine::IDENTITY, |k| self.image(self.holds[k].stands_on(), when))
     }
 
     /// Where hold `i` lets go.
@@ -988,10 +1140,10 @@ impl Solved {
             _ => return b,
         };
         // Its point goes straight there (or over the top), turning as it does.
-        let q = self.free(i, when);
+        let q = self.stuck(i, when);
         let (pa, pb) = (apply(a, q), apply(b, q));
         let p = self.between(Some((pa, 1.0)), Some((pb, 1.0)), &now);
-        let turn = turned_between(turns(a), turns(b), now.u);
+        let turn = turned_round(turns(a), turns(b), now.u, || self.line(i, when));
         Affine::translate(p[0], p[1])
             .mul(turn)
             .mul(Affine::translate(-q[0], -q[1]))
@@ -1053,9 +1205,12 @@ impl Solved {
         let p = apply(m, q);
         let figure = self.figure(i, when).map_or(Affine::IDENTITY, turns);
         let to = figure.mul(self.turned(i, taken));
-        let turn = turned_between(turns(self.drawn(other, when)), to, u);
+        let (was, round) = (self.drawn(other, when), self.round(i, when));
+        let was = round.map_or(was, |round| was.mul(round));
+        let turn = turned_round(turns(was), to, u, || self.line(i, when));
         let back = Affine::translate(-q[0], -q[1]);
-        self.stood(i, when, Affine::translate(p[0], p[1]).mul(turn).mul(back))
+        let m = self.stood(i, when, Affine::translate(p[0], p[1]).mul(turn).mul(back));
+        round.map_or(m, |round| m.mul(round))
     }
 
     /// How far along the line that hold `i` leads to the place nearest to `p`
@@ -1321,6 +1476,19 @@ fn turned_between(a: Affine, b: Affine, u: f64) -> Affine {
         .mul(Affine::scale(size(a[4], b[4]), size(a[5], b[5])))
 }
 
+/// [`turned_between`], where what is mirrored on the way turns round the line that
+/// `line` says (radians, as it is drawn): a knife round its blade, which turns to
+/// where it goes the short way.
+fn turned_round(a: Affine, b: Affine, u: f64, line: impl FnOnce() -> Option<f64>) -> Affine {
+    let turns_round = (a.det() < 0.0) != (b.det() < 0.0);
+    let Some(line) = turns_round.then(line).flatten() else {
+        return turned_between(a, b, u);
+    };
+    let up = line + std::f64::consts::FRAC_PI_2;
+    let along = Affine::rotate(up);
+    turned_between(a.mul(along), b.mul(along), u).mul(Affine::rotate(-up))
+}
+
 /// A transform as a `transform` node says it, about (0, 0): its place, its
 /// rotation and skew (degrees), and its scale.
 pub(crate) fn numbers(m: Affine) -> Vec<f64> {
@@ -1330,6 +1498,63 @@ pub(crate) fn numbers(m: Affine) -> Vec<f64> {
     let (x, sy) = (cos * c + sin * d, cos * d - sin * c);
     let skew = if sy.abs() > 1e-12 { (x / sy).atan() } else { 0.0 };
     vec![e, f, sin.atan2(cos).to_degrees(), skew.to_degrees(), sx, sy]
+}
+
+/// Where a point of a thing is for who has that the other way round
+/// ([`Solved::round`]): a step in what the point is in.
+pub(crate) struct Round {
+    /// The thing.
+    pub cell: Arc<Cell>,
+    /// From the point to where that is stuck.
+    pub own: Vec<Step>,
+    pub whose: Whose,
+}
+
+/// Who has it.
+pub(crate) enum Whose {
+    /// Its hold of this number.
+    Hold(usize),
+    /// A hand of a figure (its graph and node), nearest to a moment of the film.
+    Hand((usize, NodeId), f64),
+}
+
+impl Round {
+    pub fn at(&self, fmt: &Format, when: When) -> Affine {
+        let round = self.cell.known().and_then(|s| {
+            let i = match &self.whose {
+                Whose::Hold(i) => *i,
+                Whose::Hand(figure, film) => s.had_by(figure, *film)?,
+            };
+            s.round(i, when)
+        });
+        let own = || product(&self.own, fmt, when);
+        let there = round.and_then(|round| Some((own().inverse()?, round)));
+        there.map_or(Affine::IDENTITY, |(back, round)| back.mul(round).mul(own()))
+    }
+}
+
+/// How far off the place a thing is left on the hand is that leaves it there
+/// ([`Solved::leaves`]).
+pub(crate) struct Leaves {
+    pub cell: Arc<Cell>,
+    /// The figure (its graph and node), and the moment of the film.
+    pub figure: (usize, NodeId),
+    pub film: f64,
+    /// The points of the thing it has it by, and leaves it by, as it is by itself.
+    pub held: P,
+    pub left: P,
+    /// Px more, that the line says.
+    pub more: P,
+}
+
+impl Motion for Leaves {
+    fn at(&self, _: f64) -> Vec<f64> {
+        let by = match self.cell.known() {
+            Some(s) => s.leaves(&self.figure, self.film, self.held, self.left),
+            None => [self.held[0] - self.left[0], self.held[1] - self.left[1]],
+        };
+        vec![self.more[0] + by[0], self.more[1] + by[1]]
+    }
 }
 
 /// Numbers holds give, known once the film is laid out.

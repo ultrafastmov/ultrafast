@@ -52,6 +52,29 @@ pub fn upright(held: &str) -> bool {
     UPRIGHT.contains(&kind(held))
 }
 
+/// Whether a hand has the part `c`, held so, whichever way round that is: a bag that
+/// is passed on to who faces the other way stays as it was, and so does what is
+/// taken from where such a one left it. The hand has it by the other side then,
+/// where its `grip` would be were it turned round on its `foot`. (A page turns to who
+/// reads it, a shield away from who has it, and a jug its handle to the hand. What
+/// turns with the hand is as that has it.)
+pub fn either_way(held: &str, c: &Component) -> bool {
+    let at = |p: &str| c.points.get(p).map(|p| p.at);
+    let handle = || {
+        let Some((grip, foot)) = at(GRIP).zip(at(FOOT)) else {
+            return false;
+        };
+        let (beside, up) = ((grip[0] - foot[0]).abs(), (foot[1] - grip[1]).abs());
+        let half = c.bounds.map_or(0.0, |b| 0.5 * (b[2] - b[0]));
+        beside > 0.5 * up.max(half)
+    };
+    match kind(held) {
+        "page" | "shield" => false,
+        "cup" => !handle(),
+        _ => upright(held),
+    }
+}
+
 /// Whether what is held so stands on the ground beside its holder: it neither
 /// goes into it nor ends a little above it ([`slides`]).
 pub fn stands(held: &str) -> bool {
@@ -546,6 +569,26 @@ mod tests {
             places("tool.knife", "far").collect::<Vec<_>>(),
             ["knife_far", "tool_far"]
         );
+    }
+
+    /// What stands upright in a hand stays the way round it is whoever has it, but
+    /// for what is turned to that one: a page, a shield, and what has a handle at its
+    /// side.
+    #[test]
+    fn a_hand_has_most_things_either_way() {
+        let part = |held: &str, grip: [f64; 2]| -> Component {
+            serde_json::from_value(serde_json::json!({
+                "output": "c", "nodes": {}, "held": held, "bounds": [-20, -60, 20, 0],
+                "points": {"grip": {"at": grip, "angle": -90}, "foot": [0, 0]}}))
+            .unwrap()
+        };
+        let either = |held: &str, grip| either_way(held, &part(held, grip));
+        assert!(either("cup", [0.0, -30.0]) && either("cup.small", [4.0, -2.0]));
+        assert!(either("bag", [6.0, -60.0]) && either("load", [-20.0, -20.0]) && either("staff", [0.0, -60.0]));
+        assert!(!either("cup.handle", [30.0, -30.0]));
+        assert!(!either("page.book", [0.0, -30.0]) && !either("shield", [0.0, -30.0]));
+        // (Those turn with the hand.)
+        assert!(!either("tool", [0.0, -30.0]) && !either("pen", [0.0, -30.0]));
     }
 
     /// A page turns to who reads it: from beside them it is narrow, one who

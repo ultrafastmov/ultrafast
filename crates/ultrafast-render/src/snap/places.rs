@@ -1,6 +1,7 @@
 //! Where points are: names, read in the graph they are written in, and the
 //! transforms each point is seen through once the film is laid out.
 
+use super::solve::{Cell, Round};
 use crate::ops::{self, Affine};
 use crate::pushdown::window;
 use crate::{hand, schema};
@@ -623,6 +624,8 @@ pub(crate) enum Step {
         point: hand::Point,
         chain: Vec<Timing>,
     },
+    /// To the other side of a thing, for who has it the other way round.
+    Round(Arc<Round>),
     /// What it does to a point isn't known.
     Lost { id: NodeId, op: String },
 }
@@ -641,6 +644,7 @@ impl Step {
                 let (p, way) = hand.at(local(chain, when.t), *point);
                 Affine::translate(p[0], p[1]).mul(Affine::rotate(way.to_radians()))
             }
+            Step::Round(round) => round.at(fmt, when),
             Step::Lost { .. } => Affine::IDENTITY,
         }
     }
@@ -650,6 +654,7 @@ impl Step {
             Step::Moved { node, chain, .. } => node.is_animated() || chain.iter().any(Timing::has_window),
             Step::Bone { rig, .. } | Step::Figure { rig, .. } => rig.moves(),
             Step::Hand { hand, chain, .. } => hand.moves() || chain.iter().any(Timing::has_window),
+            Step::Round(round) => any_moves(&round.own),
             Step::Lost { .. } => false,
         }
     }
@@ -770,12 +775,15 @@ const CUT: u8 = 8;
 /// The pictures a figure is in as it is drawn, and the ways up to each.
 pub(crate) struct Within(HashMap<usize, Vec<Through>>);
 
+/// Things with a transform of their own over them, by graph and id, with what says
+/// where that has them.
+pub(crate) type Held = HashMap<(usize, NodeId), Arc<Cell>>;
+
 /// A film laid out, and how each of its nodes is seen.
 pub(crate) struct Laid<'a> {
     pub scene: &'a Scene,
     pub flat: &'a Flat,
-    /// Things with a transform of their own over them, by graph and id.
-    pub held: HashSet<(usize, NodeId)>,
+    pub held: Held,
     /// Those transforms.
     holders: HashSet<NodeId>,
     ids: Vec<&'a NodeId>,
@@ -948,12 +956,12 @@ impl Beside {
 }
 
 impl<'a> Laid<'a> {
-    pub fn of(scene: &'a Scene, flat: &'a Flat, held: HashSet<(usize, NodeId)>) -> Laid<'a> {
+    pub fn of(scene: &'a Scene, flat: &'a Flat, held: Held) -> Laid<'a> {
         let holder = |(g, id): &(usize, NodeId)| super::held_id(&scene.graphs[*g].prefix, id);
         let mut laid = Laid {
             scene,
             flat,
-            holders: held.iter().map(holder).collect(),
+            holders: held.keys().map(holder).collect(),
             held,
             ids: Vec::new(),
             index: HashMap::new(),
@@ -1584,7 +1592,7 @@ impl<'a> Laid<'a> {
 
     /// The node whose picture `id` is, with the transform that holds it.
     pub fn top(&self, g: usize, id: &str) -> NodeId {
-        match self.held.contains(&(g, id.to_string())) {
+        match self.held.contains_key(&(g, id.to_string())) {
             true => super::held_id(&self.scene.graphs[g].prefix, id),
             false => self.scene.laid(g, id),
         }
@@ -1594,7 +1602,7 @@ impl<'a> Laid<'a> {
     /// on it, when the name doesn't say.
     pub fn point(&self, g: usize, id: &str, part: &Part, at: Option<Spot>) -> Result<Point, String> {
         let mut p = self.own_point(g, id, part, at, 0)?;
-        if self.held.contains(&(g, id.to_string())) {
+        if self.held.contains_key(&(g, id.to_string())) {
             let top = self.top(g, id);
             let step = self.index.get(top.as_str()).and_then(|i| self.step(*i));
             p.steps.splice(0..0, step);
@@ -1719,7 +1727,7 @@ impl<'a> Laid<'a> {
     /// [`Laid::point`], further in.
     fn point_at(&self, g: usize, id: &str, part: &Part, at: Option<Spot>, depth: usize) -> Result<Point, String> {
         let mut p = self.own_point(g, id, part, at, depth + 1)?;
-        if self.held.contains(&(g, id.to_string())) {
+        if self.held.contains_key(&(g, id.to_string())) {
             let top = self.top(g, id);
             let step = self.index.get(top.as_str()).and_then(|i| self.step(*i));
             p.steps.splice(0..0, step);

@@ -1678,6 +1678,48 @@ fn hands_are_where_they_are_whoever_asks_first() {
     });
 }
 
+/// Every number of a film is the same whichever moment is asked for first, and by
+/// however many threads.
+fn same_whoever_asks(doc: &Document) {
+    // Every number of it at a moment, of a film nobody asked yet.
+    let anew = || lay_for(None, doc).0;
+    let last = (20.0 * doc.format.duration) as usize;
+    let at = |flat: &Flat, k: usize| {
+        let of = |params: &BTreeMap<String, Param>| {
+            let all = params.values().map(|p| p.eval(k as f64 / 20.0));
+            all.collect::<Vec<_>>()
+        };
+        let all = flat
+            .doc
+            .nodes
+            .values()
+            .map(|n| (of(&n.params), n.items.iter().map(|i| of(&i.params)).collect::<Vec<_>>()));
+        all.collect::<Vec<_>>()
+    };
+    let flat = anew();
+    let up: Vec<_> = (0..last).map(|k| at(&flat, k)).collect();
+    let flat = anew();
+    for k in (0..last).rev() {
+        assert!(at(&flat, k) == up[k], "{k}, asked from the last on");
+    }
+    for _ in 0..8 {
+        let (flat, next) = (anew(), std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= last {
+                            break;
+                        }
+                        assert!(at(&flat, k) == up[k], "{k}, asked with others");
+                    }
+                });
+            }
+        });
+    }
+}
+
 /// Something for two hands is where it is as they take it and leave it, and so is
 /// whose they are, who bends for that: whichever moment is asked for first, and by
 /// however many threads.
@@ -1693,38 +1735,79 @@ fn two_hands_take_a_thing_the_same_way_whoever_asks_first() {
             {"do": "pick_up", "what": "bag", "at": 1}, {"do": "put_down", "to": "table1.top", "at": 3}]},
         "out": {"op": "over", "inputs": ["table1", "man", "bag"]},
     });
-    let doc = film(nodes, parts);
-    // Every number of it at a moment, of a film nobody asked yet.
-    let anew = || lay_for(None, &doc).0;
-    let at = |flat: &Flat, k: usize| {
-        let of = |params: &BTreeMap<String, Param>| {
-            let all = params.values().map(|p| p.eval(k as f64 / 20.0));
-            all.collect::<Vec<_>>()
-        };
-        let all = flat
-            .doc
-            .nodes
-            .values()
-            .map(|n| (of(&n.params), n.items.iter().map(|i| of(&i.params)).collect::<Vec<_>>()));
-        all.collect::<Vec<_>>()
-    };
-    let flat = anew();
-    let up: Vec<_> = (0..80).map(|k| at(&flat, k)).collect();
-    let flat = anew();
-    for k in (0..80).rev() {
-        assert!(at(&flat, k) == up[k], "{k}, asked from the last on");
-    }
-    for _ in 0..8 {
-        let (flat, next) = (anew(), std::sync::atomic::AtomicUsize::new(0));
-        std::thread::scope(|s| {
-            for _ in 0..6 {
-                s.spawn(|| {
-                    while let k @ 0..80 = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
-                        assert!(at(&flat, k) == up[k], "{k}, asked with others");
-                    }
-                });
+    let mut doc = film(nodes, parts);
+    doc.format.duration = 4.0;
+    same_whoever_asks(&doc);
+}
+
+/// A film in which `a` takes a thing from where it lies, `b`, who faces the other way,
+/// takes it from that hand and puts it down, and `a` takes it up from there. (`left`:
+/// `a` faces left.)
+fn passed(parts: &Json, thing: &str, left: bool) -> Document {
+    let at = |x: f64, y: f64| [900.0 + if left { -x } else { x }, y];
+    film(
+        json!({
+            "it": {"op": thing},
+            "put": {"op": "transform", "inputs": {"source": "it"},
+                "params": {"anchor": [0, 0], "position": at(-90.0, 735.0)}},
+            "a": {"op": "person", "params": {"position": at(-170.0, 900.0), "flip": left}, "items": [
+                {"do": "pick_up", "what": "put", "at": 1}, {"do": "pick_up", "what": "put", "at": 5}]},
+            "b": {"op": "person", "params": {"position": at(130.0, 900.0), "flip": !left}, "items": [
+                {"do": "pick_up", "what": "put", "at": 2.2}, {"do": "put_down", "to": at(-10.0, 730.0), "at": 3.6}]},
+            "out": {"op": "over", "inputs": ["a", "b", "put"]},
+        }),
+        parts.clone(),
+    )
+}
+
+/// Where a point of that thing is at a moment of that film.
+fn passed_at(flat: &Flat, p: P, t: f64) -> P {
+    let hands = ["a/figure/__slot7/0", "b/figure/__slot7", "a/figure/__slot7/1"];
+    let by = shown_by(flat, "it/c", &[&hands[..], &["put/__held"]].concat(), t);
+    lands_by(flat, "it/c", by, p, t)
+}
+
+/// Which way round a thing is seen is its own: whoever has it, passes it on, puts it
+/// down and takes it up again. Who faces the other way has it by its other side.
+#[test]
+fn a_thing_stays_the_way_round_it_is_whoever_has_it() {
+    let mut parts = parts();
+    parts["bag"] = json!({"output": "c", "nodes": {"c": art()}, "held": "bag",
+        "points": {"grip": {"at": [6, -40], "angle": -90}, "foot": [0, 0]}});
+    let grips = [("cup", [0.0, -8.0]), ("bag", [6.0, -40.0]), ("sack", [-20.0, -10.0])];
+    for ((thing, grip), left) in grips.iter().flat_map(|g| [(g, false), (g, true)]) {
+        let doc = passed(&parts, thing, left);
+        let said = misses(&doc, Path::new("."));
+        assert!(said.is_empty(), "{thing} {left}: {said:?}");
+        let flat = laid(&doc);
+        let mut was = None;
+        for k in 0..360 {
+            let t = k as f64 / 60.0;
+            let [foot, side] = [[0.0; 2], [10.0, 0.0]].map(|p| passed_at(&flat, p, t));
+            // (As who has it first has it by itself.)
+            let ahead = if left { -10.0 } else { 10.0 };
+            assert!(
+                far([side[0] - foot[0], side[1] - foot[1]], [ahead, 0.0]) < 0.5,
+                "{thing} {left} is turned at {t}: {foot:?} {side:?}"
+            );
+            if let Some(was) = was.replace(foot) {
+                assert!(
+                    far(was, foot) < 16.0,
+                    "{thing} {left} goes {} px at {t}",
+                    far(was, foot)
+                );
             }
-        });
+        }
+        for (t, who, side) in [(1.7, "a", 1.0), (3.0, "b", -1.0), (5.6, "a", 1.0)] {
+            let palm = lands(&flat, &format!("{who}/hand"), [40.0, -190.0], t);
+            let there = passed_at(&flat, [side * grip[0], grip[1]], t);
+            assert!(
+                far(palm, there) < 1e-6,
+                "{thing} {left}: {who} has it {} px off",
+                far(palm, there)
+            );
+        }
+        same_whoever_asks(&doc);
     }
 }
 
@@ -1953,7 +2036,7 @@ fn a_thing_knows_how_far_it_is_turned() {
         assert!((down("jug2/drops", t) - 30.0).abs() < 1e-6, "at {t}");
         assert!(down("jug4/drops", t).abs() < 1e-6, "at {t}");
     }
-    assert!(most.values().all(|m| *m > 60.0), "they turn: {most:?}");
+    assert!(most.values().all(|m| *m > 50.0), "they turn: {most:?}");
 }
 
 /// The name of a place in a setting of a thing is where that is in the thing,
@@ -2245,7 +2328,7 @@ fn a_thing_knows_when_it_is_mirrored() {
         let t = k as f64 / 60.0;
         // (How wide it is seen.)
         let wide = |id: &str| at(id, 10.0, t)[0] - at(id, 0.0, t)[0];
-        let sides = [("book1", t >= 2.0), ("book2", t < 3.175), ("book3", false)];
+        let sides = [("book1", t >= 2.0), ("book2", t < 3.27), ("book3", false)];
         for (book, mirrored) in sides {
             let (cover, words) = (wide(&format!("{book}/c")), wide(&format!("{book}/words")));
             assert_eq!(cover < 0.0, mirrored, "{book} at {t}: {cover}");
@@ -2392,6 +2475,73 @@ fn what_a_hand_lets_go_of_is_in_it_until_that_opens() {
                 _ => own,
             };
             assert_eq!(shown_by(&flat, "it/c", &[own, near, far], t), is, "{why}, at {t}");
+        }
+    }
+}
+
+/// What turns with the hand comes out right for who faces the other way: its line
+/// goes over there by the shorter way, always as long as it is, and it turns round
+/// that. (Not round the one that stands up in it, which would make it short.)
+#[test]
+fn a_tool_that_is_passed_on_turns_round_its_own_line() {
+    let mut parts = parts();
+    parts["knife"] = json!({"output": "c", "nodes": {"c": art()}, "held": "tool",
+        "points": {"grip": {"at": [-20, 0], "angle": 0}, "tip": [40, 0], "edge": [10, 4], "foot": [0, 0]}});
+    for left in [false, true] {
+        let doc = passed(&parts, "knife", left);
+        let flat = laid(&doc);
+        let way = |t: f64| {
+            let [a, b] = [[-20.0, 0.0], [40.0, 0.0]].map(|p| passed_at(&flat, p, t));
+            assert!((far(a, b) - 60.0).abs() < 1e-6, "{left}: {} px long at {t}", far(a, b));
+            (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+        };
+        // (How wide it is seen, and which side of it is up.)
+        let wide = |t: f64| {
+            let [a, b, c] = [[0.0; 2], [10.0, 0.0], [0.0, 10.0]].map(|p| passed_at(&flat, p, t));
+            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 100.0
+        };
+        let ahead = if left { -1.0 } else { 1.0 };
+        assert!((wide(1.7) - ahead).abs() < 1e-6 && (wide(3.0) + ahead).abs() < 1e-6);
+        let turns: Vec<f64> = (130..180)
+            .map(|k| (way((k + 1) as f64 / 60.0) - way(k as f64 / 60.0) + 180.0).rem_euclid(360.0) - 180.0)
+            .collect();
+        let most = turns.iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+        assert!(
+            most < 16.0 && turns.iter().sum::<f64>().abs() < 180.0,
+            "{left}: {turns:?}"
+        );
+        same_whoever_asks(&doc);
+    }
+}
+
+/// It turns round with who has it, and stays so then; one that is told to be the
+/// other way round is so all the time.
+#[test]
+fn a_thing_turns_round_with_who_has_it() {
+    let doc = |flip: bool| {
+        stage(json!({
+            "it": {"op": "cup"},
+            "put": {"op": "transform", "inputs": {"source": "it"}, "params": {
+                "anchor": [0, 0], "position": [810, 735], "scale": [if flip { -1 } else { 1 }, 1]}},
+            "a": {"op": "person", "params": {"position": [730, 900], "flip": {"keys": [[0, 0, "hold"], [2, 1]]}}, "items": [
+                {"do": "pick_up", "what": "put", "at": 1}, {"do": "put_down", "to": [650, 730], "at": 3}]},
+            "b": {"op": "person", "params": {"position": [560, 900]}, "items": [{"do": "pick_up", "what": "put", "at": 4.5}]},
+            "out": {"op": "over", "inputs": ["a", "b", "put"]},
+        }))
+    };
+    for (flip, own) in [(false, 1.0), (true, -1.0)] {
+        let flat = laid(&doc(flip));
+        for k in 0..360 {
+            let t = k as f64 / 60.0;
+            let by = shown_by(
+                &flat,
+                "it/c",
+                &["a/figure/__slot7", "b/figure/__slot7", "put/__held"],
+                t,
+            );
+            let [a, b] = [[0.0; 2], [10.0, 0.0]].map(|p| lands_by(&flat, "it/c", by, p, t));
+            let is = if t < 2.0 { own } else { -own };
+            assert!((b[0] - a[0] - 10.0 * is).abs() < 0.1, "{flip}: {} at {t}", b[0] - a[0]);
         }
     }
 }

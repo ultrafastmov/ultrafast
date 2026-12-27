@@ -6,6 +6,7 @@ use super::solve::{self, Solved};
 use super::{Holds, Kind, Line, Mover, Problem};
 use crate::ops::Affine;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use ultrafast_graph::rig::{GOES, goes};
 use ultrafast_graph::snap::{Hold, Name, Part, Stand, To, unscoped};
 use ultrafast_graph::used::{self, GRIP, part_of, sided};
@@ -610,6 +611,16 @@ fn line(laid: &Laid, all: &[Mover], m: &Mover, k: usize) -> Vec<Problem> {
     };
     // (On a staff that is anywhere down to its foot.)
     let h = &solved.holds[i];
+    match m.kind {
+        // (Who has it the other way round has it by its other side.)
+        Kind::Drawing => pair.by.steps.push(Step::Round(Arc::new(solve::Round {
+            cell: m.numbers.cell.clone(),
+            own: h.by.steps.clone(),
+            whose: solve::Whose::Hold(i),
+        }))),
+        Kind::Limb(_) => pair.to.steps = h.to.steps.clone(),
+        _ => {}
+    }
     pair.slides = h.first.and(h.foot.as_ref()).or(h.slides.as_ref());
     pair.staff = h.first.is_some();
     pair.brings = (l.brings.is_some() || h.palm.is_some()).then_some((solved, i));

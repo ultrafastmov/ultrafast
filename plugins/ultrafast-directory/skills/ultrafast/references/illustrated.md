@@ -164,6 +164,10 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
   with the hand; a pen lies in the fingers. A tool that points down (`aim_near`)
   is had the other way round, thumb up: a ladle in a pot, but never one with a
   point `edge` (a knife, a saw).
+- Such a thing stays the way round it is as it is passed on, put down and taken
+  up again: who faces the other way has it by its other side. It turns round with
+  who has it; a page, a shield and what has its handle at its side (a jug) also as
+  somebody else takes it.
 - Brought somewhere, it knows how: a cup tips at a mouth, a jug by its `lip`
   over what it fills, a pen leans on the page, a spoon goes to its holder's
   mouth from the front.
