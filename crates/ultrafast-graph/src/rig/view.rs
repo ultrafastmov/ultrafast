@@ -1047,15 +1047,24 @@ impl Rig {
     /// The two bones of an arm whose shoulder is at `from` and whose hand goes
     /// to `to`, as they look: its elbow hangs beside its body, as near to that
     /// as its bones get, each shorter as it points toward us. `upper` and
-    /// `lower` as [`arms::Supple::bent`] has them.
-    pub(super) fn hung(&self, arm: usize, [from, to]: [P; 2], upper: P, lower: [P; 2], bend: f64) -> Bent {
+    /// `lower` as [`arms::Supple::bent`] has them; `further`: how much further round
+    /// its hand its elbow is all the same.
+    pub(super) fn hung(
+        &self,
+        arm: usize,
+        [from, to]: [P; 2],
+        upper: P,
+        lower: [P; 2],
+        bend: f64,
+        further: f64,
+    ) -> Bent {
         let d = sub(to, from);
         let whole = add(lower[0], lower[1]);
-        let (a, b) = (length(upper), length(whole));
-        let more = arms::gives(length(d), a + b, 1.0 + self.supple.longer);
-        let (a, b) = (a * more, b * more);
-        let (out, size) = (self.out(arm), (a + b) / ARM);
-        let elbow = hangs([out * HANGS[0] * size, HANGS[1] * size], d, [a, b], out);
+        let (elbow, a) = self.hangs(arm, d, [length(upper), length(whole)]);
+        let elbow = match further == 0.0 {
+            true => elbow,
+            false => within(add(d, turned(sub(elbow, d), further)), [0.0; 2], a),
+        };
         let fore = sub(d, elbow);
         let (upper_looks, u) = arms::drawn(upper, [0.0; 2], length(elbow));
         let (lower_looks, l) = arms::drawn(lower[0], lower[1], length(fore));
@@ -1079,6 +1088,15 @@ impl Rig {
             ends: [u, l],
             hand: 1.0,
         }
+    }
+
+    /// Where the elbow of an arm hangs, from its shoulder, whose hand is at `d` from
+    /// there, and how long its upper bone is then. `long`: that of both, at rest.
+    pub(super) fn hangs(&self, arm: usize, d: P, [a, b]: [f64; 2]) -> (P, f64) {
+        let more = arms::gives(length(d), a + b, 1.0 + self.supple.longer);
+        let (a, b) = (a * more, b * more);
+        let (out, size) = (self.out(arm), (a + b) / ARM);
+        (hangs([out * HANGS[0] * size, HANGS[1] * size], d, [a, b], out), a)
     }
 
     // -- as it comes nearer ---------------------------------------------------
@@ -1146,19 +1164,21 @@ impl Rig {
     }
 }
 
+/// The place nearest to `p` that is no further from `of` than `most`.
+fn within(p: P, of: P, most: f64) -> P {
+    let d = sub(p, of);
+    let far = length(d);
+    if far <= most {
+        p
+    } else {
+        add(of, [d[0] * most / far, d[1] * most / far])
+    }
+}
+
 /// Where an elbow is, from its shoulder: at `best`, or as near to that as its
 /// bones get, `long`, whose hand is at `to`; neither looks like nothing.
 /// `out`: its side.
 fn hangs(best: P, to: P, [a, b]: [f64; 2], out: f64) -> P {
-    let within = |p: P, of: P, most: f64| {
-        let d = sub(p, of);
-        let far = length(d);
-        if far <= most {
-            p
-        } else {
-            add(of, [d[0] * most / far, d[1] * most / far])
-        }
-    };
     let near = |p: P, of: P, most: f64| length(sub(p, of)) <= most * (1.0 + 1e-9);
     let (one, other) = (within(best, [0.0; 2], a), within(best, to, b));
     let at = if near(one, to, b) {

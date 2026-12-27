@@ -185,7 +185,7 @@ impl Pose {
 
 impl Rig {
     /// The hand of its near (0) or far arm: the bone after its forearm.
-    fn hand_of(&self, side: usize) -> Option<usize> {
+    pub(super) fn hand_of(&self, side: usize) -> Option<usize> {
         self.child[self.child[self.parts.arms[side]?]?]
     }
 

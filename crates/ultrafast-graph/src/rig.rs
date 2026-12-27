@@ -15,6 +15,7 @@ mod acts;
 mod arms;
 mod body;
 mod gait;
+mod kept;
 mod low;
 mod nears;
 mod posing;
@@ -126,15 +127,21 @@ fn posed_arm(upper: f64, fore: f64) -> f64 {
 /// far, until that is more than it can. `seen`: how long that looks, of its
 /// length. (Told to be the other way round, a hand lies in line with its
 /// forearm: it doesn't go from one side to the other at once. And on one that
-/// points toward us it may be turned any way as we see it.)
+/// points toward us it may be turned any way as we see it: then it goes on past
+/// that, if `off` does.)
 fn wrist(off: f64, seen: f64) -> f64 {
-    let ((easy, more), far) = (WRIST, off.abs());
-    if far <= easy {
+    let is = if off.abs() > std::f64::consts::PI {
+        toward(0.0, off)
+    } else {
+        off
+    };
+    let ((easy, more), far) = (WRIST, is.abs());
+    if off.abs() <= easy {
         return off;
     }
-    let most = easy + more * ((far - easy) / more).tanh();
+    let most = far.min(easy) + more * ((far - easy).max(0.0) / more).tanh();
     let back = 0.7 * std::f64::consts::PI;
-    let bends = off.signum() * most * (1.0 - smooth((far - back) / (std::f64::consts::PI - back)));
+    let bends = is.signum() * most * (1.0 - smooth((far - back) / (std::f64::consts::PI - back)));
     bends + (off - bends) * (1.0 - smooth((seen - 0.35) / 0.5))
 }
 
@@ -191,7 +198,7 @@ type AllWays = HashMap<WayOf, Arc<Ways>>;
 
 /// How far round something turns a hand, and which way, as it comes to have it or
 /// lets go of it: at the half of it, and where that is needed from moment to
-/// moment.
+/// moment (only that, of what never has all of the hand).
 #[derive(Debug, Default)]
 struct Ways {
     half: Known<f64>,
@@ -207,13 +214,13 @@ struct Moments {
 
 impl Moments {
     /// By the way it goes at the half of it, and `at`: from what to what, by when.
-    fn new(when: When, way: f64, at: impl Fn(f64) -> Option<(f64, f64)>) -> Moments {
+    fn new(when: When, way: f64, mut at: impl FnMut(f64) -> Option<(f64, f64)>) -> Moments {
         let long = when.whole - when.none;
         let n = (long.abs() / 0.04).round().clamp(2.0, 24.0) as usize;
         let step = long / n as f64;
         let mid = (((when.half - when.none) / step).round() as usize).min(n);
         let mut ways = vec![way; n + 1];
-        let next = |k: usize, was: f64| at(when.none + k as f64 * step).map_or(was, |(a, b)| as_before(a, b, was));
+        let mut next = |k: usize, was: f64| at(when.none + k as f64 * step).map_or(was, |(a, b)| as_before(a, b, was));
         ways[mid] = next(mid, way);
         for k in (0..mid).rev() {
             ways[k] = next(k, ways[k + 1]);
@@ -518,6 +525,8 @@ struct How<'a> {
     round: usize,
     /// Loose hands don't come after their arms.
     stiff: bool,
+    /// How its near and its far arm are after all (see [`kept`]).
+    calm: [Option<kept::Calm>; 2],
 }
 
 /// How the hand of an arm is turned.
@@ -530,6 +539,8 @@ struct Rounds {
     /// What turns it, each of what brings the hand and last how it is kept: from
     /// what, to what, and how much.
     to: [Option<[f64; 3]>; LAST + 1],
+    /// How it is told to be kept, whether its wrist lets it or not.
+    told: f64,
 }
 
 /// Where [`Rounds::to`] has how a hand is kept turned.
@@ -572,6 +583,8 @@ pub struct Rig {
     /// Which way round what turns a hand does that, once that is asked: which
     /// arm, by what, and when it is there by half.
     rounds: Arc<RwLock<AllWays>>,
+    /// How its arms are, step by step, where they may leap.
+    kept: Option<Arc<kept::Kept>>,
     /// Where it goes by itself, and which way it faces for that: worked out by
     /// itself, what that said last, and that once all is known.
     ways: Option<Arc<crate::computed::Shared>>,
@@ -1063,6 +1076,7 @@ impl Rig {
             loose: Default::default(),
             steps: Default::default(),
             rounds: Default::default(),
+            kept: None,
             ways: None,
             guess: Default::default(),
             trip: Default::default(),
@@ -1136,6 +1150,7 @@ impl Rig {
             rig.ways = trip::Ways::of(&rig);
         }
         rig.loose = wrists::Loose::of(&rig);
+        rig.kept = kept::Kept::of(&rig);
         (Some(rig), bad)
     }
 
@@ -1298,7 +1313,7 @@ impl Rig {
             only: Some(&only),
             ..Default::default()
         };
-        let p = self.solve(t, true, how)[b];
+        let p = self.solve(t, true, how, &mut Default::default())[b];
         let pivot = self.bones[b].pivot;
         let m = self.root_at(t);
         let x = turned([p.scale[0], 0.0], p.turn);
@@ -1366,7 +1381,7 @@ impl Rig {
             let Some((on, end)) = self.brought_on(b, t, false) else {
                 continue;
             };
-            let p = placed.get_or_insert_with(|| self.solve(t, true, how))[on];
+            let p = placed.get_or_insert_with(|| self.solve(t, true, how, &mut Default::default()))[on];
             let [x_on, y_on] = sub(end, self.bones[on].pivot);
             let end = add(p.at, turned([x_on * p.scale[0], y_on * p.scale[1]], p.turn));
             out.push(Reaching {
@@ -1664,22 +1679,66 @@ impl Rig {
     /// (A wrist bends only so far from its forearm, and how that goes depends on
     /// where the wrist is. A hand that can't be as it is told gives that up, not
     /// its place.)
-    fn wrist_to(to: P, fore: impl Fn(P) -> (f64, f64), q: P, turn: f64) -> (P, f64) {
-        let off = |is: f64| {
+    fn wrist_to(to: P, fore: impl Fn(P) -> (f64, f64), q: P, turn: f64) -> (f64, f64) {
+        use std::f64::consts::{PI, TAU};
+        // How far it is to how its forearm lets it, and how far from that it is told
+        // to be: going on from as far as that was, past half round.
+        let off = |is: f64, was: f64| {
             let (fore, seen) = fore(sub(to, turned(q, is)));
-            toward(is, fore + wrist(toward(fore, turn), seen))
+            let told = as_before(fore, turn, was);
+            (toward(is, fore + wrist(told, seen)), told)
         };
-        let (mut is, mut left) = (turn, off(turn));
         // (Each time some of the way to what its forearm lets it: so it goes on
-        // smoothly where that would have it one way or another.)
-        for _ in 0..8 {
-            if left.abs() < 1e-3 {
-                break;
+        // smoothly where that would have it one way or another. On one that points
+        // toward us that changes fast, and there may be more than one way: it goes to
+        // the first it comes by, a little at a time. All round, and it can't be so
+        // anywhere: then it is as it is told.)
+        let find = |(mut left, mut told): (f64, f64)| {
+            let mut is = turn;
+            for _ in 0..8 {
+                if left.abs() < 1e-3 {
+                    break;
+                }
+                let (by, from, way) = (0.6 * left, is, left.signum());
+                let n = (by.abs() / 0.3).ceil();
+                for k in 1..=n as usize {
+                    let next = from + by * (k as f64 / n);
+                    if (next - turn).abs() > TAU {
+                        return None;
+                    }
+                    let now = off(next, told);
+                    let more = match (now.0 - left).abs() <= PI {
+                        true => now.0,
+                        false => left + toward(left, now.0),
+                    };
+                    if more * way >= 0.0 {
+                        (is, left, told) = (next, more, now.1);
+                        continue;
+                    }
+                    let (mut near, mut far) = (is, next);
+                    for _ in 0..12 {
+                        let mid = (near + far) / 2.0;
+                        if off(mid, told).0 * way > 0.0 {
+                            near = mid
+                        } else {
+                            far = mid
+                        }
+                    }
+                    return Some(near);
+                }
             }
-            is += 0.6 * left;
-            left = off(is);
+            Some(is)
+        };
+        let first = off(turn, 0.0);
+        let mut is = find(first);
+        // (Told to be about the other way round, it is that one way as well as the
+        // other: it goes where it is more as it is told.)
+        if first.1.abs() > 2.0 {
+            let far = |is: &f64| (is - turn).abs();
+            let other = find(off(turn, first.1 - TAU * first.1.signum()));
+            is = is.into_iter().chain(other).min_by(|a, b| far(a).total_cmp(&far(b)));
         }
-        (sub(to, turned(q, is)), -left)
+        is.map_or((turn, -first.0), |is| (is, -off(is, 0.0).0))
     }
 
     /// The length of a leg.
@@ -2660,7 +2719,7 @@ impl Rig {
     }
 
     /// The bones' places at `t`. `late`: with what follows late.
-    fn solve(&self, t: f64, late: bool, how: How) -> Vec<Placed> {
+    fn solve(&self, t: f64, late: bool, how: How, turns: &mut [Rounds; 2]) -> Vec<Placed> {
         let body = self.told(t, how.reach, how.only);
         let how = How {
             ends: true,
@@ -2675,15 +2734,15 @@ impl Rig {
             .then(|| Once::start(Ask::Late(self as *const Rig as usize)))
             .flatten();
         match once {
-            Some(_) => self.follow(t, body, how),
-            None => self.place(t, &body, how),
+            Some(_) => self.follow(t, body, how, turns),
+            None => self.placed(t, &body, how, turns),
         }
     }
 
     /// The same with bones that follow late: each keeps some of where what
     /// holds it pointed, and drags behind as it is carried along.
-    fn follow(&self, t: f64, mut body: Body, how: How) -> Vec<Placed> {
-        let now = self.solve(t, false, how);
+    fn follow(&self, t: f64, mut body: Body, how: How, turns: &mut [Rounds; 2]) -> Vec<Placed> {
+        let now = self.solve(t, false, how, turns);
         let root = |t: f64| {
             let (at, s) = self.root(t);
             (turned(at, -self.leant(t)), s[0])
@@ -2699,7 +2758,7 @@ impl Rig {
             }
             let was = before
                 .entry(bone.lag.to_bits())
-                .or_insert_with(|| self.solve(t - bone.lag, false, how));
+                .or_insert_with(|| self.solve(t - bone.lag, false, how, &mut Default::default()));
             let held = toward(now[p].turn, was[p].turn);
             // Carried forward, it hangs back.
             let ((a, sx), (z, _)) = (root(t), root(t - bone.lag));
@@ -2712,7 +2771,7 @@ impl Rig {
             let drag = (carried / (reach * 4.0)).clamp(-0.6, 0.6) * if hangs { 1.0 } else { -1.0 };
             body.turn[b] += held + drag;
         }
-        self.place(t, &body, how)
+        self.placed(t, &body, how, turns)
     }
 
     /// Puts every bone where its joints say, hands and feet where they reach
@@ -2740,6 +2799,7 @@ impl Rig {
             let how = How {
                 round: k,
                 only: Some(&only),
+                calm: [None; 2],
                 ..how
             };
             let at = |t: &f64| {
@@ -2749,9 +2809,24 @@ impl Rig {
             };
             computed::alone(|| t.iter().map(at).collect::<Vec<_>>())
         };
-        let half = match kept.half.get() {
-            Some(half) => half,
-            None => {
+        // From its half on, or from its end back, it goes on as it does from moment
+        // to moment, and whether all that asked for is known.
+        let moments = |when: When, way: f64| {
+            computed::settled(|| {
+                let mut whole = true;
+                let ways = Moments::new(when, way, |t| {
+                    let (all, round) = computed::probe(|| at(&[t]));
+                    whole &= !round;
+                    let [a, b, _] = all[0].to[k]?;
+                    Some((a, b))
+                });
+                (Arc::new(ways), whole)
+            })
+        };
+        let half = match (kept.half.get(), kept.all.get()) {
+            (Some(half), _) => half,
+            (None, Some(all)) => return Some(as_before(a, b, all.at(t))),
+            (None, None) => {
                 // (Where this hand has a thing, the other one may wait for that,
                 // and this one for the other: asked for again as it is worked out,
                 // it isn't known.)
@@ -2759,7 +2834,20 @@ impl Rig {
                 let (all, known) = computed::settled(|| computed::whole(|| at(&[when.none, when.half, when.whole])));
                 let [none, half, whole] = all?[..].try_into().ok()?;
                 let from = if k == LAST { none.own } else { none.base };
-                let ([own, then, w], [_, to, _]) = (half.to[k]?, whole.to[k]?);
+                let ([own, then, w], [last, to, most]) = (half.to[k]?, whole.to[k]?);
+                // (What never has all of the hand ends as it is from then on: of a
+                // whole turn more a part would be seen, and be gone at once.)
+                if most < 0.999 {
+                    let back = When {
+                        half: when.whole,
+                        ..when
+                    };
+                    let ((ways, all), more) = moments(back, self.before_it(arm, last, to));
+                    if known && all && more {
+                        kept.all.set(ways.clone());
+                    }
+                    return Some(as_before(a, b, ways.at(t)));
+                }
                 let there = from + self.before_it(arm, from, to) * w;
                 let short = toward(own, then);
                 let off = |d: &f64| toward(there, own + d * w).abs();
@@ -2773,18 +2861,11 @@ impl Rig {
             }
         };
         let d = as_before(a, b, half);
-        // From its half on, and back, it goes on as it does from moment to
-        // moment. (That needs working out only where it could be either way.)
+        // (That needs working out only where it could be either way.)
         if (d - half).abs() < 2.0 {
             return Some(d);
         }
-        let all = kept.all.get().unwrap_or_else(|| {
-            kept.all.set(Arc::new(Moments::new(when, half, |t| {
-                let (all, _) = computed::probe(|| at(&[t]));
-                let [a, b, _] = all[0].to[k]?;
-                Some((a, b))
-            })))
-        });
+        let all = kept.all.get().unwrap_or_else(|| kept.all.set(moments(when, half).0.0));
         Some(as_before(a, b, all.at(t)))
     }
 
@@ -2865,10 +2946,12 @@ impl Rig {
                     let there = said[b].more.iter().flatten().map(|(a, m)| (a, smooth((m - 0.6) / 0.4)));
                     let is = itself + there.fold(0.0, |was, (a, m)| was + (a - was) * m);
                     turns[side].to[LAST] = Some([facing, is, w]);
+                    turns[side].told = to;
                     let when = When::of(t, |t| self.level(arm, t).map_or(0.0, |l| l.2));
                     let way = self.way(arm, LAST, t, (facing, is), when, how);
                     facing += way.unwrap_or_else(|| self.before_it(arm, facing, is)) * w;
                 }
+                facing = how.calm[side].map_or(facing, |calm| calm.hand);
             }
             // (What it does looks elsewhere for a moment.)
             let all: f64 = body.looks.iter().map(|l| l.1).sum();
@@ -3036,14 +3119,16 @@ impl Rig {
                 let turn = self.child[low].map_or(0.0, |hand| body.turn[hand]);
                 (turned([0.0, 1.0], turn), 1.0 - kept.clamp(0.0, 1.0))
             });
+            let calm = side.and_then(|side| how.calm[side]);
             // (`fixed`: what of a point goes with the end of the second bone,
             // however long that is drawn; `by`: where its hand goes, or its
-            // wrist: its elbow is on the side that suits that.)
-            let bent = |point: P, fixed: P, to: P, by: P| {
+            // wrist: its elbow is on the side that suits that; `further`: how
+            // much further round that hand that is.)
+            let bent = |[point, fixed]: [P; 2], [to, by]: [P; 2], further: f64| {
                 let (u, l) = (sub(knee, bone.pivot), sub(point, knee));
                 let (u, l) = ([u[0], u[1] * short[b]], [l[0], l[1] * short[low]]);
                 if side.is_some_and(|side| self.deep.is_some() && self.supple.told[side].is_none()) {
-                    return self.hung(b, [at, to], u, [sub(l, fixed), fixed], bend);
+                    return self.hung(b, [at, to], u, [sub(l, fixed), fixed], bend, further);
                 }
                 if let Some(side) = side {
                     let lower = arms::Lower {
@@ -3089,10 +3174,13 @@ impl Rig {
                     let (_, q) = self.brought_on(b, t, does).filter(|on| on.0 == *hand)?;
                     let joint = self.bones[*hand].pivot;
                     let fore = |there: P| {
-                        let bent = bent(joint, [0.0; 2], there, to);
+                        let bent = bent([joint, [0.0; 2]], [there, to], 0.0);
                         (bent.fore(), short[low] * bent.looks[1])
                     };
-                    let (there, more) = Rig::wrist_to(to, fore, sub(q, joint), *turn);
+                    let q = sub(q, joint);
+                    let (is, more) = Rig::wrist_to(to, fore, q, *turn);
+                    let is = is + calm.map_or(0.0, |calm| calm.more);
+                    let there = sub(to, turned(q, is));
                     Some(Brings {
                         point: body::mid(point, joint, *w),
                         fixed: body::mid(fixed, [0.0; 2], *w),
@@ -3118,7 +3206,11 @@ impl Rig {
                 if let Some((hand, more)) = what.more {
                     said[hand].more[slot] = Some((more, w));
                 }
-                let there = bent(what.point, what.fixed, what.to, what.by);
+                let bent = |further: f64| bent([what.point, what.fixed], [what.to, what.by], further);
+                let mut there = bent(0.0);
+                if let Some(fore) = calm.and_then(|calm| calm.fores[slot]) {
+                    there = bent(toward(there.fore(), fore));
+                }
                 let arms::Bent {
                     way,
                     top,
@@ -3418,7 +3510,13 @@ impl Rig {
     fn numbers(&self, t: f64, how: How) -> Vec<f64> {
         let (at, s, turn) = self.stood(t);
         let mut out = vec![at[0], at[1], s[0], s[1], turn.to_degrees()];
-        let placed = self.solve(t, true, how);
+        let mut turns = Default::default();
+        let mut placed = self.solve(t, true, how, &mut turns);
+        if how.reach
+            && let Some(calm) = self.calm(t, &placed, &turns)
+        {
+            placed = self.solve(t, true, How { calm, ..how }, &mut turns);
+        }
         for p in &placed {
             out.extend([p.at[0], p.at[1], p.turn.to_degrees(), p.scale[0], p.scale[1]]);
         }
