@@ -682,13 +682,14 @@ rasters). Two things use it:
   another works in, each has a place of its own in the buffers kernels work
   in, and a texture used before in the frame is drawn into again only once
   enough of them lie there: up to 32 MB of each, less where little is free,
-  and none in what `uf estimate` says a film needs. Nothing a frame shows
-  depends on it: `ULTRAFAST_ORDER=in-turn` runs one command after the other,
-  to compare (as on Macs without a GPU of Apple's own), and `backwards`
-  records those of a step the last one first, for tests. What new textures
-  need first (their layout, their upload) isn't part of a list: it goes ahead
-  of whatever is submitted next, so they are ready for any of several threads
-  that share a `Device`.
+  and none in what `uf estimate` says a film needs. A buffer of 128 MB or more
+  that a frame needs larger goes, once the frames in flight are done with it,
+  before that one comes. Nothing a frame shows depends on it:
+  `ULTRAFAST_ORDER=in-turn` runs one command after the other, to compare (as on
+  Macs without a GPU of Apple's own), and `backwards` records those of a step
+  the last one first, for tests. What new textures need first (their layout,
+  their upload) isn't part of a list: it goes ahead of whatever is submitted
+  next, so they are ready for any of several threads that share a `Device`.
 - **Group slots**: a plan can name thousands of frame-sized outputs (the
   flagship: 2,089, 32 GiB at 1080p half float). A slot gets a texture the
   first time a live group needs it; slots and kept raster textures share a
