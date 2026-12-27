@@ -144,6 +144,9 @@ One line each. `at` is the moment that counts; the body gets there by then
   else turns that arm; mark how it stands with `rest: true`, so that nothing
   gives way to that. One with `idle: true` is only of a figure that has nothing
   to do (a baby drawn sitting): with a `do` line it stands up as others do.
+- A pose with a hand at the face (a chin on a fist, a finger on the lips) says so,
+  `near_on: "head"` (or `far_on`): that hand goes along as the head nods or looks
+  up, and whatever else of the figure the bone it names is moved by.
 - An arm that lies on a table the figure sits behind: draw the figure with
   `layer: 1` (all but its near arm), the table, then the same figure with
   `layer: 2` (that arm and what it has).

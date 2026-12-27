@@ -16177,6 +16177,20 @@
                       ],
                       "description": "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips; a long skirt with `hang` too (.85) also falls from the knees as the figure sits"
                     },
+                    "far_on": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a pose: the same of its far hand"
+                    },
                     "from": {
                       "anyOf": [
                         {
@@ -16340,6 +16354,20 @@
                         }
                       ],
                       "description": "a bone: it opens when the figure talks"
+                    },
+                    "near_on": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a pose: the bone its near hand is at in it (`head`: its chin is on its fist): the hand goes along with that as the figure nods, looks up or turns its head"
                     },
                     "parent": {
                       "anyOf": [

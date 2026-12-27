@@ -18,6 +18,7 @@ mod gait;
 mod kept;
 mod low;
 mod nears;
+mod own;
 mod posing;
 mod things;
 mod trip;
@@ -504,6 +505,8 @@ struct Pose {
     shift: Option<Param>,
     /// Degrees it leans forward from its hips, its head and arms giving way.
     leans: Option<Param>,
+    /// The bone its near and its far hand are at, and go along with ([`own`]).
+    hands_on: [Option<usize>; 2],
 }
 
 /// How much poses have a figure at a moment: which of them do, in their order.
@@ -565,6 +568,8 @@ pub struct Rig {
     /// Which bones are its arms, legs and spine.
     parts: Parts,
     poses: Vec<Pose>,
+    /// Whether a pose has its near and its far hand at a part of itself.
+    on_itself: [bool; 2],
     /// See [`Rig::weights`].
     weights: Option<Arc<computed::Moments<Weights>>>,
     /// What it does, by when.
@@ -671,7 +676,7 @@ const BONE_KEYS: &[&str] = &[
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
 pub const SLOT: &str = "slot";
-const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle", "leans"];
+const POSE_KEYS: &[&str] = &["pose", "shift", "yields", "rest", "idle", "leans", "near_on", "far_on"];
 /// Params that name a bone (`turn_head`), and those that name a pose.
 const OF_BONES: &[&str] = &["reach_mix_", "reach_at_", "reach_", "turn_", "move_", "grip_", LONG];
 /// Before a bone's name, among the params or in a pose: how long it looks, of
@@ -982,6 +987,14 @@ impl Rig {
                 long,
                 shift: item.params.get("shift").cloned(),
                 leans: item.params.get("leans").cloned(),
+                hands_on: own::HANDS_ON.map(|k| {
+                    let on = text(&item.params, k)?;
+                    if !place.contains_key(on) {
+                        let why = format!("`{k}`: there is no bone `{on}`{}", near(on));
+                        bad.push(wrong(name, why, false));
+                    }
+                    place.get(on).copied()
+                }),
             });
         }
         for k in n.params.keys() {
@@ -1075,6 +1088,7 @@ impl Rig {
             parts: Parts::default(),
             weights: weights_kept(&poses),
             poses,
+            on_itself: [false; 2],
             acts,
             params: n.params.clone(),
             gait,
@@ -1100,6 +1114,7 @@ impl Rig {
         for b in rig.order.clone() {
             rig.bones[b].again = rig.again(b);
         }
+        bad.extend(rig.puts_arms_last(&names));
         for side in 0..2 {
             let arm = rig.parts.arms[side].map(|b| rig.bones[b].id.clone());
             let told = |k: &str| n.params.get(&format!("{k}{}", arm.as_ref()?)).cloned();
@@ -1319,7 +1334,8 @@ impl Rig {
     }
 
     fn one(&self, b: usize, t: f64, reach: bool) -> [f64; 6] {
-        let only = self.with_what_holds(b);
+        let mut only = self.with_what_holds(b);
+        self.with_what_its_hands_are_on(&mut only, t);
         let how = How {
             reach,
             only: Some(&only),
@@ -3077,6 +3093,23 @@ impl Rig {
                 at = add(at, along);
                 out[b].at = at;
             }
+            // A hand at its own face goes along with that.
+            let on_itself = side.filter(|side| self.on_itself[*side]);
+            if let Some((side, (low, end))) = on_itself.and_then(|side| Some((side, self.lower(b)?))) {
+                let (upper, lower) = (sub(self.bones[low].pivot, bone.pivot), sub(end, self.bones[low].pivot));
+                let fore = self.goes_on(low, out[b].turn, body, &said[low]);
+                let elbow = add(at, turned([upper[0], upper[1] * out[b].scale[1]], out[b].turn));
+                let wrist = add(elbow, turned([lower[0], lower[1] * short[low] * looks[low]], fore));
+                let along = self.goes_with(side, t, &out, how.only, [at, elbow, wrist]);
+                let free = 1.0 - body.aims[b].filter(|_| how.ends).map_or(0.0, |a| a.much);
+                if let Some([top, fore, hand]) = along.map(|a| a.map(|a| a * free)) {
+                    out[b].turn += top;
+                    said[low].along = fore;
+                    if let Some(b) = self.child[low] {
+                        said[b].along = hand;
+                    }
+                }
+            }
             if reach.is_none() && end.is_none() && rests.is_none() {
                 continue;
             }
@@ -3439,7 +3472,7 @@ impl Rig {
 
     /// How a bone is turned that goes on from one turned so.
     fn goes_on(&self, b: usize, base: f64, body: &Body, said: &Said) -> f64 {
-        let mut facing = base * (1.0 - self.bones[b].hang) + body.turn[b];
+        let mut facing = base * (1.0 - self.bones[b].hang) + body.turn[b] + said.along;
         for (a, w) in said.held.into_iter().flatten() {
             facing = mixed(facing, a, w);
         }
@@ -3539,6 +3572,9 @@ struct Said {
     aside: P,
     /// What it goes on from, when that isn't how the bone it is on is turned.
     base: Option<f64>,
+    /// How much further it is turned to go along with what its hand is at
+    /// ([`Rig::goes_with`]).
+    along: f64,
 }
 
 impl Said {

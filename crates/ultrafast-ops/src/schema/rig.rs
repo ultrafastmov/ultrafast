@@ -328,6 +328,13 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a pose: how it is while nothing poses it (it stands): those that yield don't yield to it",
             ),
             (
+                "near_on",
+                "text",
+                "",
+                "a pose: the bone its near hand is at in it (`head`: its chin is on its fist): the hand goes along with that as the figure nods, looks up or turns its head",
+            ),
+            ("far_on", "text", "", "a pose: the same of its far hand"),
+            (
                 "idle",
                 "bool",
                 "false",
