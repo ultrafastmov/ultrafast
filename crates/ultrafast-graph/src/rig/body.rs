@@ -115,6 +115,8 @@ pub(super) struct Parts {
     /// takes.
     pub spine: Vec<(usize, f64)>,
     pub head: Option<usize>,
+    /// The middle of its face, at rest, and how far its eyes are from its neck.
+    pub face: Option<(P, f64)>,
     /// The tops of the near and the far arm.
     pub arms: [Option<usize>; 2],
     /// The tops of the legs.
@@ -136,6 +138,8 @@ const DOWN: f64 = 0.58;
 const BEHIND: f64 = 0.16;
 /// How much of a lean its hips take.
 const HIPS: f64 = 0.3;
+/// Where the middle of a face is on the way from its eyes to its neck.
+const FACE: f64 = 0.33;
 
 /// What tells numbers that are worked out from others.
 fn key(of: &std::sync::Arc<computed::Shared>) -> usize {
@@ -195,6 +199,15 @@ impl Parts {
             }
         }
         let head = (0..bones.len()).find(|b| bones[*b].looks == Looks::Head);
+        let face = head.and_then(|h| {
+            let is_eye = |b: &&Bone| (b.blinks || matches!(b.looks, Looks::Eyes(_))) && b.parent == Some(h);
+            let eyes: Vec<P> = bones.iter().filter(is_eye).map(|b| b.pivot).collect();
+            let all = eyes.iter().fold([0.0; 2], |a, b| add(a, *b));
+            let to = sub(bones[h].pivot, all.map(|v| v / eyes.len() as f64));
+            let far = length(to);
+            let at = [0, 1].map(|i| bones[h].pivot[i] - to[i] * (1.0 - FACE));
+            (far > 1e-9).then_some((at, far))
+        });
         let hip = match legs.len() {
             0 => [0.0; 2],
             n => {
@@ -229,6 +242,7 @@ impl Parts {
         Parts {
             spine,
             head,
+            face,
             arms,
             hip,
             leg: leg.map_or(0.0, |l| l.0),

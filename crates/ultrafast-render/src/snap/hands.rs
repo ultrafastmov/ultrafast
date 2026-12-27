@@ -738,7 +738,7 @@ impl Hands {
             };
             let Some((r, by)) = by else {
                 // (Its hand goes there itself, by its palm or the point said.)
-                let finger = b.touches && used::touches(&b.to) == "point";
+                let finger = b.touches && used::touches(&b.to, None) == "point";
                 let by = b.by.as_deref().or(finger.then_some("finger"));
                 if let Some((bone, at)) = by.and_then(|p| point_of(scene, g, id, p, side)) {
                     line.what = format!("{id}#{bone}");

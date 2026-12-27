@@ -27,8 +27,8 @@ mod lines;
 
 pub const OP: &str = "hand";
 /// The hidden param of a hand that is on a figure's arm: what that tells it
-/// ([`PER_HAND`] numbers), how its forearm goes on from it and how far it is
-/// behind that.
+/// ([`PER_HAND`] numbers), how its forearm goes on from it, how far it is behind
+/// that, and how much it is before its figure's face.
 pub(crate) const TOLD: &str = "_told";
 
 pub fn used_by(doc: &Document) -> bool {
@@ -1065,6 +1065,22 @@ const INSIDE: f64 = 30.0;
 /// How many polygons all that is, and the corners of each.
 const FILLS: usize = 3 * (WEB.1 - 1) + 4;
 const CORNERS: usize = 12;
+/// How wide (mm) the line is round a hand before its figure's own face, which has the
+/// same skin; and the first of the pieces it goes round.
+const ROUND: f64 = 2.2;
+const FROM: usize = 2;
+
+/// A bone this much `r` round it, half of its corners round each end. (One that has
+/// nothing has all of them in one place.)
+fn round(c: &Cap, r: f64) -> [[f64; 2]; CORNERS] {
+    let way = (c.b[1] - c.a[1]).atan2(c.b[0] - c.a[0]);
+    std::array::from_fn(|i| {
+        let half = CORNERS / 2;
+        let end = if i < half && r > 0.0 { c.b } else { c.a };
+        let turn = way + PI * (i / half) as f64 - PI / 2.0 + PI * (i % half) as f64 / (half - 1) as f64;
+        [end[0] + r * turn.cos(), end[1] + r * turn.sin()]
+    })
+}
 
 /// What closes the gaps of a hand that is seen close, under its pieces: those between
 /// bent fingers, from their knuckles to where they are apart, and what is inside a
@@ -1086,20 +1102,8 @@ fn fills(s: &Seen, drawn: &[bool; 24]) -> Vec<[[f64; 2]; CORNERS]> {
     // (As long as all of what is round it is drawn: a layer may be over what it holds.)
     let thumb = (8..=11).all(|k| drawn[k]);
     for (f, c) in s.inside.iter().enumerate() {
-        let r = if thumb && (f == 3 || (0..3).all(|i| drawn[bone(f, i)])) {
-            c.w / 2.0
-        } else {
-            0.0
-        };
-        let way = (c.b[1] - c.a[1]).atan2(c.b[0] - c.a[0]);
-        out.push(std::array::from_fn(|i| {
-            // (Half of them round each end.)
-            let half = CORNERS / 2;
-            let end = if i < half { c.b } else { c.a };
-            let turn = way + PI * (i / half) as f64 - PI / 2.0 + PI * (i % half) as f64 / (half - 1) as f64;
-            let end = if r > 0.0 { end } else { c.a };
-            [end[0] + r * turn.cos(), end[1] + r * turn.sin()]
-        }));
+        let is = thumb && (f == 3 || (0..3).all(|i| drawn[bone(f, i)]));
+        out.push(round(c, if is { c.w / 2.0 } else { 0.0 }));
     }
     out
 }
@@ -1549,7 +1553,7 @@ impl Hand {
             sleeve: p.get("sleeve").cloned(),
             cuff: p.get("cuff").cloned(),
             limb: text(p, "limb").filter(|s| !s.is_empty()).map(str::to_string),
-            told: (p.get(TOLD)).map(|v| Value::of_param(Some(v.clone()), &[0.0, 1.0, 0.0, 0.0])),
+            told: (p.get(TOLD)).map(|v| Value::of_param(Some(v.clone()), &[0.0, 1.0, 0.0, 0.0, 0.0])),
             moves: false,
             itself: false,
         };
@@ -1924,7 +1928,7 @@ impl Hand {
         let r = self.turn(t);
         let wrist = self.wrist_at(t, offsets);
         let mut p = self.reached(t, self.tapped(t), wrist, &r);
-        if let Some([.., x, y]) = told.filter(|_| self.reaches.is_empty() && self.touches.is_empty()) {
+        if let Some([_, _, x, y, _]) = told.filter(|_| self.reaches.is_empty() && self.touches.is_empty()) {
             self.gives(&mut p, [x, y], &r);
         }
         let mut s = seen(&p, self.arm(t), self.mirror, &r);
@@ -1991,7 +1995,19 @@ impl Hand {
             out.extend(fills(s, &self.drawn).iter().flatten().flat_map(|p| px(p)));
             out.extend(lines::lines(s, &self.drawn).iter().flatten().flat_map(|p| px(p)));
         }
+        if self.set_off() {
+            let much = told.map_or(0.0, |t| t[PER_HAND - 1]);
+            let r = |c: &Cap| if much > 0.0 { c.w / 2.0 + ROUND } else { 0.0 };
+            out.extend(s.caps[FROM..].iter().flat_map(|c| round(c, r(c))).flat_map(|p| px(&p)));
+            out.push(much);
+        }
         out
+    }
+
+    /// Whether it has a line round it while it is before its figure's face: one that is
+    /// seen close, and all of it. (A layer of it may be over the rest.)
+    fn set_off(&self) -> bool {
+        self.base.folds && self.told.is_some() && self.drawn.iter().all(|d| *d)
     }
 
     /// Where `point` is at `t` as it is drawn (px), and the way it faces
@@ -2034,6 +2050,10 @@ impl Hand {
         lens.extend([2, 1, 2]);
         if folds {
             lens.extend([FILLS * CORNERS * 2, lines::MOST * lines::EACH]);
+        }
+        let set_off = self.set_off();
+        if set_off {
+            lens.extend([(PIECES.len() - FROM) * CORNERS * 2, 1]);
         }
         let (moves, drawn) = (self.moves, self.drawn);
         let hand = std::sync::Arc::new(self);
@@ -2178,6 +2198,18 @@ impl Hand {
             if (0..3).any(|f| (0..3).any(|i| drawn[bone(f, i)] && drawn[bone(f + 1, i)])) {
                 let key = key_of("fills");
                 out.insert(key.clone(), path("polygon_points", gaps, skin(vec![apart(CORNERS)])));
+                layers.insert(0, key);
+            }
+            if set_off {
+                let (points, much) = (next(), next());
+                let key = key_of("round");
+                let extra = vec![
+                    ("color", hand.line.clone()),
+                    ("toon", Param::Bool(false)),
+                    ("opacity", much),
+                    apart(CORNERS),
+                ];
+                out.insert(key.clone(), path("polygon_points", points, extra));
                 layers.insert(0, key);
             }
         }
@@ -2477,10 +2509,10 @@ mod tests {
         let by_itself = hand_of(
             serde_json::json!({"op": "hand", "params": {"position": [200, 200], "pose": "flat", "wrist": [20, 10]}}),
         );
-        let (is, bent) = (by_itself.at(0.0, &[], None).0, of([30.0, 0.5, 0.0, 0.0]));
+        let (is, bent) = (by_itself.at(0.0, &[], None).0, of([30.0, 0.5, 0.0, 0.0, 0.0]));
         let same = |a: V3, b: V3| assert!(dist3(a, b) < 1e-9, "{a:?} {b:?}");
         // Told what it does by itself, it is as it is.
-        let (as_is, turn) = (of([0.0, 1.0, 0.0, 0.0]), 30f64.to_radians());
+        let (as_is, turn) = (of([0.0, 1.0, 0.0, 0.0, 0.0]), 30f64.to_radians());
         for k in 0..24 {
             same(as_is.caps[k].a, is.caps[k].a);
             same(as_is.caps[k].b, is.caps[k].b);
@@ -2512,7 +2544,7 @@ mod tests {
             let more = serde_json::json!({"roll": roll});
             // Each fingertip's way when it is as far behind, up and down.
             let goes = |pose: &str, behind: f64| {
-                let of = |y: f64| told(pose, more.clone(), [0.0, 1.0, 0.0, y]);
+                let of = |y: f64| told(pose, more.clone(), [0.0, 1.0, 0.0, y, 0.0]);
                 let (a, b) = (of(behind), of(0.0));
                 [0, 1, 2, 3].map(|f| (a.fingers[f][3][1] - b.fingers[f][3][1]) * behind.signum())
             };
@@ -2526,7 +2558,7 @@ mod tests {
             }
         }
         // To its side they go with it, and one that is where it is to be is at rest.
-        let of = |x: f64, y: f64| told("open", serde_json::json!({"roll": 0}), [0.0, 1.0, x, y]);
+        let of = |x: f64, y: f64| told("open", serde_json::json!({"roll": 0}), [0.0, 1.0, x, y, 0.0]);
         let side = |y: f64| of(0.0, y).fingers[3][3][1] - of(0.0, 0.0).fingers[3][3][1];
         assert!(side(0.3) > 2.0 && side(-0.3) < -2.0, "{} {}", side(0.3), side(-0.3));
     }
@@ -3061,6 +3093,46 @@ mod tests {
         // Those in front of what it holds have the lines of their edges.
         let front = drawn(r#", "folds": true, "layer": "in_front", "in_front": "thumb index_2""#);
         assert!(front.iter().any(|n| n.ends_with("lines")) && !front.iter().any(|n| n.ends_with("fills")));
+    }
+
+    #[test]
+    fn one_on_an_arm_has_a_line_round_it_before_a_face() {
+        let drawn = |more: &str, told: f64| -> Nodes {
+            let n: Node = serde_json::from_str(&format!(
+                r##"{{"op": "hand", "params": {{"position": [200, 200], "pose": "flat", "size": 2, "folds": true, "_told": [0, 1, 0, 0, {told}]{more}}}}}"##
+            ))
+            .unwrap();
+            Hand::of(&n).unwrap().nodes("h", &n)
+        };
+        let round = |n: &Nodes| n.values().filter(|n| n.params.contains_key(geom::APART)).count();
+        let of = |n: &Nodes, k: &str| n["h/round"].params[k].eval(0.0).unwrap();
+        for much in [0.0, 0.4, 1.0] {
+            let n = drawn("", much);
+            assert_eq!(of(&n, "opacity"), [much]);
+            // As far beyond each of its pieces: none is in the way of a point that is
+            // farther out than its own.
+            let points = of(&n, "points");
+            let corners: Vec<[f64; 2]> = points.chunks(2).map(|p| [p[0], p[1]]).collect();
+            for (k, corners) in corners.chunks(CORNERS).enumerate() {
+                let piece = &n[&format!("h/{}", PIECES[k + FROM])].params;
+                let ends = piece["points"].eval(0.0).unwrap();
+                let half = piece["stroke"].eval(0.0).unwrap()[0] / 2.0;
+                let (a, b) = ([ends[0], ends[1], 0.0], [ends[2], ends[3], 0.0]);
+                for c in corners {
+                    let far = seg_dist(&[c[0], c[1], 0.0], &a, &b).0;
+                    let out = if much > 0.0 { half + 2.0 * ROUND } else { 0.0 };
+                    assert!((far - out).abs() < 1e-6, "{much} {}: {far} {out}", PIECES[k + FROM]);
+                }
+            }
+        }
+        // Under all of it; and none round a layer of it, nor round one that isn't seen
+        // close.
+        let n = drawn("", 1.0);
+        assert_eq!(n["h"].inputs.values().next().unwrap(), "h/round");
+        assert_eq!(round(&n), 3, "its gaps, its lines and that");
+        for more in [r#", "layer": "behind", "in_front": "thumb""#, r#", "folds": false"#] {
+            assert!(!drawn(more, 1.0).contains_key("h/round"), "{more}");
+        }
     }
 
     /// The hands the films were first drawn with (a script of their own)

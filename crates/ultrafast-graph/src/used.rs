@@ -196,8 +196,9 @@ const HANDLES: &[&str] = &["handle", "grip", "hand", "knob", "rail", "rope", "le
 
 /// How the hand of a figure is that touches a place called `to`, as the
 /// settings of figures call it (`point_near`): it takes hold of the handle of a
-/// door or a wheel, and points at others with a finger, that touches them.
-pub fn touches(to: &Param) -> &'static str {
+/// door or a wheel, and points at others with a finger, that touches them; one that
+/// gets there `by` the hand lies flat on them.
+pub fn touches(to: &Param, by: Option<&str>) -> &'static str {
     let count = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     let to = match to {
         Param::Text(to) => to.as_str(),
@@ -211,6 +212,7 @@ pub fn touches(to: &Param) -> &'static str {
     let (name, _) = sided(name);
     match HANDLES.contains(&name.rsplit('_').next().unwrap_or(name)) {
         true => "fist",
+        false if by.is_some_and(|by| sided(by).0 == "hand") => "flat",
         false => "point",
     }
 }
@@ -688,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_takes_hold_of_a_handle_and_points_at_a_switch() {
+    fn a_hand_takes_hold_of_a_handle_points_at_a_switch_and_lies_flat_on_a_wall() {
         for to in [
             "wheel_handle",
             "yard.door_handle_2",
@@ -696,12 +698,13 @@ mod tests {
             "wheel_hand_near",
             "knob",
         ] {
-            assert_eq!(touches(&Param::Text(to.into())), "fist", "{to}");
+            assert_eq!(touches(&Param::Text(to.into()), Some("hand")), "fist", "{to}");
         }
-        for to in ["switch", "map.city_2", "handsaw", "grip.lamp"] {
-            assert_eq!(touches(&Param::Text(to.into())), "point", "{to}");
+        for to in ["switch", "map.city_2", "handsaw", "grip.lamp", "wall"] {
+            assert_eq!(touches(&Param::Text(to.into()), None), "point", "{to}");
+            assert_eq!(touches(&Param::Text(to.into()), Some("hand")), "flat", "{to}");
         }
-        assert_eq!(touches(&Param::Vector(vec![3.0, 4.0])), "point");
+        assert_eq!(touches(&Param::Vector(vec![3.0, 4.0]), None), "point");
     }
 
     /// A thing that stands in a scene is named as one of the film's own is.

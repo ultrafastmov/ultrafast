@@ -47,8 +47,9 @@ pub const PER_GRIP: usize = 4;
 /// And after those, for each that shows only while an arm is up, its scale.
 pub const PER_RAISED: usize = 2;
 /// And after those, for each hand it says how loose that is, what that is told
-/// of its arm: how its forearm goes on from it, and how far it is behind.
-pub const PER_HAND: usize = 4;
+/// of its arm: how its forearm goes on from it, and how far it is behind; and how
+/// much it is before its figure's face.
+pub const PER_HAND: usize = 5;
 
 /// Begins a param the engine gives a figure while a thing is stuck to one of
 /// its hands (`holds_arm_near`): 0..1, and that arm doesn't swing as it walks.

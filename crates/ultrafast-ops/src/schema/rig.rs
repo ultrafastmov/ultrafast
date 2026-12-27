@@ -133,7 +133,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "wrist_near",
                 "number",
                 "",
-                "0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it, and one that is held up isn't quite still while its figure breathes. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends; people: 1",
+                "0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it, and one that is held up isn't quite still while its figure breathes. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends, and with `folds` a line round it while it is before the figure's own face; people: 1",
             ),
             ("wrist_far", "number", "", "the same of the far arm"),
             (
@@ -325,7 +325,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "do",
                 "enum(walk|run|trot|gallop|turn|sit|kneel|squat|lie|crouch|pick_up|hold|bring|touch|put_down|throw|startle|climb)",
                 "",
-                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks); `touch`: the same with a fingertip, whatever the hand holds, or its hand closed round a handle. Or the name of one of its poses: it is in that by `at`, as far as `size` says, until `until` (`{do: bow, at: 1, until: 2}`)",
+                "something it does, by the moment `at`. `walk`, `run` (animals: `walk`, `trot`, `gallop`): it goes to a place, a thing or somebody, faces the way it goes and stands there then (`{do: walk, to: house, at: 4}`), its feet where they come down; one after another it goes on from each, and what has it sitting or lying ends first. `turn`: it faces another way from then on. The rest: its hand gets to what it takes and to where it leaves it, so nothing jumps. `hold`: it has it already; `bring`: its hand goes somewhere with what it holds, or with nothing, and back (`{do: bring, to: mouth, at: 3, until: 4}`: it drinks); `touch`: the same with a fingertip, whatever the hand holds, or its hand closed round a handle, or flat on it (`by: hand`). Or the name of one of its poses: it is in that by `at`, as far as `size` says, until `until` (`{do: bow, at: 1, until: 2}`)",
             ),
             (
                 "at",

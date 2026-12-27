@@ -37,7 +37,14 @@ const WEARS: &str = "wears_";
 /// a comb in the hair.
 const IN_HAIR: &str = "hair";
 /// The settings of a figure that are how a hand is that touches something.
-const TOUCHES: [&str; 4] = ["point_near", "point_far", "fist_near", "fist_far"];
+const TOUCHES: [&str; 6] = [
+    "point_near",
+    "point_far",
+    "fist_near",
+    "fist_far",
+    "flat_near",
+    "flat_far",
+];
 /// Those that are 1 while its near and its far hand have anything, whatever that
 /// is and however they have it.
 const HAS: [&str; 2] = ["has_near", "has_far"];
@@ -545,7 +552,7 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
             }
         }
     }
-    // (A hand that touches something points at it, or takes hold of it.)
+    // (A hand that touches something points at it, takes hold of it or lies on it.)
     for g in 0..scene.graphs.len() {
         let Some(component) = &scene.graphs[g].component else {
             continue;
@@ -561,7 +568,7 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
             };
             for b in bringings(n).iter().filter(|b| b.touches) {
                 let side = ["near", "far"][b.side];
-                let name = format!("{}_{side}", used::touches(&b.to));
+                let name = format!("{}_{side}", used::touches(&b.to, b.by.as_deref()));
                 if later.contains(&name) && scene.doc.components[component].params.contains_key(&name) {
                     let span = (there(b.at), there(b.until));
                     all.entry((component.clone(), name)).or_default().push(span);

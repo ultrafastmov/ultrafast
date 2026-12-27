@@ -927,20 +927,27 @@ fn a_mug_is_held_as_a_cup_by_who_knows_mugs() {
     }
 }
 
-/// A hand touches a thing with its finger, whatever it holds, and takes hold
-/// of a handle; its owner is told how it is meanwhile.
+/// A hand touches a thing with its finger, whatever it holds, takes hold of a handle
+/// and lies flat on what it touches by the hand; its owner is told how it is meanwhile.
 #[test]
 fn a_hand_touches_with_its_finger() {
     let mut parts = parts();
     let man = &mut parts["person"];
     man["points"]["finger_near"] = json!({"on": "figure#hand_near", "at": [36, -176], "angle": 0});
     man["points"]["finger_far"] = json!({"on": "figure#hand_far", "at": [16, -176], "angle": 0});
-    for (setting, shown) in [("point_near", "skull"), ("fist_near", "body"), ("point_far", "fingers")] {
+    man["nodes"]["brow"] = man["nodes"]["skull"].clone();
+    for (setting, shown) in [
+        ("point_near", "skull"),
+        ("fist_near", "body"),
+        ("point_far", "fingers"),
+        ("flat_near", "brow"),
+    ] {
         man["params"][setting] = json!(0);
         man["nodes"][shown]["params"]["opacity"] = json!({"expr": format!("0.2 + 0.8 * ${setting}")});
     }
     let items = man["nodes"]["figure"]["items"].as_array_mut().unwrap();
     items.push(json!({"id": "more", "parent": "head", "source": "fingers"}));
+    items.push(json!({"id": "most", "parent": "head", "source": "brow"}));
     let wall = json!({"switch": [0, 0], "door_handle": [40, 60]});
     parts["wall"] = json!({"output": "c", "nodes": {"c": art()}, "points": wall});
     for side in [1.0, -1.0] {
@@ -954,7 +961,8 @@ fn a_hand_touches_with_its_finger() {
                 "man": {"op": "person", "inputs": {"holds": "cup1"}, "params": {"position": [900, 900], "flip": back},
                     "items": [{"do": "touch", "to": "wall.switch", "at": 1, "until": 2},
                         {"do": "touch", "to": "wall.door_handle", "at": 3, "until": 4},
-                        {"do": "touch", "to": "wall.switch", "arm": "far", "at": 5, "until": 5.5}]},
+                        {"do": "touch", "to": "wall.switch", "arm": "far", "at": 5, "until": 5.5},
+                        {"do": "touch", "to": "wall.switch", "by": "hand", "at": 7, "until": 8}]},
                 "out": {"op": "over", "inputs": ["wall", "man"]},
             }),
             parts.clone(),
@@ -969,13 +977,20 @@ fn a_hand_touches_with_its_finger() {
         let other = lands_by(&flat, "man/far", "hand_far", [16.0, -176.0], 5.2);
         assert!(far(other, [x, 560.0]) < 0.5, "{other:?}");
         let how = |id: &str, t: f64| flat.doc.nodes[&format!("man/{id}")].params["opacity"].eval(t).unwrap()[0];
+        let palm = lands(&flat, "man/hand", [40.0, -190.0], 7.5);
+        assert!(far(palm, [x, 560.0]) < 0.5, "{palm:?}");
         for (t, told) in [
-            (0.0, [0.2, 0.2, 0.2]),
-            (1.5, [1.0, 0.2, 0.2]),
-            (3.5, [0.2, 1.0, 0.2]),
-            (5.2, [0.2, 0.2, 1.0]),
+            (0.0, [0.2, 0.2, 0.2, 0.2]),
+            (1.5, [1.0, 0.2, 0.2, 0.2]),
+            (3.5, [0.2, 1.0, 0.2, 0.2]),
+            (5.2, [0.2, 0.2, 1.0, 0.2]),
+            (7.5, [0.2, 0.2, 0.2, 1.0]),
         ] {
-            assert_eq!(["skull", "body", "fingers"].map(|id| how(id, t)), told, "at {t}");
+            assert_eq!(
+                ["skull", "body", "fingers", "brow"].map(|id| how(id, t)),
+                told,
+                "at {t}"
+            );
         }
         // (It has its cup all the while.)
         let grip = lands(&flat, "cup1/c", [0.0, -8.0], 1.5);

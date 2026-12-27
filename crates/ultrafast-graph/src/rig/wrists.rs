@@ -29,6 +29,9 @@ const PUT: (f64, f64) = (0.35, 0.6);
 /// palm is (of an arm's length) of one that only hangs, and of one held up.
 const STIRS: f64 = 0.2;
 const HANGS: (f64, f64) = (0.92, 0.45);
+/// How near to the middle of its figure's face a palm is that is before that, and
+/// how far from it one is that isn't (of the way from its neck to its eyes).
+const BEFORE: (f64, f64) = (1.0, 1.5);
 
 /// How loose the hands of a figure are.
 #[derive(Clone, Default)]
@@ -423,12 +426,12 @@ impl Rig {
 
     /// What the hand `b` is told of its arm: how far its forearm is turned from
     /// how it is drawn before that hand (degrees) and how long it looks, of its
-    /// length; and how far the hand is behind (right and down as it is drawn, of
-    /// the way from its wrist to its palm).
+    /// length; how far the hand is behind (right and down as it is drawn, of the
+    /// way from its wrist to its palm); and how much it is before its face.
     fn tells(&self, b: usize, placed: &[Placed]) -> [f64; PER_HAND] {
         let (is, bone) = (&placed[b], &self.bones[b]);
         let Some(fore) = bone.parent else {
-            return [0.0, 1.0, 0.0, 0.0];
+            return [0.0, 1.0, 0.0, 0.0, 0.0];
         };
         let back = sub(self.bones[fore].pivot, bone.pivot);
         // (In the px the hand is drawn in, that may look shorter itself.)
@@ -445,7 +448,27 @@ impl Rig {
             length(goes) / length(back).max(1e-9),
             behind[0] / palm,
             behind[1] / palm,
+            self.before_its_face(b, placed),
         ]
+    }
+
+    /// How much the hand `b` is before its figure's own face, 0..1: never one that is
+    /// drawn before that, and so under it.
+    fn before_its_face(&self, b: usize, placed: &[Placed]) -> f64 {
+        let (Some(head), Some((face, far))) = (self.parts.head, self.parts.face) else {
+            return 0.0;
+        };
+        let Some(palm) = self.bones[b].tip.filter(|_| b > head) else {
+            return 0.0;
+        };
+        let spot = |b: usize, p: P| {
+            let (is, v) = (&placed[b], sub(p, self.bones[b].pivot));
+            add(is.at, turned([v[0] * is.scale[0], v[1] * is.scale[1]], is.turn))
+        };
+        let [x, y] = placed[head].scale;
+        let far = far * (x * y).abs().sqrt();
+        let is = length(sub(spot(b, palm), spot(head, face))) / far.max(1e-9);
+        1.0 - smooth((is - BEFORE.0) / (BEFORE.1 - BEFORE.0))
     }
 
     /// The numbers of [`Rig::loose_hands`].
@@ -615,7 +638,7 @@ mod tests {
         assert_eq!(r.loose_hands().collect::<Vec<_>>(), [hand]);
         let on = |id: &str| r.is_on(r.bone(id).unwrap(), hand);
         assert_eq!([on("hand"), on("thumb"), on("fore")], [true, true, false]);
-        assert_eq!(told(&r, 0.0), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(told(&r, 0.0), [0.0, 1.0, 0.0, 0.0, 0.0]);
         // Its hand turned, its forearm goes on the other way.
         let r = person(r#""wrist_near":0,"turn_hand":40,"long_fore":0.5"#);
         let is = told(&r, 0.0);
@@ -624,6 +647,42 @@ mod tests {
         let r = person(&format!(r#""wrist_near":1,{UP}"#));
         let is = told(&r, 0.6);
         assert!(is[2] < -0.2 && is[3].abs() < 0.2 && bent(&r, 0.6) > 2.0, "{is:?}");
+    }
+
+    #[test]
+    fn a_hand_is_told_when_it_is_before_its_figures_face() {
+        // Its eyes 40 px over its neck, its head drawn after the arm or before it.
+        let told = |over: bool, params: &str, to: P| {
+            let head = r#"{"id":"head","parent":"torso","pivot":[0,-160],"source":"a"},
+                {"id":"eye_l","parent":"head","pivot":[-10,-200],"source":"a","blink":true},
+                {"id":"eye_r","parent":"head","pivot":[10,-200],"source":"a","blink":true}"#;
+            let arm = r#"{"id":"arm","parent":"torso","pivot":[-30,-140],"source":"a","arm":"near"},
+                {"id":"fore","parent":"arm","pivot":[-30,-90],"tip":[-30,-40],"source":"a"},
+                {"id":"hand","parent":"fore","pivot":[-30,-40],"tip":[-30,-30],"source":"a"}"#;
+            let (first, last) = if over { (head, arm) } else { (arm, head) };
+            let n = format!(
+                r#"{{"op":"rig","params":{{"wrist_near":0,"lean":0,"reach_at_hand":[-30,-30],"reach_arm":[{},{}]{params}}},"items":[
+                {{"id":"torso","pivot":[0,-100]}},{first},{last}]}}"#,
+                to[0], to[1]
+            );
+            let (rig, bad) = Rig::of(&serde_json::from_str(&n).unwrap());
+            assert!(bad.is_empty(), "{bad:?}");
+            let all = rig.unwrap().at(0.0);
+            all[all.len() - 1]
+        };
+        // At its cheek, its chin and its ear, and not at its chest or out before it.
+        for at in [[12.0, -186.0], [0.0, -152.0], [-30.0, -190.0]] {
+            assert!(told(true, "", at) > 0.95, "{at:?}: {}", told(true, "", at));
+        }
+        for at in [[10.0, -120.0], [70.0, -180.0]] {
+            assert_eq!(told(true, "", at), 0.0, "{at:?}");
+        }
+        // More and more as it comes there.
+        let on_its_way = [130.0, 135.0, 140.0, 145.0, 150.0].map(|y| told(true, "", [0.0, -y]));
+        assert!(on_its_way.is_sorted_by(|a, b| a < b), "{on_its_way:?}");
+        // However large it is; and never one that its head is drawn over.
+        assert!(told(true, r#","scale":3,"position":[400,900]"#, [436.0, 342.0]) > 0.95);
+        assert_eq!(told(false, "", [12.0, -186.0]), 0.0);
     }
 
     #[test]
