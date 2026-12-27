@@ -45,8 +45,8 @@ pub trait Motion: Send + Sync {
         Vec::new()
     }
 
-    /// Its `k`th number at `t`, when that is known without the others: they may
-    /// wait for who asks.
+    /// Its `k`th number at `t` as far as nothing but the time tells it, when it does:
+    /// the others may wait for who asks.
     fn alone(&self, _k: usize, _t: f64) -> Option<f64> {
         None
     }
@@ -543,7 +543,7 @@ pub struct Computed {
 }
 
 impl Computed {
-    /// The first of its numbers, without the others where that is known.
+    /// The first of its numbers, by the time alone where that tells it.
     pub fn first(&self, t: f64) -> f64 {
         let motion = &self.of.motion;
         let alone = motion.alone(self.from, motion.moment(t));

@@ -1071,16 +1071,16 @@ impl Solved {
         }
     }
 
-    /// How much a limb reaches at `t`, where that is told by when its holds are and
-    /// by nothing that is somewhere.
-    fn reaches(&self, t: f64) -> Option<f64> {
+    /// How much a limb reaches at `t` by when its holds are, wherever that is and
+    /// however near it gets.
+    pub fn reaches(&self, t: f64) -> Option<f64> {
         let Moves::Limb { .. } = self.moves else { return None };
         let now = self.now(self.when(t));
         let of = |s: Stand| match s {
-            Stand::Free => self.own.is_none().then_some(0.0),
-            Stand::On(i) | Stand::Left(i) => self.holds[i].slides.is_none().then_some(1.0),
+            Stand::Free => self.own.as_ref().map_or(0.0, |own| much(own, t)),
+            Stand::On(_) | Stand::Left(_) => 1.0,
         };
-        let (from, to) = (of(now.from)?, of(now.to)?);
+        let (from, to) = (of(now.from), of(now.to));
         Some(from + (to - from) * now.u)
     }
 

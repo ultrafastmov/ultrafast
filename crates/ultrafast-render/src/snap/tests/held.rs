@@ -2634,3 +2634,70 @@ fn a_thing_turns_round_with_who_has_it() {
         }
     }
 }
+
+/// A figure from the side or from the front that picks up something for two hands with
+/// each of `arms`, a second one after another, and puts it down at 5 s.
+fn taken_by(who: &str, arms: &[&str]) -> Document {
+    let mut parts = parts();
+    parts["faces"] = faces();
+    let take = |(k, arm): (usize, &&str)| json!({"do": "pick_up", "what": "bag", "arm": arm, "at": 1.0 + k as f64});
+    let mut items: Vec<Json> = arms.iter().enumerate().map(take).collect();
+    items.push(json!({"do": "put_down", "at": 5, "to": [800, 750]}));
+    let (scale, x) = if who == "faces" { (1.5, 780) } else { (1.0, 700) };
+    let mut doc = film(
+        json!({
+            "it": {"op": "sack"},
+            "bag": {"op": "transform", "inputs": {"source": "it"}, "params": {"anchor": [0, 0], "position": [800, 750]}},
+            "man": {"op": who, "params": {"position": [x, 900], "scale": scale}, "items": items},
+            "out": {"op": "over", "inputs": ["man", "bag"]},
+        }),
+        parts,
+    );
+    doc.format.duration = 6.5;
+    doc
+}
+
+/// How much a hand goes somewhere is told by when it does, for every hand: as much as
+/// it does where it gets there, and as much for the other hand on something the first
+/// holds out to its side, where that hardly comes. (Asked for with where that is,
+/// whoever asks waits for that.)
+#[test]
+fn how_much_a_hand_goes_there_is_told_by_the_time() {
+    for (who, out) in [("person", false), ("faces", false), ("faces", true)] {
+        let mut doc = taken_by(who, &["both"]);
+        if out {
+            let sack = doc.components.get_mut("sack").unwrap();
+            let near = serde_json::from_value(json!([-20, -10])).unwrap();
+            sack.points.insert("grip_far".into(), near);
+            let man = doc.nodes.get_mut("man").unwrap();
+            man.items.clear();
+            man.inputs.insert("holds".into(), "it".into());
+            man.params.insert("turn_arm_near".into(), Param::Number(60.0));
+            doc.nodes.get_mut("out").unwrap().inputs.retain(|_, of| of == "man");
+        }
+        let (mut fonts, mut kept, mut diagnostics) = (crate::geom::Fonts::new(), Default::default(), Vec::new());
+        let mut x = crate::expand::Expander {
+            device: None,
+            base_dir: Path::new("."),
+            fonts: &mut fonts,
+            kept: &mut kept,
+            diagnostics: &mut diagnostics,
+            found: Some(&mut Default::default()),
+        };
+        let (_flat, holds) = x.laid_out(&doc).unwrap();
+        let movers = holds.iter().flat_map(|h| &h.movers);
+        let hands: Vec<_> = movers
+            .map(|m| m.numbers.cell.solved.get().unwrap())
+            .filter(|s| s.reaches(0.0).is_some())
+            .collect();
+        assert_eq!(hands.len(), 1, "{who} {out}");
+        for k in 0..390 {
+            let t = k as f64 / 60.0;
+            let (told, is) = (hands[0].reaches(t).unwrap(), hands[0].at(t)[2]);
+            match out {
+                true => assert!(told == 1.0 && is < 0.9, "{who} at {t}: {told}, {is}"),
+                false => assert!((told - is).abs() < 1e-9, "{who} at {t}: {told}, {is}"),
+            }
+        }
+    }
+}
