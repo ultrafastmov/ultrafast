@@ -642,7 +642,9 @@ rasters). Two things use it:
 ## Resources and lifetimes
 
 - **Texture pool**: keyed by `(width, height, format, usage)`. Intermediates are
-  leased per frame and returned; the pool is bounded and trims LRU entries.
+  leased per frame and returned; the pool is bounded and trims LRU entries. A
+  size that nothing has asked for in eight frames goes, too: what grows needs
+  another in every frame, and none of them again.
 - **Pipeline cache**: keyed by kernel id + format; built once per process.
   On Vulkan each pipeline the driver compiles is stored in a file of its own
   under `$ULTRAFAST_CACHE_DIR/pipelines/<driver UUID>` (else the user's cache

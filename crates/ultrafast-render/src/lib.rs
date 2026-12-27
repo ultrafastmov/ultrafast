@@ -402,6 +402,11 @@ struct TexturePool {
     /// size, last week's shot) to keep the ones every frame uses.
     clock: u64,
     last_used: HashMap<TextureDesc, u64>,
+    /// What it said after each of the last [`IDLE`] frames: what nothing has
+    /// asked for since then goes, too. (A layer that grows, or a blur that
+    /// spreads, needs other sizes in every frame and none of them again: those
+    /// would fill the pool, in every export.)
+    frames: VecDeque<u64>,
     /// The layers' textures this frame gave back as soon as nothing more
     /// read them (see [`Early`]): kept for the next frame past the limits
     /// above, as they were kept by their layers before, so it draws into
@@ -431,6 +436,9 @@ struct TexturePool {
 fn tex_bytes(d: TextureDesc) -> u64 {
     d.width as u64 * d.height as u64 * d.format.bytes_per_pixel() as u64
 }
+
+/// Frames for which the pool keeps textures of a size that nothing asks for.
+const IDLE: usize = 8;
 
 impl TexturePool {
     fn lease(&mut self, device: &Device, desc: TextureDesc) -> Result<Texture, GpuError> {
@@ -566,6 +574,20 @@ impl TexturePool {
         }
         for id in gone {
             self.from_layers.remove(&id);
+        }
+        self.frames.push_back(self.clock);
+        if self.frames.len() > IDLE
+            && let Some(then) = self.frames.pop_front()
+        {
+            self.last_used.retain(|_, at| *at > then);
+            for (d, f) in &mut self.free {
+                if !self.last_used.contains_key(d) {
+                    self.free_bytes -= tex_bytes(*d) * f.all.len() as u64;
+                    for t in f.all.drain(..) {
+                        self.from_layers.remove(&t.id());
+                    }
+                }
+            }
         }
         self.free.retain(|_, f| !f.all.is_empty());
         let most = self.max_free_bytes;
@@ -1298,6 +1320,7 @@ impl Renderer {
                 max_free_bytes: 1 << 30,
                 clock: 0,
                 last_used: HashMap::new(),
+                frames: VecDeque::new(),
                 early: Default::default(),
                 from_layers: Default::default(),
                 in_frame: false,
@@ -6761,6 +6784,39 @@ fn meet(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What grows needs textures of other sizes as it goes, and none of them again:
+    /// they don't stay (a gigabyte of them did, for every worker of an export).
+    /// Those it goes on to use do, and no other is made for them.
+    #[test]
+    fn a_pool_lets_go_of_sizes_nothing_asks_for() {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        let of = |width: u32| TextureDesc {
+            width,
+            height: 64,
+            format: PixelFormat::Rgba16Float,
+            cpu_readable: false,
+        };
+        let mut frame = |sizes: &[u32]| {
+            r.pool.in_frame = true;
+            let all: Vec<Texture> = (sizes.iter())
+                .map(|w| r.pool.lease(&r.device, of(*w)).unwrap())
+                .collect();
+            all.into_iter().for_each(|t| r.pool.give_back(t));
+            r.pool.trim();
+            (r.pool.free_bytes, r.device.stats().textures_created)
+        };
+        let bytes = |sizes: &[u32]| sizes.iter().map(|w| tex_bytes(of(*w))).sum::<u64>();
+        for k in 0..100 {
+            let (held, _) = frame(&[32, 32, 100 + k]);
+            assert!(held < bytes(&[32, 32]) + 10 * bytes(&[200]), "{held} bytes");
+        }
+        let (_, made) = frame(&[32, 32]);
+        for _ in 0..9 {
+            frame(&[32, 32]);
+        }
+        assert_eq!(frame(&[32, 32]), (bytes(&[32, 32]), made));
+    }
 
     #[test]
     fn a_reveal_keyed_short_of_its_text_is_flagged() {
