@@ -499,8 +499,8 @@ pub(crate) fn cuts(doc: &Document, fps: f64, first: u64, last: u64) -> Vec<u64> 
 
 /// The stretches of `first..last` between two times where a node's window opens
 /// or closes, or a shot of the film's sequences starts or ends, a long one in
-/// parts of [`LONG`] at most: the longest `most` of them, those first that are the
-/// longest of their shot.
+/// parts of about [`LONG`] seconds when the budget allows. Prefer the longest
+/// part of each shot, then the longest remaining parts, up to `most` in all.
 fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: usize) -> Vec<(u64, u64)> {
     let mut at = cuts(doc, fps, first, last);
     let shots = doc.shot_times().into_iter().flat_map(|(a, b)| [a, b]);
@@ -522,16 +522,13 @@ fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: usize) ->
     };
     let spans = at.windows(2).flat_map(|w| parts(w[0], w[1]));
     let mut spans: Vec<((u64, u64), bool)> = spans.map(|s| (s, false)).collect();
-    let mut longest: std::collections::HashMap<usize, (u64, u64)> = Default::default();
     let length = |(a, b): (u64, u64)| b - a;
-    for (s, _) in &spans {
-        let shot = longest.entry(shots.partition_point(|f| *f <= s.0)).or_insert(*s);
-        if length(*s) > length(*shot) {
-            *shot = *s;
+    // Spans are in time order. Mark one per shot without searching every
+    // shot again for each span. In a tie keep the first.
+    for shot in spans.chunk_by_mut(|_, (s, _)| shots.binary_search(&s.0).is_err()) {
+        if let Some((_, first)) = shot.iter_mut().rev().max_by_key(|(s, _)| length(*s)) {
+            *first = true;
         }
-    }
-    for (s, of_shot) in &mut spans {
-        *of_shot = longest.values().any(|l| l == s);
     }
     spans.sort_by_key(|(s, of_shot)| std::cmp::Reverse((*of_shot, length(*s))));
     spans.truncate(most);
@@ -540,7 +537,7 @@ fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: usize) ->
     spans
 }
 
-/// Seconds a film goes on without a look at what it takes, at the most.
+/// Target spacing in seconds, subject to the sample budget.
 const LONG: f64 = 4.0;
 /// A film of no more frames is followed from the first to the last: a search
 /// would hardly take fewer.
@@ -553,7 +550,7 @@ const TOPS: usize = 3;
 const NEARLY: f64 = 0.85;
 
 /// Finds the heaviest of frames `first..last` in an export and what it
-/// takes: follows the export to evenly spread places and to one in every shot,
+/// takes: follows the export to evenly spread places and prioritizes one per shot,
 /// in order, keeping what an export keeps (so what it holds from earlier frames
 /// of their window builds up as it does), then looks closer and closer around the
 /// heaviest of them. The evenly spread ones are timed as well (GPU milliseconds a
