@@ -16912,7 +16912,8 @@
                       {
                         "enum": [
                           "back",
-                          "free"
+                          "free",
+                          "loose"
                         ]
                       },
                       {
@@ -16922,7 +16923,7 @@
                         "$ref": "#/$defs/component_param"
                       }
                     ],
-                    "description": "back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other. Default: back."
+                    "description": "back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other; loose: as free, and one stays behind a hand that is close below its shoulder, at the chest or in a lap, where a free one goes from one side to the other at once; people: loose. Default: back."
                   },
                   "flip": {
                     "anyOf": [
@@ -17286,6 +17287,34 @@
                       }
                     ],
                     "description": "how it is drawn: from the side, facing right; from the front; or from behind (its feet around (0, 0), a leg and an arm to each side). From the front it walks toward us, down the picture, and gets bigger; from behind it walks away (`{do: walk, to: [900, 1000], at: 4}`; or `gait: walk` and `position` and `scale` keyed). It sits, kneels, squats, leans, takes, holds and brings things as one from the side does; it doesn't lie down or turn round. A seat is drawn after one seen from behind, what it takes from the ground after one seen from the front. Default: side."
+                  },
+                  "wrist_far": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "the same of the far arm"
+                  },
+                  "wrist_near": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends; people: 1"
                   }
                 },
                 "type": "object"

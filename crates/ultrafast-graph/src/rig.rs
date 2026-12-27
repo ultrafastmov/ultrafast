@@ -21,6 +21,7 @@ mod posing;
 mod things;
 mod trip;
 mod view;
+mod wrists;
 
 pub use things::{
     Bringing, GOES, HELD_BY, LEFT_BY, ON, THINGS, bringings, done_at, goes_by, handled, leave_out, with_holds,
@@ -44,6 +45,9 @@ pub const PER_DRAPE: usize = 16;
 pub const PER_GRIP: usize = 4;
 /// And after those, for each that shows only while an arm is up, its scale.
 pub const PER_RAISED: usize = 2;
+/// And after those, for each hand it says how loose that is, what that is told
+/// of its arm: how its forearm goes on from it, and how far it is behind.
+pub const PER_HAND: usize = 4;
 
 /// Begins a param the engine gives a figure while a thing is stuck to one of
 /// its hands (`holds_arm_near`): 0..1, and that arm doesn't swing as it walks.
@@ -512,6 +516,8 @@ struct How<'a> {
     /// Of what turns a hand, one after another ([`Rounds::to`]), so many go the
     /// way round they do all the while ([`Rig::way`]).
     round: usize,
+    /// Loose hands don't come after their arms.
+    stiff: bool,
 }
 
 /// How the hand of an arm is turned.
@@ -558,8 +564,9 @@ pub struct Rig {
     /// How far below it that ends ([`HANGS`]); of a stick, also how long it is
     /// from there to its foot, and how far it goes on above the hand.
     hangs: [Option<Param>; 2],
-    /// How its arms give.
+    /// How its arms give, and its wrists.
     supple: arms::Supple,
+    loose: wrists::Loose,
     /// Every step it takes as it travels, once it is asked.
     steps: Arc<Further<Arc<gait::Plan>>>,
     /// Which way round what turns a hand does that, once that is asked: which
@@ -1052,6 +1059,7 @@ impl Rig {
             level: [None, None],
             hangs: [None, None],
             supple: arms::Supple::of(&n.params),
+            loose: Default::default(),
             steps: Default::default(),
             rounds: Default::default(),
             ways: None,
@@ -1126,6 +1134,7 @@ impl Rig {
         } else if slope == 0.0 {
             rig.ways = trip::Ways::of(&rig);
         }
+        rig.loose = wrists::Loose::of(&rig);
         (Some(rig), bad)
     }
 
@@ -1342,7 +1351,7 @@ impl Rig {
             reach: true,
             ..Default::default()
         };
-        let (mut placed, turn) = (None, self.told(t, true).turn);
+        let mut placed = None;
         let mut out = Vec::new();
         for (b, bone) in self.bones.iter().enumerate() {
             let Some((to, mix)) = &bone.reach else { continue };
@@ -1351,14 +1360,14 @@ impl Rig {
             let (Some([x, y, ..]), true) = (to.as_deref(), much > 0.0) else {
                 continue;
             };
-            // (A hand kept turned turns on its wrist: it is where it is.)
-            let on = match self.level(b, t) {
-                Some(_) => self.brought_on(b, t, false),
-                None => self.brings(b, &turn, t),
+            // (Where that is drawn: a hand turns on its wrist, and an arm that
+            // comes toward us looks shorter.)
+            let Some((on, end)) = self.brought_on(b, t, false) else {
+                continue;
             };
-            let Some((on, end)) = on else { continue };
             let p = placed.get_or_insert_with(|| self.solve(t, true, how))[on];
-            let end = add(p.at, turned(sub(end, self.bones[on].pivot), p.turn));
+            let [x_on, y_on] = sub(end, self.bones[on].pivot);
+            let end = add(p.at, turned([x_on * p.scale[0], y_on * p.scale[1]], p.turn));
             out.push(Reaching {
                 limb: b,
                 is: self.outward(end, t),
@@ -2125,6 +2134,12 @@ impl Rig {
 
     /// A body by its poses and its joints' own params, at `t`.
     fn posed(&self, t: f64) -> Body {
+        self.posed_of(t, None)
+    }
+
+    /// The same of only these bones: an arm, and all that hold it.
+    fn posed_of(&self, t: f64, only: Option<&[bool]>) -> Body {
+        let asked = |b: usize| only.is_none_or(|o| o[b]);
         let mut body = Body::new(self.bones.len());
         let Body {
             turn,
@@ -2142,7 +2157,7 @@ impl Rig {
         // then, and by the poses that turn anything of it far.
         let (mut taken, mut busy) = ([0.0; 2], [0.0; 2]);
         let mut leans = 0.0;
-        let weights = self.weights(t);
+        let weights = self.weights_with(t, only);
         for (yields, rest) in [(false, false), (false, true), (true, false)] {
             if rest {
                 let posed = |a: usize| posed_arm(turn[a], self.child[a].map_or(0.0, |l| turn[l]));
@@ -2155,15 +2170,16 @@ impl Rig {
             let now = |p: &Pose| p.yields == yields && (yields || p.rest == rest);
             for (p, w) in weights.iter().map(has).filter(|(p, _)| now(p)) {
                 for (arm, taken) in taken.iter_mut().enumerate().filter(|_| !yields) {
-                    let its = p.angles.iter().filter(|(b, _)| self.arm_with(*b) == Some(arm));
+                    let of = |b: usize| asked(b) && self.arm_with(b) == Some(arm);
+                    let its = p.angles.iter().filter(|(b, _)| of(*b));
                     let far = its.map(|(_, a)| num(a).abs()).fold(0.0, f64::max);
                     *taken += w * smooth((far - 20.0) / 15.0);
                 }
-                for (b, a) in &p.angles {
+                for (b, a) in p.angles.iter().filter(|(b, _)| asked(*b)) {
                     let free = 1.0 - self.arm_with(*b).filter(|_| yields).map_or(0.0, |arm| busy[arm]);
                     turn[*b] += w * free * num(a);
                 }
-                for (b, l) in &p.long {
+                for (b, l) in p.long.iter().filter(|(b, _)| asked(*b)) {
                     let free = 1.0 - self.arm_with(*b).filter(|_| yields).map_or(0.0, |arm| busy[arm]);
                     short[*b] += w * free * (num(l) - 1.0);
                 }
@@ -2174,7 +2190,7 @@ impl Rig {
                 leans += p.leans.as_ref().map_or(0.0, |l| w * num(l));
             }
         }
-        for (b, bone) in self.bones.iter().enumerate() {
+        for (b, bone) in self.bones.iter().enumerate().filter(|(b, _)| asked(*b)) {
             turn[b] += bone.turn.as_ref().map_or(0.0, num);
             short[b] = short[b].max(0.02) * bone.long.as_ref().map_or(1.0, num).max(0.02);
             if let Some(s) = &bone.shift {
@@ -2775,6 +2791,8 @@ impl Rig {
 
     /// See [`Rig::place`]. `turns`: how its hands are turned.
     fn placed(&self, t: f64, body: &Body, how: How, turns: &mut [Rounds; 2]) -> Vec<Placed> {
+        let trailing = self.trailing(t, body, how);
+        let (body, behind) = trailing.as_ref().map_or((body, [None; 2]), |(body, all)| (body, *all));
         let mut out = vec![Placed::default(); self.bones.len()];
         let mut said = vec![Said::default(); self.bones.len()];
         // How long each bone of an arm looks, of its length.
@@ -2902,6 +2920,7 @@ impl Rig {
                 at,
                 turn: facing,
                 scale,
+                behind: behind.iter().flatten().find(|d| d.0 == b).map_or([0.0; 2], |d| d.1),
             };
             match bone.tip.map(|tip| sub(tip, bone.pivot)) {
                 Some(foot) if bone.stands => out[b].at = self.on_its_foot(&out[b], foot, t),
@@ -2995,6 +3014,14 @@ impl Rig {
                 let long = length(points).max(1e-9);
                 Some((turned([points[0] / long, points[1] / long], *turn), *w))
             });
+            // (A hand that has nothing and isn't kept turned points to us as its
+            // forearm does: the way it is drawn from its wrist, and how much.)
+            let goes_short = side.filter(|_| self.supple.loose).map_or(([0.0; 2], 0.0), |side| {
+                let held = self.held[side].as_ref().and_then(|p| p.eval(t)?.first().copied());
+                let kept = level.map_or(0.0, |l| l.2).max(held.unwrap_or(0.0));
+                let turn = self.child[low].map_or(0.0, |hand| body.turn[hand]);
+                (turned([0.0, 1.0], turn), 1.0 - kept.clamp(0.0, 1.0))
+            });
             // (`fixed`: what of a point goes with the end of the second bone,
             // however long that is drawn; `by`: where its hand goes, or its
             // wrist: its elbow is on the side that suits that.)
@@ -3005,9 +3032,12 @@ impl Rig {
                     return self.hung(b, [at, to], u, [sub(l, fixed), fixed], bend);
                 }
                 if let Some(side) = side {
-                    return self
-                        .supple
-                        .bent(side, [at, to, by], u, [sub(l, fixed), fixed], (bend, points), t);
+                    let lower = arms::Lower {
+                        own: sub(l, fixed),
+                        more: fixed,
+                        hand: goes_short,
+                    };
+                    return self.supple.bent(side, [at, to, by], u, lower, (bend, points), t);
                 }
                 let (way, top, bottom) = two_bones(at, to, length(u), length(l), bend);
                 arms::Bent {
@@ -3017,6 +3047,7 @@ impl Rig {
                     side: 1.0,
                     looks: [1.0; 2],
                     ends: [u, l],
+                    hand: 1.0,
                 }
             };
             let brought = |does: bool| {
@@ -3081,7 +3112,11 @@ impl Rig {
                     side: past,
                     looks: long,
                     ends: [u, l],
+                    hand,
                 } = there;
+                if let Some(b) = self.child[low].filter(|_| self.supple.loose) {
+                    looks[b] += (hand - looks[b]) * w;
+                }
                 // An arm that folds toward us, the sooner as it goes up and
                 // back, to an ear, and any seen from the front, goes there
                 // straight, its elbow and its wrist: by parts of how its bones
@@ -3359,6 +3394,8 @@ struct Placed {
     /// Its turn from how it was drawn, radians.
     turn: f64,
     scale: P,
+    /// How far a loose hand is behind where its arm has it.
+    behind: P,
 }
 
 impl Rig {
@@ -3400,6 +3437,7 @@ impl Rig {
             });
             out.extend(if up && there { placed[b].scale } else { [0.0; 2] });
         }
+        out.extend(self.told_hands(&placed));
         out
     }
 

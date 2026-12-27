@@ -14,12 +14,18 @@
 
 use crate::effects::clock;
 use crate::expand::Expansion;
+use crate::light::COPY_OF;
 use crate::looks::{Nodes, Value, worked, worked_all};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use ultrafast_graph::rig::PER_HAND;
 use ultrafast_graph::{Document, Item, Node, NodeId, Param};
 
 pub const OP: &str = "hand";
+/// The hidden param of a hand that is on a figure's arm: what that tells it
+/// ([`PER_HAND`] numbers), how its forearm goes on from it and how far it is
+/// behind that.
+pub(crate) const TOLD: &str = "_told";
 
 pub fn used_by(doc: &Document) -> bool {
     doc.nodes.values().any(|n| n.op == OP)
@@ -688,6 +694,22 @@ fn seen(p: &Pose, arm: f64, mirror: f64, r: &[V3; 3]) -> Seen {
     }
 }
 
+impl Seen {
+    /// Its forearm as the arm it is on has that: `turn` (degrees, on the screen,
+    /// about the wrist) from how it goes on by itself, and `long`, how much of its
+    /// length shows.
+    fn goes_on(&mut self, turn: f64, long: f64) {
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let long = long.clamp(0.0, 1.5);
+        let turned = |v: V3, k: f64| [k * (cos * v[0] - sin * v[1]), k * (sin * v[0] + cos * v[1]), v[2]];
+        // (It begins as wide as the wrist it goes on from, however that bends.)
+        for c in &mut self.caps[..2] {
+            c.b = add(turned(c.a, 1.0), turned(add(c.b, mul(c.a, -1.0)), long));
+        }
+        self.forearm = turned(self.forearm, long);
+    }
+}
+
 /// A finger's tip on the screen (as [`seen`]), with less work.
 fn tip_seen(p: &Pose, finger: usize, mirror: f64, r: &[V3; 3]) -> V3 {
     let t = if finger == 4 {
@@ -916,6 +938,11 @@ fn ease(u: f64) -> f64 {
     0.5 - 0.5 * (PI * u.clamp(0.0, 1.0)).cos()
 }
 
+fn smooth(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
 /// 0..1: how far a finger is pressed at `t` by a strike that bottoms out at
 /// `at`.
 fn tap(t: f64, at: f64, down: f64, up: f64) -> f64 {
@@ -1032,7 +1059,11 @@ struct Hand {
     cuff: Option<Param>,
     /// The limb its skin is a part of, when that is more than itself.
     limb: Option<String>,
+    /// What the arm it is on tells it ([`TOLD`]).
+    told: Option<Value>,
+    /// Whether it moves, and whether by itself, whatever its arm does.
     moves: bool,
+    itself: bool,
 }
 
 /// The dark that what is `dim` goes toward (sRGB).
@@ -1245,7 +1276,9 @@ impl Hand {
             sleeve: p.get("sleeve").cloned(),
             cuff: p.get("cuff").cloned(),
             limb: text(p, "limb").filter(|s| !s.is_empty()).map(str::to_string),
+            told: (p.get(TOLD)).map(|v| Value::of_param(Some(v.clone()), &[0.0, 1.0, 0.0, 0.0])),
             moves: false,
+            itself: false,
         };
         for (k, item) in n.items.iter().enumerate() {
             let what = format!("item {}", item.name(k));
@@ -1327,13 +1360,45 @@ impl Hand {
         hand.poses.sort_by(|a, b| a.at.total_cmp(&b.at));
         hand.touches.sort_by(|a, b| a.at.total_cmp(&b.at));
         let values = [&hand.yaw, &hand.pitch, &hand.roll, &hand.size, &hand.arm];
-        hand.moves = !n.items.is_empty()
+        hand.itself = !n.items.is_empty()
             || values.iter().any(|v| v.animated())
             || hand.position.as_ref().is_some_and(Value::animated)
             || hand.wrist.as_ref().is_some_and(Value::animated)
             || hand.weights.iter().any(|w| w.1.animated())
             || hand.own.iter().any(|o| o.value.animated());
+        hand.moves = hand.itself || hand.told.as_ref().is_some_and(Value::animated);
         Ok(hand)
+    }
+
+    /// Its fingers give as it is behind its arm: they bend as it is held back on
+    /// the side of its palm, open as it is on its back's, and go to its side with
+    /// it, the little one most. One that is closed hardly does. (As its wrist bends
+    /// back, too, they bend a little.)
+    fn gives(&self, p: &mut Pose, [turn, _, x, y]: [f64; PER_HAND], r: &[V3; 3]) {
+        const BENDS: f64 = 2.2;
+        const OPENS: f64 = 1.0;
+        const ASIDE: f64 = 1.2;
+        const PULLED: f64 = 0.8;
+        const EACH: [f64; 5] = [0.8, 0.95, 1.1, 1.25, 0.6];
+        let on = |c: V3| c[0] * x + c[1] * y;
+        // (Turned against its arm on the screen, as much of that as is a bend.)
+        let back = (r[0][0] * r[2][1] - r[0][1] * r[2][0]) * -turn.to_radians().sin();
+        let bends = -BENDS * on(r[2]) - OPENS * on(r[0]) + PULLED * back;
+        let aside = ASIDE * on(r[1]) * self.mirror;
+        for (f, each) in EACH.into_iter().enumerate() {
+            let closed = match f {
+                4 => p.thumb[3] + p.thumb[4],
+                f => p.fingers[f][0] + p.fingers[f][1],
+            };
+            let gives = each * (1.0 - smooth((closed - 60.0) / 70.0));
+            p.bent(f, bends * gives);
+            if let Some(a) = p.fingers.get_mut(f) {
+                a[0] = a[0].max(-14.0);
+                a[1] = a[1].max(-4.0);
+                a[2] = a[2].max(-4.0);
+                a[3] += aside * gives;
+            }
+        }
     }
 
     /// Its pose at `t` before its fingers tap: the poses it goes through, its
@@ -1584,20 +1649,36 @@ impl Hand {
         out
     }
 
-    /// The hand at `t`: how it is seen, and where its wrist is (px).
-    fn at(&self, t: f64, offsets: &[[f64; 2]]) -> (Seen, [f64; 2]) {
+    /// The hand at `t`: how it is seen, and where its wrist is (px). `told`: by
+    /// the arm it is on.
+    fn at(&self, t: f64, offsets: &[[f64; 2]], told: Option<[f64; PER_HAND]>) -> (Seen, [f64; 2]) {
         let r = self.turn(t);
         let wrist = self.wrist_at(t, offsets);
-        let p = self.reached(t, self.tapped(t), wrist, &r);
-        (seen(&p, self.arm(t), self.mirror, &r), wrist)
+        let mut p = self.reached(t, self.tapped(t), wrist, &r);
+        if let Some(told) = told.filter(|_| self.reaches.is_empty() && self.touches.is_empty()) {
+            self.gives(&mut p, told, &r);
+        }
+        let mut s = seen(&p, self.arm(t), self.mirror, &r);
+        if let Some([turn, long, ..]) = told {
+            s.goes_on(turn, long);
+        }
+        (s, wrist)
     }
 
     /// Everything its nodes read at `t`, in the order [`Hand::nodes`] lays
     /// them out.
     fn numbers(&self, t: f64, offsets: &[[f64; 2]]) -> Vec<f64> {
-        // The moments around this one steady the seams.
-        let near: Vec<(Seen, [f64; 2])> = (-7..=7).map(|k| self.at(t + f64::from(k) * STEP, offsets)).collect();
-        let (s, wrist) = &near[7];
+        // The moments around this one steady the seams. (What its arm tells it is
+        // asked for once: one that only that moves has none around this.)
+        let told = self.told.as_ref().map(|v| {
+            let v = v.at(t);
+            std::array::from_fn(|k| v[k])
+        });
+        let around = if told.is_some() && !self.itself { 0 } else { 7 };
+        let near: Vec<(Seen, [f64; 2])> = (-around..=around)
+            .map(|k| self.at(t + f64::from(k) * STEP, offsets, told))
+            .collect();
+        let (s, wrist) = &near[around as usize];
         let (s, wrist) = (s, *wrist);
         let sz = self.size(t);
         let px = |v: &[f64]| [wrist[0] + v[0] * sz, wrist[1] + v[1] * sz];
@@ -1611,7 +1692,7 @@ impl Hand {
         for (fa, fb) in SEAMS {
             let raw: Vec<Seam> = near.iter().map(|(s, _)| seam(s, &self.drawn, fa, fb)).collect();
             let (s0, s1, shown) = steady(&raw);
-            let pts = &raw[7].pts;
+            let pts = &raw[around as usize].pts;
             for p in pts {
                 out.extend(px(p));
             }
@@ -1707,6 +1788,7 @@ impl Hand {
             None => (format!("{id}/skin"), "/"),
         };
         let limb = Param::Text(limb);
+        let copy_of = n.params.get(COPY_OF);
         let key_of = |name: &str| format!("{id}{join}{name}");
         let caps = bones(&hand.base, FOREARM).caps;
         let nail_w = [4, 0, 1, 2, 3].map(|f| caps[bone(f, 2)].w);
@@ -1746,6 +1828,7 @@ impl Hand {
             for (k, v) in [("tones", &hand.tones), ("tones_in", &hand.tones_in)] {
                 extra.extend(v.clone().map(|v| (k, v)));
             }
+            extra.extend(copy_of.cloned().map(|v| (COPY_OF, v)));
             let key = key_of(name);
             out.insert(key.clone(), path("line", points, extra));
             layers.push(key);
@@ -2062,9 +2145,79 @@ mod tests {
 
     /// Where a fingertip is at `t`, px.
     fn tip_px(h: &Hand, t: f64, finger: usize) -> [f64; 2] {
-        let (s, wrist) = h.at(t, &h.touch_offsets());
+        let (s, wrist) = h.at(t, &h.touch_offsets(), None);
         let v = s.fingers[finger][3];
         [wrist[0] + v[0] * h.size(t), wrist[1] + v[1] * h.size(t)]
+    }
+
+    /// A hand on somebody's arm, as that tells it `told`.
+    fn told(pose: &str, more: serde_json::Value, told: [f64; PER_HAND]) -> Seen {
+        let mut params = serde_json::json!({"position": [200, 200], "pose": pose});
+        for (k, v) in more.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        let h = hand_of(serde_json::json!({"op": "hand", "params": params}));
+        h.at(0.0, &[], Some(told)).0
+    }
+
+    #[test]
+    fn its_forearm_goes_on_as_its_arm_does() {
+        let of = |t: [f64; PER_HAND]| told("flat", serde_json::json!({"wrist": [20, 10]}), t);
+        let by_itself = hand_of(
+            serde_json::json!({"op": "hand", "params": {"position": [200, 200], "pose": "flat", "wrist": [20, 10]}}),
+        );
+        let (is, bent) = (by_itself.at(0.0, &[], None).0, of([30.0, 0.5, 0.0, 0.0]));
+        let same = |a: V3, b: V3| assert!(dist3(a, b) < 1e-9, "{a:?} {b:?}");
+        // Told what it does by itself, it is as it is.
+        let (as_is, turn) = (of([0.0, 1.0, 0.0, 0.0]), 30f64.to_radians());
+        for k in 0..24 {
+            same(as_is.caps[k].a, is.caps[k].a);
+            same(as_is.caps[k].b, is.caps[k].b);
+        }
+        // About its wrist, where it is as wide as that; its fingers stay.
+        for k in 0..2 {
+            let (a, b) = (is.caps[k].a, is.caps[k].b);
+            same(bent.caps[k].a, a);
+            let to = |v: V3| {
+                [
+                    v[0] * turn.cos() - v[1] * turn.sin(),
+                    v[0] * turn.sin() + v[1] * turn.cos(),
+                ]
+            };
+            let ([x, y], on) = (to(a), to([b[0] - a[0], b[1] - a[1], 0.0]));
+            let end = [x + 0.5 * on[0], y + 0.5 * on[1]];
+            assert!((bent.caps[k].b[0] - end[0]).hypot(bent.caps[k].b[1] - end[1]) < 1e-9);
+        }
+        for k in 2..24 {
+            same(bent.caps[k].a, is.caps[k].a);
+        }
+    }
+
+    #[test]
+    fn its_fingers_give_as_it_is_behind_its_arm() {
+        // A right hand that points right, with its palm down (the thumb to us) and
+        // up (its little finger).
+        for roll in [90, -90] {
+            let more = serde_json::json!({"roll": roll});
+            // Each fingertip's way when it is as far behind, up and down.
+            let goes = |pose: &str, behind: f64| {
+                let of = |y: f64| told(pose, more.clone(), [0.0, 1.0, 0.0, y]);
+                let (a, b) = (of(behind), of(0.0));
+                [0, 1, 2, 3].map(|f| (a.fingers[f][3][1] - b.fingers[f][3][1]) * behind.signum())
+            };
+            for behind in [0.3, -0.3] {
+                let (flat, fist) = (goes("flat", behind), goes("fist", behind));
+                assert!(
+                    flat.iter().all(|v| (4.0..40.0).contains(v)),
+                    "{roll} {behind}: {flat:?}"
+                );
+                assert!(fist.iter().all(|v| v.abs() < 1.5), "{roll} {behind}: {fist:?}");
+            }
+        }
+        // To its side they go with it, and one that is where it is to be is at rest.
+        let of = |x: f64, y: f64| told("open", serde_json::json!({"roll": 0}), [0.0, 1.0, x, y]);
+        let side = |y: f64| of(0.0, y).fingers[3][3][1] - of(0.0, 0.0).fingers[3][3][1];
+        assert!(side(0.3) > 2.0 && side(-0.3) < -2.0, "{} {}", side(0.3), side(-0.3));
     }
 
     #[test]
@@ -2261,6 +2414,10 @@ mod tests {
             "{:?}",
             d.nodes.keys()
         );
+        // A copy's pieces are of the limb its own hand's are of.
+        let d = hand("copy/hand", serde_json::json!({"limb": "arm_near", COPY_OF: "copy/"}));
+        let piece = &d.nodes["copy/hand__index_2"].params;
+        assert_eq!(piece[COPY_OF], Param::Text("copy/".into()));
         let paint = |d: &Document, name: &str| match &d.nodes[&format!("h/{name}")].params["color"] {
             Param::Text(s) => ultrafast_geom::parse_hex(s).unwrap(),
             other => panic!("{other:?}"),

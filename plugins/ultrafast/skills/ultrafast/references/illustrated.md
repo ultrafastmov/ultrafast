@@ -104,6 +104,11 @@ bones, back to front, then its poses, then what it does.
   or is posed to doesn't swing.
 - Still: `pose_stand: 1`. Alive: `breathe`, `blink`, `talk` (0..1), `look` at a
   point.
+- Loose: `wrist_near: 1` and `wrist_far: 1` have a hand come a little after its
+  arm, go past where that stops and settle, its fingers with it, but not while
+  it has something. A `hand` on such an arm bends at its wrist, and its forearm
+  goes on into the arm. `elbows: "loose"` keeps the elbow behind a hand at the
+  chest or in a lap.
 - A hand that reaches too far makes the body lean, and bend its knees for low
   things. `lean: 0` turns that off.
 

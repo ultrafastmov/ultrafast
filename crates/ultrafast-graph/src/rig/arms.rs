@@ -1,9 +1,10 @@
 //! Arms that give: a shoulder goes along with its arm as that goes up, an arm
 //! gets a little longer before the body leans, and an elbow goes to the side
-//! that suits where the hand is, round toward us and not at once.
+//! that suits where the hand is, round toward us and not at once. A loose one
+//! stays behind a hand that comes close to its shoulder.
 
 use super::*;
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 /// How the arms of a figure give.
 #[derive(Debug, Clone, Default)]
@@ -14,6 +15,9 @@ pub(super) struct Supple {
     pub rise: f64,
     /// Whether an elbow goes to the side that suits where its hand is.
     pub free: bool,
+    /// Whether it also stays behind a hand that is close below its shoulder,
+    /// and that hand looks shorter as its forearm does.
+    pub loose: bool,
     /// The side it is told to go to, by arm (near, far): 1 as it usually does,
     /// -1 the other, 0 toward us.
     pub told: [Option<Param>; 2],
@@ -36,6 +40,20 @@ const KEPT: f64 = 0.6;
 /// folded, and from where on it folds.
 const FOLDED: f64 = 0.05;
 const FOLDS: f64 = 0.45;
+/// Of a loose arm, its hand below its shoulder: from where on it folds, how much
+/// more that hand keeps its elbow on its usual side, and how far back that hangs
+/// (radians) while the hand is behind, less and less until it is ahead by so
+/// much. (An elbow that hangs straight down is where such a hand goes by it, and
+/// would go from one side of that to the other at once. That place is behind the
+/// back so, where no hand goes.)
+const CLOSE: f64 = 0.6;
+const LATER: f64 = 0.25;
+const LEANS: f64 = FRAC_PI_4;
+const AHEAD: (f64, f64) = (-0.1, 0.25);
+/// How short its hand looks at least, of its length, and how short its forearm
+/// with its hand is then, and where that begins.
+const HAND: f64 = 0.5;
+const SHORT: (f64, f64) = (0.1, 0.7);
 
 /// Two bones from a joint to a place, as they are drawn.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +68,20 @@ pub(super) struct Bent {
     pub looks: P,
     /// And where that has its end, from its start, before it is turned.
     pub ends: [P; 2],
+    /// How long its hand is drawn.
+    pub hand: f64,
+}
+
+/// The second bone of an arm.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Lower {
+    /// Its wrist from its elbow, and what goes there from its wrist, however
+    /// long the bone is drawn.
+    pub own: P,
+    pub more: P,
+    /// The way its hand is drawn from its wrist, and how much that looks shorter
+    /// with it, 0..1.
+    pub hand: (P, f64),
 }
 
 impl Bent {
@@ -73,12 +105,19 @@ pub(super) fn drawn(own: P, more: P, long: f64) -> (f64, P) {
 }
 
 /// Where the elbow of a folded arm is, from its shoulder: straight down (as
-/// `down` goes to 0 toward us, and up at -1), its upper bone, `a` long, turned
-/// toward us as far as its hand at `to` asks of its lower one, `b` long.
-fn folded(to: P, [a, b]: [f64; 2], down: f64) -> P {
+/// `down` goes to 0 toward us, and up at -1), or `leans` back from there, its
+/// upper bone, `a` long, turned toward us as far as its hand at `to` asks of its
+/// lower one, `b` long.
+fn folded(to: P, [a, b]: [f64; 2], down: f64, leans: f64) -> P {
     let way = down.signum();
-    let most = to[1] * way + (b * b - to[0] * to[0]).max(0.0).sqrt();
-    [0.0, way * most.clamp(0.0, a * down.abs())]
+    let long = |on: f64, off: f64| (on + (b * b - off * off).max(0.0).sqrt()).clamp(0.0, a * down.abs());
+    if leans == 0.0 {
+        return [0.0, way * long(to[1] * way, to[0])];
+    }
+    let hangs = turned([0.0, way], leans * way);
+    let along = to[0] * hangs[0] + to[1] * hangs[1];
+    let long = long(along, to[0] * hangs[1] - to[1] * hangs[0]);
+    [hangs[0] * long, hangs[1] * long]
 }
 
 /// How much longer an arm of length `long` gets to be `far` long, at most
@@ -98,8 +137,18 @@ impl Supple {
         Supple {
             longer: (number(params, "stretch").unwrap_or(1.0) - 1.0).clamp(0.0, 0.5),
             rise: number(params, "rise").unwrap_or(0.0).clamp(0.0, 1.0),
-            free: text(params, "elbows") == Some("free"),
+            free: matches!(text(params, "elbows"), Some("free" | "loose")),
+            loose: text(params, "elbows") == Some("loose"),
             told: ["elbow_near", "elbow_far"].map(|k| params.get(k).cloned()),
+        }
+    }
+
+    /// How far below its shoulder a hand at `to` from it is, for its elbow to
+    /// stay behind it, 0..1: only that of a loose arm does.
+    fn below(&self, to: P, long: f64) -> f64 {
+        match self.loose {
+            true => smooth((to[1] / long.max(1e-9) + 0.15) / 0.3),
+            false => 0.0,
         }
     }
 
@@ -125,7 +174,7 @@ impl Supple {
         let (c, s) = (to[0] / far, to[1] / far);
         // (A hand kept with its fingers ahead has it behind longer.)
         let kept = kept.map_or(0.0, |([x, y], much)| KEPT * much * (s * x - c * y).max(0.0));
-        let suits = c + USUAL * s * s + kept;
+        let suits = c + (USUAL + LATER * self.below(to, long)) * s * s + kept;
         let near = far / long.max(1e-9);
         let soft = 0.4 + 0.6 * (1.0 - smooth(near / 0.5));
         [usual * ((suits / soft).clamp(-1.0, 1.0) * FRAC_PI_2).sin(), 1.0]
@@ -134,19 +183,18 @@ impl Supple {
     /// The two bones of an arm from its shoulder, `from`, to where its wrist or
     /// a point beyond that goes, `to`: how they go, and how long they are drawn.
     /// Its elbow is where that suits its hand at `by`. `upper`: its elbow
-    /// from its shoulder at rest; `lower`: its wrist from its elbow, and what
-    /// goes there from its wrist; `kept` as [`Supple::side`] has it.
+    /// from its shoulder at rest; `kept` as [`Supple::side`] has it.
     pub fn bent(
         &self,
         arm: usize,
         [from, to, by]: [P; 3],
         upper: P,
-        lower: [P; 2],
+        lower: Lower,
         (bend, kept): (f64, Option<(P, f64)>),
         t: f64,
     ) -> Bent {
         let d = sub(to, from);
-        let whole = add(lower[0], lower[1]);
+        let whole = add(lower.own, lower.more);
         let (a, b) = (length(upper), length(whole));
         let more = gives(length(d), a + b, 1.0 + self.longer);
         let long = [a * more, b * more];
@@ -156,8 +204,9 @@ impl Supple {
         // (The way to a hand that goes by its shoulder turns round at once: a
         // free elbow doesn't go with that, it hangs, as that of a folded arm.)
         let near = length(d) / (a + b).max(1e-9);
+        let below = self.below(d, a + b);
         let folds = match self.free {
-            true => 1.0 - smooth((near - FOLDED) / (FOLDS - FOLDED)),
+            true => 1.0 - smooth((near - FOLDED) / (FOLDS + (CLOSE - FOLDS) * below - FOLDED)),
             false => 0.0,
         };
         if more == 1.0 && side >= 1.0 && folds <= 0.0 {
@@ -168,6 +217,7 @@ impl Supple {
                 side,
                 looks: [1.0; 2],
                 ends: [upper, whole],
+                hand: 1.0,
             };
         }
         // Where the elbow is, along the way there and beside it: turned round
@@ -184,13 +234,26 @@ impl Supple {
         let side = if folds > 0.3 { -bend.signum() * down } else { side };
         if folds > 0.0 {
             let on = |way: f64, long: f64| [way.cos() * long, way.sin() * long];
-            let elbow = body::mid(on(top, a), folded(d, long, down), folds);
+            let ahead = smooth((d[0] / (long[0] + long[1]) - AHEAD.0) / (AHEAD.1 - AHEAD.0));
+            let leans = LEANS * below * (1.0 - ahead) * down.max(0.0);
+            let elbow = body::mid(on(top, a), folded(d, long, down, leans), folds);
             let fore = sub(body::mid(on(way, along + past), d, folds), elbow);
             (a, b) = (length(elbow), length(fore));
             let turned = |was: f64, now: P, long: f64| was + if long > 1e-9 { toward(was, angle(now)) } else { 0.0 };
             (top, bottom) = (turned(top, elbow, a), turned(bottom, fore, b));
         }
-        let ((upper_looks, upper), (lower_looks, whole)) = (drawn(upper, [0.0; 2], a), drawn(lower[0], lower[1], b));
+        // (A hand points to us as its forearm does.)
+        let hand = match self.loose {
+            true => {
+                let short = smooth((b / long[1].max(1e-9) - SHORT.0) / (SHORT.1 - SHORT.0));
+                1.0 - (1.0 - HAND) * (1.0 - short) * lower.hand.1
+            }
+            false => 1.0,
+        };
+        let way_on = lower.hand.0;
+        let gone = (1.0 - hand) * (lower.more[0] * way_on[0] + lower.more[1] * way_on[1]);
+        let more = sub(lower.more, [way_on[0] * gone, way_on[1] * gone]);
+        let ((upper_looks, upper), (lower_looks, whole)) = (drawn(upper, [0.0; 2], a), drawn(lower.own, more, b));
         // (Drawn so short a bone may be longer than that.)
         let (u, l) = (length(upper), length(whole));
         if (u - a).abs() > 1e-6 || (l - b).abs() > 1e-6 {
@@ -204,6 +267,7 @@ impl Supple {
             side,
             looks: [upper_looks, lower_looks],
             ends: [upper, whole],
+            hand,
         }
     }
 
@@ -233,6 +297,7 @@ mod tests {
     use super::*;
 
     const SUPPLE: &str = r#""stretch":1.15,"rise":1,"elbows":"free""#;
+    const LOOSE: &str = r#""elbows":"loose""#;
 
     fn off(r: &Rig, to: P) -> f64 {
         length(sub(spot(r, "fore", [0.0, -90.0], 0.0), to))
@@ -396,6 +461,82 @@ mod tests {
         let r = rig(r#""elbows":"free","reach_arm":[1,-151]"#);
         let elbow = spot(&r, "arm", [0.0, -120.0], 0.0);
         assert!(length(sub(elbow, [0.0, -120.0])) < 2.0, "{elbow:?}");
+    }
+
+    /// How far a palm led to `to` from its shoulder is from there, where its elbow
+    /// is, and how long its forearm and its hand look: an arm 60 and 50 px long,
+    /// that hangs, its palm 18 px from its wrist.
+    fn led(params: &str, to: P) -> (f64, P, [f64; 2]) {
+        let n = format!(
+            r#"{{"op":"rig","params":{{"stretch":1.15,"rise":1,"lean":0,{params},
+            "reach_arm":[{},{}],"reach_at_hand":[25.8,-123.7]}},"items":[
+            {{"id":"hips","pivot":[0,-180]}},{{"id":"torso","parent":"hips","pivot":[0,-180]}},
+            {{"id":"arm","parent":"torso","pivot":[16.6,-250.8],"source":"a"}},
+            {{"id":"fore","parent":"arm","pivot":[18.3,-190.3],"source":"a"}},
+            {{"id":"hand","parent":"fore","pivot":[21.1,-140.8],"tip":[25.8,-123.7],"source":"a"}}]}}"#,
+            16.6 + to[0],
+            -250.8 + to[1]
+        );
+        let (rig, bad) = Rig::of(&serde_json::from_str(&n).unwrap());
+        assert!(bad.is_empty(), "{bad:?}");
+        let r = rig.unwrap();
+        let palm = sub(spot(&r, "hand", [25.8, -123.7], 0.0), [16.6, -250.8]);
+        let long = |id: &str| r.at(0.0)[ROOT + PER_BONE * r.bone(id).unwrap() + 4];
+        (
+            length(sub(palm, to)),
+            sub(spot(&r, "arm", [18.3, -190.3], 0.0), [16.6, -250.8]),
+            [long("fore"), long("hand")],
+        )
+    }
+
+    #[test]
+    fn a_loose_elbow_stays_behind_a_hand_close_below_its_shoulder() {
+        // Behind it and back, down past it and up, half a pixel at a time.
+        let most = |elbows: &str| {
+            let mut most = 0.0f64;
+            for down in [27.0, 30.0, 33.0, 36.0, 40.0] {
+                let at = |k: i32| led(elbows, [-18.0 + 0.5 * k as f64, down]).1;
+                most = (0..80).fold(most, |m, k| m.max(length(sub(at(k), at(k + 1)))));
+            }
+            for behind in [-18.0, -14.0, -10.0, -5.0, 0.0, 8.0] {
+                let at = |k: i32| led(elbows, [behind, 10.0 + 0.5 * k as f64]).1;
+                most = (0..100).fold(most, |m, k| m.max(length(sub(at(k), at(k + 1)))));
+            }
+            most
+        };
+        let (loose, free) = (most(LOOSE), most(r#""elbows":"free""#));
+        assert!(loose < 4.0 && free > 20.0, "{loose} {free}");
+        // It is behind that hand, below the shoulder.
+        for to in [[-10.0, 32.0], [0.0, 30.0], [10.0, 35.0]] {
+            let (_, elbow, _) = led(LOOSE, to);
+            assert!(elbow[0] < to[0] - 8.0 && elbow[1] > 15.0, "{to:?}: {elbow:?}");
+        }
+    }
+
+    #[test]
+    fn a_hand_points_to_us_as_its_forearm_does() {
+        let (mut off, mut least) = (0.0f64, [1.0f64; 2]);
+        for x in (-40..=110).step_by(5) {
+            for y in (-90..=100).step_by(5) {
+                let (miss, _, long) = led(LOOSE, [x as f64, y as f64]);
+                // (It gets there, both as short as they look.)
+                off = off.max(miss * f64::from(length([x as f64, y as f64]) < 125.0));
+                least = [least[0].min(long[0]), least[1].min(long[1])];
+                // As much of it shows as of its forearm, or more.
+                assert!(
+                    long[1] <= 1.0 && long[1] >= HAND.min(long[0]) - 1e-9,
+                    "{x} {y}: {long:?}"
+                );
+                assert!(long[0] < 0.75 || long[1] > 0.99, "{x} {y}: {long:?}");
+            }
+        }
+        assert!(off < 0.6 && least[0] < 0.3 && least[1] < 0.65, "{off} {least:?}");
+        // One that has something, or is kept turned, looks as it is drawn, or
+        // half as much shorter as much as it is.
+        let hand = |more: &str| led(&format!("{LOOSE}{more}"), [-12.0, 30.0]).2[1];
+        assert_eq!([hand(r#","holds_arm":1"#), hand(r#","level_arm":[0,1]"#)], [1.0; 2]);
+        let half = (1.0 - hand(r#","holds_arm":0.5"#)) / (1.0 - hand(""));
+        assert!(hand("") < 0.9 && (0.4..0.6).contains(&half), "{} {half}", hand(""));
     }
 
     #[test]

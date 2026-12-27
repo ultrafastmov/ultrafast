@@ -8,7 +8,7 @@ use kurbo::{BezPath, PathEl, Point};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Motion, Shared};
-use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, PER_RAISED, ROOT, Rig, Stands};
+use ultrafast_graph::rig::{PER_BONE, PER_DRAPE, PER_GRIP, PER_HAND, PER_RAISED, ROOT, Rig, Stands};
 use ultrafast_graph::{Computed, Document, Node, NodeId, Param, Timing, names_apart};
 
 pub fn used_by(doc: &Document) -> bool {
@@ -89,6 +89,60 @@ fn cloth(
     }
     out.insert(name.clone(), n);
     name
+}
+
+/// Whether there are hands right under a node, by each node asked: not those
+/// that something else puts there.
+fn has_hands(id: &str, all: &BTreeMap<NodeId, Node>, known: &mut HashMap<NodeId, bool>) -> bool {
+    if let Some(k) = known.get(id) {
+        return *k;
+    }
+    known.insert(id.to_string(), false);
+    let Some(n) = all.get(id).filter(|n| n.op != "transform") else {
+        return false;
+    };
+    let mut has = n.op == crate::hand::OP;
+    for s in n.inputs.values() {
+        has |= has_hands(s, all, known);
+    }
+    known.insert(id.to_string(), has);
+    has
+}
+
+/// The art on an arm whose hands are told how that goes.
+struct Told<'a> {
+    under: String,
+    /// What they are told.
+    told: Param,
+    /// The clock that is on.
+    clock: Option<Timing>,
+    all: &'a BTreeMap<NodeId, Node>,
+}
+
+impl Told<'_> {
+    /// A copy of the art under `id` whose hands are: its id.
+    fn of(&self, id: &str, known: &mut HashMap<NodeId, bool>, out: &mut Nodes) -> NodeId {
+        if !has_hands(id, self.all, known) {
+            return id.to_string();
+        }
+        let name = format!("{}/{id}", self.under);
+        if out.contains_key(&name) {
+            return name;
+        }
+        let mut n = self.all[id].clone();
+        if n.op == crate::hand::OP && n.timing == self.clock {
+            n.params.insert(crate::hand::TOLD.into(), self.told.clone());
+            // (Of the same limbs as the hand it is a copy of.)
+            let under = Param::Text(format!("{}/", self.under));
+            n.params.insert(crate::light::COPY_OF.into(), under);
+        }
+        out.insert(name.clone(), n.clone());
+        for s in n.inputs.values_mut() {
+            *s = self.of(s, known, out);
+        }
+        out.insert(name.clone(), n);
+        name
+    }
 }
 
 /// A number param of `n` at `t`.
@@ -194,6 +248,10 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     let draped: Vec<usize> = rig.draped().collect();
     let grips: Vec<(usize, NodeId)> = rig.grips().filter_map(|b| Some((b, rig.with(b)?.clone()))).collect();
     let raised: Vec<usize> = rig.raised().collect();
+    let hands: Vec<usize> = rig.loose_hands().collect();
+    let on_hand: Vec<Option<usize>> = (0..bones.len())
+        .map(|b| hands.iter().position(|h| !slots[b] && rig.is_on(b, *h)))
+        .collect();
     let turns = n.params.contains_key("rotation") || rig.lies();
     // (With places for things, where it stands is known without the rest.)
     let apart = (rig.moves() && slots.contains(&true)).then(|| Shared::new(Stands(rig.clone())));
@@ -221,10 +279,11 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
     });
     let mut out = Nodes::new();
     let mut shown: Vec<NodeId> = Vec::new();
-    let mut known = HashMap::new();
+    let (mut known, mut known_hands) = (HashMap::new(), HashMap::new());
     let drapes = ROOT + PER_BONE * bones.len();
     let gripping = drapes + PER_DRAPE * draped.len();
     let raising = gripping + PER_GRIP * grips.len();
+    let telling = raising + PER_RAISED * raised.len();
     for (b, (name, source, pivot)) in bones.into_iter().enumerate() {
         let Some(mut source) = source.filter(|_| shows[b]) else {
             continue;
@@ -257,7 +316,16 @@ fn nodes(id: &str, n: &Node, mut rig: Rig, all: &BTreeMap<NodeId, Node>) -> Node
         if let Some(k) = raised.iter().position(|r| *r == b) {
             arts[0].2 = raising + PER_RAISED * k;
         }
-        for (name, source, scale) in arts {
+        for (name, mut source, scale) in arts {
+            if let Some(k) = on_hand[b] {
+                let told = Told {
+                    under: name.clone(),
+                    told: of(telling + PER_HAND * k, PER_HAND),
+                    clock,
+                    all,
+                };
+                source = told.of(&source, &mut known_hands, &mut out);
+            }
             let mut t = node(
                 "transform",
                 [
@@ -370,6 +438,63 @@ mod tests {
             of("o/over")
         };
         assert_eq!([scale(-60.0), scale(-130.0)], [vec![0.0; 2], vec![1.0; 2]]);
+    }
+
+    #[test]
+    fn a_hand_on_a_loose_wrist_is_told_how_its_arm_goes() {
+        // Its hand is in a group, and has a thing beside it that is no hand.
+        let of = |params: Json, by: &str| {
+            let under = if by == "over" {
+                json!({"a": "h", "b": "ring"})
+            } else {
+                json!({"source": "h"})
+            };
+            let text = json!({"version": 1, "format": {"width": 100, "height": 100, "fps": 30, "duration": 4},
+                "output": "o", "nodes": {"a": {"op": "solid"}, "ring": {"op": "solid"},
+                    "h": {"op": "hand", "params": {"position": [0, -90], "yaw": 90, "limb": "arm"}},
+                    "g": {"op": by, "inputs": under},
+                    "o": {"op": "rig", "params": params, "items": [
+                        {"id": "body", "pivot": [0, 0], "source": "a"},
+                        {"id": "arm", "parent": "body", "pivot": [0, -150], "arm": "near", "source": "a"},
+                        {"id": "fore", "parent": "arm", "pivot": [0, -120], "tip": [0, -90], "source": "a"},
+                        {"id": "hand", "parent": "fore", "pivot": [0, -90], "tip": [0, -80], "source": "g"},
+                        {"id": "thumb", "parent": "hand", "pivot": [0, -90], "source": "h"},
+                        {"id": "kept", "parent": "fore", "pivot": [0, -90], "source": "g"}]}}});
+            let (d, problems) = expand(&Document::from_json(&text.to_string()).unwrap());
+            assert!(problems.is_empty(), "{problems:?}");
+            d
+        };
+        let up = json!({"keys": [[0.5, 0], [1, -40]]});
+        let d = of(json!({"wrist_near": 1, "turn_arm": &up}), "over");
+        let drawn = d.reachable_topo_order().unwrap();
+        let is = |id: &str| drawn.iter().any(|n| n == id);
+        // What is on the hand is a copy that is told; its other art is as it was.
+        assert!(
+            is("o/hand/g") && is("o/hand/h") && is("o/thumb/h") && is("ring"),
+            "{drawn:?}"
+        );
+        assert!(!is("o/hand/ring") && !is("o/hand/a") && is("g") && is("h"), "{drawn:?}");
+        // How its forearm goes on, and how far it is behind: at rest, and on its way.
+        let told = |t: f64| d.nodes["o/hand/h"].params[crate::hand::TOLD].eval(t).unwrap();
+        let (rest, goes) = (told(0.2), told(0.7));
+        assert!(
+            (0..4).all(|k| (rest[k] - [0.0, 1.0, 0.0, 0.0][k]).abs() < 1e-9),
+            "{rest:?}"
+        );
+        assert!(goes[0] < -5.0 && goes[2].hypot(goes[3]) > 0.05, "{goes:?}");
+        assert!(!d.nodes["h"].params.contains_key(crate::hand::TOLD));
+        // (Of the limbs it was of.)
+        let copy_of = &d.nodes["o/hand/h"].params[crate::light::COPY_OF];
+        assert_eq!(copy_of, &Param::Text("o/hand/".into()));
+        // Not without the setting, nor one that something else has turned.
+        let still = [
+            of(json!({"turn_arm": &up}), "over"),
+            of(json!({"wrist_far": 1, "turn_arm": &up}), "over"),
+            of(json!({"wrist_near": 1, "turn_arm": &up}), "transform"),
+        ];
+        for d in still {
+            assert!(!d.nodes.contains_key("o/hand/h"), "{:?}", d.nodes.keys());
+        }
     }
 
     #[test]

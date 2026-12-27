@@ -118,9 +118,9 @@ pub(super) const OPS: &[OpSchema] = &[
             ),
             (
                 "elbows",
-                "enum(back|free)",
+                "enum(back|free|loose)",
                 "back",
-                "back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other",
+                "back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other; loose: as free, and one stays behind a hand that is close below its shoulder, at the chest or in a lap, where a free one goes from one side to the other at once; people: loose",
             ),
             (
                 "elbow_near",
@@ -129,6 +129,13 @@ pub(super) const OPS: &[OpSchema] = &[
                 "the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it",
             ),
             ("elbow_far", "number", "by `elbows`", "the same of the far arm"),
+            (
+                "wrist_near",
+                "number",
+                "",
+                "0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends; people: 1",
+            ),
+            ("wrist_far", "number", "", "the same of the far arm"),
             (
                 "tilt_near",
                 "number",

@@ -383,6 +383,8 @@ impl Rig {
             "layer",
             "elbow_near",
             "elbow_far",
+            "wrist_near",
+            "wrist_far",
         ];
         let reaches = |k: &str| {
             let of = |p: &str| {
@@ -1074,6 +1076,7 @@ impl Rig {
             side: (bottom - top).sin().signum() * bend.signum(),
             looks: [upper_looks, lower_looks],
             ends: [u, l],
+            hand: 1.0,
         }
     }
 

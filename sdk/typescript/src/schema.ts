@@ -2984,8 +2984,8 @@ export interface RigParams {
   elbow_far?: Param<number>;
   /** the side of the near arm its elbow is on: 1 as it is drawn, 0 toward us, -1 the other; animate it. Default: by `elbows`. */
   elbow_near?: Param<number>;
-  /** back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other. Default: back. */
-  elbows?: Param<"back" | "free">;
+  /** back: they bend one way, as drawn; free: to the side that suits where the hand is (they hang below an arm held out ahead or behind), and come round toward us from one to the other; loose: as free, and one stays behind a hand that is close below its shoulder, at the chest or in a lap, where a free one goes from one side to the other at once; people: loose. Default: back. */
+  elbows?: Param<"back" | "free" | "loose">;
   /** it faces left (one that walks to a place faces the way it goes; with no `flip` one that sits on a seat with a back faces away from that). Default: false. */
   flip?: Param<boolean>;
   /** how its legs step as it travels (`{do: walk, to: house}` needs neither): as fast as `travel` goes and its legs are long, as people and animals do (its steps, arm swing, rise and fall, lean); idle: feet stay where they stand; none: legs are joints like any others. Default: none. */
@@ -3032,6 +3032,10 @@ export interface RigParams {
   travel?: Param<number>;
   /** how it is drawn: from the side, facing right; from the front; or from behind (its feet around (0, 0), a leg and an arm to each side). From the front it walks toward us, down the picture, and gets bigger; from behind it walks away (`{do: walk, to: [900, 1000], at: 4}`; or `gait: walk` and `position` and `scale` keyed). It sits, kneels, squats, leans, takes, holds and brings things as one from the side does; it doesn't lie down or turn round. A seat is drawn after one seen from behind, what it takes from the ground after one seen from the front. Default: side. */
   view?: Param<"side" | "front" | "behind">;
+  /** the same of the far arm */
+  wrist_far?: Param<number>;
+  /** 0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends; people: 1 */
+  wrist_near?: Param<number>;
   /** Keys matching `^grip_.+$`: grip_<bone>: 1 shows its `with`, 0 its own art; by itself while something is stuck to it. Default: by itself. */
   [key: `grip_${string}`]: Param<number>;
   /** Keys matching `^long_.+$`: long_<bone>: how long it looks, of its length: less for one that points toward us or away (an arm held out to us: .5); a pose may say it too. Default: 1. */
