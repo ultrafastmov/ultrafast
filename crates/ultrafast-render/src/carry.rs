@@ -684,8 +684,26 @@ impl Renderer {
                 let spread = Spread::of(pn, doc, when(1), radius.unwrap_or(8.0));
                 let more = spread.reach() * d;
                 let b = [b[0] - more, b[1] - more, b[2] + more, b[3] + more];
+                // A scene is cut at the frame before it is blurred (reach.rs).
+                // That edge stays put even when everything in the scene moves.
+                // A single vector layer is drawn past the frame for the blur.
+                let cut = || {
+                    let Some(TexSource::Group(s)) = gr.textures.first() else {
+                        return false;
+                    };
+                    let source = &plan.groups[*s];
+                    match source.kind {
+                        GroupKind::Canvas => source
+                            .canvas
+                            .as_ref()
+                            .is_some_and(|c| !canvas::alone(&doc.nodes[&plan.nodes[c.node].id])),
+                        GroupKind::Fused | GroupKind::Stack => true,
+                        _ => false,
+                    }
+                };
                 let goes = match from {
                     _ if moving[gr.root] => Motion::Own,
+                    Motion::As(..) if pn.under.is_empty() && clip(b, whole) != b && cut() => Motion::Own,
                     // (It spreads as what it was pushed under does; or all
                     // around the same, however that is turned.)
                     Motion::As(m, _) if pn.under.is_empty() && !m.iter().all(turns) => Motion::Own,

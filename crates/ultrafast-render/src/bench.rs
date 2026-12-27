@@ -4,6 +4,8 @@ use super::*;
 
 /// Bytes a [`Bench`] has at first where more than one may work in it.
 const LEAST: usize = 4 << 20;
+/// One of so many bytes or more goes before a larger one takes its place.
+const LARGE: usize = 128 << 20;
 
 /// A buffer that runs work in, each in a place of its own: those that don't
 /// need each other run side by side then. When it is full its places are given
@@ -40,8 +42,13 @@ impl Bench {
         let has = self.buf.as_ref().map_or(0, |b| b.len());
         let anew = self.frame != frame;
         if all + if anew { 0 } else { self.used } > has && has < most.max(all) {
-            // (The old one goes first: both at once may not fit.)
+            // (The old one goes first: both at once may not fit. The frames before
+            // this one that the GPU still draws hold it too: they are waited for,
+            // if this one hasn't used it as well.)
             self.buf = None;
+            if anew && has >= LARGE {
+                device.reclaim();
+            }
             // With some to spare, in no more than a kernel can read.
             let spare = (all + all / 4).min(device.max_buffer() as usize).max(all);
             let more = (has * 2).max(all * 2).max(LEAST).min(most).max(spare);

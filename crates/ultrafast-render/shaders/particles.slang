@@ -3,7 +3,7 @@
 // can be rendered in any order).
 //
 // Draw ABI: P params, V particles (12 floats each), T0 sprite, S sampler.
-// Params: [4..6] region origin (frame px), [6..8] target size (texels),
+// Params: [1] frame px per texel, [4..6] region origin, [6..8] target size (frame px),
 // [8] shutter span in seconds under motion blur (0: none), then three affine
 // maps from the particles' space to frame px, (x, y) -> (a x + c y + e,
 // b x + d y + f) as a b c d e f: [9] at the frame's time, [15] as the shutter
@@ -68,7 +68,7 @@ POut vs_particle(uint vid: SV_VertexID) {
     // The quad: the shape's own when still; its path's when moving (aligned
     // with the motion, as long as the path plus the shape's reach). One
     // texel and more around it, in the shape's own px.
-    float around = 1.0 / zoom;
+    float around = max(1.0, P[1]) / zoom;
     float2 ax, half2;
     if (len > 0.5) {
         float long = length(path);

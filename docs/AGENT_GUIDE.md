@@ -266,14 +266,14 @@ each side; layers read directly by a shader node, `corner_pin`, `wave`,
 composite first when only the frame matters. A layer faded out entirely
 (opacity 0) is not drawn and takes nothing.
 
-Before a long export, `ultrafast estimate film.json --size 4k --memory` finds
-the heaviest frame (every shot is looked at), names the layers holding most on
-it, and says what a worker takes there: at its most, as the export's "peak GPU
-memory" will say (the frames in flight, and what it keeps from earlier frames
-while there is room), and keeping nothing for later frames, which is what is
-left when the GPU runs short. It says how many workers fit in what is free
-now: `--workers N` needs N times what one takes keeping nothing, and workers
-share a third of the GPU for what they keep.
+Before a long export, `ultrafast estimate film.json --size 4k --memory` samples
+the film and looks more closely around the heaviest frames it finds. It tries
+to cover each shot within the sample budget. A brief peak can be missed.
+It lists the largest layers and estimates how much GPU memory one worker
+needs with frames in flight and earlier frames cached, and how much it needs
+when it keeps nothing for later frames. The latter determines how many
+workers fit in the memory available now. Workers share a third of the GPU
+for what they keep.
 
 An export's workers draw different parts of the film side by side, up to eight
 of them (one for every two threads of the processor): one alone leaves the GPU

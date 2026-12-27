@@ -35,14 +35,14 @@ use painter::Painter;
 use super::*;
 use crate::bench::Place;
 use crate::carry::Three;
-use cuts::Cut;
+use cuts::{Cut, Patch};
 use kernels::Kernels as KernelCache;
 use kurbo::BezPath;
 use ops::Form;
 use std::cell::LazyCell;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use ultrafast_gpu::{GpuError, Kernel};
 use ultrafast_graph::changes::{Changes, Meanwhile};
 use ultrafast_graph::{Flat, Node, Nums, Param, Timing};
@@ -349,6 +349,8 @@ pub(crate) struct Outline {
     /// What is known of it, if it changes in nothing but how it hangs.
     hangs: Option<geom::Hanging>,
     stroked: bool,
+    /// Its line, if there is a lot of that: see [`Outline::large`].
+    large: OnceLock<Option<geom::Large>>,
     kept: Mutex<Kept>,
 }
 
@@ -357,13 +359,13 @@ struct Kept {
     /// Its paths last made, of those with curves: which it is, for which half
     /// octave of sizes.
     paths: Vec<(u64, i32, Arc<BezPath>)>,
-    /// Cuts of it: which it is, for which sizes, and as how manieth it was asked
-    /// for last.
-    cuts: HashMap<(u64, Sizes), (u64, Arc<Cut>)>,
+    /// Cuts of it: which it is, for which sizes, where it is seen if it is cut only
+    /// there, and as how manieth it was asked for last.
+    cuts: HashMap<(u64, Sizes, Option<Patch>), (u64, Arc<Cut>)>,
     asked: u64,
     /// How it last changed while the shutter was open: which it was at its
-    /// start, its middle and end, for which level.
-    bent: Vec<(([u64; 3], i32), Arc<Bent>)>,
+    /// start, its middle and end, for which level, and where it is seen.
+    bent: Vec<(([u64; 3], i32, Option<Patch>), Arc<Bent>)>,
 }
 
 /// The sizes that one cut of an outline is for.
@@ -923,7 +925,7 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             n.inputs.values().for_each(|s| start(index[s.as_str()], &mut tops));
         }
     }
-    share(&mut tops, &all, |i| match parts[i] {
+    let inside = |i: usize| match parts[i] {
         p if leaf(p) => None,
         // (Under another transform or light it is another picture.)
         Part::Move | Part::Light => None,
@@ -931,7 +933,30 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             let (below, front) = below_and_front(nodes[i], p);
             Some((index[below], front.map(|f| index[f])))
         }
-    });
+    };
+    // How long (seconds) a node shows what it makes, and the longest that one does
+    // which needs a canvas as a picture.
+    let on = LazyCell::new(|| pushdown::on_screen(&flat.doc, &flat.chains));
+    let long = |i: usize| {
+        let open = flat
+            .chains
+            .get(&order[i])
+            .map_or(pushdown::ALWAYS, |c| pushdown::window(c));
+        let film = (open.0.max(0.0), open.1.min(fmt.duration));
+        let all = on.get(&order[i]).map(|all| pushdown::within(all, film));
+        all.into_iter().flatten().map(|(a, b)| b - a).sum::<f64>()
+    };
+    let needed = |top: usize| {
+        let reads = |i: &usize| {
+            let picture = matches!(parts[*i], Part::No | Part::Pin);
+            picture && nodes[*i].inputs.values().any(|s| *s == order[top])
+        };
+        (0..order.len()).filter(reads).map(long).fold(0.0, f64::max)
+    };
+    // (One that is blurred for a moment is no picture for all of the film.)
+    let shared = share(&mut tops, &all, inside, |top, scene| 2.0 * needed(top) >= long(scene));
+    let mut apart = vec![false; order.len()];
+    shared.into_iter().for_each(|i| apart[i] = true);
     if tops.is_empty() {
         return Vec::new();
     }
@@ -951,6 +976,8 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
             texts: &texts,
             sizes: &all,
             holds: &holds,
+            apart: &apart,
+            top: t,
             canvas: Canvas {
                 inputs: Vec::new(),
                 steps: Vec::with_capacity(all[t].steps),
@@ -1031,8 +1058,15 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
         made.push(canvas);
     }
     stamped(&plan, &parts, &mut made);
-    for (id, n, clock) in plan.added {
-        match clock.and_then(|c| flat.chains.get(&c).cloned()) {
+    // (Whose clock each has is asked before any is put in: a scene that is a canvas
+    // now has none any more, and others are placed as it was.)
+    let clocks: Vec<Option<Vec<Timing>>> = plan
+        .added
+        .iter()
+        .map(|(_, _, clock)| flat.chains.get(clock.as_ref()?).cloned())
+        .collect();
+    for ((id, n, _), clock) in plan.added.into_iter().zip(clocks) {
+        match clock {
             Some(c) => flat.chains.insert(id.clone(), c),
             None => flat.chains.remove(&id),
         };
@@ -1113,9 +1147,18 @@ fn stamped(plan: &Making, parts: &[Part], made: &mut [Canvas]) {
 
 /// Where several canvases show the same scene and each only finishes it in a
 /// way of its own (one its glow, one all of it), the scene becomes the canvas:
-/// it is drawn once, and what finishes it stays in the document. `inside`: what
-/// a node is made of, if that is on the frame just where the node is.
-fn share(tops: &mut Vec<usize>, all: &[Size], inside: impl Fn(usize) -> Option<(usize, Option<usize>)>) {
+/// it is drawn once, and what finishes it stays in the document. So does one
+/// that some canvas shows with more (a film its shots, and captions over them;
+/// and each shot has a glow): that one shows its picture. Returns the scenes
+/// that others show so. `inside`: what a node is made of, if that is on the
+/// frame just where the node is. `mostly`: whether the first of two is needed as
+/// a picture for most of the time that the second shows.
+fn share(
+    tops: &mut Vec<usize>,
+    all: &[Size],
+    inside: impl Fn(usize) -> Option<(usize, Option<usize>)>,
+    mostly: impl Fn(usize, usize) -> bool,
+) -> Vec<usize> {
     // From a canvas down to where its paths part, past what neither has paths
     // nor moves.
     let down = |top: usize| {
@@ -1133,19 +1176,43 @@ fn share(tops: &mut Vec<usize>, all: &[Size], inside: impl Fn(usize) -> Option<(
         }
         way
     };
+    let once = |tops: &mut Vec<usize>| {
+        let mut seen = std::collections::HashSet::new();
+        tops.retain(|t| seen.insert(*t));
+    };
     let ways: Vec<Vec<usize>> = tops.iter().map(|&t| down(t)).collect();
     let mut met: HashMap<usize, usize> = HashMap::new();
     for i in ways.iter().flatten() {
         *met.entry(*i).or_default() += 1;
     }
     let of = |way: &Vec<usize>| way.iter().copied().find(|i| met[i] > 1 && all[*i].steps > SMALL);
-    let shown: Vec<usize> = ways.iter().map(|w| of(w).unwrap_or(w[0])).collect();
-    tops.clear();
-    for t in shown {
-        if !tops.contains(&t) {
-            tops.push(t);
+    *tops = ways.iter().map(|w| of(w).unwrap_or(w[0])).collect();
+    once(tops);
+    // How many canvases each node would be drawn on.
+    let (mut on, mut last) = (vec![0u32; all.len()], vec![usize::MAX; all.len()]);
+    for &t in tops.iter() {
+        let mut todo = vec![t];
+        while let Some(i) = todo.pop() {
+            if std::mem::replace(&mut last[i], t) != t {
+                on[i] += 1;
+                todo.extend(
+                    inside(i)
+                        .into_iter()
+                        .flat_map(|(below, front)| front.into_iter().chain([below])),
+                );
+            }
         }
     }
+    let mut shared = Vec::new();
+    for t in tops.iter_mut() {
+        let scene = down(*t).into_iter().find(|&i| on[i] > 1 && all[i].steps > SMALL);
+        if let Some(i) = scene.filter(|&i| mostly(*t, i)) {
+            shared.push(i);
+            *t = i;
+        }
+    }
+    once(tops);
+    shared
 }
 
 /// What a node comes to on a canvas.
@@ -1337,6 +1404,10 @@ struct Maker<'a> {
     sizes: &'a [Size],
     /// How many paths a light over a node falls on.
     holds: &'a [usize],
+    /// The scenes that are canvases of their own: see [`share`].
+    apart: &'a [bool],
+    /// The node the canvas starts at.
+    top: usize,
     canvas: Canvas,
     number: usize,
     /// Clocks by their contents.
@@ -1515,12 +1586,22 @@ impl Maker<'_> {
         })
     }
 
+    /// How node `i` takes part, reached by `way`. (What another canvas draws as it
+    /// is here is a picture.)
+    fn part(&self, i: usize, way: usize, lit: bool) -> Part {
+        let as_it_is = i != self.top && (self.root, way, lit) == (0, 0, false);
+        match self.apart[i] && as_it_is {
+            true => Part::No,
+            false => self.parts[i],
+        }
+    }
+
     /// The steps of node `i`, reached by `way`. `lit`: a light shines on it.
     fn emit(&mut self, i: usize, way: usize, lit: bool) {
         // Down through the backgrounds: there can be thousands.
         let mut above: Vec<usize> = Vec::new();
         let mut at = i;
-        while matches!(self.parts[at], Part::Over | Part::Blend(_)) {
+        while matches!(self.part(at, way, lit), Part::Over | Part::Blend(_)) {
             above.push(at);
             at = self.index[self.nodes[at].inputs["bg"].as_str()];
         }
@@ -1533,7 +1614,7 @@ impl Maker<'_> {
             let fg = self.index[self.nodes[o].inputs["fg"].as_str()];
             self.emit(fg, way, lit);
             let end = self.canvas.steps.len() as u32;
-            let apart = self.sizes[fg].blends;
+            let apart = self.sizes[fg].blends && self.part(fg, way, lit) != Part::No;
             self.canvas.steps[start] = match self.parts[o] {
                 Part::Blend(how) => Step::Blend { clock, fade, how, end },
                 _ => Step::Layer {
@@ -1549,7 +1630,7 @@ impl Maker<'_> {
     /// The steps of a node that is no layer over another.
     fn base(&mut self, i: usize, way: usize, lit: bool) {
         let n = self.nodes[i];
-        let p = self.parts[i];
+        let p = self.part(i, way, lit);
         let start = self.canvas.steps.len();
         match p {
             Part::Over | Part::Blend(_) => unreachable!("taken apart"),
@@ -1880,6 +1961,7 @@ impl Maker<'_> {
                     still: true,
                     hangs: None,
                     stroked: false,
+                    large: OnceLock::new(),
                     kept: Default::default(),
                 }),
                 place: place.clone(),
@@ -2006,20 +2088,7 @@ static OUTLINES: Mutex<Option<HashMap<u64, std::sync::Weak<Outline>>>> = Mutex::
 
 /// Params of a path that say nothing of its outline.
 fn paints(k: &str) -> bool {
-    matches!(
-        k,
-        "color"
-            | "opacity"
-            | "fill_rule"
-            | "toon"
-            | "tones"
-            | "tones_in"
-            | "warm_shade"
-            | "lit_width"
-            | "shade_width"
-            | "limb"
-            | light::COPY_OF
-    ) || k.starts_with("texture")
+    geom::paints(k) || k == light::COPY_OF
 }
 
 /// Params that place a path rather than outline it.
@@ -2045,6 +2114,7 @@ fn outline(n: &Arc<Node>) -> Arc<Outline> {
             still,
             hangs: geom::Hanging::of(n),
             stroked: n.params.contains_key("stroke"),
+            large: OnceLock::new(),
             kept: Default::default(),
         })
     };
@@ -2176,6 +2246,84 @@ mod tests {
         }
     }
 
+    /// Which scenes are canvases of their own in a film of two shots of many shapes
+    /// each, `a` for 2 s and `b` for 1 s: of the nodes `finish` adds, `a_shot` and
+    /// `b_shot` are what the film shows of them, and `words` lies over it. How many
+    /// shapes of `a` each canvas has, how many of `b`, and how many pictures it shows.
+    fn film(finish: serde_json::Value) -> Vec<[usize; 3]> {
+        let mut nodes = json!({"wall": {"op": "solid", "params": {"color": "#806040"}}});
+        for shot in ["a", "b"] {
+            let mut below = "wall".to_string();
+            for i in 0..FEWEST {
+                let [shape, over] = ["shape", "over"].map(|k| format!("{shot}_{k}{i}"));
+                nodes[&shape] = json!({"op": "path", "params": {"d": format!("M{i} 0h9v{}z", 5 + i)}});
+                nodes[&over] = json!({"op": "over", "inputs": {"fg": shape, "bg": below}});
+                below = over;
+            }
+            nodes[shot] = json!({"op": "group", "inputs": {"source": below}});
+        }
+        nodes["film"] = json!({"op": "sequence",
+            "items": [{"source": "a_shot", "duration": 2}, {"source": "b_shot", "duration": 1}]});
+        for (name, node) in finish.as_object().unwrap() {
+            nodes[name] = node.clone();
+        }
+        let out = if nodes.get("words").is_some() { "words" } else { "film" };
+        let doc = json!({"version": 1, "output": out, "nodes": nodes,
+            "format": {"width": 320, "height": 180, "fps": 30, "duration": 3, "motion_blur": {"samples": 4, "shutter": 0.5}}});
+        let doc = Document::from_json(&doc.to_string()).unwrap();
+        let mut flat = crate::builtins::with_builtins(&doc).flatten().unwrap();
+        let of = |c: &Arc<Canvas>| {
+            let from = |shot: &str| c.shapes.iter().filter(|s| s.id.as_str().contains(shot)).count();
+            [from("/a_shape"), from("/b_shape"), c.inputs.len()]
+        };
+        let all = take(&mut flat, &mut geom::Fonts::new(), Path::new("."));
+        let mut all: Vec<_> = all.iter().map(of).collect();
+        all.sort();
+        all
+    }
+
+    /// A film whose shots have a glow each: a shot is drawn once, for its glow and for
+    /// the film.
+    #[test]
+    fn a_shot_and_its_glow_are_drawn_once() {
+        let whole = FEWEST;
+        let bloom = |shot: &str| json!({"op": "bloom", "inputs": {"source": shot}, "params": {"radius": 9}});
+        let as_it_is = |shot: &str| json!({"op": "adjust", "inputs": {"source": shot}, "params": {"contrast": 1.1}});
+        let word = json!({"op": "path", "params": {"d": "M9 9h40v9z"}, "timing": {"in": 0.5, "out": 1.5}});
+        let words = json!({"op": "over", "inputs": {"fg": "word", "bg": "film"}});
+        let both = |a: serde_json::Value, b: serde_json::Value| json!({"a_shot": a, "b_shot": b});
+        // With nothing over them, and with words.
+        let glows = both(bloom("a"), bloom("b"));
+        let mut worded = glows.clone();
+        worded["word"] = word;
+        worded["words"] = words;
+        for nodes in [glows, worded] {
+            let all = film(nodes);
+            let shots: Vec<_> = all.iter().filter(|c| c[0] + c[1] > 0).collect();
+            assert_eq!(shots, [&[0, whole, 0], &[whole, 0, 0]], "{all:?}");
+        }
+        // One without a glow is drawn where it is seen.
+        let one = film(both(bloom("a"), as_it_is("b")));
+        let shapes: Vec<_> = one.iter().map(|c| [c[0], c[1]]).collect();
+        assert_eq!(shapes, [[0, whole], [whole, 0]], "{one:?}");
+        // So is one that is blurred for a moment: it is a picture only then.
+        let mut moment = both(
+            json!({"op": "over", "inputs": {"fg": "a_soft", "bg": "a"}}),
+            as_it_is("b"),
+        );
+        moment["a_soft"] = json!({"op": "blur", "inputs": {"source": "a"}, "params": {"radius": 4},
+            "timing": {"in": 0.5, "out": 0.6}});
+        let moment = film(moment);
+        assert!(moment.iter().any(|c| c[..2] == [whole, whole]), "{moment:?}");
+        // And one that lies there smaller than its glow does: that is another picture.
+        let mut small = both(bloom("a"), as_it_is("b"));
+        small["a_shot"] = json!({"op": "over", "inputs": {"fg": "a_small", "bg": "a_glow"}});
+        small["a_small"] = json!({"op": "transform", "inputs": {"source": "a"}, "params": {"scale": 0.5}});
+        small["a_glow"] = bloom("a");
+        let small = film(small);
+        assert!(small.iter().any(|c| c[..2] == [whole, whole]), "{small:?}");
+    }
+
     /// What is known of an outline that was cut for one size is what it is cut
     /// into for another.
     #[test]
@@ -2203,11 +2351,11 @@ mod tests {
             let id = NodeId::from(name);
             let (known, levels) = (outline(&n), [0, 7, 64, 200, 500, 300, 1]);
             for level in levels {
-                let is = known.bent(keys, level, t, &fmt, &id).unwrap();
-                let alone = outline(&n).bent(keys, level, t, &fmt, &id).unwrap();
+                let is = known.bent(keys, level, t, &fmt, &id, None).unwrap();
+                let alone = outline(&n).bent(keys, level, t, &fmt, &id, None).unwrap();
                 assert_eq!((is.alike, is.goes), (alone.alike, alone.goes), "{name} at {level}");
                 for (a, b) in is.cuts.iter().zip(&alone.cuts) {
-                    let of = |c: &cuts::Cut| format!("{:?} {:?} {}", c.lines, c.size, c.turned);
+                    let of = |c: &cuts::Cut| format!("{:?} {:?} {}", c.lines, c.size(), c.turned);
                     assert_eq!(of(a), of(b), "{name} at {level}");
                 }
             }
@@ -2229,7 +2377,7 @@ mod tests {
         assert!(of.still && Arc::strong_count(&of) == 1);
         let fmt: ultrafast_graph::Format =
             serde_json::from_value(json!({"width": 320, "height": 180, "fps": 30, "duration": 1})).unwrap();
-        let cut = |level: i32| of.cut(0, level, 0.0, &fmt, &NodeId::from("one")).unwrap();
+        let cut = |level: i32| of.cut(0, level, 0.0, &fmt, &NodeId::from("one"), None).unwrap();
         let sizes = || of.kept.lock().unwrap().cuts.len();
         let crowd = vec![of.clone(); 60];
         let frame = |f: i32| (0..60).map(|k| cut(60 * f + k).id).collect::<Vec<u64>>();
@@ -2257,7 +2405,7 @@ mod tests {
         // One without curves has one cut for them all.
         let n = json!({"op": "path", "params": {"d": "M0 0L50 91.75L100 3Z"}});
         let flat = outline(&Arc::new(serde_json::from_value::<Node>(n).unwrap()));
-        let ids = [0, 90, 400].map(|l| flat.cut(0, l, 0.0, &fmt, &NodeId::from("flat")).unwrap().id);
+        let ids = [0, 90, 400].map(|l| flat.cut(0, l, 0.0, &fmt, &NodeId::from("flat"), None).unwrap().id);
         assert!(ids[0] == ids[1] && ids[1] == ids[2] && flat.kept.lock().unwrap().cuts.len() == 1);
     }
 

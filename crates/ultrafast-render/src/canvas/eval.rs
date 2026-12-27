@@ -236,8 +236,10 @@ struct Thing {
     /// end, and which outline it has then.
     at: [ops::Affine; 3],
     keys: [u64; 3],
-    /// Which lines it is drawn with: a size's.
+    /// Which lines it is drawn with: a size's, and where it is seen if no others are
+    /// cut ([`Look::view`]).
     level: i32,
+    view: Option<Patch>,
     cut: Option<Arc<Cut>>,
     /// Its lines at the shutter's start and end, when it goes straight from
     /// the ones to the others.
@@ -247,6 +249,31 @@ struct Thing {
     far: Option<[f64; 2]>,
     /// How it is blurred.
     soft: Option<Softly>,
+}
+
+impl Thing {
+    /// Is drawn with these.
+    fn take(&mut self, lines: Lines) {
+        let b = match lines {
+            Lines::One(c) => {
+                self.cut = Some(c);
+                return;
+            }
+            Lines::Bent(b) => b,
+        };
+        let [start, mid, end] = &b.cuts;
+        let straight = b
+            .goes
+            .is_some_and(|[_, off]| off * cuts::level_scale(self.level) <= BENDS);
+        self.far = b.goes;
+        if b.alike && straight {
+            self.ends = Some([start.clone(), end.clone()]);
+        }
+        // (A line that is drawn from some instant of the shutter on is nothing yet at
+        // the frame's time.)
+        let some = [mid, end, start].into_iter().find(|c| !c.lines.lines.is_empty());
+        self.cut = Some(some.unwrap_or(mid).clone());
+    }
 }
 
 /// The picture of its own a blurred shape is drawn into.
@@ -705,6 +732,26 @@ impl Look {
         self.shown().any(|x| x.each && of(x) == Some(k))
     }
 
+    /// Whether all of it that moves, and its pictures `over`, lies over its
+    /// pictures `under`.
+    pub fn lies_over(&self, over: &[usize], under: &[usize]) -> bool {
+        let among = |x: &Thing, of: &[usize]| self.shows(x).is_some_and(|k| of.contains(&(k as usize)));
+        // The scope those below are in so far, and whether anything was over them.
+        let (mut below, mut above) = (None, false);
+        self.shown().all(|x| {
+            if among(x, under) {
+                below = Some(below.map_or(x.scope, |s| self.both(s, x.scope)));
+                return !above && !x.each;
+            }
+            if !x.each && !among(x, over) {
+                return true;
+            }
+            above = true;
+            // (Two that are joined by a function of both don't lie over one another.)
+            below.is_some_and(|s| self.scopes[self.both(s, x.scope) as usize].kind & 127 != paint::BOTH)
+        })
+    }
+
     fn shown(&self) -> impl Iterator<Item = &Thing> {
         self.things.iter().filter(|x| !x.gone)
     }
@@ -1017,14 +1064,7 @@ impl Look {
         let sh = &self.lights[x.light as usize];
         let node = &self.canvas.ops[sh.op as usize].node;
         let t = self.local(sh.clock, self.at[1]);
-        let num = |k: &str, d: f64| light::num(node, k, t, d);
-        let base = [num("lit_width", LIT_WIDTH), num("shade_width", SHADE_WIDTH)];
-        let own = |k: usize| {
-            let own = s.lit.as_deref().and_then(|o| o.widths[k].as_ref());
-            own.map(|w| w.at(self.local(s.clock, self.at[1]))[0])
-        };
-        let width = [0, 1].map(|k| own(k).unwrap_or(base[k]).max(0.0));
-        let width = width[0].max(width[1]) * scale_of(&x.at[1]);
+        let width = self.light_width(x, s, &x.at[1], self.at[1]);
         let to = &self.ways[sh.way as usize].at;
         let place = self.shines_from(node, t);
         let b = cuts::bounds_of(c, &x.at[1]);
@@ -1051,6 +1091,24 @@ impl Look {
             (u - mid.0).hypot(v - mid.1)
         };
         carry::pieces(off(0).max(off(2)), gone(0).max(gone(2)))
+    }
+
+    /// How far in (texels) the light on a thing goes, or its shade, where `at` puts
+    /// it at the instant `t`: as far as shape `s` says, or its light.
+    fn light_width(&self, x: &Thing, s: &Shape, at: &ops::Affine, t: f64) -> f64 {
+        if x.light == UNLIT {
+            return 0.0;
+        }
+        let sh = &self.lights[x.light as usize];
+        let node = &self.canvas.ops[sh.op as usize].node;
+        let on = self.local(sh.clock, self.at[1]);
+        let own = |k: usize| s.lit.as_deref().and_then(|o| o.widths[k].as_ref());
+        let width = |k: usize, name: &str, most: f64| match own(k) {
+            Some(w) => w.at(self.local(s.clock, t))[0],
+            None => light::num(node, name, on, most),
+        };
+        let all = [width(0, "lit_width", LIT_WIDTH), width(1, "shade_width", SHADE_WIDTH)];
+        all.into_iter().fold(0.0, f64::max) * scale_of(at)
     }
 
     /// Where a point light is, or which way another shines (its own space).
@@ -1567,6 +1625,7 @@ impl Walk<'_> {
             at: [ops::Affine::IDENTITY; 3],
             keys: [0; 3],
             level: 0,
+            view: None,
             cut: None,
             ends: None,
             far: None,
@@ -1790,13 +1849,23 @@ impl Outline {
         }
     }
 
+    /// Its line (of a stroke, what that goes along), if that is always the same and
+    /// there is a lot of it.
+    fn large(&self, fmt: &ultrafast_graph::Format, shape: &NodeId) -> Option<&geom::Large> {
+        let find = || match &self.glyphs {
+            Some(glyphs) => geom::Large::new(glyphs.clone()),
+            None => geom::Large::of(shape, &self.node, fmt),
+        };
+        self.large.get_or_init(find).as_ref()
+    }
+
     /// The lines of its outline `key` for a size, if they are kept.
-    fn known(&self, key: u64, level: i32) -> Option<Arc<Cut>> {
+    fn known(&self, key: u64, level: i32, view: Option<Patch>) -> Option<Arc<Cut>> {
         let mut kept = self.kept.lock().unwrap();
         let Kept { cuts, asked, .. } = &mut *kept;
         // (One without curves is the same at every level.)
-        let (at, cut) = match cuts.get_mut(&(key, Sizes::One(level))) {
-            None => cuts.get_mut(&(key, Sizes::Any(self.strike(level))))?,
+        let (at, cut) = match cuts.get_mut(&(key, Sizes::One(level), view)) {
+            None => cuts.get_mut(&(key, Sizes::Any(self.strike(level)), view))?,
             Some(made) => made,
         };
         *asked += 1;
@@ -1805,7 +1874,7 @@ impl Outline {
     }
 
     /// The lines of its outline `key` (0: the only one), at its time `t`, for
-    /// a size.
+    /// a size; with a `view` only as they are seen there.
     pub(super) fn cut(
         self: &Arc<Self>,
         key: u64,
@@ -1813,19 +1882,27 @@ impl Outline {
         t: f64,
         fmt: &ultrafast_graph::Format,
         shape: &NodeId,
+        view: Option<Patch>,
     ) -> Result<Arc<Cut>, RenderError> {
-        if let Some(c) = self.known(key, level) {
+        if let Some(c) = self.known(key, level, view) {
             return Ok(c);
         }
-        let path = self.path(key, level, t, fmt, shape)?;
-        let cut = self.lines(&path, level, shape)?;
+        let (cut, path) = match self.stroke([t], level, fmt, shape, view)? {
+            Some([cut]) => (cut, None),
+            None => {
+                let path = self.path(key, level, t, fmt, shape)?;
+                (self.lines(&path, level, shape, view)?, Some(path))
+            }
+        };
         let mut kept = self.kept.lock().unwrap();
         // (It is cut again only if it has curves.)
         let sizes = match cut.lines.straight {
             true => Sizes::Any(self.strike(level)),
             false => {
                 let most = if self.still { 1 } else { PATHS };
-                kept.path((key, self.strike(level), path), most);
+                if let Some(path) = path {
+                    kept.path((key, self.strike(level), path), most);
+                }
                 Sizes::One(level)
             }
         };
@@ -1838,7 +1915,28 @@ impl Outline {
         kept.asked += 1;
         let cut = (kept.asked, cut);
         // (Another may have cut it meanwhile: then all draw with that one.)
-        Ok(kept.cuts.entry((key, sizes)).or_insert(cut).1.clone())
+        Ok(kept.cuts.entry((key, sizes, view)).or_insert(cut).1.clone())
+    }
+
+    /// The lines of a stroke that changes, at its times `t`: the same ones at
+    /// each. None for any other outline, and where it isn't made of the same.
+    fn stroke<const N: usize>(
+        &self,
+        t: [f64; N],
+        level: i32,
+        fmt: &ultrafast_graph::Format,
+        shape: &NodeId,
+        view: Option<Patch>,
+    ) -> Result<Option<[Arc<Cut>; N]>, RenderError> {
+        if self.still || !self.stroked {
+            return Ok(None);
+        }
+        let line = self.large(fmt, shape).map(|l| &l.line);
+        let seen = view.map(|v| v.rect());
+        match geom::stroked(shape, &self.node, fmt, t, level, cuts::EXACT, line, seen) {
+            Err(GeomError::Endless(_)) => Err(RenderError::Endless(shape.clone())),
+            made => Ok(made?.map(|all| all.map(|l| Cut::new(l, false)))),
+        }
     }
 
     /// Its outline `key`, at its time `t`, as a filled path for a size.
@@ -1871,8 +1969,9 @@ impl Outline {
     }
 
     /// The lines of `path`, one of its outlines, for a size.
-    fn lines(&self, path: &BezPath, level: i32, shape: &NodeId) -> Result<Arc<Cut>, RenderError> {
-        let lines = geom::cut(path, cuts::level_scale(level), geom::MOST_EVER, cuts::EXACT);
+    fn lines(&self, path: &BezPath, level: i32, shape: &NodeId, view: Option<Patch>) -> Result<Arc<Cut>, RenderError> {
+        let seen = view.map(|v| v.rect());
+        let lines = geom::cut_for_view(path, cuts::level_scale(level), geom::MOST_EVER, cuts::EXACT, seen);
         match lines.lines.len() >= geom::MOST_EVER {
             true => Err(RenderError::Endless(shape.clone())),
             false => Ok(Cut::new(lines, self.still)),
@@ -1880,45 +1979,52 @@ impl Outline {
     }
 
     /// Its outlines `keys` at the shutter's start, its middle and end, its times
-    /// `t`: of the same lines, if they can be.
+    /// `t`: of the same lines, if they can be. (See [`Outline::cut`].)
     pub(super) fn bent(
-        &self,
+        self: &Arc<Self>,
         keys: [u64; 3],
         level: i32,
         t: Three,
         fmt: &ultrafast_graph::Format,
         shape: &NodeId,
+        view: Option<Patch>,
     ) -> Result<Arc<Bent>, RenderError> {
         // (One without curves is the same at every level.)
-        let made = |((k, at), b): &&(([u64; 3], i32), Arc<Bent>)| {
-            *k == keys && (*at == level || self.strike(*at) == self.strike(level) && b.is_for(level))
+        let is_for = |at: i32, b: &Bent| at == level || self.strike(at) == self.strike(level) && b.is_for(level);
+        let known = |kept: &Kept| {
+            let mut all = kept.bent.iter();
+            let made = all.find(|((k, at, v), b)| *k == keys && *v == view && is_for(*at, b));
+            made.map(|(_, b)| b.clone())
         };
-        if let Some(b) = self.kept.lock().unwrap().bent.iter().find(made) {
-            return Ok(b.1.clone());
+        if let Some(b) = known(&self.kept.lock().unwrap()) {
+            return Ok(b);
         }
-        let of = |k: usize| self.path(keys[k], level, t[k], fmt, shape);
-        let paths = [of(0)?, of(1)?, of(2)?];
-        let alike = geom::cut_alike(
-            paths.each_ref().map(|p| &**p),
-            cuts::level_scale(level),
-            geom::MOST_EVER,
-            cuts::EXACT,
-        );
-        let bent = match alike {
-            Some(lines) => {
-                let cuts = lines.map(|l| Cut::new(l, false));
-                let goes = cuts::goes(&cuts[0], &cuts[1], &cuts[2]);
-                (cuts, goes)
-            }
+        let mut paths = None;
+        let alike = match self.stroke(t, level, fmt, shape, view)? {
+            Some(cuts) => Some(cuts),
+            None if self.stroked && t.iter().any(|t| geom::is_stroked(&self.node, *t)) => None,
             None => {
-                let of = |k: usize| self.lines(&paths[k], level, shape);
-                ([of(0)?, of(1)?, of(2)?], None)
+                let of = |k: usize| self.path(keys[k], level, t[k], fmt, shape);
+                let [a, b, c] = paths.insert([of(0)?, of(1)?, of(2)?]);
+                let lines = geom::cut_alike([a, b, c], cuts::level_scale(level), geom::MOST_EVER, cuts::EXACT);
+                lines.map(|lines| lines.map(|l| Cut::new(l, false)))
             }
         };
+        let goes = alike.as_ref().and_then(|[a, m, b]| cuts::goes(a, m, b));
         let bent = Arc::new(Bent {
-            goes: bent.1.or_else(|| geom::outline_goes(shape, &self.node, fmt, t)),
-            alike: bent.1.is_some(),
-            cuts: bent.0,
+            goes: goes.or_else(|| geom::outline_goes(shape, &self.node, fmt, t)),
+            alike: goes.is_some(),
+            cuts: match (alike, &paths) {
+                (Some(cuts), _) => cuts,
+                (None, Some(paths)) => {
+                    let of = |k: usize| self.lines(&paths[k], level, shape, view);
+                    [of(0)?, of(1)?, of(2)?]
+                }
+                (None, None) => {
+                    let of = |k: usize| self.cut(keys[k], level, t[k], fmt, shape, view);
+                    [of(0)?, of(1)?, of(2)?]
+                }
+            },
         });
         let mut kept = self.kept.lock().unwrap();
         // (What is still drawn with takes no more room for being kept.)
@@ -1928,8 +2034,10 @@ impl Outline {
         {
             kept.bent.remove(k);
         }
-        kept.bent.push(((keys, level), bent.clone()));
-        if bent.cuts.iter().any(|c| !c.lines.straight) {
+        kept.bent.push(((keys, level, view), bent.clone()));
+        if let Some(paths) = paths
+            && bent.cuts.iter().any(|c| !c.lines.straight)
+        {
             let strike = self.strike(level);
             for (key, path) in keys.into_iter().zip(paths) {
                 kept.path((key, strike, path), PATHS);
@@ -2144,21 +2252,24 @@ impl Look {
                 true
             }
         });
+        for k in 0..self.things.len() {
+            self.things[k].view = self.view(&self.things[k]);
+        }
         let look = &*self;
         // Their lines, and those that are not made yet, each once: what is one
         // of them, and all that are it.
         let mut cuts: Vec<Option<Lines>> = vec![None; look.things.len()];
         let mut new: Vec<usize> = Vec::new();
-        let mut same: HashMap<(*const Outline, [u64; 3], i32), usize> = HashMap::new();
+        let mut same: HashMap<(*const Outline, [u64; 3], i32, Option<Patch>), usize> = HashMap::new();
         let mut wait: Vec<(usize, usize)> = Vec::new();
         for (i, x) in look.things.iter().enumerate() {
             let Some(s) = look.outlined(x) else { continue };
             if !x.morphs {
-                cuts[i] = s.outline.known(x.keys[1], x.level).map(Lines::One);
+                cuts[i] = s.outline.known(x.keys[1], x.level, x.view).map(Lines::One);
             }
             if cuts[i].is_none() {
                 let which = same
-                    .entry((Arc::as_ptr(&s.outline), x.keys, x.level))
+                    .entry((Arc::as_ptr(&s.outline), x.keys, x.level, x.view))
                     .or_insert_with(|| {
                         new.push(i);
                         new.len() - 1
@@ -2167,14 +2278,8 @@ impl Look {
             }
         }
         let made = helpers::each_outline(new.len(), |n| -> Result<Lines, RenderError> {
-            let x = &look.things[new[n]];
-            let s = look.outlined(x).expect("an outline");
             ultrafast_gpu::may_go_on()?;
-            let t = look.at.map(|t| look.local(s.clock, t));
-            Ok(match x.morphs {
-                true => Lines::Bent(s.outline.bent(x.keys, x.level, t, &look.fmt, &s.id)?),
-                false => Lines::One(s.outline.cut(x.keys[1], x.level, t[1], &look.fmt, &s.id)?),
-            })
+            look.lines(&look.things[new[n]])
         });
         let made: Vec<Lines> = made.into_iter().collect::<Result<_, _>>()?;
         for (i, n) in wait {
@@ -2182,25 +2287,89 @@ impl Look {
         }
         let nothing = |c: &Option<Arc<Cut>>| c.as_ref().is_some_and(|c| c.lines.lines.is_empty());
         for (x, lines) in self.things.iter_mut().zip(cuts) {
-            match lines {
-                None => {}
-                Some(Lines::One(c)) => x.cut = Some(c),
-                Some(Lines::Bent(b)) => {
-                    let [start, mid, end] = &b.cuts;
-                    let straight = b.goes.is_some_and(|[_, off]| off * cuts::level_scale(x.level) <= BENDS);
-                    x.far = b.goes;
-                    if b.alike && straight {
-                        x.ends = Some([start.clone(), end.clone()]);
-                    }
-                    // (A line that is drawn from some instant of the shutter on
-                    // is nothing yet at the frame's time.)
-                    let some = [mid, end, start].into_iter().find(|c| !c.lines.lines.is_empty());
-                    x.cut = Some(some.unwrap_or(mid).clone());
-                }
+            if let Some(lines) = lines {
+                x.take(lines);
             }
         }
         self.things.retain(|x| !nothing(&x.cut));
         Ok(())
+    }
+
+    /// The lines of a thing's outline.
+    fn lines(&self, x: &Thing) -> Result<Lines, RenderError> {
+        let s = self.outlined(x).expect("an outline");
+        let t = self.at.map(|t| self.local(s.clock, t));
+        Ok(match x.morphs {
+            true => Lines::Bent(s.outline.bent(x.keys, x.level, t, &self.fmt, &s.id, x.view)?),
+            false => Lines::One(s.outline.cut(x.keys[1], x.level, t[1], &self.fmt, &s.id, x.view)?),
+        })
+    }
+
+    /// The part of its outline's space that is seen of a thing while the shutter is
+    /// open, and a little more, when there is a lot of it and most is elsewhere: then
+    /// it is cut only there.
+    fn view(&self, x: &Thing) -> Option<Patch> {
+        /// How much of it (its box) is seen of one that is cut whole.
+        const MOST: f64 = 0.7;
+        let Leaf::Shape(k) = x.what else { return None };
+        let s = &self.canvas.shapes[k as usize];
+        let all = s.outline.large(&self.fmt, &s.id)?.all;
+        // (A picture that is kept is read elsewhere at another frame. How a limb is
+        // lit depends on all of it, and how wide the light on a shape is that
+        // doesn't say.)
+        let says = |o: &Own| o.widths.iter().any(Option::is_some);
+        let whole = x.light != UNLIT && !s.lit.as_deref().is_some_and(says);
+        if whole || x.limb != NONE || self.seen.drawn != self.seen.on {
+            return None;
+        }
+        let [x0, y0, x1, y1] = self.seen.on;
+        let on = |k: usize| {
+            let far = 1.25 * self.light_width(x, s, &x.at[k], self.at[k]) + cuts::MARGIN;
+            self.seen_from(&x.at[k], [far + 0.02 * (x1 - x0), far + 0.02 * (y1 - y0)])
+        };
+        let [a, m, b] = [on(0)?, on(1)?, on(2)?];
+        let mut all_of = ops::union(ops::union(a, m), b);
+        // (Between these it may go a little farther.)
+        for k in 0..4 {
+            let far = (a[k] - m[k]).abs().max((b[k] - m[k]).abs()) / 2.0;
+            all_of[k] += if k < 2 { -far } else { far };
+        }
+        let view = Patch::of(all_of)?;
+        let r = view.rect();
+        let part = |from: f64, to: f64, a: f64, b: f64| match to > from {
+            true => (to.min(b) - from.max(a)).max(0.0) / (to - from),
+            false => 1.0,
+        };
+        let seen = part(all.x0, all.x1, r.x0, r.x1) * part(all.y0, all.y1, r.y0, r.y1);
+        (seen < MOST).then_some(view)
+    }
+
+    /// Where what is seen, and `more` (texels) around that, is in the space that
+    /// `at` puts on the frame; none when it has no size there.
+    fn seen_from(&self, at: &ops::Affine, more: [f64; 2]) -> Option<ops::Rect> {
+        let ([x0, y0, x1, y1], [x, y]) = (self.seen.on, more);
+        Some(on_frame([x0 - x, y0 - y, x1 + x, y1 + y], &at.inverse()?))
+    }
+
+    /// Whether all is cut that is seen of a thing, shape `s`, where `at` puts it at
+    /// the instants `when`.
+    fn is_cut(&self, x: &Thing, s: &Shape, at: &[ops::Affine], when: &[f64]) -> bool {
+        let Some(view) = &x.view else { return true };
+        at.iter().enumerate().all(|(k, m)| {
+            let far = self.light_width(x, s, m, if x.each { when[k] } else { self.at[1] }) + 2.0;
+            self.seen_from(m, [far; 2]).is_none_or(|b| view.holds(b))
+        })
+    }
+
+    /// A thing of which all is cut.
+    fn whole(&self, x: &Thing) -> Result<Thing, RenderError> {
+        let mut all = Thing {
+            view: None,
+            ends: None,
+            ..x.clone()
+        };
+        all.take(self.lines(&all)?);
+        Ok(all)
     }
 
     /// Lets go of what doesn't show where nothing of its limb does.
@@ -3255,7 +3424,7 @@ impl Build<'_> {
         let of = |k: usize| {
             let t = self.look.local(s.clock, when.part(x.outlines as usize, k));
             let key = geom::outline_key(&s.outline.node, t);
-            s.outline.cut(key, x.level, t, &self.look.fmt, &s.id)
+            s.outline.cut(key, x.level, t, &self.look.fmt, &s.id, x.view)
         };
         (0..when.len()).map(of).collect()
     }
@@ -3601,6 +3770,12 @@ impl Build<'_> {
         let s = &look.canvas.shapes[k as usize];
         let when = self.stops_of(x)?;
         let at = self.place(x, s, &when);
+        // (It may be somewhere else between the shutter's start, its middle and end.)
+        let whole = match look.is_cut(x, s, &at, when.when()) {
+            true => None,
+            false => Some(look.whole(x)?),
+        };
+        let x = whole.as_ref().unwrap_or(x);
         let mid = look.local(s.clock, look.at[1]);
         let Some(colors) = self.colors(x, s, &when)? else {
             return Ok(());
@@ -4147,7 +4322,7 @@ fn sized(cut: &Cut, m: &ops::Affine) -> [f64; 2] {
     let [a, b, c, d, ..] = m.0;
     let det = m.det().abs();
     let (x, y) = (a.hypot(b), c.hypot(d));
-    let [area, length] = cut.size;
+    let [area, length] = cut.size();
     // (Turned and scaled the same both ways, lengths are, too.)
     if (x - y).abs() <= 1e-3 * x.max(y) && (a * c + b * d).abs() <= 1e-3 * x * y {
         return [area * det, length * det.sqrt()];

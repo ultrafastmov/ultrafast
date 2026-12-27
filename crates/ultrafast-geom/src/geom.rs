@@ -7,8 +7,8 @@
 //! label costs nothing per frame; an animated one re-flattens only.
 
 use crate::drape::{Cloth, Drape};
-use crate::{Affine, GeomError, text};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Shape, Vec2};
+use crate::{Affine, GeomError, stroke, text};
+use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Rect, Shape, Vec2};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -133,7 +133,7 @@ const TOLERANCE: f64 = 0.1;
 /// How far from its curve a line of a [`Cut`] may be, about. (Curves are
 /// halved, so their lines are all about that far off, and all on one side:
 /// at any size they show no more than lines spread evenly at [`TOLERANCE`].)
-const CUT: f64 = TOLERANCE * 0.4;
+pub(crate) const CUT: f64 = TOLERANCE * 0.4;
 
 /// The outline of a layer at no size and no place of its own. What it looks
 /// like at a size is [`Outline::cut`], and where that goes is
@@ -374,6 +374,21 @@ pub fn size_of(step: i32) -> f64 {
     2f64.powf(step as f64 / SIZE_STEPS)
 }
 
+/// The box that all points of a path are in (its control points, too).
+fn bounds(path: &BezPath) -> Option<Rect> {
+    let mut all: Option<Rect> = None;
+    let mut add = |p: Point| all = Some(all.map_or(Rect::from_points(p, p), |b| b.union_pt(p)));
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(a) | PathEl::LineTo(a) => add(a),
+            PathEl::QuadTo(a, b) => [a, b].into_iter().for_each(&mut add),
+            PathEl::CurveTo(a, b, c) => [a, b, c].into_iter().for_each(&mut add),
+            PathEl::ClosePath => {}
+        }
+    }
+    all.filter(|b| b.is_finite())
+}
+
 /// The largest of a path's numbers (infinite if one isn't a number).
 pub fn reach(path: &BezPath) -> f64 {
     // (Without a branch for each number: one that is infinite or not a number
@@ -429,7 +444,7 @@ pub fn strike_size(strike: i32) -> f64 {
 
 /// How often a curve is halved at most: one that bends around five billion
 /// pixels needs that.
-const MOST_HALVINGS: u32 = 18;
+pub(crate) const MOST_HALVINGS: u32 = 18;
 
 /// Cuts `path` into closed contours of straight lines where it is seen at
 /// `size` texels per unit (fills need every subpath closed, whether or not
@@ -466,11 +481,11 @@ fn cut_lines(path: &BezPath, size: f64, most: usize, line: &mut impl FnMut(Point
                 last = p;
             }
             PathEl::QuadTo(a, p) => {
-                cut_curve([last, a, a, p], true, size, &mut |_, a, b| so_far = line(a, b));
+                cut_curve([last, a, a, p], true, size, None, &mut |_, a, b| so_far = line(a, b));
                 last = p;
             }
             PathEl::CurveTo(a, b, p) => {
-                cut_curve([last, a, b, p], false, size, &mut |_, a, b| so_far = line(a, b));
+                cut_curve([last, a, b, p], false, size, None, &mut |_, a, b| so_far = line(a, b));
                 last = p;
             }
             PathEl::ClosePath => {
@@ -489,35 +504,187 @@ fn cut_lines(path: &BezPath, size: f64, most: usize, line: &mut impl FnMut(Point
     }
 }
 
+/// Cuts `path` as [`cut_lines`] does where only what is in `seen` is looked at:
+/// what goes along outside of that is one line for as long as it stays on one side
+/// of it, so it goes around everything in there as before.
+fn cut_seen(path: &BezPath, size: f64, most: usize, seen: Rect, lines: &mut Vec<[Point; 2]>) {
+    let mut c = Outside {
+        size,
+        seen,
+        near: seen.inflate(seen.width() + 1.0 / size, seen.height() + 1.0 / size),
+        lines,
+        first: true,
+        head: None,
+        along: None,
+    };
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    for el in path.iter() {
+        match el {
+            PathEl::MoveTo(p) => {
+                c.close(last, start);
+                (start, last) = (p, p);
+            }
+            PathEl::LineTo(p) => {
+                c.piece([last, last, p, p], None);
+                last = p;
+            }
+            PathEl::QuadTo(a, p) => {
+                c.piece([last, a, a, p], Some(true));
+                last = p;
+            }
+            PathEl::CurveTo(a, b, p) => {
+                c.piece([last, a, b, p], Some(false));
+                last = p;
+            }
+            PathEl::ClosePath => {
+                c.close(last, start);
+                last = start;
+            }
+        }
+        if c.lines.len() >= most {
+            return;
+        }
+    }
+    c.close(last, start);
+}
+
+/// Cuts contours that are mostly out of what is seen of them.
+struct Outside<'a> {
+    size: f64,
+    seen: Rect,
+    /// What is farther out than this may as well be at its edge.
+    near: Rect,
+    lines: &'a mut Vec<[Point; 2]>,
+    /// Nothing of the contour is drawn yet.
+    first: bool,
+    /// What it went along outside at its start: that is drawn last.
+    head: Option<Along>,
+    /// What it goes along outside now.
+    along: Option<Along>,
+}
+
+/// A part of a contour that stays on one side of what is seen (or on two: a bit
+/// for each).
+#[derive(Clone, Copy)]
+struct Along {
+    from: Point,
+    to: Point,
+    on: u8,
+}
+
+impl Outside<'_> {
+    /// A line, or a curve that is a quadratic or not.
+    fn piece(&mut self, p: [Point; 4], curve: Option<bool>) {
+        let on = sides_of(p, &self.seen);
+        if let Some(a) = &mut self.along
+            && a.on & on != 0
+        {
+            (a.to, a.on) = (p[3], a.on & on);
+            return;
+        }
+        let from = match self.along.is_some() && on != 0 {
+            true => self.pull(p[0]),
+            false => p[0],
+        };
+        if let Some(a) = self.along.take() {
+            let a = Along { to: from, ..a };
+            match self.first {
+                true => self.head = Some(a),
+                false => self.line(a.from, a.to),
+            }
+            self.first = false;
+        }
+        match (on, curve) {
+            (0, None) => self.line(p[0], p[3]),
+            (0, Some(quad)) => {
+                let lines = &mut *self.lines;
+                cut_curve(p, quad, self.size, Some(self.seen), &mut |_, a, b| lines.push([a, b]));
+            }
+            _ => {
+                self.along = Some(Along { from, to: p[3], on });
+                return;
+            }
+        }
+        self.first = false;
+    }
+
+    /// Ends a contour that is at `last` now where it started.
+    fn close(&mut self, last: Point, start: Point) {
+        if last != start {
+            self.piece([last, last, start, start], None);
+        }
+        match (self.head.take(), self.along.take()) {
+            // (Not all the way around on one side.)
+            (Some(a), Some(b)) if a.on & b.on != 0 => self.line(b.from, a.to),
+            (Some(a), Some(b)) => {
+                let corner = self.pull(start);
+                self.line(b.from, corner);
+                self.line(corner, a.to);
+            }
+            (Some(a), None) | (None, Some(a)) => self.line(a.from, a.to),
+            (None, None) => {}
+        }
+        self.first = true;
+    }
+
+    fn line(&mut self, a: Point, b: Point) {
+        if a != b {
+            self.lines.push([a, b]);
+        }
+    }
+
+    /// Where what is between two parts outside may as well be: on the same sides,
+    /// not far out.
+    fn pull(&self, p: Point) -> Point {
+        let r = &self.near;
+        Point::new(p.x.clamp(r.x0, r.x1), p.y.clamp(r.y0, r.y1))
+    }
+}
+
+/// The sides of `seen` that all of these points are out of it on (a bit for each);
+/// 0 when what is between them may be in there.
+fn sides_of(points: impl IntoIterator<Item = Point>, seen: &Rect) -> u8 {
+    points.into_iter().fold(15, |on, p| {
+        let of = [p.x < seen.x0, p.x > seen.x1, p.y < seen.y0, p.y > seen.y1];
+        on & of.iter().enumerate().fold(0, |b, (k, out)| b | u8::from(*out) << k)
+    })
+}
+
 /// The lines of one curve at `size`, and which part of it each stands for: a
-/// cubic, or with `quad` a quadratic (its one control point twice).
-fn cut_curve(p: [Point; 4], quad: bool, size: f64, line: &mut impl FnMut([f64; 2], Point, Point)) {
-    cut_curves([Curve::new(p, quad)], size, &mut |on, [a], [b]| line(on, a, b));
+/// cubic, or with `quad` a quadratic (its one control point twice). What isn't in
+/// `seen` is not cut finely.
+fn cut_curve(p: [Point; 4], quad: bool, size: f64, seen: Option<Rect>, line: &mut impl FnMut([f64; 2], Point, Point)) {
+    cut_curves([Curve::new(p, quad)], size, seen, &mut |on, [a], [b]| line(on, a, b));
 }
 
 /// The lines of some curves at `size`, as many of each, and which part of them
 /// each stands for. Where one of them has to be halved, all are; what needn't
 /// be is halved in the middle of its line, so each comes to the same outline as
 /// by itself.
-fn cut_curves<const N: usize>(of: [Curve; N], size: f64, line: &mut impl FnMut([f64; 2], [Point; N], [Point; N])) {
+fn cut_curves<const N: usize>(
+    of: [Curve; N],
+    size: f64,
+    seen: Option<Rect>,
+    line: &mut impl FnMut([f64; 2], [Point; N], [Point; N]),
+) {
     let start = std::array::from_fn(|k| (of[k].p[0], of[k].bent(0.0)));
     let end = std::array::from_fn(|k| (of[k].p[3], of[k].bent(1.0)));
     let scale = size / (8.0 * CUT);
-    Halves { of, scale, line }.cut((0.0, start), (1.0, end), 0);
+    Halves { of, scale, seen, line }.cut((0.0, start), (1.0, end), 0);
 }
 
 /// A curve: a cubic, or a quadratic (its one control point twice).
 #[derive(Clone, Copy)]
-struct Curve {
+pub(crate) struct Curve {
     p: [Point; 4],
     quad: bool,
     /// Its second derivative at its start and its end: in between, it changes
     /// evenly.
-    bend: [Vec2; 2],
+    pub(crate) bend: [Vec2; 2],
 }
 
 impl Curve {
-    fn new(p: [Point; 4], quad: bool) -> Curve {
+    pub(crate) fn new(p: [Point; 4], quad: bool) -> Curve {
         let second = |a: Point, b: Point, c: Point| (a.to_vec2() + c.to_vec2()) - b.to_vec2() * 2.0;
         let bend = match quad {
             true => [second(p[0], p[1], p[3]) * 2.0; 2],
@@ -551,6 +718,8 @@ struct Halves<'a, const N: usize, F> {
     /// Times a bend and the square of a step: how far a line over that step
     /// is off the curve, in tolerances.
     scale: f64,
+    /// What isn't in here needn't be cut finely.
+    seen: Option<Rect>,
     line: &'a mut F,
 }
 
@@ -564,24 +733,40 @@ impl<const N: usize, F: FnMut([f64; 2], [Point; N], [Point; N])> Halves<'_, N, F
         let step = to.0 - from.0;
         let off: [f64; N] = std::array::from_fn(|k| from.1[k].1.max(to.1[k].1) * step * step * self.scale);
         // (Not a number: no halves.)
-        if !off.iter().any(|off| *off > 1.0) || depth == MOST_HALVINGS {
+        if !off.iter().any(|off| *off > 1.0) || depth == MOST_HALVINGS || self.is_away(&from.1, &to.1, &off) {
             (self.line)([from.0, to.0], from.1.map(|p| p.0), to.1.map(|p| p.0));
             return;
         }
         let t = 0.5 * (from.0 + to.0);
         let mid = std::array::from_fn(|k| {
-            // Where the halves meet: from 0, in the middle of the line, to 1, on
-            // the curve, which it is on before either half is halved itself.
-            let grown = match off[k] {
-                off if off <= 1.0 => 0.0,
-                off if off < 4.0 => off.log2() * 0.5,
-                _ => 1.0,
-            };
             let middle = from.1[k].0.midpoint(to.1[k].0);
-            (middle + (self.of[k].at(t) - middle) * grown, self.of[k].bent(t))
+            (middle + (self.of[k].at(t) - middle) * grown(off[k]), self.of[k].bent(t))
         });
         self.cut(from, (t, mid), depth + 1);
         self.cut((t, mid), to, depth + 1);
+    }
+
+    /// Whether nothing of the curves between two places, which a line is so far
+    /// `off` (in tolerances), is where it is seen.
+    fn is_away(&self, from: &Places<N>, to: &Places<N>, off: &[f64; N]) -> bool {
+        self.seen.is_some_and(|seen| {
+            (0..N).all(|k| {
+                // (Both ends may be off the curve themselves.)
+                let far = (off[k] + 2.0) / (8.0 * self.scale);
+                sides_of([from[k].0, to[k].0], &seen.inflate(far, far)) != 0
+            })
+        })
+    }
+}
+
+/// Where the halves of a curve meet that a line is `off` (in tolerances): from 0,
+/// in the middle of the line, to 1, on the curve, which it is on before either
+/// half is halved itself.
+pub(crate) fn grown(off: f64) -> f64 {
+    match off {
+        off if off <= 1.0 => 0.0,
+        off if off < 4.0 => off.log2() * 0.5,
+        _ => 1.0,
     }
 }
 
@@ -2643,6 +2828,11 @@ fn stroke_style(r: &Reader) -> Result<Option<kurbo::Stroke>, GeomError> {
     Ok(Some(s))
 }
 
+/// Whether a path is a stroke at its own time `t`: with no width it is filled.
+pub fn is_stroked(node: &Node, t: f64) -> bool {
+    Reader { id: "", node, t }.num("stroke", 0.0) > 0.0
+}
+
 /// More dashes along one path than this are a line.
 const MOST_DASHES: f64 = 100_000.0;
 
@@ -2655,18 +2845,22 @@ fn outlined(path: &BezPath, style: &kurbo::Stroke, fine: f64) -> Result<BezPath,
     }
     let opts = kurbo::StrokeOpts::default();
     let draw = |style: &kurbo::Stroke| kurbo::stroke(path.iter(), style, &opts, fine);
-    let dash = &style.dash_pattern;
-    if dash.is_empty() {
-        return Ok(draw(style));
-    }
-    let long: f64 = path.segments().map(|s| s.arclen(1.0)).sum();
-    let count = long / dash.iter().sum::<f64>() * dash.len() as f64;
-    if dash.iter().all(|d| d.is_finite() && *d >= 0.0) && count < MOST_DASHES {
+    if style.dash_pattern.is_empty() || is_dashed(path, style) {
         return Ok(draw(style));
     }
     let mut plain = style.clone();
     plain.dash_pattern.clear();
     Ok(draw(&plain))
+}
+
+/// Whether the dashes of `style` show along `path`.
+fn is_dashed(path: &BezPath, style: &kurbo::Stroke) -> bool {
+    let dash = &style.dash_pattern;
+    if dash.is_empty() || !dash.iter().all(|d| d.is_finite() && *d >= 0.0) {
+        return false;
+    }
+    let long: f64 = path.segments().map(|s| s.arclen(1.0)).sum();
+    long / dash.iter().sum::<f64>() * (dash.len() as f64) < MOST_DASHES
 }
 
 /// Keeps the part of `path` between fractions `a` and `b` of its length.
@@ -2863,6 +3057,126 @@ pub fn filled_outline(
     })
 }
 
+/// A line of so many pieces that where most of it is out of the picture, no more
+/// than what is seen of it is cut. It is always the same one, whatever its stroke
+/// does along it.
+#[derive(Debug)]
+pub struct Large {
+    pub line: Arc<BezPath>,
+    /// What all of it is in.
+    pub all: Rect,
+}
+
+impl Large {
+    const PIECES: usize = 256;
+
+    pub fn new(line: Arc<BezPath>) -> Option<Large> {
+        let all = bounds(&line).filter(|_| line.elements().len() >= Large::PIECES)?;
+        Some(Large { line, all })
+    }
+
+    /// That of a path. (Not of one that is always the same lines: these are cut
+    /// once.)
+    pub fn of(id: &str, node: &Node, fmt: &Format) -> Option<Large> {
+        // (Before it is read: a piece takes two letters at least.)
+        if text(node, "d")?.len() < 2 * Large::PIECES || !is_steady(node) {
+            return None;
+        }
+        let line = local_path(id, node, fmt, 0.0).ok()?;
+        let round = |k: &&str| text(node, k) == Some("round");
+        let curves = !is_straight(&line) || is_stroked(node, 0.0) && ["join", "cap"].iter().any(round);
+        match curves || outline_changes(node) {
+            true => Large::new(Arc::new(line)),
+            false => None,
+        }
+    }
+}
+
+/// What a path's stroke fills at some instants (its own times), in its own
+/// space, cut into lines for a [`size_step`]: the same lines at each, which are
+/// those it is cut into at any of them alone but for corners on its lines where
+/// another has one. None when it is made of other pieces at one of them, or has
+/// no stroke there. (See [`cut`] for `far`.)
+///
+/// It comes to nothing else than what [`filled_outline`] makes is cut to, but for
+/// a hundredth of a pixel or so, much sooner. `line`: what it goes along, if that
+/// is known and always the same ([`Large`]). What doesn't reach into `seen` is
+/// left out.
+#[allow(clippy::too_many_arguments)]
+pub fn stroked<const N: usize>(
+    id: &str,
+    node: &Node,
+    fmt: &Format,
+    t: [f64; N],
+    step: i32,
+    far: f64,
+    line: Option<&Arc<BezPath>>,
+    seen: Option<Rect>,
+) -> Result<Option<[Lines; N]>, GeomError> {
+    let endless = |_| GeomError::Endless(id.to_string());
+    let mut pens = Vec::with_capacity(N);
+    for t in t {
+        let Some(pen) = stroke_style(&Reader { id, node, t })? else {
+            return Ok(None);
+        };
+        pens.push(pen);
+    }
+    let (size, strike) = (size_of(step), strike_size(strike_step(step)));
+    let along = |k: usize| -> Result<Arc<BezPath>, GeomError> {
+        let path = match line {
+            Some(line) => line.clone(),
+            None => Arc::new(local_path(id, node, fmt, t[k])?),
+        };
+        let pen = &pens[k];
+        // (Its two sides, its joins and its ends come to several times its lines. Of
+        // one that is hardly seen most is left out.)
+        let room = if seen.is_some() { usize::MAX } else { may_come_to() / 4 };
+        fits(&path, TOLERANCE * 0.1 / strike.max(1.0), room).map_err(endless)?;
+        if pen.width.is_nan() || pen.width > LARGEST {
+            return Err(endless(Endless));
+        }
+        Ok(match is_dashed(&path, pen) {
+            true => Arc::new(kurbo::dash(path.iter(), pen.dash_offset, &pen.dash_pattern).collect()),
+            false => path,
+        })
+    };
+    // (Often nothing but its width changes.)
+    let as_first = |k: usize| {
+        let of = |k: usize| (pens[k].dash_offset, &pens[k].dash_pattern);
+        (line.is_some() || is_steady(node)) && of(k) == of(0)
+    };
+    let first = along(0)?;
+    let mut paths = vec![first.clone()];
+    for k in 1..N {
+        paths.push(if as_first(k) { first.clone() } else { along(k)? });
+    }
+    let fine = stroke::Fine {
+        size,
+        // (As fine for a half octave of sizes: what has no curves is the same
+        // lines for all of them.)
+        seam: CUT * 0.1 / strike,
+        most: may_come_to(),
+    };
+    let (paths, pens) = (std::array::from_fn(|k| &*paths[k]), std::array::from_fn(|k| &pens[k]));
+    let Some(lines) = stroke::cut::<N>(paths, pens, fine, seen).map_err(endless)? else {
+        return Ok(None);
+    };
+    let round = pens[0].join == kurbo::Join::Round || pens[0].start_cap == kurbo::Cap::Round;
+    let straight = !round && paths.iter().all(|p| is_straight(p));
+    let lines = lines.map(|l| {
+        let largest = l
+            .iter()
+            .flatten()
+            .fold(0.0, |r: f64, p| r.max(p.x.abs()).max(p.y.abs()));
+        Lines::of(l, straight, largest, size, far)
+    });
+    // (Zoomed until its numbers are too large.)
+    match lines.iter().any(|l| step > l.top) {
+        true => Err(endless(Endless)),
+        false => Ok(Some(lines)),
+    }
+}
+
 /// An outline cut into straight lines, closed, about its middle.
 #[derive(Debug, Clone, Default)]
 pub struct Lines {
@@ -2888,9 +3202,19 @@ pub struct Lines {
 /// it changes its size, and it ends once curves come to `most` lines). One
 /// that comes to more than `far` texels keeps them exactly, too.
 pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
+    cut_for_view(path, scale, most, far, None)
+}
+
+/// Like [`cut`], with fewer lines outside `seen` when only part of the path is visible.
+pub fn cut_for_view(path: &BezPath, scale: f64, most: usize, far: f64, seen: Option<Rect>) -> Lines {
     let mut lines = Vec::new();
-    cut_lines(path, scale, most, &mut |a, b| lines.push([a, b]));
-    Lines::of(path, lines, scale, far)
+    match seen {
+        None => {
+            cut_lines(path, scale, most, &mut |a, b| lines.push([a, b]));
+        }
+        Some(seen) => cut_seen(path, scale, most, seen, &mut lines),
+    }
+    Lines::of(lines, is_straight(path), reach(path), scale, far)
 }
 
 /// Cuts one outline at three instants, between which it changes, into the same
@@ -2926,13 +3250,13 @@ pub fn cut_alike(paths: [&BezPath; 3], scale: f64, most: usize, far: f64) -> Opt
             (PathEl::QuadTo(a, p), PathEl::QuadTo(b, q), PathEl::QuadTo(c, r)) => {
                 let (by, to) = ([a, b, c], [p, q, r]);
                 let of = std::array::from_fn(|k| Curve::new([last[k], by[k], by[k], to[k]], true));
-                cut_curves(of, scale, &mut |_, a, b| made = line(a, b));
+                cut_curves(of, scale, None, &mut |_, a, b| made = line(a, b));
                 last = to;
             }
             (PathEl::CurveTo(a, d, p), PathEl::CurveTo(b, e, q), PathEl::CurveTo(c, f, r)) => {
                 let (by, on, to) = ([a, b, c], [d, e, f], [p, q, r]);
                 let of = std::array::from_fn(|k| Curve::new([last[k], by[k], on[k], to[k]], false));
-                cut_curves(of, scale, &mut |_, a, b| made = line(a, b));
+                cut_curves(of, scale, None, &mut |_, a, b| made = line(a, b));
                 last = to;
             }
             (PathEl::ClosePath, PathEl::ClosePath, PathEl::ClosePath) => {
@@ -2949,22 +3273,18 @@ pub fn cut_alike(paths: [&BezPath; 3], scale: f64, most: usize, far: f64) -> Opt
         line(last, start);
     }
     let [a, b, c] = lines;
-    Some([
-        Lines::of(paths[0], a, scale, far),
-        Lines::of(paths[1], b, scale, far),
-        Lines::of(paths[2], c, scale, far),
-    ])
+    let of = |k: usize, l| Lines::of(l, is_straight(paths[k]), reach(paths[k]), scale, far);
+    Some([of(0, a), of(1, b), of(2, c)])
 }
 
 impl Lines {
-    /// The `lines` that `path` was cut into at `scale` (see [`cut`]).
-    fn of(path: &BezPath, lines: Vec<[Point; 2]>, scale: f64, far: f64) -> Lines {
-        let straight = is_straight(path);
+    /// The `lines` that an outline was cut into at `scale` (see [`cut`]): whether
+    /// it has no curves, and the largest of its numbers.
+    fn of(lines: Vec<[Point; 2]>, straight: bool, largest: f64, scale: f64, far: f64) -> Lines {
         let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for p in lines.iter().flatten() {
             b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
         }
-        let largest = reach(path);
         let top = top_step(largest);
         if lines.is_empty() || !b.iter().all(|v| v.is_finite()) {
             return Lines {
@@ -4584,15 +4904,41 @@ pub fn placement_changes(node: &Node) -> bool {
             .any(|k| node.params.get(*k).is_some_and(Param::is_animated))
 }
 
+/// Whether a path's param says how it is painted and lit, and nothing of its
+/// outline.
+pub fn paints(param: &str) -> bool {
+    PAINTS.contains(&param) || param.starts_with("texture")
+}
+
+const PAINTS: &[&str] = &[
+    "color",
+    "opacity",
+    "fill_rule",
+    "stroke_color",
+    "toon",
+    "tones",
+    "tones_in",
+    "warm_shade",
+    "lit_width",
+    "shade_width",
+    "limb",
+];
+
 /// The params of a path that change its outline over time.
 fn outlined_by(node: &Node) -> impl Iterator<Item = (&String, &Param)> {
     // (A `shape` drawn as a path is placed by its outline.)
     let shape = node.params.contains_key(SHAPE);
-    node.params.iter().filter(move |(k, p)| {
-        p.is_animated()
-            && !matches!(k.as_str(), "color" | "opacity" | "fill_rule")
-            && (shape || !PLACED_BY.contains(&k.as_str()))
-    })
+    node.params
+        .iter()
+        .filter(move |(k, p)| p.is_animated() && !paints(k) && (shape || !PLACED_BY.contains(&k.as_str())))
+}
+
+/// Whether the line of a path is always the same, whatever its stroke does along
+/// it.
+fn is_steady(node: &Node) -> bool {
+    // (The stroke of a `shape` drawn as a path is inside its outline.)
+    let strokes = |k: &str| !node.params.contains_key(SHAPE) && STROKE_PARAMS.contains(&k);
+    !boils(node) && outlined_by(node).all(|(k, _)| strokes(k))
 }
 
 /// Whether a path's outline changes over time, where it is placed aside.
@@ -5158,7 +5504,7 @@ mod tests {
             [a, b, c, d] => ([a, b, c, d], false),
             _ => unreachable!(),
         };
-        cut_curve(whole, quad, size, &mut |part, _, b| out.push((part[1], b)));
+        cut_curve(whole, quad, size, None, &mut |part, _, b| out.push((part[1], b)));
         out
     }
 
@@ -5261,6 +5607,123 @@ mod tests {
                 same(&p, size * size_of(step), size * size_of(step + 1), 0.02);
             }
         }
+    }
+
+    /// Where only a part of an outline is seen, all its lines in there are what they
+    /// are when it is cut whole, and those outside go around everything in there as
+    /// often.
+    #[test]
+    fn an_outline_is_whole_where_it_is_seen() {
+        let winds = |lines: &[[Point; 2]], p: Point| -> i32 {
+            let of = |[a, b]: &[Point; 2]| {
+                if (a.y <= p.y) == (b.y <= p.y) || a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) >= p.x {
+                    return 0;
+                }
+                if b.y > a.y { 1 } else { -1 }
+            };
+            lines.iter().map(of).sum()
+        };
+        let mut dice = Dice(0x6A09_E667_F3BC_C908);
+        let (mut all, mut some) = (0, 0);
+        for case in 0..3000 {
+            let mut path = BezPath::new();
+            for _ in 0..1 + (dice.next() * 3.0) as u32 {
+                path.move_to(dice.point());
+                for _ in 0..1 + (dice.next() * 12.0) as u32 {
+                    match (dice.next() * 3.0) as u32 {
+                        0 => path.line_to(dice.point()),
+                        1 => path.quad_to(dice.point(), dice.point()),
+                        _ => path.curve_to(dice.point(), dice.point(), dice.point()),
+                    }
+                }
+                if dice.next() < 0.7 {
+                    path.close_path();
+                }
+            }
+            let size = 2f64.powf(-2.0 + 6.0 * dice.next());
+            let seen = Rect::from_center_size(dice.point(), (60.0 * dice.next(), 60.0 * dice.next()));
+            // (With these kept exactly.)
+            let whole = super::cut(&path, size, MOST_EVER, 0.0).exact;
+            let part = super::cut_for_view(&path, size, MOST_EVER, 0.0, Some(seen)).exact;
+            (all, some) = (all + whole.len(), some + part.len());
+            let bits = |l: &[Point; 2]| l.map(|p| [p.x.to_bits(), p.y.to_bits()]);
+            let kept: std::collections::HashSet<_> = part.iter().map(bits).collect();
+            for l in whole.iter().filter(|l| sides_of(**l, &seen) == 0) {
+                assert!(
+                    kept.contains(&bits(l)),
+                    "case {case}: {l:?} in {seen:?} of {}",
+                    path.to_svg()
+                );
+            }
+            // (Each contour comes back to where it began.)
+            let mut ends = std::collections::HashMap::new();
+            for [a, b] in part.iter().map(bits) {
+                *ends.entry(a).or_insert(0) += 1;
+                *ends.entry(b).or_insert(0) -= 1;
+            }
+            assert!(ends.values().all(|n| *n == 0), "case {case}: {}", path.to_svg());
+            for _ in 0..40 {
+                let p = seen.origin() + Vec2::new(seen.width() * dice.next(), seen.height() * dice.next());
+                let (a, b) = (winds(&whole, p), winds(&part, p));
+                assert_eq!(a, b, "case {case}, {p:?} in {seen:?} at {size}: {}", path.to_svg());
+            }
+        }
+        assert!(some * 2 < all, "{some} of {all} lines");
+    }
+
+    /// What is seen of a coast comes to few lines close to it, however long it is and
+    /// far around it goes.
+    #[test]
+    fn what_goes_along_outside_is_a_few_lines() {
+        let of = |k: usize| {
+            let (sin, cos) = (k as f64 * std::f64::consts::TAU / 9000.0).sin_cos();
+            let r = 5e5 * (1.0 + 0.01 * (k as f64 * 0.7).sin());
+            Point::new(r * cos, r * sin)
+        };
+        let mut path = BezPath::new();
+        path.move_to(of(100));
+        (101..9100).for_each(|k| path.line_to(of(k)));
+        path.close_path();
+        // All around it, across its edge (where it starts, and elsewhere), beside it.
+        for (at, most) in [
+            (Point::ZERO, 6),
+            (of(100), 40),
+            (of(3000), 40),
+            (Point::new(7e5, 7e5), 0),
+        ] {
+            let seen = Rect::from_center_size(at, (1000.0, 600.0));
+            let cut = super::cut_for_view(&path, 1.0, MOST_EVER, f64::MAX, Some(seen));
+            assert!(cut.lines.len() <= most, "{} lines around {at:?}", cut.lines.len());
+            let far = cut.half[0].max(cut.half[1]);
+            assert!(far < 20_000.0, "{far} px around {at:?}");
+        }
+    }
+
+    /// What says how a path is painted says nothing of its outline.
+    #[test]
+    fn what_paints_a_path_leaves_its_outline_as_it_is() {
+        let fmt = picture();
+        for stroke in ["", r#""stroke": 6, "join": "round", "#] {
+            for k in PAINTS
+                .iter()
+                .copied()
+                .chain(["texture", "texture_scale", "texture_seed"])
+            {
+                assert!(paints(k));
+                let n = node(&format!(
+                    r#"{{"op": "path", "params": {{"d": "M0 0Q50 90 100 0T200 0Z", {stroke}"{k}": {{"expr": "1 + t"}}}}}}"#
+                ));
+                assert!(!outline_changes(&n) && is_steady(&n), "{k}");
+                assert_eq!(outline_key(&n, 0.0), outline_key(&n, 0.7), "{k}");
+                let of = |t: f64| filled_outline("a", &n, &fmt, t, 1.0, None).unwrap();
+                assert_eq!(of(0.0), of(0.7), "{k}");
+            }
+        }
+        // Its width changes that, but not the line it goes along; a morph that, too.
+        let n = node(r#"{"op": "path", "params": {"d": "M0 0Q50 90 100 0", "stroke": {"expr": "1 + t"}}}"#);
+        assert!(outline_changes(&n) && is_steady(&n) && is_stroked(&n, 0.0));
+        let n = node(r#"{"op": "path", "params": {"d": "M0 0L9 9", "to": "M0 0L9 5", "morph": {"expr": "t"}}}"#);
+        assert!(outline_changes(&n) && !is_steady(&n) && !is_stroked(&n, 0.0));
     }
 
     /// A step of sizes is the same for a size and a turn of it.

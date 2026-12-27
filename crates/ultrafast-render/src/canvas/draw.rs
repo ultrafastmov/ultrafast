@@ -328,6 +328,12 @@ impl Canvases {
         self.look_of(plan, g).is_some_and(|l| l.moves_picture(k))
     }
 
+    /// Whether all that is blurred on canvas group `g`, and its inputs `over`,
+    /// lies over its inputs `under`.
+    pub fn lies_over(&self, plan: &Plan, g: usize, over: &[usize], under: &[usize]) -> bool {
+        self.look_of(plan, g).is_some_and(|l| l.lies_over(over, under))
+    }
+
     /// How far (texels of the frame) the fastest thing on the canvases of
     /// `shown` groups goes during the shutter, where the frame shows it.
     pub fn travel(&self, plan: &Plan, shown: &[bool]) -> f64 {

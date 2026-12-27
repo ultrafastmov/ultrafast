@@ -1626,6 +1626,195 @@ fn a_moving_picture_on_a_canvas_matches() {
     assert!(worst <= 4 && off < 200, "worst {worst}, {off} off by more than 2");
 }
 
+/// A film of two shots with a glow each, and words over them that move now and then:
+/// each shot is drawn once, and what the film shows is its picture.
+#[test]
+fn a_film_shows_the_pictures_its_glows_are_made_of() {
+    let mut dice = Dice(71);
+    let mut nodes = json!({});
+    for (shot, moving) in [("a", true), ("b", false)] {
+        let mut below = format!("{shot}_bg");
+        nodes[&below] = json!({"op": "solid", "params": {"color": &color(&mut dice)[..7]}});
+        for i in 0..80 {
+            let (x, y) = (dice.of(0.0, W as f64), dice.of(0.0, H as f64));
+            let to = match moving && i % 3 == 0 {
+                true => [x + dice.of(-200.0, 200.0), y + dice.of(-90.0, 90.0)],
+                false => [x, y],
+            };
+            let p = json!({"d": polygon(&mut dice, 5, 0.0, 0.0, 30.0), "color": color(&mut dice),
+                "position": {"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": to}]}});
+            let (id, over) = (format!("{shot}_p{i}"), format!("{shot}_o{i}"));
+            nodes[&id] = json!({"op": "path", "params": p});
+            nodes[&over] = json!({"op": "over", "inputs": {"fg": id, "bg": below}});
+            below = over;
+        }
+        let [soft, lit] = ["soft", "lit"].map(|k| format!("{shot}_{k}"));
+        nodes[&soft] = json!({"op": "blur", "inputs": {"source": below}, "params": {"radius": 9}});
+        nodes[&lit] = json!({"op": "blend", "params": {"mode": "add", "opacity": 0.2},
+            "inputs": {"fg": soft, "bg": below}});
+    }
+    nodes["film"] = json!({"op": "sequence", "items": [
+        {"id": "a", "source": "a_lit", "duration": 1}, {"id": "b", "source": "b_lit", "duration": 1}]});
+    let pops = |from: f64, x: f64| {
+        json!({"d": "M-60 -20H60V20H-60Z", "color": "#f4f0e0", "position": [x, 90],
+            "scale": {"keys": [{"t": from, "v": 0.5, "ease": "linear"}, {"t": from + 0.2, "v": 1.2}]}})
+    };
+    nodes["word"] = json!({"op": "path", "params": pops(0.4, 100.0)});
+    nodes["next"] = json!({"op": "path", "params": pops(1.4, 200.0)});
+    nodes["words"] = json!({"op": "over", "inputs": ["film", "word", "next"]});
+    let d = doc(&nodes, "words");
+    let mut film = renderer(true);
+    // (Only the shot moves; the word, too; the cut to one that holds still; a word; nothing.)
+    for (t, steps) in [(0.2, true), (0.5, true), (1.0, false), (1.5, true), (1.8, false)] {
+        let (worst, off, report) = both(&d, t, 2);
+        assert_eq!(report.mb_samples > 1, steps, "at {t}");
+        let (alone, _) = renderer(true).render_rgba8(&d, t).unwrap();
+        if t == 0.5 {
+            // The word and the shot move together. The glow is made once,
+            // from the averaged shot. Only where the word's edge crosses
+            // something moving can the two averages disagree appreciably.
+            assert_eq!(report.mb_once, 1);
+            assert!(worst <= 18 && off < 80, "worst {worst}, {off} off by more than 2");
+            let exact = averaged(&d, t, report.mb_samples);
+            for (i, (a, b)) in alone.iter().zip(exact).enumerate() {
+                let x = (i / 4 % W as usize).abs_diff(100);
+                let y = (i / 4 / W as usize).abs_diff(90);
+                let edge = x.abs_diff(51) <= 3 && y <= 19 || y.abs_diff(17) <= 2 && x <= 54;
+                assert!(edge || a.abs_diff(b) <= 4, "off the word at {x}, {y}");
+            }
+        } else {
+            assert!(
+                worst <= 4 && off < 40,
+                "at {t}: worst {worst}, {off} off by more than 2"
+            );
+        }
+        let (drawn, _) = film.render_rgba8(&d, t).unwrap();
+        assert!(alone == drawn, "after other frames, at {t}");
+    }
+    // The shots' canvases, and the film's.
+    assert_eq!(canvases(&film), 3);
+    let plan = film.plan().unwrap();
+    let paths = plan.nodes.iter().filter(|n| n.def.name == "path").count();
+    assert_eq!(paths, 0, "layers of their own");
+}
+
+/// The second shot of a film: it cuts to a scene whose camera goes past a soft light,
+/// and has a glow. That scene is a canvas of its own for the moment of the cut, and
+/// part of the shot's: on both the light is where the camera has it at that time of
+/// the shot.
+#[test]
+fn a_soft_light_is_where_the_camera_of_its_shot_is() {
+    let mut dice = Dice(79);
+    let mut nodes = json!({});
+    // (Of several things: a picture.)
+    for (id, d) in [("beam", "M90 20h60l40 120h-60z"), ("lamp", "M200 30h50v50h-50z")] {
+        nodes[id] = json!({"op": "path", "params": {"d": d, "color": "#807050"}});
+    }
+    nodes["both"] = json!({"op": "over", "inputs": {"fg": "beam", "bg": "lamp"}});
+    nodes["light"] = json!({"op": "blur", "inputs": {"source": "both"}, "params": {"radius": 8}});
+    for scene in ["a", "b"] {
+        nodes[scene] = json!({"op": "solid", "params": {"color": "#405060"}});
+        let mut layers = vec![scene.to_string()];
+        for i in 0..40 {
+            let (x, y) = (dice.of(0.0, W as f64), dice.of(0.0, H as f64));
+            let id = format!("{scene}{i}");
+            let d = polygon(&mut dice, 5, x, y, 24.0);
+            nodes[&id] = json!({"op": "path", "params": {"d": d, "color": color(&mut dice)}});
+            layers.push(id);
+        }
+        if scene == "b" {
+            layers.insert(30, "light".into());
+        }
+        nodes[format!("{scene}_all")] = json!({"op": "over", "inputs": layers});
+    }
+    let goes = json!({"keys": [{"t": 0, "v": [0, 0], "ease": "linear"}, {"t": 1, "v": [-80, 30]}]});
+    let more = json!({
+        "placed": {"op": "transform", "inputs": {"source": "b_all"}, "params": {"position": goes, "anchor": [0, 0]}},
+        "cut": {"op": "transition", "inputs": {"a": "a_all", "b": "placed"},
+            "params": {"kind": "crossfade", "at": 0.2, "duration": 0.001}},
+        "glow": {"op": "blur", "inputs": {"source": "cut"}, "params": {"radius": 9}},
+        "shot": {"op": "blend", "params": {"mode": "add", "opacity": 0.2}, "inputs": {"fg": "glow", "bg": "cut"}},
+        "film": {"op": "sequence", "items": [
+            {"id": "a", "source": "a_all", "duration": 0.75}, {"id": "b", "source": "shot", "duration": 1.25}]},
+    });
+    nodes.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let d = doc(&nodes, "film");
+    for t in [1.0, 1.3, 1.7] {
+        let (worst, off, _) = both(&d, t, 2);
+        assert!(
+            worst <= 4 && off < 40,
+            "at {t}: worst {worst}, {off} off by more than 2"
+        );
+    }
+}
+
+/// A coast of `n` curves around (x, y).
+fn coast(d: &mut Dice, n: usize, x: f64, y: f64, size: f64) -> String {
+    let mut at = |i: usize, near: f64| {
+        let a = std::f64::consts::TAU * i as f64 / (2 * n) as f64;
+        let r = size * near * d.of(0.8, 1.0);
+        format!("{:.2} {:.2}", x + r * a.cos(), y + r * a.sin())
+    };
+    let first = at(0, 1.0);
+    let mut s = format!("M{first}");
+    for i in 0..n {
+        s += &format!("Q{} ", at(2 * i + 1, 1.05));
+        s += &if i + 1 == n { first.clone() } else { at(2 * i + 2, 1.0) };
+    }
+    s + "Z"
+}
+
+/// A world far larger than the frame, whose lines keep their width while a camera
+/// closes in on a place in it: only what is seen of it is cut, and it looks as if all
+/// of it were. So does what is somewhere else at an instant of the shutter than at
+/// its start, its middle and end.
+#[test]
+fn a_world_seen_in_part_matches() {
+    let mut dice = Dice(73);
+    let mut nodes = json!({});
+    let mut layers = Vec::new();
+    // (As wide on the frame at any time, or nearly.)
+    let wide = |w: f64| json!({"expr": format!("{w} * pow(2, 0 - 3 * t)")});
+    for i in 0..12 {
+        // (All pass the place the camera goes to.)
+        let (y, x) = (0.5 * i as f64).sin_cos();
+        let d = coast(&mut dice, 400, 40.0 + 380.0 * x, 30.0 + 380.0 * y, 420.0);
+        let more = match i % 6 {
+            0 => json!({}),
+            1 => json!({"stroke": "#2b2320", "stroke_width": wide(3.0), "join": "round"}),
+            2 => {
+                json!({"stroke": "#f0e8d8", "stroke_width": wide(8.0), "dash": [9, 4], "dash_offset": {"expr": "20 * t"}})
+            }
+            3 => json!({"stroke": "#803020", "stroke_width": 0.4, "cap": "round"}),
+            4 => json!({"stroke": "#103040", "stroke_width": wide(2.0), "trim_end": {"expr": "0.4 + t / 4"}}),
+            _ => {
+                json!({"stroke": "#a0c0d0", "stroke_width": wide(1.0), "position": {"expr": ["1500 * (sin(188.5 * t) + 1)", "0"]}})
+            }
+        };
+        let mut p = json!({"d": d, "color": if i % 3 == 0 { color(&mut dice) } else { "#00000000".into() }});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let id = format!("land{i}");
+        nodes[&id] = json!({"op": "path", "params": p});
+        layers.push(id);
+    }
+    let world = pile(&mut nodes, &layers);
+    nodes["seen"] = json!({"op": "transform", "inputs": {"source": world}, "params": {
+        "anchor": [40, 30], "position": [160, 90], "scale": {"expr": "2 * pow(2, 3 * t)"}}});
+    let d = doc(&nodes, "seen");
+    let mut film = renderer(true);
+    for t in [0.1, 0.4, 0.75] {
+        let (worst, off, report) = both(&d, t, 1);
+        assert!(report.mb_samples > 1, "at {t}");
+        assert!(
+            worst <= 3 && off < 40,
+            "at {t}: worst {worst}, {off} off by more than 1"
+        );
+        let (alone, _) = renderer(true).render_rgba8(&d, t).unwrap();
+        let (drawn, _) = film.render_rgba8(&d, t).unwrap();
+        assert!(alone == drawn, "after other frames, at {t}");
+    }
+}
+
 /// A picture stretched until a frame of it is one color goes by many frames when
 /// it is stretched from another place a moment later: further than a picture of it
 /// holds. Its color is what shows, for all of the shutter.
@@ -1903,7 +2092,12 @@ fn the_frame_cuts_what_spreads_still_or_moving() {
             eprintln!("{op} of what goes {goes}, {by} px past the frame: worst {worst}, {off} off by more than 4");
             // (A trace more of it, as far out as it comes in from; and off a
             // moved outline's own edge a texel's row.)
-            bad |= worst > 16 && by == 0.0 || off > 3500 * k as usize;
+            if op == "blur" && by == 0.0 {
+                // The cut at the frame stays put while the scene moves.
+                bad |= worst > 4;
+            } else {
+                bad |= worst > 16 && by == 0.0 || off > 3500 * k as usize;
+            }
         }
     }
     assert!(!bad, "see above");

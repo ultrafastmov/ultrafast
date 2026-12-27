@@ -261,25 +261,23 @@ impl Renderer {
         Ok(out)
     }
 
-    /// How finely a raster group is drawn: how many texels each way for one
-    /// of the view's. One, but for a layer that several readers share and
-    /// show at other sizes: half as much again as the one that shows it
-    /// biggest has pixels, so that each samples it as sharp as its own, in no
-    /// more than [`SHARED_TEXELS`] (or what it takes at one). And coarser than
-    /// the view when what is read of it is more than a texture takes: all of
-    /// it a little softer, rather than sharp up to where it is cut off.
-    /// `readers`: the kernels that read it, when they all sample it wherever
-    /// its texels are.
-    #[allow(clippy::too_many_arguments)]
+    /// How finely a group is drawn that is as large as what it holds (a vector
+    /// layer, copies, particles): how many texels each way for one of the
+    /// view's. One, but for a layer that several readers share and show at other
+    /// sizes: half as much again as the one that shows it biggest has pixels, so
+    /// that each samples it as sharp as its own, in no more than
+    /// [`SHARED_TEXELS`] (or what it takes at one). And coarser than the view
+    /// when what is read of it is more than a texture takes: all of it a little
+    /// softer, rather than sharp up to where it is cut off. `readers`: the
+    /// kernels that read it, when they all sample it wherever its texels are.
+    /// `wants`: which of its texels are read of one drawn so finely, if any are.
     pub(crate) fn fineness(
         &mut self,
         plan: &Plan,
         gi: usize,
-        rc: &plan::RasterChain,
-        doc: &Document,
-        when: At,
         need: Option<ops::Rect>,
         readers: Option<&[usize]>,
+        mut wants: impl FnMut(&mut Self, f64) -> Result<Option<[i64; 4]>, RenderError>,
     ) -> Result<f64, RenderError> {
         let zoom = self.needs.zoom(gi);
         let as_it_is = (zoom - 1.0).abs() < 1e-3 || !zoom.is_finite() || zoom <= 0.0;
@@ -300,15 +298,8 @@ impl Renderer {
             true => 1.0,
             false => step(zoom * 1.5 * 0.9999, f64::ceil).clamp(1.0 / 64.0, 64.0),
         };
-        let rn = &plan.nodes[rc.node];
-        let (lt, on) = local_time(rn, when);
-        while fine > 1.0 / 64.0 && on {
-            let d = fine / self.view.px as f64;
-            let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
-            let key = geom::geometry_key(&doc.nodes[&rn.id], lt, &outer);
-            let geo = self.geometry_as(&rn.id, &rn.id, doc, lt, outer, key)?;
-            let px = self.view.px / fine as f32;
-            let Some([x0, y0, x1, y1]) = self.raster_wanted(&geo, need, 0.0, px) else {
+        while fine > 1.0 / 64.0 {
+            let Some([x0, y0, x1, y1]) = wants(self, fine)? else {
                 break;
             };
             let (finer, most) = match fine > 1.0 {
@@ -328,6 +319,32 @@ impl Renderer {
             }
         }
         Ok(fine)
+    }
+
+    /// The same of a vector layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn raster_fineness(
+        &mut self,
+        plan: &Plan,
+        gi: usize,
+        rc: &plan::RasterChain,
+        doc: &Document,
+        when: At,
+        need: Option<ops::Rect>,
+        readers: Option<&[usize]>,
+    ) -> Result<f64, RenderError> {
+        let rn = &plan.nodes[rc.node];
+        let (lt, on) = local_time(rn, when);
+        self.fineness(plan, gi, need, readers, |r, fine| {
+            if !on {
+                return Ok(None);
+            }
+            let d = fine / r.view.px as f64;
+            let outer = ops::Affine::scale(d, d).mul(absorbed(plan, doc, &rc.transforms, when));
+            let key = geom::geometry_key(&doc.nodes[&rn.id], lt, &outer);
+            let geo = r.geometry_as(&rn.id, &rn.id, doc, lt, outer, key)?;
+            Ok(r.raster_wanted(&geo, need, 0.0, r.view.px / fine as f32))
+        })
     }
 
     /// The area around the frame that is drawn of what may be read anywhere,

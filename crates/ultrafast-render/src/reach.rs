@@ -456,8 +456,8 @@ pub(crate) struct Reach {
     /// Whether what a blur would spread in from past that is left out: nothing
     /// may lie there.
     cuts: Vec<bool>,
-    /// The most a vector layer with several readers is enlarged by one of
-    /// them (1 for everything else).
+    /// The most a vector layer, copies or particles with several readers are
+    /// enlarged by one of them (1 for everything else).
     zooms: Vec<f64>,
     /// How many times larger the frame shows each group than it is drawn, by
     /// the transforms after it (0 where it doesn't).
@@ -485,8 +485,9 @@ impl Reach {
         self.region(g).filter(|_| self.cuts[g])
     }
 
-    /// How much bigger than it is drawn vector group `g` is shown, when
-    /// several readers share it: by the one that shows it biggest.
+    /// How much bigger than it is drawn group `g`, of a vector layer, copies or
+    /// particles, is shown when several readers share it: by the one that shows
+    /// it biggest.
     pub fn zoom(&self, g: usize) -> f64 {
         self.zooms.get(g).copied().unwrap_or(1.0)
     }
@@ -930,9 +931,12 @@ impl Reads {
             zooms: plan
                 .groups
                 .iter()
-                .map(|g| match at(g.root).zoom {
-                    z if z > 0.0 && g.kind == GroupKind::Raster && plan.readers[g.root] > 1 => z,
-                    _ => 1.0,
+                .map(|g| {
+                    let any = matches!(g.kind, GroupKind::Raster | GroupKind::Particles);
+                    match at(g.root).zoom {
+                        z if z > 0.0 && any && plan.readers[g.root] > 1 => z,
+                        _ => 1.0,
+                    }
                 })
                 .collect(),
             larger: plan.groups.iter().map(|g| at(g.root).larger).collect(),

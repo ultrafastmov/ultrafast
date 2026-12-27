@@ -402,6 +402,11 @@ struct TexturePool {
     /// size, last week's shot) to keep the ones every frame uses.
     clock: u64,
     last_used: HashMap<TextureDesc, u64>,
+    /// What it said after each of the last [`IDLE`] frames: what nothing has
+    /// asked for since then goes, too. (A layer that grows, or a blur that
+    /// spreads, needs other sizes in every frame and none of them again: those
+    /// would fill the pool, in every export.)
+    frames: VecDeque<u64>,
     /// The layers' textures this frame gave back as soon as nothing more
     /// read them (see [`Early`]): kept for the next frame past the limits
     /// above, as they were kept by their layers before, so it draws into
@@ -431,6 +436,9 @@ struct TexturePool {
 fn tex_bytes(d: TextureDesc) -> u64 {
     d.width as u64 * d.height as u64 * d.format.bytes_per_pixel() as u64
 }
+
+/// Frames for which the pool keeps textures of a size that nothing asks for.
+const IDLE: usize = 8;
 
 impl TexturePool {
     fn lease(&mut self, device: &Device, desc: TextureDesc) -> Result<Texture, GpuError> {
@@ -567,6 +575,20 @@ impl TexturePool {
         for id in gone {
             self.from_layers.remove(&id);
         }
+        self.frames.push_back(self.clock);
+        if self.frames.len() > IDLE
+            && let Some(then) = self.frames.pop_front()
+        {
+            self.last_used.retain(|_, at| *at > then);
+            for (d, f) in &mut self.free {
+                if !self.last_used.contains_key(d) {
+                    self.free_bytes -= tex_bytes(*d) * f.all.len() as u64;
+                    for t in f.all.drain(..) {
+                        self.from_layers.remove(&t.id());
+                    }
+                }
+            }
+        }
         self.free.retain(|_, f| !f.all.is_empty());
         let most = self.max_free_bytes;
         self.max_free_bytes = most + again;
@@ -678,13 +700,13 @@ struct Active {
     /// Where each group's output can be non-transparent (frame px), as the
     /// last pass that ran it found.
     bounds: Vec<ops::Rect>,
-    /// Per blur group and per vector group: the fused groups reading it, when
-    /// every reader can sample it at whatever resolution it is drawn at (fused
-    /// groups outside their loops, and blurs); None when it must have the
-    /// view's.
+    /// Per blur group and per group of a vector layer, copies or particles: the
+    /// fused groups reading it, when every reader can sample it at whatever
+    /// resolution it is drawn at (fused groups outside their loops, and blurs);
+    /// None when it must have the view's.
     low_readers: Vec<Option<Vec<usize>>>,
-    /// How finely each vector group was drawn last, and in which frame (its
-    /// motion-blur samples share that).
+    /// How finely each of these but the blurs was drawn last, and in which frame
+    /// (its motion-blur samples share that).
     fine: Vec<(u64, f64)>,
     /// Where each group drew anything when it was drawn last (frame px): it is
     /// taken to be as large whether it was kept or not, so what reads it comes
@@ -735,6 +757,15 @@ fn own_bytes(raster: &[Option<Placed>], borrowed: &[bool], g: usize) -> u64 {
         (Some(p), false) => tex_bytes(p.tex.desc()),
         _ => 0,
     }
+}
+
+/// GPU memory a renderer holds from earlier frames ([`Renderer::keeps`]), in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Keeps {
+    /// Layers that neither the last frame nor the one before it drew.
+    pub unused: u64,
+    /// The buffers its kernels work in: as large as any frame needed them yet.
+    pub work: u64,
 }
 
 /// What the groups of a frame keep for the next one though nothing more reads it
@@ -1298,6 +1329,7 @@ impl Renderer {
                 max_free_bytes: 1 << 30,
                 clock: 0,
                 last_used: HashMap::new(),
+                frames: VecDeque::new(),
                 early: Default::default(),
                 from_layers: Default::default(),
                 in_frame: false,
@@ -2702,14 +2734,11 @@ impl Renderer {
         })
     }
 
-    /// Keeps frame-to-frame GPU memory under the budget, and a sixteenth of
-    /// the GPU free for the frames and programs that come next: while
-    /// resident slots and kept raster textures exceed it, the ones no frame
-    /// needed lately are given back, oldest first. Their groups' caches are
-    /// dropped, so they render again when next needed.
-    fn trim_slots(&mut self, active: &mut Active) {
+    /// The bytes of the slots and raster textures `active` holds, and those of them
+    /// that neither the last frame nor the one before it used: when it was used
+    /// last, the slot or group, its bytes.
+    fn held_and_cold(&self, active: &Active) -> (u64, Vec<(u64, Result<usize, usize>, u64)>) {
         let slot_bytes = tex_bytes(active.slot_desc);
-        // (last used, slot or group, bytes)
         let mut held = 0u64;
         let mut cold: Vec<(u64, Result<usize, usize>, u64)> = Vec::new();
         for s in 0..active.slots.len() {
@@ -2729,6 +2758,25 @@ impl Renderer {
                 }
             }
         }
+        (held, cold)
+    }
+
+    /// What it holds from earlier frames though the last one doesn't need it.
+    pub fn keeps(&self) -> Keeps {
+        let cold = self.active.as_ref().map(|a| self.held_and_cold(a).1);
+        Keeps {
+            unused: cold.iter().flatten().map(|(_, _, bytes)| bytes).sum(),
+            work: self.canvases.painter.bytes() + self.stacks.bytes() + self.acc.bytes(),
+        }
+    }
+
+    /// Keeps frame-to-frame GPU memory under the budget, and a sixteenth of
+    /// the GPU free for the frames and programs that come next: while
+    /// resident slots and kept raster textures exceed it, the ones no frame
+    /// needed lately are given back, oldest first. Their groups' caches are
+    /// dropped, so they render again when next needed.
+    fn trim_slots(&mut self, active: &mut Active) {
+        let (mut held, mut cold) = self.held_and_cold(active);
         let m = self.device.memory_state();
         let short = (m.total / 16).saturating_sub(m.free());
         let budget = self.slot_budget.min(held.saturating_sub(short));
@@ -3412,7 +3460,9 @@ impl Renderer {
     /// its average: so do a picture's glow and all else that is made of one
     /// thing that moves, whichever way it is put together again.) A few layers
     /// that meet are averaged each on its own, as they are in films drawn layer
-    /// by layer ([`MB_SAMPLE_COMPOSITE`]), unless a canvas moves one of them.
+    /// by layer ([`MB_SAMPLE_COMPOSITE`]), unless a canvas moves one of them. So
+    /// are a few that a canvas lays over the picture of a whole scene, as a film
+    /// does its words over a shot.
     fn sample_what_meets(&self, plan: &Plan, live: &[bool], here: &mut [bool]) {
         let ng = plan.groups.len();
         let drawn = |g: usize| live[g] && !plan.post[g];
@@ -3445,8 +3495,20 @@ impl Renderer {
                 _ => here[g] as usize,
             };
             layers[g] = of.iter().fold(own, |n, &i| n.saturating_add(layers[i]));
+            // (What a canvas shows of others is one layer there, however many it is made
+            // of.)
+            let few = || {
+                let scenes = || of.iter().filter(|&&i| layers[i] >= MB_SAMPLE_COMPOSITE);
+                if own + of.len() >= MB_SAMPLE_COMPOSITE || scenes().count() != 1 {
+                    return false;
+                }
+                let scene = |(_, i): &(usize, usize)| layers[from[*i]] >= MB_SAMPLE_COMPOSITE;
+                let (under, over): (Vec<_>, Vec<_>) = moving(g).partition(scene);
+                let [over, under] = [over, under].map(|all| all.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
+                self.canvases.lies_over(plan, g, &over, &under)
+            };
             meets[g] = of.len() + here[g] as usize > 1
-                && (layers[g] >= MB_SAMPLE_COMPOSITE
+                && (layers[g] >= MB_SAMPLE_COMPOSITE && !few()
                     || moving(g).any(|(k, _)| self.canvases.moves_picture(plan, g, k)));
             from[g] = match of[..] {
                 [one] if !here[g] => one,
@@ -5061,7 +5123,7 @@ impl Renderer {
             let texel = match drawn_path {
                 Some(_) if fine[gi].0 == self.frame_no => px / fine[gi].1 as f32,
                 Some(rc) => {
-                    let f = self.fineness(plan, gi, rc, doc, when, need, low_readers[gi].as_deref())?;
+                    let f = self.raster_fineness(plan, gi, rc, doc, when, need, low_readers[gi].as_deref())?;
                     fine[gi] = (self.frame_no, f);
                     px / f as f32
                 }
@@ -5260,7 +5322,8 @@ impl Renderer {
                 GroupKind::Particles => {
                     let prev = raster[gi].take();
                     let sprite = inputs.first().cloned();
-                    let placed = self.encode_particles(plan, g, sprite, prev, need, doc, t, list)?;
+                    let (readers, fine) = (low_readers[gi].as_deref(), &mut fine[gi]);
+                    let placed = self.encode_particles(plan, gi, sprite, prev, need, readers, fine, doc, t, list)?;
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
                     report.kernels_run += 1;
@@ -6438,14 +6501,16 @@ fn live_unless(
     (live, groups)
 }
 
-/// Per blur group and per vector group, the fused groups reading it when every
-/// reader samples its inputs where it needs them (fused groups outside their
-/// loops, which read layer textures texel for texel, blurs, stacks and
-/// canvases): such a blur can stay at the reduced resolution it is computed at,
-/// such a layer be drawn finer, or coarser. Never the output.
+/// Per blur group and per group of a vector layer, copies or particles, the
+/// fused groups reading it when every reader samples its inputs where it needs
+/// them (fused groups outside their loops, which read layer textures texel for
+/// texel, blurs, stacks and canvases): such a blur can stay at the reduced
+/// resolution it is computed at, such a layer be drawn finer, or coarser. Never
+/// the output.
 fn low_readers(plan: &Plan) -> Vec<Option<Vec<usize>>> {
     let kept = |(g, group): (usize, &plan::Group)| {
-        (matches!(group.kind, GroupKind::Blur | GroupKind::Raster) && g + 1 < plan.groups.len()).then(Vec::new)
+        let any = matches!(group.kind, GroupKind::Blur | GroupKind::Raster | GroupKind::Particles);
+        (any && g + 1 < plan.groups.len()).then(Vec::new)
     };
     let mut out: Vec<Option<Vec<usize>>> = plan.groups.iter().enumerate().map(kept).collect();
     for (c, gr) in plan.groups.iter().enumerate() {
@@ -6758,6 +6823,39 @@ fn meet(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What grows needs textures of other sizes as it goes, and none of them again:
+    /// they don't stay (a gigabyte of them did, for every worker of an export).
+    /// Those it goes on to use do, and no other is made for them.
+    #[test]
+    fn a_pool_lets_go_of_sizes_nothing_asks_for() {
+        let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+        let of = |width: u32| TextureDesc {
+            width,
+            height: 64,
+            format: PixelFormat::Rgba16Float,
+            cpu_readable: false,
+        };
+        let mut frame = |sizes: &[u32]| {
+            r.pool.in_frame = true;
+            let all: Vec<Texture> = (sizes.iter())
+                .map(|w| r.pool.lease(&r.device, of(*w)).unwrap())
+                .collect();
+            all.into_iter().for_each(|t| r.pool.give_back(t));
+            r.pool.trim();
+            (r.pool.free_bytes, r.device.stats().textures_created)
+        };
+        let bytes = |sizes: &[u32]| sizes.iter().map(|w| tex_bytes(of(*w))).sum::<u64>();
+        for k in 0..100 {
+            let (held, _) = frame(&[32, 32, 100 + k]);
+            assert!(held < bytes(&[32, 32]) + 10 * bytes(&[200]), "{held} bytes");
+        }
+        let (_, made) = frame(&[32, 32]);
+        for _ in 0..9 {
+            frame(&[32, 32]);
+        }
+        assert_eq!(frame(&[32, 32]), (bytes(&[32, 32]), made));
+    }
 
     #[test]
     fn a_reveal_keyed_short_of_its_text_is_flagged() {

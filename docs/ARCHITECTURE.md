@@ -316,7 +316,8 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
   there too, wherever a camera over the shader puts that.
 - A layer that more than 8 transforms show at once is drawn once for all of
   them, as finely as the one that shows it biggest needs (in steps of a fifth,
-  at most four frames of texels), and sampled by each.
+  at most four frames of texels), and sampled by each. So are copies and
+  particles.
 
 ### Canvases
 
@@ -336,10 +337,13 @@ fast drawn one by one, and are.
   particles, shaders, warps, a blur of several layers) stays a node of its own,
   and a canvas shows its picture where the transforms over it put that. So do a
   film's finishing looks and what lies under its lowest path, which are drawn
-  once a frame anyway. Groups may be up to 180 deep in one another. Of those
-  that are faded, masked or changed as one, and not just laid over what is
-  below them, a canvas holds 31, each in the one before, and a picture of what
-  is deeper.
+  once a frame anyway. A scene that something else needs as a picture (a shot,
+  for its glow) is a canvas of its own, and one that shows it as well (the film)
+  shows that picture. Each canvas inherits the timing of the original shot
+  before any of its layers are replaced. Groups may be up to 180 deep in one
+  another. Of those that are faded, masked or changed as one, and not just laid
+  over what is below them, a canvas holds 31, each in the one before, and a
+  picture of what is deeper.
 - **On the CPU, each frame** (`canvas/eval.rs`): where every layer is at the
   shutter's start, middle and end, and from those at each sample; which of them
   show where the canvas is read (nothing else is drawn), and in which part of
@@ -347,13 +351,20 @@ fast drawn one by one, and are.
   that covers a corner leaves the rest of what it masks out of the work); their
   outlines as lines, kept for as long as they don't change, at as many sizes as
   shapes have them (the figures of a crowd share theirs, each at a size of its
-  own); their paints and light. What moves less than half a texel is drawn at
-  the frame's time only, and samples in which a layer is all but in the same
-  place share it. Layers that a camera takes along as one are painted once and
-  put where they are at each sample, where that is less work
+  own); their paints and light. A stroke that changes, or is long, is cut from
+  the line it goes along, once for all these instants (`stroke.rs` in
+  `ultrafast-geom`), and an outline that is mostly off the frame (a map of the
+  world, close up) only where it is seen. What moves less than half a texel is
+  drawn at the frame's time only, and samples in which a layer is all but in
+  the same place share it. Layers that a camera takes along as one are painted
+  once and put where they are at each sample, where that is less work
   (`canvas/eval/plates.rs`); so is a picture on a canvas that goes no farther
   than its texture holds (`carry.rs`). Those are read by a curve through their
-  texels, which keeps them sharp. A canvas on which all of this comes to the
+  texels, which keeps them sharp. A blur of a scene cut at the frame's edge
+  stays in frame coordinates even when all its layers move together. When a
+  few layers move over a single scene, the canvas can average that scene
+  before adding the layers. This lets the scene and its glow share one
+  picture. A canvas on which all of this comes to the
   same as in the last frame (its camera stands still, say) is not drawn again.
   Other threads help where there is much of it (`helpers.rs`): with the
   outlines, and by looking at the large canvases of a frame side by side.
@@ -636,7 +647,9 @@ rasters). Two things use it:
 ## Resources and lifetimes
 
 - **Texture pool**: keyed by `(width, height, format, usage)`. Intermediates are
-  leased per frame and returned; the pool is bounded and trims LRU entries.
+  leased per frame and returned; the pool is bounded and trims LRU entries. A
+  size that nothing has asked for in eight frames goes, too: what grows needs
+  another in every frame, and none of them again.
 - **Pipeline cache**: keyed by kernel id + format; built once per process.
   On Vulkan each pipeline the driver compiles is stored in a file of its own
   under `$ULTRAFAST_CACHE_DIR/pipelines/<driver UUID>` (else the user's cache
@@ -674,13 +687,14 @@ rasters). Two things use it:
   another works in, each has a place of its own in the buffers kernels work
   in, and a texture used before in the frame is drawn into again only once
   enough of them lie there: up to 32 MB of each, less where little is free,
-  and none in what `uf estimate` says a film needs. Nothing a frame shows
-  depends on it: `ULTRAFAST_ORDER=in-turn` runs one command after the other,
-  to compare (as on Macs without a GPU of Apple's own), and `backwards`
-  records those of a step the last one first, for tests. What new textures
-  need first (their layout, their upload) isn't part of a list: it goes ahead
-  of whatever is submitted next, so they are ready for any of several threads
-  that share a `Device`.
+  and none in what `uf estimate` says a film needs. A buffer of 128 MB or more
+  that a frame needs larger goes, once the frames in flight are done with it,
+  before that one comes. Nothing a frame shows depends on it:
+  `ULTRAFAST_ORDER=in-turn` runs one command after the other, to compare (as on
+  Macs without a GPU of Apple's own), and `backwards` records those of a step
+  the last one first, for tests. What new textures need first (their layout,
+  their upload) isn't part of a list: it goes ahead of whatever is submitted
+  next, so they are ready for any of several threads that share a `Device`.
 - **Group slots**: a plan can name thousands of frame-sized outputs (the
   flagship: 2,089, 32 GiB at 1080p half float). A slot gets a texture the
   first time a live group needs it; slots and kept raster textures share a
@@ -846,11 +860,11 @@ and zero uploads beyond uniforms**.
   10-bit ProRes (sRGB) and EXR (linear, straight alpha that ffmpeg's
   `premultiply` filter premultiplies, as EXR stores it). Opaque outputs are flattened over black in the
   encode kernel, as the hardware paths do. Sound is mixed to a 32-bit float
-  WAV and encoded by ffmpeg; sound alone renders no frames. Another output
-  frame rate samples the document's seconds at that rate; simulations and
-  the motion-blur shutter keep the document's own clock. Quality levels set
-  the motion-blur samples on a fork of the document (the shutter never
-  changes).
+  WAV and encoded by ffmpeg; sound alone renders no frames, and what has none
+  isn't laid out to find it. Another output frame rate samples the document's
+  seconds at that rate; simulations and the motion-blur shutter keep the
+  document's own clock. Quality levels set the motion-blur samples on a fork of
+  the document (the shutter never changes).
 - **Output sizes** (`Renderer::set_output_size`): another size changes the
   pixel density, not the document. Positions stay in the document's frame
   pixels; slots, rasters and intermediates are sized for the view, and the

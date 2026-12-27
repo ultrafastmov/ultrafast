@@ -14,10 +14,12 @@
 //! smoothstep step saw tri square noise (smooth value noise, about -1..1)
 //! hash (0..1) wiggle(freq, amp[, seed]).
 
+use crate::computed::Moments;
 use crate::snap::unscoped;
 use crate::{Changes, Param, Vals};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Ast {
@@ -29,7 +31,7 @@ enum Ast {
     /// instance's value takes its place.
     Setting(String, usize),
     /// One number of a setting that changes with time.
-    Of(Box<Param>, usize),
+    Of(Arc<Param>, usize),
     Neg(Box<Ast>),
     Bin(char, Box<Ast>, Box<Ast>),
     Call(Func, Vec<Ast>),
@@ -76,33 +78,134 @@ const MAX_ARGS: usize = 8;
 /// One or more expressions (a vector param has one per component). A
 /// malformed expression still loads (so the document opens); it evaluates
 /// to 0 and `ultrafast check` reports it.
-#[derive(Debug, Clone)]
-pub struct Expr {
+///
+/// Its copies share what it holds: a camera's formula is on every layer it
+/// moves.
+#[derive(Clone)]
+pub struct Expr(Arc<Formula>);
+
+struct Formula {
     src: Vec<String>,
     ast: Vec<Result<Ast, String>>,
     /// A single source string rather than a list.
     scalar: bool,
+    /// What it was at the last few moments, if finding that is more work than
+    /// looking it up.
+    kept: Option<Moments<[f64; KEPT]>>,
+}
+
+/// The most numbers a formula may have for what it was to be kept.
+const KEPT: usize = 4;
+/// So much work (of an operation each) is more than looking it up.
+const WORTH: usize = 24;
+
+impl Formula {
+    fn new(src: Vec<String>, ast: Vec<Result<Ast, String>>, scalar: bool) -> Formula {
+        let mut f = Formula {
+            src,
+            ast,
+            scalar,
+            kept: None,
+        };
+        f.settle();
+        f
+    }
+
+    /// Nothing is known of what it was: it is another now.
+    fn settle(&mut self) {
+        let worth = self.ast.len() <= KEPT && self.work().is_some_and(|w| w >= WORTH);
+        self.kept = worth.then(Moments::new);
+    }
+
+    /// How much work it is; none if it need not be the same at the same time
+    /// (a motion that is still being worked out).
+    fn work(&self) -> Option<usize> {
+        self.ast.iter().flatten().try_fold(0, |n, a| Some(n + a.work()?))
+    }
+
+    /// Component `i`.
+    fn value(&self, i: usize, t: f64) -> f64 {
+        self.ast[i].as_ref().map(|a| eval(a, t)).unwrap_or(0.0)
+    }
+
+    /// All of them, if what they were is kept.
+    fn known(&self, t: f64) -> Option<[f64; KEPT]> {
+        let kept = self.kept.as_ref()?;
+        let key = t.to_bits();
+        if let Some(v) = kept.get(key) {
+            return Some(v);
+        }
+        let v = std::array::from_fn(|i| match i < self.ast.len() {
+            true => self.value(i, t),
+            false => 0.0,
+        });
+        kept.put(key, v);
+        Some(v)
+    }
+}
+
+/// How much work a value a formula reads is: see [`Formula::work`].
+fn work(p: &Param) -> Option<usize> {
+    match p {
+        Param::Number(_) | Param::Vector(_) | Param::Text(_) | Param::Bool(_) => Some(1),
+        Param::Animated { .. } => Some(8),
+        Param::Expr { expr } => expr.0.work(),
+        Param::Outside(o) => Some(1 + work(&o.param)?),
+        _ => None,
+    }
 }
 
 impl Expr {
+    fn new(src: Vec<String>, ast: Vec<Result<Ast, String>>, scalar: bool) -> Expr {
+        Expr(Arc::new(Formula::new(src, ast, scalar)))
+    }
+
     /// What is written.
     pub fn sources(&self) -> &[String] {
-        &self.src
+        &self.0.src
+    }
+
+    /// Changes it (its copies stay as they are).
+    fn edit<T>(&mut self, f: impl FnOnce(&mut Formula) -> T) -> T {
+        if Arc::get_mut(&mut self.0).is_none() {
+            let of = &*self.0;
+            self.0 = Arc::new(Formula {
+                src: of.src.clone(),
+                ast: of.ast.clone(),
+                scalar: of.scalar,
+                kept: None,
+            });
+        }
+        let of = Arc::get_mut(&mut self.0).expect("nobody else's");
+        let out = f(of);
+        of.settle();
+        out
+    }
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Formula { src, ast, scalar, .. } = &*self.0;
+        f.debug_struct("Expr")
+            .field("src", src)
+            .field("ast", ast)
+            .field("scalar", scalar)
+            .finish()
     }
 }
 
 impl PartialEq for Expr {
     fn eq(&self, o: &Self) -> bool {
-        self.src == o.src && self.ast == o.ast
+        Arc::ptr_eq(&self.0, &o.0) || (self.0.src == o.0.src && self.0.ast == o.0.ast)
     }
 }
 
 impl Serialize for Expr {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        if self.scalar {
-            self.src[0].serialize(s)
-        } else {
-            self.src.serialize(s)
+        let Formula { src, scalar, .. } = &*self.0;
+        match scalar {
+            true => src[0].serialize(s),
+            false => src.serialize(s),
         }
     }
 }
@@ -129,7 +232,7 @@ impl<'de> Deserialize<'de> for Expr {
                 serde_json::Value::from(list)
             );
         }
-        Ok(Expr { src, ast, scalar })
+        Ok(Expr::new(src, ast, scalar))
     }
 }
 
@@ -160,22 +263,23 @@ impl Expr {
         self.eval_vals(t).to_vec()
     }
 
-    /// Component `i`.
-    fn value(&self, i: usize, t: f64) -> f64 {
-        self.ast[i].as_ref().map(|a| eval(a, t)).unwrap_or(0.0)
-    }
-
     /// Like [`Expr::eval`], without allocating for up to 16 values.
     pub fn eval_vals(&self, t: f64) -> Vals {
-        Vals::from_fn(self.ast.len(), |i| self.value(i, t))
+        let n = self.0.ast.len();
+        match self.0.known(t) {
+            Some(v) => Vals::from_slice(&v[..n]),
+            None => Vals::from_fn(n, |i| self.0.value(i, t)),
+        }
     }
 
     /// [`Expr::eval`] into `out`, as many values as fit: how many there are.
     pub fn eval_to(&self, t: f64, out: &mut [f64]) -> usize {
-        for (i, v) in out.iter_mut().take(self.ast.len()).enumerate() {
-            *v = self.value(i, t);
+        let n = self.0.ast.len();
+        match self.0.known(t) {
+            Some(v) => out.iter_mut().zip(&v[..n]).for_each(|(o, v)| *o = *v),
+            None => (out.iter_mut().take(n).enumerate()).for_each(|(i, o)| *o = self.0.value(i, t)),
         }
-        self.ast.len()
+        n
     }
 
     /// Whether it names a cue (`@fire`), itself or in a setting it reads.
@@ -194,24 +298,26 @@ impl Expr {
     /// The expression with its cues as seconds.
     pub fn bound(&self, time: &mut dyn FnMut(&str) -> f64) -> Expr {
         let mut e = self.clone();
-        for a in e.ast.iter_mut().flatten() {
-            a.each_mut(&mut |a| match a {
-                Ast::Cue(c) => *a = Ast::Num(time(c)),
-                Ast::Of(p, _) => {
-                    if let Some(read) = p.with_cues("", time) {
-                        **p = read;
+        e.edit(|e| {
+            for a in e.ast.iter_mut().flatten() {
+                a.each_mut(&mut |a| match a {
+                    Ast::Cue(c) => *a = Ast::Num(time(c)),
+                    Ast::Of(p, _) => {
+                        if let Some(read) = p.with_cues("", time) {
+                            *p = Arc::new(read);
+                        }
                     }
-                }
-                _ => {}
-            });
-        }
+                    _ => {}
+                });
+            }
+        });
         e
     }
 
     /// The component's settings it reads (`open` for `$open`).
     pub fn settings(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
-        for a in self.ast.iter().flatten() {
+        for a in self.0.ast.iter().flatten() {
             a.each(&mut |a| {
                 if let Ast::Setting(name, _) = a
                     && !out.contains(&name.as_str())
@@ -234,49 +340,49 @@ impl Expr {
     pub(crate) fn with(&self, values: &BTreeMap<String, Param>, all: bool) -> Result<Param, String> {
         let mut e = self.clone();
         let mut wrong = None;
-        let mut given: BTreeMap<String, &Param> = BTreeMap::new();
-        for a in e.ast.iter_mut().flatten() {
-            a.each_mut(&mut |a| {
-                let Ast::Setting(name, k) = a else { return };
-                let Some(v) = values.get(name) else {
-                    if all {
-                        wrong = Some(format!("`${name}` is not defined"));
-                    }
-                    return;
-                };
-                given.insert(name.clone(), v);
-                let one = |v: &[f64]| v.get(*k).or(v.last().filter(|_| v.len() == 1)).copied();
-                *a = match v {
-                    Param::Number(n) => Ast::Num(*n),
-                    Param::Bool(b) => Ast::Num(f64::from(*b)),
-                    Param::Vector(v) => match one(v) {
-                        Some(n) => Ast::Num(n),
-                        None => {
-                            wrong = Some(format!("`${name}` has {} numbers", v.len()));
-                            return;
-                        }
-                    },
-                    // (The name of a place around the component: where that
-                    // is, is known once the film is laid out.)
-                    Param::Text(t) if unscoped(t).is_none() => {
-                        wrong = Some(format!("`${name}` is the text \"{t}\", not a number"));
+        let mut given: BTreeMap<String, (&Param, Option<Arc<Param>>)> = BTreeMap::new();
+        let mut read = |a: &mut Ast| {
+            let Ast::Setting(name, k) = a else { return };
+            let Some(v) = values.get(name) else {
+                if all {
+                    wrong = Some(format!("`${name}` is not defined"));
+                }
+                return;
+            };
+            let (_, shared) = given.entry(name.clone()).or_insert((v, None));
+            let one = |v: &[f64]| v.get(*k).or(v.last().filter(|_| v.len() == 1)).copied();
+            *a = match v {
+                Param::Number(n) => Ast::Num(*n),
+                Param::Bool(b) => Ast::Num(f64::from(*b)),
+                Param::Vector(v) => match one(v) {
+                    Some(n) => Ast::Num(n),
+                    None => {
+                        wrong = Some(format!("`${name}` has {} numbers", v.len()));
                         return;
                     }
-                    moving => Ast::Of(Box::new(moving.clone()), *k),
-                };
-            });
-        }
+                },
+                // (The name of a place around the component: where that
+                // is, is known once the film is laid out.)
+                Param::Text(t) if unscoped(t).is_none() => {
+                    wrong = Some(format!("`${name}` is the text \"{t}\", not a number"));
+                    return;
+                }
+                moving => Ast::Of(shared.get_or_insert_with(|| Arc::new(moving.clone())).clone(), *k),
+            };
+        };
+        e.edit(|e| (e.ast.iter_mut().flatten()).for_each(|a| a.each_mut(&mut read)));
         if let Some(why) = wrong {
-            return Err(format!("expression `{}`: {why}", self.src.join(", ")));
+            return Err(format!("expression `{}`: {why}", self.0.src.join(", ")));
         }
-        if e.ast.iter().all(|a| a.as_ref().is_ok_and(Ast::is_still)) {
+        if e.0.ast.iter().all(|a| a.as_ref().is_ok_and(Ast::is_still)) {
             let v = e.eval(0.0);
-            return Ok(match (e.scalar, v.as_slice()) {
+            return Ok(match (e.0.scalar, v.as_slice()) {
                 (true, [n]) => Param::Number(*n),
                 _ => Param::Vector(v),
             });
         }
         if !given.is_empty() {
+            let given: BTreeMap<&String, &Param> = given.iter().map(|(k, (v, _))| (k, *v)).collect();
             let given = serde_json::to_string(&given).unwrap_or_default();
             e.told(&format!("with {given}"));
         }
@@ -285,19 +391,17 @@ impl Expr {
 
     /// Says in its text what it holds now: the text tells expressions apart.
     pub(crate) fn told(&mut self, what: &str) {
-        for s in &mut self.src {
-            *s = format!("{s} {what}");
-        }
+        self.edit(|e| e.src.iter_mut().for_each(|s| *s = format!("{s} {what}")));
     }
 
     /// When its value changes.
     pub fn changes(&self) -> Changes {
-        Changes::of(self.ast.iter().flatten().map(Ast::changes))
+        Changes::of(self.0.ast.iter().flatten().map(Ast::changes))
     }
 
     /// Calls `f` on the settings' values it holds that change with time.
     pub fn held<'a>(&'a self, f: &mut dyn FnMut(&'a Param)) {
-        for a in self.ast.iter().flatten() {
+        for a in self.0.ast.iter().flatten() {
             a.each(&mut |a| {
                 if let Ast::Of(p, _) = a {
                     f(p);
@@ -307,17 +411,24 @@ impl Expr {
     }
 
     pub fn held_mut(&mut self, f: &mut dyn FnMut(&mut Param)) {
-        for a in self.ast.iter_mut().flatten() {
-            a.each_mut(&mut |a| {
-                if let Ast::Of(p, _) = a {
-                    f(p);
-                }
-            });
+        let mut any = false;
+        self.held(&mut |_| any = true);
+        if !any {
+            return;
         }
+        self.edit(|e| {
+            for a in e.ast.iter_mut().flatten() {
+                a.each_mut(&mut |a| {
+                    if let Ast::Of(p, _) = a {
+                        f(Arc::make_mut(p));
+                    }
+                });
+            }
+        });
     }
 
     fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Ast)) {
-        for a in self.ast.iter().flatten() {
+        for a in self.0.ast.iter().flatten() {
             a.each(f);
         }
     }
@@ -362,9 +473,8 @@ impl Expr {
 
     /// Problems with the expressions, one line each.
     pub fn errors(&self) -> Vec<String> {
-        self.src
-            .iter()
-            .zip(&self.ast)
+        (self.0.src.iter())
+            .zip(&self.0.ast)
             .filter_map(|(s, a)| a.as_ref().err().map(|e| format!("expression `{s}`: {e}")))
             .collect()
     }
@@ -395,6 +505,17 @@ impl Ast {
             Ast::Call(_, args) => args.iter_mut().for_each(|x| x.each_mut(f)),
             Ast::Num(_) | Ast::Var(_) | Ast::Cue(_) | Ast::Setting(..) | Ast::Of(..) => {}
         }
+    }
+
+    /// How much work it is: see [`Formula::work`].
+    fn work(&self) -> Option<usize> {
+        Some(match self {
+            Ast::Num(_) | Ast::Var(_) | Ast::Cue(_) | Ast::Setting(..) => 1,
+            Ast::Of(p, _) => 1 + work(p)?,
+            Ast::Neg(x) => 1 + x.work()?,
+            Ast::Bin(_, x, y) => 1 + x.work()? + y.work()?,
+            Ast::Call(_, args) => args.iter().try_fold(4, |n, a| Some(n + a.work()?))?,
+        })
     }
 
     /// Whether it is the same at any time.
@@ -901,6 +1022,49 @@ mod tests {
         assert!(x(r#""[1, sin(]""#).errors()[0].contains("unexpected `[` at 0"));
         assert!(x(r#""1 +""#).errors()[0].contains("unexpected end"));
         assert!(x(r#""[t]""#).errors()[0].contains("unexpected `[` at 0"));
+    }
+
+    /// A long formula says the same whichever moments it was asked for before, and
+    /// so do its copies, which share it until one of them is changed.
+    #[test]
+    fn what_a_formula_was_is_kept() {
+        let long = r#"["960 + 300 * sin(t * 2 + 1) * exp(0 - t) + noise(t * 3) * 9 + $go * 2", "pow(2, t) * cos(t * 7 + 2) + 3 * wiggle(2, 5) + 1"]"#;
+        let x = |json: &str| serde_json::from_str::<Expr>(json).unwrap();
+        let go = |to: f64| -> BTreeMap<String, Param> {
+            let keys = format!(r#"{{"keys": [[0, 0], [2, {to}]]}}"#);
+            [("go".to_string(), serde_json::from_str(&keys).unwrap())].into()
+        };
+        let with = |e: &Expr, to: f64| match e.with_settings(&go(to)).unwrap() {
+            Param::Expr { expr } => expr,
+            p => panic!("{p:?}"),
+        };
+        let e = with(&x(long), 10.0);
+        assert!(e.0.kept.is_some() && x(r#""t * 2""#).0.kept.is_none());
+        let copy = e.clone();
+        assert!(Arc::ptr_eq(&e.0, &copy.0));
+        let plain = |e: &Expr, t: f64| [0, 1].map(|i| e.0.value(i, t));
+        let mut out = [7.0; 3];
+        for k in 0..3000 {
+            // (Forth and back, by samples of a frame, and again.)
+            let t = f64::from((k * 7) % 100) / 60.0 + f64::from(k % 8) / 960.0;
+            let is = plain(&e, t);
+            assert_eq!(e.eval(t), is, "at {t}");
+            assert_eq!((copy.eval_to(t, &mut out), out), (2, [is[0], is[1], 7.0]), "at {t}");
+            assert_eq!((copy.eval_to(t, &mut out[..1]), out[0]), (2, is[0]), "at {t}");
+        }
+        // Another that was made of it, asked for the same moments.
+        let mut other = e.clone();
+        other.held_mut(&mut |p| *p = go(20.0).remove("go").unwrap());
+        assert!(!Arc::ptr_eq(&e.0, &other.0));
+        for t in [0.25, 0.5, 1.0] {
+            let (is, was) = (other.eval(t), copy.eval(t));
+            assert!((is[0] - was[0] - 10.0 * t).abs() < 1e-9, "at {t}");
+            assert_eq!(
+                (is.as_slice(), is[1]),
+                (&plain(&with(&x(long), 20.0), t)[..], was[1]),
+                "at {t}"
+            );
+        }
     }
 
     #[test]

@@ -8,8 +8,8 @@
 
 use crate::geom;
 use crate::ops::{self, Affine};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Lines one threadgroup of `canvas_lines` takes.
 pub(super) const BLOCK: usize = 64;
@@ -27,9 +27,10 @@ pub(super) struct Cut {
     boxes: Vec<[f64; 4]>,
     /// Per block of lines, their bounds about the middle.
     pub blocks: Vec<[f32; 4]>,
-    /// The area of its contours (each on its own, holes added) and the
-    /// length of its outline, in its own space.
-    pub size: [f64; 2],
+    /// The area of its contours (each on its own, holes added), in its own space.
+    area: f64,
+    /// See [`Cut::size`].
+    length: OnceLock<f64>,
     /// It winds the other way: its signed area is less than none.
     pub turned: bool,
     /// Its outline never changes: later frames draw it, too.
@@ -72,7 +73,7 @@ impl Cut {
             .chunks(BLOCK)
             .map(|b| b.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], bound))
             .collect();
-        let (size, turned) = measure(&lines);
+        let (area, turned) = measure(&lines);
         Arc::new(Cut {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             lines,
@@ -80,17 +81,29 @@ impl Cut {
             runs,
             boxes,
             blocks,
-            size,
+            area,
+            length: OnceLock::new(),
             turned,
             still,
         })
     }
+
+    /// The area of its contours (each on its own, holes added) and the length of
+    /// its outline, in its own space.
+    pub fn size(&self) -> [f64; 2] {
+        let long = |s: &[f32; 4]| {
+            let [x0, y0, x1, y1] = s.map(|v| v as f64);
+            (x1 - x0).hypot(y1 - y0)
+        };
+        let length = || self.lines.lines.iter().map(long).fold(0.0, |all, l| all + l);
+        [self.area, *self.length.get_or_init(length)]
+    }
 }
 
-/// The area (each contour's, holes added) and the length of an outline, and
-/// whether its signed area is less than none.
-fn measure(l: &geom::Lines) -> ([f64; 2], bool) {
-    let (mut area, mut signed, mut length, mut contour) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+/// The area of an outline (each contour's, holes added), and whether its signed
+/// area is less than none.
+fn measure(l: &geom::Lines) -> (f64, bool) {
+    let (mut area, mut signed, mut contour) = (0.0f64, 0.0f64, 0.0f64);
     let mut last: Option<[f32; 2]> = None;
     for s in &l.lines {
         if last != Some([s[0], s[1]]) {
@@ -101,10 +114,9 @@ fn measure(l: &geom::Lines) -> ([f64; 2], bool) {
         let cross = x0 * y1 - x1 * y0;
         contour += cross;
         signed += cross;
-        length += (x1 - x0).hypot(y1 - y0);
         last = Some([s[2], s[3]]);
     }
-    ([area + contour.abs() / 2.0, length], signed < 0.0)
+    (area + contour.abs() / 2.0, signed < 0.0)
 }
 
 /// How far (in its own space) the corners of an outline go while it is `a`,
@@ -174,6 +186,48 @@ pub(super) const MARGIN: f64 = 64.0;
 /// and is seen in it is that large. (A level stands for sizes within a
 /// hundredth of it.)
 pub(super) const EXACT: f64 = FAR * 0.95;
+
+/// A part of an outline's own space: the squares of a grid that hold what is seen
+/// of it. (So as a camera goes on it is the same part for a while.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Patch {
+    /// How large a square is: a power of two.
+    side: i32,
+    /// Where they start each way, and where they end.
+    from: [i64; 2],
+    to: [i64; 2],
+}
+
+impl Patch {
+    /// So many squares are across what is seen, at the most.
+    const ACROSS: f64 = 8.0;
+
+    /// That which holds `b`; none when it is no part of anything.
+    pub fn of(b: ops::Rect) -> Option<Patch> {
+        let long = (b[2] - b[0]).max(b[3] - b[1]);
+        if !(long > 0.0 && b.iter().all(|v| v.abs() < long * 1e12)) {
+            return None;
+        }
+        let side = (long / Patch::ACROSS).log2().ceil() as i32;
+        let on = b.map(|v| v / 2f64.powi(side));
+        Some(Patch {
+            side,
+            from: [on[0].floor() as i64, on[1].floor() as i64],
+            to: [on[2].ceil() as i64, on[3].ceil() as i64],
+        })
+    }
+
+    pub fn rect(&self) -> kurbo::Rect {
+        let at = |v: i64| v as f64 * 2f64.powi(self.side);
+        kurbo::Rect::new(at(self.from[0]), at(self.from[1]), at(self.to[0]), at(self.to[1]))
+    }
+
+    /// Whether all of `b` is in it.
+    pub fn holds(&self, b: ops::Rect) -> bool {
+        let r = self.rect();
+        r.x0 <= b[0] && r.y0 <= b[1] && r.x1 >= b[2] && r.y1 >= b[3]
+    }
+}
 
 /// No bounds yet.
 pub(super) const NOWHERE: [f64; 4] = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];

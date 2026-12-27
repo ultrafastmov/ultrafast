@@ -3,21 +3,26 @@
 use super::*;
 
 impl Renderer {
-    /// Draws a particle system into a texture sized to its bounds, as far as it
-    /// is read (`need`, frame px; see [`reach::Reach::needs`]).
+    /// Draws the particles of group `gi` into a texture sized to their bounds, as
+    /// far as they are read (`need`, frame px; see [`reach::Reach::needs`]) and as
+    /// finely as `readers` show them (see [`Renderer::fineness`]). `fine`: how
+    /// finely that was, and in which frame.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_particles(
         &mut self,
         plan: &Plan,
-        g: &plan::Group,
+        gi: usize,
         sprite: Option<Placed>,
         prev: Option<Placed>,
         need: Option<ops::Rect>,
+        readers: Option<&[usize]>,
+        fine: &mut (u64, f64),
         doc: &Document,
         t: f64,
         list: &mut CommandList,
     ) -> Result<Placed, RenderError> {
-        let chain = g.raster.as_ref().expect("particles and the transforms over them");
+        let chain = plan.groups[gi].raster.as_ref();
+        let chain = chain.expect("particles and the transforms over them");
         let pn = &plan.nodes[chain.node];
         let (lt, on) = local_time(pn, self.at(t));
         let node = &doc.nodes[&pn.id];
@@ -122,25 +127,32 @@ impl Renderer {
             0.0
         };
         // Region: the particles' bounds, as far as something reads them (`need`,
-        // as of vector layers: see [`Renderer::raster_region`]), in device texels
-        // (px frame px each).
-        let px = self.view.px as f64;
+        // as of vector layers: see [`Renderer::raster_region`]), in texels (`px`
+        // frame px each).
         let [bx0, by0, bx1, by1] = sys.bounds;
         let corners = [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)].map(|(x, y)| placed.apply(x, y));
         let b = corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, c| {
             [b[0].min(c.0), b[1].min(c.1), b[2].max(c.0), b[3].max(c.1)]
         });
-        let of = [
-            ((b[0] - reach) / px).floor() as i64,
-            ((b[1] - reach) / px).floor() as i64,
-            ((b[2] + reach) / px).ceil() as i64,
-            ((b[3] + reach) / px).ceil() as i64,
-        ];
-        let read = match sys.count {
-            0 => None,
-            _ => self.wanted(of, need, self.view.px),
+        let read = |r: &Self, px: f32| {
+            let one = px as f64;
+            let of = [
+                ((b[0] - reach) / one).floor() as i64,
+                ((b[1] - reach) / one).floor() as i64,
+                ((b[2] + reach) / one).ceil() as i64,
+                ((b[3] + reach) / one).ceil() as i64,
+            ];
+            (sys.count > 0).then(|| r.wanted(of, need, px)).flatten()
         };
-        let r = read.map_or([0, 0, 1, 1], |r| self.held(r, self.view.px));
+        // (All samples of a frame are drawn alike.)
+        if fine.0 != self.frame_no {
+            let wants = |r: &mut Self, fine: f64| Ok(read(r, r.view.px / fine as f32));
+            *fine = (self.frame_no, self.fineness(plan, gi, need, readers, wants)?);
+        }
+        let texel = self.view.px / fine.1 as f32;
+        let px = texel as f64;
+        let read = read(self, texel);
+        let r = read.map_or([0, 0, 1, 1], |r| self.held(r, texel));
         let bucket = |v: i64| (v as u32).next_multiple_of(RASTER_BUCKET);
         let desc = TextureDesc {
             width: bucket(r[2] - r[0]),
@@ -168,6 +180,7 @@ impl Renderer {
         let additive = ops::text(node, "blend") == Some("add");
         // Region origin and size in frame px: particles are placed there.
         let mut p = header(doc, t, self.view).to_vec();
+        p[1] = texel;
         let origin = [(r[0] as f64 * px) as f32, (r[1] as f64 * px) as f32];
         p.extend(origin);
         p.extend([
@@ -213,7 +226,7 @@ impl Renderer {
         Ok(Placed {
             tex: out,
             origin,
-            scale: px as f32,
+            scale: texel,
         })
     }
 }
