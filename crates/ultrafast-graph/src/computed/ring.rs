@@ -169,8 +169,8 @@ struct Ring {
     came: HashMap<(Who, bool), Vec<Came>>,
     /// How much that is, in all.
     many: usize,
-    /// How often each was worked out.
-    times: HashMap<Who, u32>,
+    /// How often each was worked out, per step of the outermost arm window.
+    times: HashMap<(Who, usize), u32>,
     /// [`LEARNT`] since when.
     since: u64,
 }
@@ -242,6 +242,7 @@ thread_local! {
     static ASIDE: Cell<Option<Aside>> = const { Cell::new(None) };
     /// How often one may be worked out ([`TIMES`]). None: one was too often.
     static MAY: Cell<Option<u32>> = const { Cell::new(Some(TIMES[0])) };
+    static STEP: Cell<usize> = const { Cell::new(0) };
     /// What waited for each other then.
     static WAITED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -320,13 +321,31 @@ pub(super) fn waited() -> Vec<String> {
     WAITED.with_borrow(Vec::clone)
 }
 
+/// Each step of a smoothed arm can ask for the same grip at the end of a hold.
+/// Count these independent solves separately, even when none of the steps are
+/// cached yet. Repeated windows and nested arms still share the same limits.
+pub(crate) fn arm_step<T>(index: usize, work: impl FnOnce() -> T) -> T {
+    if STEP.get() != 0 {
+        return work();
+    }
+    struct Step;
+    impl Drop for Step {
+        fn drop(&mut self) {
+            STEP.set(0);
+        }
+    }
+    let _step = Step;
+    STEP.set(index + 1);
+    work()
+}
+
 /// Notes that `me` is worked out once more.
 fn once_more(ring: &mut Ring, me: Who) {
     #[cfg(test)]
     if FORGETS.get() {
         return;
     }
-    let times = ring.times.entry(me).or_default();
+    let times = ring.times.entry((me, STEP.get())).or_default();
     *times += 1;
     if MAY.get().is_none_or(|most| *times <= most) {
         return;
@@ -640,6 +659,25 @@ mod tests {
     use super::*;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn independent_arm_steps_count_separately_but_nested_steps_do_not() {
+        let mut ring = Ring::default();
+        let mut ask = || once_more(&mut ring, (1, 0));
+        for i in 0..2 {
+            arm_step(i, || {
+                for _ in 0..TIMES[0] {
+                    ask();
+                }
+            });
+        }
+        ask();
+        assert!(!too_often());
+        arm_step(0, || arm_step(2, ask));
+        let stopped = too_often();
+        end();
+        assert!(stopped);
+    }
 
     /// How one number asks for another.
     #[derive(Debug, Clone)]

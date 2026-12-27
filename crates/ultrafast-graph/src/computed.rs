@@ -9,7 +9,7 @@ use found::Found;
 pub(crate) use found::Further;
 pub use found::Known;
 use ring::Told;
-pub(crate) use ring::{Ask, Once, alone, aside, learnt, put_aside, same};
+pub(crate) use ring::{Ask, Once, alone, arm_step, aside, learnt, put_aside, same};
 
 use crate::Vals;
 use crate::rig::Rig;

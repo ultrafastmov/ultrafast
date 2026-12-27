@@ -125,7 +125,7 @@ impl Rig {
         let u = Some(t / STEP - k).filter(|u| *u > 1e-6).unwrap_or(0.0);
         // (So many that how its hand is after all is known of each of those around it.)
         let first = k as i64 - 2 * LOOKS as i64;
-        let steps = (0..4 * LOOKS as i64 + 2).map(|i| self.then_at(side, bones, first + i));
+        let steps = (0..4 * LOOKS + 2).map(|i| computed::arm_step(i, || self.then_at(side, bones, first + i as i64)));
         let steps = steps.collect::<Option<Vec<Then>>>()?;
         let long = self.parts.arm.max(1e-9);
         // (A hand that turns over takes its palm round its wrist, or its wrist round
