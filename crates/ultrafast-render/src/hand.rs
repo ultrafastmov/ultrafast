@@ -1372,18 +1372,14 @@ impl Hand {
 
     /// Its fingers give as it is behind its arm: they bend as it is held back on
     /// the side of its palm, open as it is on its back's, and go to its side with
-    /// it, the little one most. One that is closed hardly does. (As its wrist bends
-    /// back, too, they bend a little.)
-    fn gives(&self, p: &mut Pose, [turn, _, x, y]: [f64; PER_HAND], r: &[V3; 3]) {
+    /// it, the little one most. One that is closed hardly does.
+    fn gives(&self, p: &mut Pose, [x, y]: [f64; 2], r: &[V3; 3]) {
         const BENDS: f64 = 2.2;
         const OPENS: f64 = 1.0;
         const ASIDE: f64 = 1.2;
-        const PULLED: f64 = 0.8;
         const EACH: [f64; 5] = [0.8, 0.95, 1.1, 1.25, 0.6];
         let on = |c: V3| c[0] * x + c[1] * y;
-        // (Turned against its arm on the screen, as much of that as is a bend.)
-        let back = (r[0][0] * r[2][1] - r[0][1] * r[2][0]) * -turn.to_radians().sin();
-        let bends = -BENDS * on(r[2]) - OPENS * on(r[0]) + PULLED * back;
+        let bends = -BENDS * on(r[2]) - OPENS * on(r[0]);
         let aside = ASIDE * on(r[1]) * self.mirror;
         for (f, each) in EACH.into_iter().enumerate() {
             let closed = match f {
@@ -1655,8 +1651,8 @@ impl Hand {
         let r = self.turn(t);
         let wrist = self.wrist_at(t, offsets);
         let mut p = self.reached(t, self.tapped(t), wrist, &r);
-        if let Some(told) = told.filter(|_| self.reaches.is_empty() && self.touches.is_empty()) {
-            self.gives(&mut p, told, &r);
+        if let Some([.., x, y]) = told.filter(|_| self.reaches.is_empty() && self.touches.is_empty()) {
+            self.gives(&mut p, [x, y], &r);
         }
         let mut s = seen(&p, self.arm(t), self.mirror, &r);
         if let Some([turn, long, ..]) = told {
