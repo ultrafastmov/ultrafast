@@ -995,7 +995,15 @@ impl Rig {
                 };
                 ((p, mid(a.1, b.1, u)), 1.0)
             }
-            (Some(a), None) => (a, 1.0 - u),
+            // (What takes both hands goes up with its chest, as its legs lift it:
+            // left behind where it lay, it would be pulled up at once when its
+            // arms are straight.)
+            (Some(a), None) => match from.1 {
+                Spot::At(act) if act.does == Does::PickUp && act.arms == [true, true] => {
+                    ((along(act, true, a.0, a.0, 0.0), a.1), 1.0 - u)
+                }
+                _ => (a, 1.0 - u),
+            },
             (None, Some(b)) => (b, u),
             (None, None) => return,
         };
@@ -2078,6 +2086,24 @@ pub(super) mod tests {
         close(far(&r, 7.0), [40.0, -100.0], 0.3);
         close(near(&r, 7.0), [0.0, -90.0], 14.0);
         flows(&r, 0.8, 8.5, 2.5);
+    }
+
+    /// What takes both hands goes up with the chest that lifts it, so it starts as
+    /// gently as that: left where it lay until its arms are straight, it would be
+    /// pulled up at once.
+    #[test]
+    fn a_load_is_lifted_gently() {
+        // (It has a way of its own to hold it: that is where its arms go.)
+        let r = does(
+            r#""do_posed_lifts":true"#,
+            r#"{"id":"lifts","do":"pick_up","at":2,"to":[33,-10],"arm":"both","apart":24}"#,
+        );
+        close(near(&r, 2.0), [33.0, -10.0], 0.3);
+        close(near(&r, 3.5), [0.0, -90.0], 0.3);
+        let frame = |k: usize| near(&r, 2.0 + k as f64 / 30.0);
+        let speeds: Vec<f64> = (0..45).map(|k| length(sub(frame(k + 1), frame(k)))).collect();
+        let jolt = speeds.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        assert!(jolt < 2.0, "{jolt} px faster from one frame to the next: {speeds:.1?}");
     }
 
     #[test]
