@@ -3181,9 +3181,13 @@ pub struct Lines {
 /// Cuts `path` (a filled outline in its own space) into lines fine enough
 /// at `scale` device texels per unit (see [`Outline::cut`]: nothing jumps as
 /// it changes its size, and it ends once curves come to `most` lines). One
-/// that comes to more than `far` texels keeps them exactly, too. Where only what
-/// is in `seen` is looked at, it is as few lines as do outside of that.
-pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64, seen: Option<Rect>) -> Lines {
+/// that comes to more than `far` texels keeps them exactly, too.
+pub fn cut(path: &BezPath, scale: f64, most: usize, far: f64) -> Lines {
+    cut_for_view(path, scale, most, far, None)
+}
+
+/// Like [`cut`], with fewer lines outside `seen` when only part of the path is visible.
+pub fn cut_for_view(path: &BezPath, scale: f64, most: usize, far: f64, seen: Option<Rect>) -> Lines {
     let mut lines = Vec::new();
     match seen {
         None => {
@@ -5620,8 +5624,8 @@ mod tests {
             let size = 2f64.powf(-2.0 + 6.0 * dice.next());
             let seen = Rect::from_center_size(dice.point(), (60.0 * dice.next(), 60.0 * dice.next()));
             // (With these kept exactly.)
-            let whole = super::cut(&path, size, MOST_EVER, 0.0, None).exact;
-            let part = super::cut(&path, size, MOST_EVER, 0.0, Some(seen)).exact;
+            let whole = super::cut(&path, size, MOST_EVER, 0.0).exact;
+            let part = super::cut_for_view(&path, size, MOST_EVER, 0.0, Some(seen)).exact;
             (all, some) = (all + whole.len(), some + part.len());
             let bits = |l: &[Point; 2]| l.map(|p| [p.x.to_bits(), p.y.to_bits()]);
             let kept: std::collections::HashSet<_> = part.iter().map(bits).collect();
@@ -5669,7 +5673,7 @@ mod tests {
             (Point::new(7e5, 7e5), 0),
         ] {
             let seen = Rect::from_center_size(at, (1000.0, 600.0));
-            let cut = super::cut(&path, 1.0, MOST_EVER, f64::MAX, Some(seen));
+            let cut = super::cut_for_view(&path, 1.0, MOST_EVER, f64::MAX, Some(seen));
             assert!(cut.lines.len() <= most, "{} lines around {at:?}", cut.lines.len());
             let far = cut.half[0].max(cut.half[1]);
             assert!(far < 20_000.0, "{far} px around {at:?}");

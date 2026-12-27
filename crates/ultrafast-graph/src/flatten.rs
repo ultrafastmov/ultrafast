@@ -192,6 +192,11 @@ impl Document {
         self.flattened_in(base, For::Drawing)
     }
 
+    /// [`Document::flatten_unplaced`], with cue words read from files under `base`.
+    pub fn flatten_unplaced_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
+        self.flattened_in(base, For::Reading)
+    }
+
     /// [`Document::flatten_unplaced`], with its cues' words read like that, for who
     /// only listens to it: of the components that hold no sound there is nothing. (A
     /// long film of many figures is more than fits in the memory at once.)

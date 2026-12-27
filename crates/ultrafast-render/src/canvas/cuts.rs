@@ -372,7 +372,7 @@ mod tests {
 
     fn cut(d: &str) -> Arc<Cut> {
         let path = kurbo::BezPath::from_svg(d).unwrap();
-        Cut::new(geom::cut(&path, 1.0, geom::MOST_EVER, EXACT, None), false)
+        Cut::new(geom::cut(&path, 1.0, geom::MOST_EVER, EXACT), false)
     }
 
     /// Where its lines are.
@@ -408,8 +408,8 @@ mod tests {
         };
         let d = [ring(400.0, 3000, 0.3), ring(220.0, 1500, 0.0), ring(90.0, 700, 0.5)].concat();
         let path = kurbo::BezPath::from_svg(&d).unwrap();
-        let small = Cut::new(geom::cut(&path, 1.0, geom::MOST_EVER, EXACT, None), false);
-        let exact = Cut::new(geom::cut(&path, 1000.0, geom::MOST_EVER, EXACT, None), false);
+        let small = Cut::new(geom::cut(&path, 1.0, geom::MOST_EVER, EXACT), false);
+        let exact = Cut::new(geom::cut(&path, 1000.0, geom::MOST_EVER, EXACT), false);
         assert!(small.boxes.is_empty() && !exact.boxes.is_empty());
         let (origin, size) = ([-20i64, 10], [320u32, 180]);
         let (mut seen, mut nothing) = (0, 0);

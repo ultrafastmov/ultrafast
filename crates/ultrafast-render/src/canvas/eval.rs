@@ -1971,7 +1971,7 @@ impl Outline {
     /// The lines of `path`, one of its outlines, for a size.
     fn lines(&self, path: &BezPath, level: i32, shape: &NodeId, view: Option<Patch>) -> Result<Arc<Cut>, RenderError> {
         let seen = view.map(|v| v.rect());
-        let lines = geom::cut(path, cuts::level_scale(level), geom::MOST_EVER, cuts::EXACT, seen);
+        let lines = geom::cut_for_view(path, cuts::level_scale(level), geom::MOST_EVER, cuts::EXACT, seen);
         match lines.lines.len() >= geom::MOST_EVER {
             true => Err(RenderError::Endless(shape.clone())),
             false => Ok(Cut::new(lines, self.still)),
