@@ -178,8 +178,9 @@ impl Deep {
 }
 
 impl Deep {
-    fn here(&self, t: f64, reach: bool) -> Here<'_> {
-        let (body, _, bent) = self.rig.trunk(t, reach);
+    /// `sees`: with what it looks at.
+    fn here(&self, t: f64, reach: bool, sees: bool) -> Here<'_> {
+        let (body, _, bent) = self.rig.trunk(t, reach, sees);
         let how = How {
             ends: true,
             ..Default::default()
@@ -269,7 +270,7 @@ impl Rig {
         if self.slope >= 0.0 || self.deep.is_none() || !self.bones.iter().any(asks) {
             return out;
         }
-        let body = self.told(t, reach);
+        let body = self.told(t, reach, None);
         for (side, arm) in self.parts.arms.iter().enumerate() {
             let Some((arm, (low, _))) = arm.and_then(|a| Some((a, self.lower(a)?))) else {
                 continue;
@@ -557,9 +558,9 @@ impl Rig {
         self.acts.is_empty() && !steps && self.weights(t).is_empty() && !(reach && self.reaches_out())
     }
 
-    /// A body at `t` as it looks from here. hands: with where what it does has
-    /// its hands.
-    pub(super) fn seen(&self, deep: &Deep, t: f64, reach: bool, hands: bool) -> Body {
+    /// A body at `t` as it looks from here. `hands`: with where what it does has its
+    /// hands and what it looks at, as far as the bones asked for go by that.
+    pub(super) fn seen(&self, deep: &Deep, t: f64, reach: bool, hands: Option<Option<&[bool]>>) -> Body {
         let mut body = self.posed(t);
         for b in (0..self.bones.len()).filter(|b| self.is_sole(*b)) {
             body.short[b] = 0.0;
@@ -568,7 +569,8 @@ impl Rig {
         if side.stands_still(t, reach) {
             return body;
         }
-        let here = deep.here(t, reach);
+        let sees = hands.is_some_and(|only| self.sees(only));
+        let here = deep.here(t, reach, sees);
         (body.eyes, body.mouth) = (here.body.eyes, here.body.mouth);
         body.held_up = here.body.held_up;
         // All of it goes with its hips.
@@ -610,15 +612,12 @@ impl Rig {
                 self.arm_seen(&here, arm, aside, t, &mut body);
             }
         }
-        if hands {
-            for a in self
-                .acts
-                .iter()
-                .filter(|a| matches!(a.does, Does::PickUp | Does::PutDown))
-            {
+        if let Some(only) = hands {
+            let takes = |a: &&Act| matches!(a.does, Does::PickUp | Does::PutDown);
+            for a in self.acts.iter().filter(takes).filter(|_| sees) {
                 self.glances(a, t, &mut body);
             }
-            self.hands_seen(&here, t, &mut body);
+            self.hands_seen(&here, t, &mut body, only);
         }
         body
     }
@@ -755,7 +754,7 @@ impl Rig {
         if cloths.is_empty() || deep.rig.stands_still(t, reach) {
             return still();
         }
-        let (here, slope) = (deep.here(t, reach), self.slope);
+        let (here, slope) = (deep.here(t, reach, true), self.slope);
         // Its legs, the one on the left of the picture first: how it is drawn
         // (hip, knee), where those are in the picture, and how far ahead they
         // and its foot are.
@@ -930,12 +929,14 @@ impl Rig {
 
     /// Hands with nothing to do rest on its legs as it sits, or on what it
     /// sits on; and where they are by what it does.
-    fn hands_seen(&self, here: &Here, t: f64, body: &mut Body) {
+    fn hands_seen(&self, here: &Here, t: f64, body: &mut Body, only: Option<&[bool]>) {
         let sits = smooth((here.bent.stoops() - 0.4) / 0.35).max(here.low.rests);
         // (Bent down far they hang.)
         let folded = smooth((here.body.tipped.to_degrees() - 48.0) / 24.0);
         for (side, arm) in self.parts.arms.iter().enumerate() {
-            let Some(arm) = *arm else { continue };
+            let Some(arm) = arm.filter(|a| only.is_none_or(|o| o[*a])) else {
+                continue;
+            };
             let free = 1.0 - self.arm_taken(arm, t).max(folded).max(self.fetches(side, t));
             let on = self.on_its_leg(arm, here, body).filter(|_| sits > 0.0);
             let on = on.map(|(on, much)| {

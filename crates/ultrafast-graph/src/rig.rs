@@ -1509,7 +1509,7 @@ impl Rig {
     /// what the figure stands in.
     pub fn shoulder(&self, arm: usize, t: f64) -> (P, [f64; 2], P) {
         let p = self.bones[arm].pivot;
-        let body = self.trunk(t, false).0;
+        let body = self.trunk(t, false, false).0;
         let at = self.joint(arm, &body, 0.0, [0.0; 2]).0;
         let down = add(at, turned([0.0, 1.0], self.holder(arm, &body).1));
         // (To the palm.)
@@ -2505,14 +2505,15 @@ impl Rig {
         self.bones.iter().enumerate().map(of).collect()
     }
 
-    /// A body at `t`, with what it does, and leaning to what it reaches.
-    fn told(&self, t: f64, reach: bool) -> Body {
+    /// A body at `t`, with what it does, and leaning to what it reaches: all that
+    /// the bones asked for (`only`) go by.
+    fn told(&self, t: f64, reach: bool, only: Option<&[bool]>) -> Body {
         let mut body = match &self.deep {
-            Some(deep) => self.seen(deep, t, reach, true),
+            Some(deep) => self.seen(deep, t, reach, Some(only)),
             None => {
-                let (mut body, stands, bent) = self.trunk(t, reach);
+                let (mut body, stands, bent) = self.trunk(t, reach, self.sees(only));
                 if !stands.is_empty() {
-                    self.hands(t, &mut body, &stands, bent);
+                    self.hands(t, &mut body, &stands, bent, only);
                 }
                 body
             }
@@ -2521,11 +2522,23 @@ impl Rig {
         body
     }
 
+    /// Whether some of those bones look at something. (What they look at may wait
+    /// for the others.)
+    fn sees(&self, only: Option<&[bool]>) -> bool {
+        only.is_none_or(|o| {
+            self.bones
+                .iter()
+                .zip(o)
+                .any(|(b, asked)| *asked && b.looks != Looks::No)
+        })
+    }
+
     /// The same before its hands are: also where its legs stand (nothing,
-    /// when it stands as it is posed), and how it bends.
-    fn trunk(&self, t: f64, reach: bool) -> (Body, Vec<Option<Stand>>, Bend) {
+    /// when it stands as it is posed), and how it bends. `sees`: and what it looks
+    /// at.
+    fn trunk(&self, t: f64, reach: bool, sees: bool) -> (Body, Vec<Option<Stand>>, Bend) {
         if let Some(deep) = &self.deep {
-            return (self.seen(deep, t, reach, false), Vec::new(), Bend::default());
+            return (self.seen(deep, t, reach, None), Vec::new(), Bend::default());
         }
         let mut body = self.posed(t);
         let planted = self.planted(t);
@@ -2533,7 +2546,7 @@ impl Rig {
             return (body, Vec::new(), Bend::default());
         }
         let stands = self.stands(t, &body);
-        self.act(t, &mut body, &stands);
+        self.act(t, &mut body, &stands, sees);
         // (A foot in the air as it walks bends its knee as it likes, unless
         // what it does puts it somewhere.)
         let told: Vec<bool> = body.ends.iter().map(Option::is_some).collect();
@@ -2647,7 +2660,7 @@ impl Rig {
 
     /// The bones' places at `t`. `late`: with what follows late.
     fn solve(&self, t: f64, late: bool, how: How) -> Vec<Placed> {
-        let body = self.told(t, how.reach);
+        let body = self.told(t, how.reach, how.only);
         let how = How {
             ends: true,
             round: LAST + 1,
@@ -2730,7 +2743,7 @@ impl Rig {
             };
             let at = |t: &f64| {
                 let mut turns = <[Rounds; 2]>::default();
-                self.placed(*t, &self.told(*t, false), how, &mut turns);
+                self.placed(*t, &self.told(*t, false, how.only), how, &mut turns);
                 turns[side]
             };
             computed::alone(|| t.iter().map(at).collect::<Vec<_>>())
@@ -2803,7 +2816,7 @@ impl Rig {
         // (A keyed look turns the head from where one key has it to where
         // the next does, as the keys ease, not wherever the point between
         // them is: one that goes over or behind it doesn't throw it back.)
-        let look = self.two("look", t).map(|p| {
+        let look = self.sees(how.only).then(|| self.two("look", t)).flatten().map(|p| {
             let keys = self.params.get("look").and_then(|l| l.between(t));
             let two = |v: &[f64]| Some([*v.first()?, *v.get(1)?]);
             match keys.and_then(|(a, b, u)| Some((two(a)?, two(b)?, u))) {
@@ -2815,7 +2828,7 @@ impl Rig {
         let blink = self.num("blink", t, 0.0) * self.lids(t);
         let mouth = self.open(t);
         let levels = self.parts.arms.map(|a| {
-            let a = a.filter(|_| how.ends)?;
+            let a = a.filter(|a| how.ends && how.only.is_none_or(|o| o[*a]))?;
             self.level(a, t).or_else(|| self.laid(a, body, t))
         });
         for &b in &self.order {

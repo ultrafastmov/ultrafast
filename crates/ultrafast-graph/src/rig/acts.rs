@@ -538,7 +538,8 @@ impl Rig {
     }
 
     /// Adds what it does at `t` to where its body is, and where its feet are.
-    pub(super) fn act(&self, t: f64, body: &mut Body, stands: &[Option<Stand>]) {
+    /// `sees`: and what it looks at.
+    pub(super) fn act(&self, t: f64, body: &mut Body, stands: &[Option<Stand>], sees: bool) {
         let mut low = Low::default();
         for a in &self.acts {
             let (there, back) = a.on_its_way(t, self.ends(a));
@@ -553,7 +554,10 @@ impl Rig {
                 Does::PickUp | Does::PutDown
                     if t > a.at - a.before - LOOKS && t < a.at + GRAB + a.after.max(LOOKED) =>
                 {
-                    self.stoops(a, t, body)
+                    self.stoops(a, t, body);
+                    if sees {
+                        self.glances(a, t, body);
+                    }
                 }
                 _ if there <= 0.0 || back >= 1.0 => {}
                 Does::Crouch => {
@@ -565,11 +569,12 @@ impl Rig {
         }
     }
 
-    /// Where its hands are by what it does, once its body is.
-    pub(super) fn hands(&self, t: f64, body: &mut Body, stands: &[Option<Stand>], bent: Bend) {
+    /// Where its hands are by what it does, once its body is: those of the bones asked
+    /// for (`only`).
+    pub(super) fn hands(&self, t: f64, body: &mut Body, stands: &[Option<Stand>], bent: Bend, only: Option<&[bool]>) {
         self.rests(t, body, stands, bent);
         for (side, arm) in self.parts.arms.iter().enumerate() {
-            if let Some(arm) = *arm {
+            if let Some(arm) = arm.filter(|a| only.is_none_or(|o| o[*a])) {
                 self.carries(side, arm, t, body);
             }
         }
@@ -829,7 +834,6 @@ impl Rig {
             ],
         );
         body.bends = body.bends.or(need.times(much));
-        self.glances(a, t, body);
     }
 
     /// It looks where its hand goes, first.
@@ -982,7 +986,7 @@ impl Rig {
             };
             // (Asked for as it is worked out, by a hand on what this one has:
             // that goes round once, and stops elsewhere.)
-            let there = known.or(|| self.holder(arm, &self.trunk(t, true).0));
+            let there = known.or(|| self.holder(arm, &self.trunk(t, true, false).0));
             let of = |p: P, (at, turn): (P, f64)| turned(sub(p, at), -turn);
             on(mid(of(place, there), of(q, now), u))
         };
