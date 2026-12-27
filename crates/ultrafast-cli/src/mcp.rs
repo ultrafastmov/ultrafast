@@ -354,7 +354,11 @@ impl Local {
                 Ok(text(format!("wrote {}", p.display())))
             }
             "ultrafast_check" => self.with(a, |r, d, _| Ok(core::check(r, d))),
-            "ultrafast_frame" => self.with(a, core::frame),
+            "ultrafast_frame" => self.with(a, |r, d, a| {
+                let frame = core::frame(r, d, a)?;
+                memory::finish_frame();
+                ultrafast_gpu::halted().map_or(Ok(frame), Err)
+            }),
             "ultrafast_look" => self.look(a, a),
             "ultrafast_sheet" => self.with(a, core::sheet),
             "ultrafast_review" => self.with(a, core::review),

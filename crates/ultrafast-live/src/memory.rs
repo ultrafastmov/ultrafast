@@ -395,6 +395,17 @@ fn limit() -> Option<(u64, u64)> {
     Some((own, most_now()))
 }
 
+/// A single frame can finish between two checks by the memory watcher.
+/// Check what it still holds before the caller puts the film aside.
+pub fn finish_frame() {
+    if let Some(turn) = pack::turn()
+        && ultrafast_gpu::halted().is_none()
+        && let Some(now) = now(&mut Left::default())
+    {
+        look(turn, now);
+    }
+}
+
 /// Whether work with packs holds so much that one more frame could take it
 /// over its limit.
 fn crowded() -> bool {
