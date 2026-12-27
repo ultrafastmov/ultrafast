@@ -1676,7 +1676,7 @@ impl Cell {
             return None;
         };
         let solved = solved.upgrade();
-        assert!(solved.is_some(), "{}: its film is gone", self.name);
+        debug_assert!(solved.is_some(), "{}: its film is gone", self.name);
         solved
     }
 }
