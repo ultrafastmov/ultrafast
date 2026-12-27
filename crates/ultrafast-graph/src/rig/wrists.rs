@@ -518,6 +518,34 @@ mod tests {
     const UP: &str = r#""turn_arm":{"keys":[[0.5,0,"in_out_sine"],[1,-40]]}"#;
 
     #[test]
+    fn a_turn_samples_the_same_hold_boundary_from_either_end() {
+        let weight = |t: f64| ((t - 0.6) / 0.6).clamp(0.0, 1.0);
+        let when = When::of(37.0 / 60.0, weight).unwrap();
+        assert_eq!(when.whole, 1.2);
+        assert_eq!(Some(when), When::of(0.88, weight));
+    }
+
+    #[test]
+    fn a_loose_wrist_and_its_stiff_pass_keep_separate_turns() {
+        let r = person(&format!(
+            r#""wrist_near":1,{UP},"level_arm":{{"keys":[[0.5,[90,1]],[1,[90,0]]]}}"#
+        ));
+        let arm = r.bone("arm").unwrap();
+        let t = 0.76;
+        let when = When::of(t, |t| r.level(arm, t).map_or(0.0, |l| l.2));
+        for stiff in [true, false] {
+            let how = How {
+                stiff,
+                ends: true,
+                round: LAST + 1,
+                ..Default::default()
+            };
+            r.way(arm, LAST, t, (0.0, 1.0), when, how).unwrap();
+        }
+        assert_eq!(r.rounds.read().unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_loose_hand_comes_after_its_arm_goes_past_it_and_settles() {
         let r = person(&format!(r#""wrist_near":1,{UP}"#));
         let [_, behind] = most(&r, 0.5, 0.9);

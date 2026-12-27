@@ -43,7 +43,7 @@ pub(crate) enum Ask {
     /// Whether the late bones of a figure are being worked out already.
     Late(usize),
     /// Whether that way round of a hand of a figure's is.
-    Way(usize, (usize, usize, u64)),
+    Way(usize, crate::rig::WayOf),
 }
 
 /// What it was told.

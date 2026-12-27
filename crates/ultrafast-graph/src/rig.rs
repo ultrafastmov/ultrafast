@@ -181,8 +181,10 @@ impl When {
             return None;
         }
         let comes = much(t + 0.01) >= much(t - 0.01);
-        let on = if comes { STEP } else { -STEP };
-        let at = |k: i32| (t / STEP).round() * STEP + k as f64 * on;
+        // Round once on the grid. Adding two times instead can sample a
+        // different side of a hold boundary depending on the first frame.
+        let tick = (t / STEP).round();
+        let at = |k: i32| (tick + f64::from(if comes { k } else { -k })) * STEP;
         let none = (0..150).map(|k| -k).find(|k| much(at(*k)) <= 0.001)?;
         let whole = (none + 1..none + 300).find(|k| much(at(*k)) >= 0.999 || much(at(k + 1)) <= much(at(*k)))?;
         let half = (none..=whole).find(|k| much(at(*k)) >= 0.5 * much(at(whole)))?;
@@ -2822,7 +2824,9 @@ impl Rig {
         // (Worked out for nothing, it would be kept all the same.)
         let when = when.filter(|_| how.round > k && !computed::is_void())?;
         let side = self.parts.arms.iter().position(|a| *a == Some(arm))?;
-        let key = (side, k, when.half.to_bits());
+        // The preliminary pass in trailing() holds the wrist stiff. It can
+        // choose the opposite turn from the loose hand at the same moment.
+        let key = (side, k, when.half.to_bits(), how.stiff);
         let kept = self.rounds.read().ok().and_then(|r| r.get(&key).cloned());
         let kept = kept.or_else(|| Some(self.rounds.write().ok()?.entry(key).or_default().clone()))?;
         let hand = self.child[self.child[arm]?]?;
@@ -3516,8 +3520,8 @@ impl Rig {
 }
 
 /// A way round of a hand ([`Rig::way`]): on which side, by what, and when that
-/// is there by half.
-type WayOf = (usize, usize, u64);
+/// is there by half, and whether its wrist is held stiff.
+pub(crate) type WayOf = (usize, usize, u64, bool);
 
 /// Random but always the same, 0..1.
 fn hash(a: f64, b: f64) -> f64 {
