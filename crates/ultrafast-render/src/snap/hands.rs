@@ -31,7 +31,7 @@ pub(super) struct Arm {
     pub graph: usize,
     pub rig: NodeId,
     pub top: usize,
-    bone: usize,
+    pub bone: usize,
     at: [f64; 2],
 }
 

@@ -36,6 +36,9 @@ const WEARS: &str = "wears_";
 const IN_HAIR: &str = "hair";
 /// The settings of a figure that are how a hand is that touches something.
 const TOUCHES: [&str; 4] = ["point_near", "point_far", "fist_near", "fist_far"];
+/// Those that are 1 while its near and its far hand have anything, whatever that
+/// is and however they have it.
+const HAS: [&str; 2] = ["has_near", "has_far"];
 /// The setting of a part that is how far what has it turns it: degrees
 /// clockwise in the picture, as it is drawn before it is mirrored. A jug's
 /// stream still falls straight down.
@@ -135,7 +138,7 @@ pub(crate) fn settings(doc: &Document) -> BTreeSet<String> {
     };
     let touch = |i: &Item| matches!(i.params.get("do"), Some(Param::Text(s)) if s == "touch");
     let touch = nodes().any(|n| n.items.iter().any(touch)).then_some(TOUCHES);
-    all.chain(touch.into_iter().flatten().map(String::from))
+    all.chain(touch.into_iter().flatten().chain(HAS).map(String::from))
         .filter(|k| doc.components.values().any(|c| c.params.contains_key(k)))
         .chain(told.map(String::from))
         .chain(doc.components.values().any(knows_hands).then(|| IN_HAND.to_string()))
@@ -520,7 +523,7 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
         for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "snap") {
             for hold in Hold::all(id, n).0 {
                 let told = [
-                    style(scene, g, &hold),
+                    style(scene, g, &hold).or_else(|| anyhow(scene, g, &hold)),
                     second(scene, g, &hold),
                     worn(scene, g, &hold),
                     had(scene, g, &hold),
@@ -580,10 +583,29 @@ fn style(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
         .filter(|_| by_grip)?;
     let (k, on) = scene.find(g, to).ok()?;
     let arm = hands::arm(scene, k, &on.node, &on.part, 0)?;
+    having(scene, g, hold, &arm, Some(held))
+}
+
+/// Those of whose hand has it in any other way, or that doesn't say how it is had.
+fn anyhow(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
+    let To::Named(to) = &hold.to else { return None };
+    let (at, thing) = scene.moved(g, &hold.what).ok()?;
+    let (k, on) = scene.find(g, to).ok()?;
+    let arm = hands::arm(scene, k, &on.node, &on.part, 0)?;
     let rig = scene.rig(arm.graph, &arm.rig)?;
-    let side = if rig.is_far(arm.top) { "far" } else { "near" };
+    // (On its hand: not on its sleeve, nor on a foot. Nor is it a hand itself.)
+    let hand = rig.bone(rig.hand(usize::from(rig.is_far(arm.top)))?)?;
+    let has = rig.is_on(arm.bone, hand) && hands::arm(scene, at, &thing.node, &thing.part, 0).is_none();
+    having(scene, g, hold, &arm, None).filter(|_| has)
+}
+
+/// Those of who has a thing in the hand of `arm`, held as that says (`held`).
+fn having(scene: &Scene, g: usize, hold: &Hold, arm: &hands::Arm, held: Option<&str>) -> Option<Given> {
+    let far = scene.rig(arm.graph, &arm.rig)?.is_far(arm.top);
+    let words = held.map(|held| used::places(held, if far { "far" } else { "near" }));
+    let names = words.into_iter().flatten().chain([HAS[usize::from(far)].to_string()]);
     let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
-    Some((component, used::places(held, side).collect(), span))
+    Some((component, names.collect(), span))
 }
 
 /// Those of who has a thing in both hands: for the second, which has it as the
@@ -597,13 +619,7 @@ fn second(scene: &Scene, g: usize, hold: &Hold) -> Option<Given> {
     let held = part_of(&scene.doc, scene.nodes(at), &on.node)?.held.as_ref()?;
     let (k, hand) = scene.moved(g, &hold.what).ok()?;
     let arm = hands::arm(scene, k, &hand.node, &hand.part, 0)?;
-    let side = if scene.rig(arm.graph, &arm.rig)?.is_far(arm.top) {
-        "far"
-    } else {
-        "near"
-    };
-    let (component, span) = on_its_clock(scene, g, hold, arm.graph)?;
-    Some((component, used::places(held, side).collect(), span))
+    having(scene, g, hold, &arm, Some(held))
 }
 
 /// That of who wears a thing by it: one that sits on a point of its by its own

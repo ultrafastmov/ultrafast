@@ -1760,6 +1760,68 @@ fn a_figure_knows_what_it_wears() {
     assert_eq!(hair("comb1", json!([]), &[0.0, 2.0]), [1.0, 1.0]);
 }
 
+/// It is told of a hand that has something, whatever that is, and of the hand
+/// alone.
+#[test]
+fn a_figure_knows_whether_its_hands_have_anything() {
+    let mut parts = parts();
+    let man = &mut parts["person"];
+    for (k, art) in [("has_near", "skull"), ("has_far", "body"), ("cup_near", "arm")] {
+        man["params"][k] = json!(0);
+        man["nodes"][art]["params"]["opacity"] = json!(format!("${k}"));
+    }
+    man["points"]["wrist_near"] = json!({"on": "figure#fore_near", "at": [40, -204]});
+    let told = |holds: &str, on: Json, times: &[f64]| {
+        let doc = film(
+            json!({
+                "cup1": {"op": "cup"}, "stone1": {"op": "stone"}, "sack1": {"op": "sack"},
+                "man": {"op": "person", "inputs": if holds.is_empty() { json!({}) } else { json!({"holds": holds}) }},
+                "on": {"op": "snap", "items": on},
+                "out": {"op": "over", "inputs": ["man", "cup1", "stone1", "sack1"]},
+            }),
+            parts.clone(),
+        );
+        let flat = laid(&doc);
+        // (What never shows isn't there at all.)
+        let of = |art: &str, t: f64| {
+            let n = flat.doc.nodes.get(&format!("man/{art}"));
+            n.map_or(0.0, |n| n.params["opacity"].eval(t).unwrap()[0])
+        };
+        let all = |t: &f64| [of("skull", *t), of("body", *t), of("arm", *t)];
+        times.iter().map(all).collect::<Vec<[f64; 3]>>()
+    };
+    // Near, far, and a cup in the near one: what has a word of its own.
+    let cup = json!([{"what": "cup1.grip", "to": "man.grip_near", "from": 1, "until": 2}]);
+    let is = told("", cup, &[0.6, 0.85, 1.0, 2.0, 2.2, 2.4]);
+    assert_eq!(
+        [is[0], is[2], is[3], is[5]],
+        [[0.0; 3], [1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0; 3]]
+    );
+    for k in [1, 4] {
+        assert!(is[k][0] == is[k][2] && (0.2..0.8).contains(&is[k][0]), "{is:?}");
+    }
+    // One thing after another; and what says nothing, by any point of it, in the
+    // other hand.
+    let both = json!([
+        {"what": "cup1.grip", "to": "man.grip_near", "from": 1, "until": 2},
+        {"what": "sack1.grip", "to": "man.grip_near", "from": 2.3, "until": 3},
+        {"what": "stone1", "to": "man.grip_far", "from": 2, "until": 4}]);
+    let is = told("", both, &[1.5, 2.15, 2.5, 3.8, 5.0]);
+    assert_eq!(
+        [is[0][0], is[1][0], is[2][0], is[3][0], is[4][0]],
+        [1.0, 1.0, 1.0, 0.0, 0.0]
+    );
+    assert_eq!([is[0][1], is[2][1], is[3][1], is[4][1]], [0.0, 1.0, 1.0, 0.0]);
+    assert_eq!([is[0][2], is[2][2]], [1.0, 0.0]);
+    // What it is given: a thing for two hands is in both.
+    assert_eq!(told("stone1", json!([]), &[0.0, 9.0]), [[1.0, 0.0, 0.0]; 2]);
+    assert_eq!(told("sack1", json!([]), &[0.0, 9.0]), [[1.0, 1.0, 0.0]; 2]);
+    // What is on its wrist, or its head, isn't in its hand; nor is where that goes.
+    let near = json!([{"what": "stone1", "to": "man.wrist_near"}, {"what": "cup1", "to": "man.head"},
+        {"what": "man.grip_far", "to": [900, 500]}]);
+    assert_eq!(told("", near, &[0.0, 9.0]), [[0.0; 3]; 2]);
+}
+
 /// What has a thing turns it, and it is told how far: what falls out of a jug
 /// still falls straight down.
 #[test]
