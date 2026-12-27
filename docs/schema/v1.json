@@ -16119,6 +16119,20 @@
                       ],
                       "description": "pick_up: where it holds it, px as drawn at rest"
                     },
+                    "covers": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a bone: the upper bone of an arm; this shows only while the elbow of that is under it. For a cloth that lies over an upper arm (a shawl, a towel on a shoulder): its art again, on a bone of its own over the forearm (the cloth's `parent` and `pivot`), so that the forearm comes out from under it. Of a figure seen from the side, while the elbow isn't ahead of its shoulder and the forearm isn't lifted past level; an end of the cloth that hangs ahead of the shoulder (its `pivot` ahead of that arm's), while the elbow comes ahead and the forearm hangs. Seen from the front or from behind, while the forearm hangs"
+                    },
                     "do": {
                       "anyOf": [
                         {

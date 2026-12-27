@@ -420,6 +420,9 @@ struct Bone {
     breath: f64,
     /// The upper bone of an arm: this shows only while that is up.
     raised: Option<usize>,
+    /// The upper bone of an arm that this cloth lies over: this shows only
+    /// while its elbow is under it.
+    covers: Option<usize>,
     /// This shows only at times.
     shows: Option<Shows>,
     /// It lies on a bone of an arm, at the joint of that, or is that drawn
@@ -466,6 +469,7 @@ impl Bone {
             mouth: false,
             breath: 0.0,
             raised: None,
+            covers: None,
             shows: None,
             again: false,
             stands: false,
@@ -662,7 +666,7 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
     "parent", "pivot", "tip", "angle", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink",
-    "mouth", "breath", "raised", "shows", "stands", "mirrored",
+    "mouth", "breath", "raised", "covers", "shows", "stands", "mirrored",
 ];
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
@@ -845,9 +849,10 @@ impl Rig {
                 (None, "torso" | "chest" | "body") => 1.0,
                 _ => 0.0,
             };
-            let raised = text(p, "raised").and_then(|name| {
+            let [raised, covers] = ["raised", "covers"].map(|k| {
+                let name = text(p, k)?;
                 if !place.contains_key(name) {
-                    let why = format!("`raised`: there is no bone `{name}`{}", near(name));
+                    let why = format!("`{k}`: there is no bone `{name}`{}", near(name));
                     bad.push(wrong(id, why, true));
                 }
                 place.get(name).copied()
@@ -897,6 +902,7 @@ impl Rig {
                 mouth: on(p, "mouth").unwrap_or(false),
                 breath,
                 raised,
+                covers,
                 shows,
                 again: false,
                 stands: on(p, "stands").unwrap_or(false),
@@ -934,6 +940,7 @@ impl Rig {
                 if let Some(p) = out[b].parent
                     && child[p].is_none()
                     && out[b].raised.is_none()
+                    && out[b].covers.is_none()
                     && (out[b].hang > 0.0) == hangs
                     && (out[b].pivot == out[p].pivot) == there
                 {
@@ -3604,6 +3611,7 @@ impl Rig {
             let up = bone
                 .raised
                 .is_none_or(|arm| self.is_sole(b) || self.is_up(arm, &placed));
+            let over = bone.covers.is_none_or(|arm| self.is_under(b, arm, &placed));
             let before = self.on_arm(b).is_some_and(|side| ahead[side]);
             let short = placed[b].scale[1].abs() < 0.5;
             let there = bone.shows.is_none_or(|shows| match shows {
@@ -3612,17 +3620,17 @@ impl Rig {
                 Shows::Short => short,
                 Shows::Long => !short,
             });
-            out.extend(if up && there { placed[b].scale } else { [0.0; 2] });
+            out.extend(if up && over && there { placed[b].scale } else { [0.0; 2] });
         }
         out.extend(self.told_hands(&placed));
         out
     }
 
-    /// The bones that show only at times (while an arm is up, or before its
-    /// body, or points to us), as their numbers come.
+    /// The bones that show only at times (while an arm is up, or under them, or
+    /// before its body, or points to us), as their numbers come.
     pub fn raised(&self) -> impl Iterator<Item = usize> {
-        let at_times = |b: &Bone| (b.raised.is_some() || b.shows.is_some()) && b.source.is_some();
-        (0..self.bones.len()).filter(move |b| at_times(&self.bones[*b]))
+        let at_times = |b: &Bone| b.raised.is_some() || b.covers.is_some() || b.shows.is_some();
+        (0..self.bones.len()).filter(move |b| at_times(&self.bones[*b]) && self.bones[*b].source.is_some())
     }
 
     /// Which arm a bone is on: 0 its near one, 1 its far one.
@@ -3643,6 +3651,40 @@ impl Rig {
         let turn = placed[arm].turn - self.bones[arm].parent.map_or(0.0, |p| placed[p].turn);
         let way = sub(self.end(arm), self.bones[arm].pivot);
         turned(way, turn)[1] < -PAST * length(way)
+    }
+
+    /// Whether the elbow of an arm is under a cloth that lies over that arm, by
+    /// the body it is on. Seen from the side: while it isn't ahead of its
+    /// shoulder and its forearm isn't lifted past level (one that is brings its
+    /// hand before the cloth). An end of the cloth that hangs ahead of the
+    /// shoulder is over an arm that comes ahead with its forearm hanging; any
+    /// other forearm crosses before it. From the front or from behind: while
+    /// the forearm hangs.
+    fn is_under(&self, cloth: usize, arm: usize, placed: &[Placed]) -> bool {
+        // (As a hanging arm swings, its forearm leaves the edge of a shawl just
+        // about here, so nothing is seen to come or go.)
+        const AHEAD: f64 = 0.1;
+        const LIFTED: f64 = 0.26;
+        // (It gets to the end before the breast here.)
+        const COMES: f64 = -0.035;
+        const FALLS: f64 = 0.26;
+        const HANGS: f64 = 0.9;
+        let body = self.bones[arm].parent.map_or(0.0, |p| placed[p].turn);
+        let goes = |b: usize| {
+            let way = turned(sub(self.end(b), self.bones[b].pivot), placed[b].turn - body);
+            way.map(|v| v / length(way).max(1e-9))
+        };
+        let falls = self.lower(arm).map_or(1.0, |(low, _)| goes(low)[1]);
+        if self.deep.is_some() {
+            return falls > HANGS;
+        }
+        let [x, y] = goes(arm);
+        let ahead = self.bones[cloth].pivot[0] > self.bones[arm].pivot[0] + 1e-6;
+        y > 0.0
+            && match ahead {
+                true => x > COMES && falls > FALLS,
+                false => x < AHEAD && falls > -LIFTED,
+            }
     }
 
     /// The bones with other art while they hold something, as their numbers
@@ -4168,6 +4210,74 @@ mod tests {
         let (_, bad) = Rig::of(&n);
         assert!(
             bad.iter().any(|b| b.error && b.why.contains("no bone `wing`")),
+            "{bad:?}"
+        );
+    }
+
+    /// A shawl over an arm, drawn again over the forearm.
+    #[test]
+    fn a_cloth_is_over_a_forearm_while_the_elbow_is_under_it() {
+        let shown_at = |x: f64, more: &str| {
+            let mut n = person(more);
+            let shawl =
+                format!(r#"{{"id":"shawl_low","parent":"torso","pivot":[{x},-150],"source":"a","covers":"arm"}}"#);
+            n.items.push(serde_json::from_str(&shawl).unwrap());
+            let (r, bad) = Rig::of(&n);
+            assert!(bad.is_empty(), "{bad:?}");
+            let (r, all) = (r.as_ref().unwrap(), r.as_ref().unwrap().at(0.0));
+            // (It lies where the torso has it, whether that shows or not.)
+            close(
+                spot(r, "shawl_low", [0.0, -150.0], 0.0),
+                spot(r, "torso", [0.0, -150.0], 0.0),
+                1e-9,
+            );
+            all[all.len() - PER_RAISED..].to_vec()
+        };
+        let shown = |more: &str| shown_at(0.0, more);
+        // (Degrees the arm and its forearm are turned: over 0 back, under 0
+        // ahead and up.)
+        for (turn, fore, under) in [
+            (0, 0, 1.0),
+            (-4, 0, 1.0),
+            (-9, 0, 0.0),
+            (60, 0, 1.0),
+            (110, 0, 0.0),
+            (-40, 0, 0.0),
+            (-170, 0, 0.0),
+            // A forearm that carries is under it still, one to the breast or the
+            // face before it.
+            (0, -100, 1.0),
+            (0, -115, 0.0),
+            (0, -160, 0.0),
+            (30, -130, 1.0),
+            (30, -150, 0.0),
+        ] {
+            let said = format!(r#""turn_arm":{turn},"turn_fore":{fore}"#);
+            assert_eq!(shown(&said), [under, under], "{said}");
+        }
+        // By the body it is on, however that leans.
+        assert_eq!(shown(r#""turn_arm":30,"turn_torso":-40"#), [1.0, 1.0]);
+        assert_eq!(shown(r#""turn_arm":-30,"turn_torso":40"#), [0.0, 0.0]);
+        // The end that hangs before the breast is over an arm that swings ahead,
+        // and under a forearm that crosses it.
+        for (turn, fore, under) in [
+            (10, 0, 0.0),
+            (-5, -10, 1.0),
+            (-25, -20, 1.0),
+            (-5, -80, 0.0),
+            (30, -80, 0.0),
+            (-100, 40, 0.0),
+        ] {
+            let said = format!(r#""turn_arm":{turn},"turn_fore":{fore}"#);
+            assert_eq!(shown_at(40.0, &said), [under, under], "{said}");
+        }
+        // An arm that isn't there is said.
+        let mut n = person("");
+        n.items[4].params.insert("covers".into(), Param::Text("wing".into()));
+        let (_, bad) = Rig::of(&n);
+        assert!(
+            bad.iter()
+                .any(|b| b.error && b.why.contains("`covers`") && b.why.contains("no bone `wing`")),
             "{bad:?}"
         );
     }

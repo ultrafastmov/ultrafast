@@ -268,6 +268,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a bone: the upper bone of an arm; this shows only while that arm is up past level. For an arm drawn under the head (a collar or a hood lies on it): its art again, on a bone of its own over the head (`parent` that arm, the same `pivot`). Seen from the front or from behind, a foot: its sole, drawn down from its ankle, heel first, shows where that is turned to us",
             ),
             (
+                "covers",
+                "text",
+                "",
+                "a bone: the upper bone of an arm; this shows only while the elbow of that is under it. For a cloth that lies over an upper arm (a shawl, a towel on a shoulder): its art again, on a bone of its own over the forearm (the cloth's `parent` and `pivot`), so that the forearm comes out from under it. Of a figure seen from the side, while the elbow isn't ahead of its shoulder and the forearm isn't lifted past level; an end of the cloth that hangs ahead of the shoulder (its `pivot` ahead of that arm's), while the elbow comes ahead and the forearm hangs. Seen from the front or from behind, while the forearm hangs",
+            ),
+            (
                 "shows",
                 "enum(ahead|aside|short|long)",
                 "",

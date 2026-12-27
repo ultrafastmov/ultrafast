@@ -1671,6 +1671,22 @@ pub(super) mod tests {
         assert!(bad[0].error && bad[0].why.contains("ahead"), "{:?}", bad[0].why);
     }
 
+    /// A shawl on both shoulders lies over an elbow whose forearm hangs, and
+    /// under one that comes up before it.
+    #[test]
+    fn a_shawl_is_over_a_forearm_that_hangs() {
+        let more = r#"{"id":"half_l","parent":"torso","pivot":[0,-150],"source":"a","covers":"arm_l"},
+            {"id":"half_r","parent":"torso","pivot":[0,-150],"source":"a","covers":"arm_r"}"#;
+        let shown = |params: &str| {
+            let all = front(params, more).at(0.0);
+            all[all.len() - 4..].to_vec()
+        };
+        assert_eq!(shown(""), [1.0; 4]);
+        // The one at the breast is before it, the other goes on hanging.
+        let breast = shown(r#""reach_arm_l":[495,675],"lean":0"#);
+        assert_eq!(breast, [0.0, 0.0, 1.0, 1.0]);
+    }
+
     #[test]
     fn it_doesnt_turn_round_or_lie_down() {
         for does in [r#"{"do":"turn","to":"left"}"#, r#"{"do":"lie"}"#] {
