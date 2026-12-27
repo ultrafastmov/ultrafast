@@ -3071,6 +3071,8 @@ export interface HandParams {
   cuff?: Param<Color>;
   /** 0..1: darker, as a figure's far hand is (0.2). Default: 0. */
   dim?: Param<number>;
+  /** drawn to be seen close, for a hand the shot is about: a line wherever one part of it is over another (round each finger, its end, the thumb), no gaps between bent fingers, and the thumb of a closed hand across them with its nail out. Default: false. */
+  folds?: Param<boolean>;
   /** the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2. */
   in_front?: Param<string>;
   /** the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends */

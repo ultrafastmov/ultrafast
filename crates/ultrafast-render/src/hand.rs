@@ -6,7 +6,8 @@
 //! light outlines the whole hand once: no seams at the joints, and fingers are
 //! always joined to the palm. Lines only where they belong: along the nearer
 //! finger's edge where two fingers touch (a closed hand is never a mitten),
-//! and nails on the fingertips that face the camera.
+//! and nails on the fingertips that face the camera. One that is seen close
+//! (`folds`) has a line wherever one part of it is over another ([`lines`]).
 //!
 //! It is worked out at each moment: items move it between poses, press its
 //! fingers (`tap`), bring a fingertip onto a point (`touch`: the hand goes
@@ -18,8 +19,11 @@ use crate::light::COPY_OF;
 use crate::looks::{Nodes, Value, worked, worked_all};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use ultrafast_geom::geom;
 use ultrafast_graph::rig::PER_HAND;
 use ultrafast_graph::{Document, Item, Node, NodeId, Param};
+
+mod lines;
 
 pub const OP: &str = "hand";
 /// The hidden param of a hand that is on a figure's arm: what that tells it
@@ -144,6 +148,8 @@ pub struct Pose {
     /// 0 a grown person's hand .. 1 a small child's: its fingers shorter and
     /// fuller at their roots, its palm a little shorter.
     pub young: f64,
+    /// Whether it is drawn to be seen close ([`lines`]).
+    folds: bool,
 }
 
 /// How much shorter a small child's palm, fingers and thumb are, and how much
@@ -299,6 +305,7 @@ const fn pose4(i: [f64; 4], m: [f64; 4], r: [f64; 4], l: [f64; 4], thumb: [f64; 
         thumb,
         wrist,
         young: 0.0,
+        folds: false,
     }
 }
 
@@ -619,6 +626,12 @@ fn bones(p: &Pose, arm: f64) -> Bones {
         b: web_end,
         w: 13.0,
     };
+    if p.folds {
+        // (As far out, and wider to the thumb's root: no hole is left there.)
+        let c = &mut caps[9];
+        let back = unit(add(CMC, mul(add(c.a, c.b), -0.5)));
+        (c.a, c.b, c.w) = (add(c.a, mul(back, 3.5)), add(c.b, mul(back, 3.5)), 20.0);
+    }
     caps[10] = Cap {
         a: tp[1],
         b: tp[2],
@@ -669,6 +682,11 @@ struct Seen {
     nails: [Nail; 5],
     fingers: [[V3; 4]; 5],
     forearm: V3,
+    /// How wide (mm) a gap between a finger and the next is closed ([`GAP`]).
+    closes: [f64; 3],
+    /// Where the line between a finger and the next begins, along their first bones
+    /// ([`ROOT`]): before 0 it runs back between their knuckles.
+    roots: [f64; 3],
 }
 
 fn seen(p: &Pose, arm: f64, mirror: f64, r: &[V3; 3]) -> Seen {
@@ -691,6 +709,22 @@ fn seen(p: &Pose, arm: f64, mirror: f64, r: &[V3; 3]) -> Seen {
         }),
         fingers: b.fingers.map(|f| f.map(to)),
         forearm: to(b.forearm),
+        closes: std::array::from_fn(|f| {
+            let bent = [f, f + 1].map(|f| p.fingers[f][0] + p.fingers[f][1]);
+            if p.folds {
+                GAP * smooth((bent[0].min(bent[1]) - 50.0) / 70.0)
+            } else {
+                0.0
+            }
+        }),
+        roots: {
+            // (As its back is to us.)
+            let back = smooth(to([0.0, 0.0, 1.0])[2] / 0.5);
+            std::array::from_fn(|f| {
+                let bent = p.fingers[f][0].min(p.fingers[f + 1][0]);
+                ROOT * (1.0 - 2.0 * back * smooth((bent - 30.0) / 45.0))
+            })
+        },
     }
 }
 
@@ -915,6 +949,71 @@ fn seam(s: &Seen, drawn: &[bool; 24], fa: usize, fb: usize) -> Seam {
     Seam { pts, s0, s1 }
 }
 
+/// How far along its first bone the line between a finger and the next begins, of a
+/// hand that is seen close; and as far back from the knuckle where they are bent there
+/// and we see the back of the hand.
+const ROOT: f64 = 0.3;
+/// How wide (mm) a gap between two bent neighbours is that is closed, for a hand
+/// that is seen close: nothing shows through a closed hand. (Straight ones are
+/// apart from where they are.)
+const GAP: f64 = 3.0;
+/// Points of the stroke that does it, up between two fingers.
+const WEB: usize = 5;
+
+/// The middle of the gaps between its fingers, from their knuckles to where they are
+/// apart: up and down again between each two, as one line.
+fn webs(s: &Seen, drawn: &[bool; 24]) -> Vec<[f64; 2]> {
+    const LAST: f64 = 2.8;
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(3 * (2 * WEB - 1));
+    for f in 0..3 {
+        let least = s.closes[f];
+        let (a_pts, b_pts) = (&s.fingers[f], &s.fingers[f + 1]);
+        let half = |f: usize, u: f64| s.caps[bone(f, (u as usize).min(2))].w / 2.0;
+        // The middle of the gap beside a place of the first one, and how wide it is.
+        let beside = |u: f64| {
+            let i = (u as usize).min(2);
+            let a = lerp3(a_pts[i], a_pts[i + 1], u - i as f64);
+            let (mut dist, mut b, mut rb) = (f64::INFINITY, a, 0.0);
+            for k in 0..3 {
+                let (d, v) = seg_dist(&a, &b_pts[k], &b_pts[k + 1]);
+                if d < dist {
+                    (dist, b, rb) = (d, lerp3(b_pts[k], b_pts[k + 1], v), half(f + 1, k as f64));
+                }
+            }
+            let ra = half(f, u);
+            let way = if dist > 1e-6 {
+                (dist + ra - rb) / (2.0 * dist)
+            } else {
+                0.0
+            };
+            ([a[0] + (b[0] - a[0]) * way, a[1] + (b[1] - a[1]) * way], dist - ra - rb)
+        };
+        // (What isn't drawn has none: its layer may be over what the hand holds.)
+        let both = |i: usize| drawn[bone(f, i)] && drawn[bone(f + 1, i)];
+        let from = (0..3).find(|i| both(*i)).unwrap_or(3) as f64;
+        let mut to = from.min(LAST);
+        let mut was = beside(to).1;
+        while was <= least && to < LAST && both(to as usize) {
+            let next = (to + 0.1).min(LAST);
+            let gap = beside(next).1;
+            if gap > least {
+                to += (next - to) * ((least - was) / (gap - was));
+                break;
+            }
+            (to, was) = (next, gap);
+        }
+        if from > LAST {
+            // (It stays where the last one ended.)
+            let at = out.last().copied().unwrap_or([0.0, 0.0]);
+            out.extend([at; 2 * WEB - 1]);
+            continue;
+        }
+        let up = |k: usize| beside(from + (to - from) * k as f64 / (WEB - 1) as f64).0;
+        out.extend((0..WEB).map(up).chain((0..WEB - 1).rev().map(up)));
+    }
+    out
+}
+
 /// How much of a nail shows: as it faces the camera, and not behind another
 /// piece.
 fn nail_shows(s: &Seen, drawn: &[bool; 24], k: usize) -> f64 {
@@ -930,6 +1029,25 @@ fn nail_shows(s: &Seen, drawn: &[bool; 24], k: usize) -> f64 {
     } else {
         vis
     }
+}
+
+/// The same of a hand that is seen close: one that goes under another finger fades as it
+/// does.
+fn nail_fades(s: &Seen, drawn: &[bool; 24], k: usize) -> f64 {
+    let nl = &s.nails[k];
+    let q = lerp3(nl.a, nl.b, 0.62);
+    let f = if k == 0 { 4 } else { k - 1 };
+    // (How far, mm, it is under what is over it, and that goes on beyond it.)
+    let under = (s.caps.iter().enumerate())
+        .filter(|(i, _)| drawn[*i] && ![bone(f, 1), bone(f, 2)].contains(i))
+        .map(|(_, c)| {
+            let (dist, u) = seg_dist(&q, &c.a, &c.b);
+            let r = c.w / 2.0;
+            let top = c.a[2] + (c.b[2] - c.a[2]) * u + (r * r - dist * dist).max(0.0).sqrt();
+            (top - q[2] - nl.w * 0.5).min(r - dist)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    smooth((nl.n[2] - 0.15) / 0.35) * (1.0 - smooth((under + 1.0) / 3.0))
 }
 
 // ---------------------------------------------------------------- what moves it
@@ -1131,11 +1249,11 @@ fn finger_named(name: &str, what: &str) -> Result<usize, String> {
 
 /// A named pose with its fingers' params (`index`: four angles, or a number
 /// that bends it further), its thumb solved onto its finger when it closes
-/// on one and isn't given.
-fn made_pose(name: &str, over: &BTreeMap<String, Param>, young: f64) -> Result<Pose, String> {
+/// on one and isn't given (across them all, [`ACROSS`], when it is seen close).
+fn made_pose(name: &str, over: &BTreeMap<String, Param>, young: f64, folds: bool) -> Result<Pose, String> {
     let names = || pose_names().collect::<Vec<_>>().join(", ");
     let (mut p, on) = Pose::named(name).ok_or_else(|| format!("`{name}` is not a pose ({})", names()))?;
-    p.young = young;
+    (p.young, p.folds) = (young, folds);
     let mut thumb_given = false;
     for (f, fname) in FINGERS.iter().chain(&["thumb"]).enumerate() {
         let Some(v) = over.get(*fname).and_then(|p| p.eval(0.0)) else {
@@ -1154,11 +1272,26 @@ fn made_pose(name: &str, over: &BTreeMap<String, Param>, young: f64) -> Result<P
             }
         }
     }
-    if let (Some(on), false) = (on, thumb_given) {
-        p.thumb_onto(on);
+    let across = ACROSS.iter().find(|a| folds && a.0 == name);
+    match (across, on) {
+        _ if thumb_given => {}
+        (Some(a), _) => p.thumb = a.1,
+        (None, Some(on)) => p.thumb_onto(on),
+        (None, None) => {}
     }
     Ok(p)
 }
+
+/// The thumb of a closed hand that is seen close: across its fingers or against their
+/// tips with its nail out, where the others' lies along the index.
+const ACROSS: [(&str, [f64; 5]); 6] = [
+    ("point", [28., 56., -36., 28., 73.]),
+    ("press", [28., 56., -36., 28., 73.]),
+    ("grip", [6., 54., -60., 18., 30.]),
+    ("fist", [28., 56., -36., 28., 73.]),
+    ("pinch", [26., 61., -51., 31., 32.]),
+    ("write", [28., 61., -60., 23., 30.]),
+];
 
 fn time(item: &Item, name: &str, what: &str) -> Result<f64, String> {
     number(&item.params, name).ok_or_else(|| format!("{what} needs `{name}`: s"))
@@ -1187,10 +1320,16 @@ impl Hand {
             Some(v) if v.is_animated() => return Err("`young` is a number: a hand has one age".into()),
             _ => number(p, "young").unwrap_or(0.0).clamp(0.0, 1.0),
         };
-        let base = made_pose(text(p, "pose").unwrap_or("rest"), &BTreeMap::new(), young)?;
+        let folds = match p.get("folds") {
+            Some(v) if v.is_animated() => return Err("`folds` is true or false: a hand is drawn one way".into()),
+            Some(Param::Bool(b)) => *b,
+            _ => number(p, "folds").unwrap_or(0.0) > 0.5,
+        };
+        let base = made_pose(text(p, "pose").unwrap_or("rest"), &BTreeMap::new(), young, folds)?;
         let weights = (p.iter().filter_map(|(k, v)| Some((k.strip_prefix("pose_")?, v))))
             .map(|(name, v)| {
-                let pose = made_pose(name, &BTreeMap::new(), young).map_err(|e| format!("`pose_{name}`: {e}"))?;
+                let pose =
+                    made_pose(name, &BTreeMap::new(), young, folds).map_err(|e| format!("`pose_{name}`: {e}"))?;
                 Ok((pose, Value::of_param(Some(v.clone()), &[0.0])))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -1290,7 +1429,7 @@ impl Hand {
                 ["pose"] => {
                     let name = text(&item.params, "pose").ok_or_else(|| format!("{what}: `pose` is a pose's name"))?;
                     hand.poses.push(PoseItem {
-                        pose: made_pose(name, &item.params, young).map_err(|e| format!("{what}: {e}"))?,
+                        pose: made_pose(name, &item.params, young, folds).map_err(|e| format!("{what}: {e}"))?,
                         at: time(item, "at", &what)?,
                         take: number(&item.params, "take").unwrap_or(0.25).max(0.0),
                     });
@@ -1665,12 +1804,14 @@ impl Hand {
     /// them out.
     fn numbers(&self, t: f64, offsets: &[[f64; 2]]) -> Vec<f64> {
         // The moments around this one steady the seams. (What its arm tells it is
-        // asked for once: one that only that moves has none around this.)
+        // asked for once: one that only that moves has none around this. The lines of
+        // one that is seen close are steady by themselves.)
         let told = self.told.as_ref().map(|v| {
             let v = v.at(t);
             std::array::from_fn(|k| v[k])
         });
-        let around = if told.is_some() && !self.itself { 0 } else { 7 };
+        let folds = self.base.folds;
+        let around = if folds || told.is_some() && !self.itself { 0 } else { 7 };
         let near: Vec<(Seen, [f64; 2])> = (-around..=around)
             .map(|k| self.at(t + f64::from(k) * STEP, offsets, told))
             .collect();
@@ -1685,7 +1826,7 @@ impl Hand {
         }
         // Seams, steadied: shown where most of the moments near each show
         // it, its ends the middle of theirs.
-        for (fa, fb) in SEAMS {
+        for (fa, fb) in SEAMS.into_iter().filter(|_| !folds) {
             let raw: Vec<Seam> = near.iter().map(|(s, _)| seam(s, &self.drawn, fa, fb)).collect();
             let (s0, s1, shown) = steady(&raw);
             let pts = &raw[around as usize].pts;
@@ -1703,7 +1844,8 @@ impl Hand {
             };
             out.extend(at(0.42));
             out.extend(at(0.86));
-            out.push(0.8 * nail_shows(s, &self.drawn, k));
+            let shows = if folds { nail_fades } else { nail_shows };
+            out.push(0.8 * shows(s, &self.drawn, k));
         }
         // The sleeve: its wrist, the way the forearm runs on the screen, and
         // how much of its length shows.
@@ -1711,6 +1853,10 @@ impl Hand {
         out.extend(wrist);
         out.push((-fa[1]).atan2(-fa[0]).to_degrees());
         out.extend([sz * fa[0].hypot(fa[1]).max(0.15), sz * self.mirror]);
+        if folds {
+            out.extend(webs(s, &self.drawn).iter().flat_map(|p| px(p)));
+            out.extend(lines::lines(s, &self.drawn).iter().flatten().flat_map(|p| px(p)));
+        }
         out
     }
 
@@ -1746,10 +1892,15 @@ impl Hand {
 
     fn nodes(self, id: &str, n: &Node) -> Nodes {
         let offsets = self.touch_offsets();
+        let folds = self.base.folds;
+        let seams = if folds { 0 } else { SEAMS.len() };
         let mut lens = vec![4; 24];
-        lens.extend([SEAM_POINTS * 2, 1, 1, 1].repeat(4));
+        lens.extend([SEAM_POINTS * 2, 1, 1, 1].repeat(seams));
         lens.extend([4, 1].repeat(5));
         lens.extend([2, 1, 2]);
+        if folds {
+            lens.extend([3 * (2 * WEB - 1) * 2, lines::MOST * lines::EACH]);
+        }
         let (moves, drawn) = (self.moves, self.drawn);
         let hand = std::sync::Arc::new(self);
         let params = {
@@ -1791,8 +1942,9 @@ impl Hand {
         // The widths of its lines (mm): the pieces', the seams', the nails'.
         // As wide as the hand is large, when its size is keyed too.
         let widths: Vec<f64> = (caps.iter().map(|c| c.w))
-            .chain([1.5; 4])
+            .chain([1.5].repeat(seams))
             .chain(nail_w.iter().map(|w| w * 0.56))
+            .chain([9.0].into_iter().filter(|_| folds))
             .collect();
         let strokes = if hand.size.animated() {
             let hand = hand.clone();
@@ -1807,11 +1959,7 @@ impl Hand {
         };
         let mut strokes = strokes.into_iter();
         let mut stroke = || strokes.next().unwrap_or(Param::Number(0.0));
-        for (k, name) in PIECES.iter().enumerate() {
-            let (points, stroke) = (next(), stroke());
-            if !drawn[k] {
-                continue;
-            }
+        let skin = |stroke: Param| {
             let mut extra = vec![
                 ("color", hand.skin.clone()),
                 ("stroke", stroke),
@@ -1825,11 +1973,18 @@ impl Hand {
                 extra.extend(v.clone().map(|v| (k, v)));
             }
             extra.extend(copy_of.cloned().map(|v| (COPY_OF, v)));
+            extra
+        };
+        for (k, name) in PIECES.iter().enumerate() {
+            let (points, stroke) = (next(), stroke());
+            if !drawn[k] {
+                continue;
+            }
             let key = key_of(name);
-            out.insert(key.clone(), path("line", points, extra));
+            out.insert(key.clone(), path("line", points, skin(stroke)));
             layers.push(key);
         }
-        for (fa, fb) in SEAMS {
+        for (fa, fb) in SEAMS.into_iter().take(seams) {
             let (points, s0, s1, op, stroke) = (next(), next(), next(), next(), stroke());
             let fname = |f: usize| if f == 4 { "thumb" } else { FINGERS[f] };
             if !drawn[bone(fa, 2)] || !drawn[bone(fb, 2)] {
@@ -1867,6 +2022,32 @@ impl Hand {
             layers.push(key);
         }
         let (position, rotation, scale) = (next(), next(), next());
+        // Seen close: what closes the gaps between its fingers, under them, and its
+        // lines, over them and under their nails.
+        if folds {
+            let over = layers
+                .iter()
+                .take_while(|l| PIECES.iter().any(|p| **l == key_of(p)))
+                .count();
+            let (gaps, wide) = (next(), stroke());
+            let points = next();
+            if (3..24).any(|k| drawn[k]) {
+                let key = key_of("lines");
+                let extra = vec![
+                    ("color", hand.line.clone()),
+                    ("toon", Param::Bool(false)),
+                    ("opacity", Param::Number(0.9)),
+                    (geom::APART, Param::Number((lines::EACH / 2) as f64)),
+                ];
+                out.insert(key.clone(), path("polygon_points", points, extra));
+                layers.insert(over, key);
+            }
+            if (0..3).any(|f| (0..3).any(|i| drawn[bone(f, i)] && drawn[bone(f + 1, i)])) {
+                let key = key_of("webs");
+                out.insert(key.clone(), path("polyline", gaps, skin(wide)));
+                layers.insert(0, key);
+            }
+        }
         // What rides the forearm: its own sleeve, and one given.
         let mut riding: Vec<NodeId> = Vec::new();
         if let Some(color) = &hand.sleeve
@@ -1965,7 +2146,7 @@ impl Hand {
             // Over the skin, under the seams and nails.
             let skin = layers
                 .iter()
-                .take_while(|l| PIECES.iter().any(|p| **l == key_of(p)))
+                .take_while(|l| PIECES.iter().chain(&["webs"]).any(|p| **l == key_of(p)))
                 .count();
             layers.insert(skin, key);
         }
@@ -2029,7 +2210,7 @@ mod tests {
     use super::*;
 
     fn pose(name: &str) -> Pose {
-        made_pose(name, &BTreeMap::new(), 0.0).unwrap()
+        made_pose(name, &BTreeMap::new(), 0.0, false).unwrap()
     }
 
     #[test]
@@ -2042,7 +2223,7 @@ mod tests {
             ("point", On::Middle(1)),
         ] {
             for young in [0.0, 0.5, 1.0] {
-                let p = made_pose(name, &BTreeMap::new(), young).unwrap();
+                let p = made_pose(name, &BTreeMap::new(), young, false).unwrap();
                 let tip = thumb_chain(&p.thumb, p.long(2)).0[3];
                 let target = p.thumb_target(on);
                 let raw = Pose {
@@ -2066,7 +2247,7 @@ mod tests {
     #[test]
     fn a_small_childs_hand_is_short_and_full() {
         let of = |young: f64| {
-            let b = bones(&made_pose("flat", &BTreeMap::new(), young).unwrap(), FOREARM);
+            let b = bones(&made_pose("flat", &BTreeMap::new(), young, false).unwrap(), FOREARM);
             let index = b.fingers[0];
             let long: f64 = index.windows(2).map(|w| dist3(w[0], w[1])).sum();
             let palm = dist3(b.caps[4].b, [0.0; 3]);
@@ -2363,6 +2544,9 @@ mod tests {
         assert!(bad(serde_json::json!({"op": "hand", "items": [{"touch": "index", "at": 1}]})).contains("needs `to`"));
         assert!(bad(serde_json::json!({"op": "hand", "items": [{"at": 1}]})).contains("say what it does"));
         assert!(bad(serde_json::json!({"op": "hand", "params": {"index": [1, 2]}})).contains("its 4 angles"));
+        assert!(
+            bad(serde_json::json!({"op": "hand", "params": {"folds": {"keys": [[0, 0], [1, 1]]}}})).contains("one way")
+        );
     }
 
     #[test]
@@ -2475,6 +2659,168 @@ mod tests {
         let (d, _) = expand(&doc(serde_json::json!(1.5), serde_json::json!(200)));
         assert_eq!(d.nodes["h/middle_2"].params["stroke"], Param::Number(WIDTH[1][2] * 1.5));
         assert!(!d.nodes["h/sleeve_cloth"].params.contains_key("morph"));
+    }
+
+    /// The lines of one that is seen close: each mm of them where it is and how wide of
+    /// the widest.
+    fn inked(p: &Pose, mirror: f64, [yaw, pitch, roll]: [f64; 3]) -> Vec<(V3, f64)> {
+        let s = seen(p, FOREARM, mirror, &turned(yaw, pitch, roll));
+        let mut out = Vec::new();
+        for [a, b, c, d] in lines::lines(&s, &[true; 24])
+            .into_iter()
+            .map(|c| c.map(|p| [p[0], p[1], 0.0]))
+        {
+            let (p, q) = (lerp3(a, d, 0.5), lerp3(b, c, 0.5));
+            let n = dist3(p, q).ceil() as usize;
+            out.extend((0..n).map(|k| {
+                let u = (k as f64 + 0.5) / n as f64;
+                let wide = dist3(a, d) * (1.0 - u) + dist3(b, c) * u;
+                (lerp3(p, q, u), wide / lines::LINE * dist3(p, q) / n as f64)
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn one_seen_close_has_a_line_wherever_a_part_is_over_another() {
+        let long = |name: &str, mirror: f64, turn: [f64; 3]| {
+            let p = made_pose(name, &BTreeMap::new(), 0.0, true).unwrap();
+            inked(&p, mirror, turn).iter().map(|l| l.1).sum::<f64>()
+        };
+        // (Its back, and its palm.)
+        let (back, palm) = ([0.0, 0.0, 8.0], [0.0, 0.0, 180.0]);
+        assert!(long("open", 1.0, back) < 1.0 && long("open", 1.0, palm) < 1.0);
+        let (over, under) = (long("fist", 1.0, back), long("fist", 1.0, palm));
+        assert!((30.0..120.0).contains(&over), "between its knuckles: {over:.0} mm");
+        assert!(
+            (150.0..400.0).contains(&under),
+            "round its fingers and thumb: {under:.0} mm"
+        );
+        // A left hand has a right one's from the other side.
+        let left = long("fist", -1.0, [0.0, 0.0, -180.0]);
+        assert!((left - under).abs() < 8.0, "{left:.0} mm, {under:.0} mm");
+        // Between its knuckles three lines, each across the edge of the fist's back.
+        let p = made_pose("fist", &BTreeMap::new(), 0.0, true).unwrap();
+        let ink = inked(&p, 1.0, back);
+        for f in 0..3 {
+            let mid = lerp3(p.knuckle(f), p.knuckle(f + 1), 0.5);
+            let here = ink.iter().filter(|l| (l.0[0] - mid[0]).hypot(l.0[1] - mid[1]) < 14.0);
+            assert!(
+                here.map(|l| l.1).sum::<f64>() > 5.0,
+                "between the knuckles {f} and {}",
+                f + 1
+            );
+        }
+    }
+
+    /// Its lines come and go as softly as its fingers and it itself stir: nothing of
+    /// them flickers.
+    #[test]
+    fn the_lines_of_one_seen_close_are_steady() {
+        // How much of `a` is nowhere near anything of `b`, mm.
+        let gone = |a: &[(V3, f64)], b: &[(V3, f64)]| {
+            let near = |p: V3| {
+                b.iter()
+                    .filter(move |q| dist3(p, q.0) < 2.5)
+                    .map(|q| q.1)
+                    .fold(0.0, f64::max)
+            };
+            a.iter().map(|(p, ink)| (ink - near(*p)).max(0.0)).sum::<f64>()
+        };
+        for (name, mirror, roll, pitch) in [
+            ("grip", 1.0, 8.0, 0.0),
+            ("grip", -1.0, 165.0, 0.0),
+            ("write", 1.0, -45.0, -55.0),
+            ("write", -1.0, 140.0, 20.0),
+            ("hold", -1.0, 190.0, -30.0),
+            ("pinch", 1.0, 10.0, -20.0),
+            ("fist", 1.0, 90.0, 0.0),
+            ("point", -1.0, 180.0, 0.0),
+            ("rest", 1.0, 90.0, 0.0),
+            ("type", 1.0, -45.0, -30.0),
+        ] {
+            let mut was: Option<(Vec<(V3, f64)>, [f64; 5])> = None;
+            for k in 0..45 {
+                let t = f64::from(k) / 30.0;
+                let mut p = made_pose(name, &BTreeMap::new(), 0.0, true).unwrap();
+                (0..5).for_each(|f| p.bent(f, 0.2 * (t * 1.5 + f as f64 * 0.6).sin()));
+                let turn = [
+                    0.0,
+                    pitch + 5.0 * t.sin(),
+                    mirror * (roll + 8.0 * (t * 0.8 + 1.0).sin()),
+                ];
+                let now = inked(&p, mirror, turn);
+                let s = seen(&p, FOREARM, mirror, &turned(turn[0], turn[1], turn[2]));
+                let nails = std::array::from_fn(|k| nail_fades(&s, &[true; 24], k));
+                if let Some((was, had)) = &was {
+                    let jump = gone(was, &now).max(gone(&now, was));
+                    assert!(jump < 14.0, "{name} {roll} at {t:.2} s: {jump:.0} mm at once");
+                    let nail = (0..5).map(|k| f64::abs(nails[k] - had[k])).fold(0.0, f64::max);
+                    assert!(nail < 0.25, "{name} {roll} at {t:.2} s: a nail by {nail:.2} at once");
+                }
+                was = Some((now, nails));
+            }
+        }
+    }
+
+    /// The thumb of a closed one lies over its fingers with its nail to us, and is a
+    /// line over them; one that isn't seen close has it as it had.
+    #[test]
+    fn the_thumb_of_one_seen_close_is_across_its_fingers() {
+        for (name, ang) in ACROSS {
+            let p = made_pose(name, &BTreeMap::new(), 0.0, true).unwrap();
+            assert_eq!(p.thumb, ang);
+            let (pts, nail) = thumb_chain(&p.thumb, 1.0);
+            // (Out of its palm is −z.)
+            assert!(nail[2] < -0.2, "{name}: its nail is out {nail:.2?}");
+            let index = finger_chain(&p, 0).0;
+            assert!(pts[3][2] < index[1][2], "{name}: it is over its index");
+            let given = BTreeMap::from([("thumb".to_string(), Param::Vector(vec![20.0, 34.0, 0.0, 14.0, 14.0]))]);
+            assert_eq!(
+                made_pose(name, &given, 0.0, true).unwrap().thumb,
+                [20.0, 34.0, 0.0, 14.0, 14.0]
+            );
+            assert_ne!(pose(name).thumb, ang);
+        }
+        for (name, _, on) in POSES {
+            if ACROSS.iter().all(|a| a.0 != *name) {
+                assert_eq!(
+                    made_pose(name, &BTreeMap::new(), 0.0, true).unwrap().thumb,
+                    pose(name).thumb,
+                    "{name} {on:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_seen_close_has_one_node_for_its_lines() {
+        let doc = |more: &str| -> Document {
+            serde_json::from_str(&format!(
+                r##"{{"version": 1, "format": {{"width": 640, "height": 360, "fps": 30, "duration": 1}}, "output": "h",
+                    "nodes": {{"h": {{"op": "hand", "params": {{"pose": "fist", "sleeve": "#203040"{more}}}}}}}}}"##
+            ))
+            .unwrap()
+        };
+        let drawn = |more: &str| {
+            let (d, _) = expand(&doc(more));
+            d.nodes["h"].inputs.values().cloned().collect::<Vec<_>>()
+        };
+        let plain = drawn("");
+        assert!(plain.iter().filter(|n| n.contains("seam_")).count() == 4 && plain.len() == 24 + 4 + 5 + 1);
+        assert_eq!(plain, drawn(r#", "folds": false"#));
+        let close = drawn(r#", "folds": true"#);
+        assert_eq!(
+            close.len(),
+            1 + 24 + 1 + 1 + 5,
+            "the gaps, its pieces, its sleeve, its lines, its nails"
+        );
+        let at = |name: &str| close.iter().position(|n| n.ends_with(name)).unwrap();
+        assert_eq!(at("webs"), 0);
+        assert!(at("little_2") < at("sleeve") && at("sleeve") < at("lines") && at("lines") < at("nail_thumb"));
+        // Those in front of what it holds have the lines of their edges.
+        let front = drawn(r#", "folds": true, "layer": "in_front", "in_front": "thumb index_2""#);
+        assert!(front.iter().any(|n| n.ends_with("lines")) && !front.iter().any(|n| n.ends_with("webs")));
     }
 
     /// The hands the films were first drawn with (a script of their own)

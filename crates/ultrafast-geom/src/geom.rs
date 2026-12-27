@@ -2752,6 +2752,15 @@ fn preset_path(r: &Reader, kind: &str, fmt: &Format) -> Result<BezPath, GeomErro
                 .get("points")
                 .and_then(|p| p.eval(r.t))
                 .unwrap_or_default();
+            if let Some(Param::Number(corners)) = r.node.params.get(APART) {
+                let one = |c: &&[f64]| c.chunks_exact(2).any(|xy| xy != &c[..2]);
+                for c in pts.chunks_exact((*corners as usize).max(1) * 2).filter(one) {
+                    p.move_to((c[0], c[1]));
+                    c.chunks_exact(2).skip(1).for_each(|xy| p.line_to((xy[0], xy[1])));
+                    p.close_path();
+                }
+                return Ok(p);
+            }
             for (i, xy) in pts.chunks_exact(2).enumerate() {
                 if i == 0 {
                     p.move_to((xy[0], xy[1]));
@@ -2770,6 +2779,10 @@ fn preset_path(r: &Reader, kind: &str, fmt: &Format) -> Result<BezPath, GeomErro
 
 /// The hidden param of a `shape` drawn as a path: its kind.
 pub const SHAPE: &str = "_shape";
+
+/// The hidden param of `polygon_points` that are many polygons: how many corners each
+/// has. (One with all of them in one place isn't there.)
+pub const APART: &str = "_apart";
 
 /// A `shape`'s outline (its stroke's center line, when it has one), where
 /// its own params put it.
@@ -5280,6 +5293,27 @@ mod tests {
         assert_eq!(
             (size_step(0.0), size_step(f64::INFINITY)),
             (size_step(1e-30), size_step(1e30))
+        );
+    }
+
+    /// Polygons apart are one path of as many as aren't in one place.
+    #[test]
+    fn polygons_apart_are_each_their_own() {
+        let doc = r#"{"op": "path", "params": {"kind": "polygon_points", "_apart": 4,
+            "points": [0,0, 10,0, 10,10, 0,10, 5,5, 5,5, 5,5, 5,5, 20,0, 30,0, 30,10, 20,10]}}"#;
+        let node: Node = serde_json::from_str(doc).unwrap();
+        let path = local_path("p", &node, &picture(), 0.0).unwrap();
+        let bounds: Vec<kurbo::Rect> = polylines(&path)
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .skip(1)
+                    .fold(kurbo::Rect::from_points(l[0], l[0]), |r, p| r.union_pt(*p))
+            })
+            .collect();
+        assert_eq!(
+            bounds,
+            [kurbo::Rect::new(0., 0., 10., 10.), kurbo::Rect::new(20., 0., 30., 10.)]
         );
     }
 

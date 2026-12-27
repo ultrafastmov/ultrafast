@@ -268,6 +268,10 @@ lines where fingers touch, nails that face the camera).
 - Poses: rest, type, point, press, flat, grip, fist, pinch, write, hold, open.
   A `pose` item reaches its pose by `at`. A finger's own param bends it further
   (`"index": 0.5`) or gives its angles.
+- A hand the shot is about, seen close: `"folds": true`. It has a line wherever
+  one part of it is over another (round each finger, its end, the thumb),
+  nothing shows between closed fingers, and a closed hand's thumb lies across
+  them with its nail out.
 - Typing is a `touch` for each key: the hand moves so the finger, pressed,
   lands on the key at that moment. A careful typist strikes 3 or 4 keys a
   second, a fast one 6 to 8. `tap` presses a finger where the hand is.

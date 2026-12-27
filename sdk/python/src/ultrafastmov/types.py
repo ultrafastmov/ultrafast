@@ -1355,6 +1355,7 @@ class HandParams(TypedDict, total=False):
     arrive: Union[float, Animated, ComponentParam]  # s it takes to come from `position` to its first `touch`. Default: 0.35.
     cuff: Union[Color, Animated, ComponentParam]  # a band at the sleeve's end in this color
     dim: Union[float, Animated, ComponentParam]  # 0..1: darker, as a figure's far hand is (0.2). Default: 0.
+    folds: Union[bool, Animated, ComponentParam]  # drawn to be seen close, for a hand the shot is about: a line wherever one part of it is over another (round each finger, its end, the thumb), no gaps between bent fingers, and the thumb of a closed hand across them with its nail out. Default: false.
     in_front: Union[str, Animated, ComponentParam]  # the pieces in front of a held thing: arm, carpal, meta_<finger>, hypo, thumb_0, web, thumb_1, thumb_2, <finger>_0.._2, or a finger's name for all of it. Default: thumb_1 thumb_2.
     index: Union[float, Numbers, Animated, ComponentParam]  # the index on top of the pose: one number bends it further (1: a key pressed to its bottom), four numbers are its angles: three bends toward the palm (degrees) and how far it spreads (-1..1). Also `middle`, `ring`, `little`; `thumb` takes five: radial, palmar, toward, and its two bends
     layer: Union[Literal['all', 'behind', 'in_front'], Animated, ComponentParam]  # for a hand round a thing it holds: two `hand` nodes alike but for this, the thing between them; `in_front` draws only the pieces `in_front` names. Default: all.

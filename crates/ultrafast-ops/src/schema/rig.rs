@@ -495,6 +495,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "0 a grown person's hand .. 1 a small child's: its fingers shorter and fuller (give it a child's `size` too)",
             ),
             (
+                "folds",
+                "bool",
+                "false",
+                "drawn to be seen close, for a hand the shot is about: a line wherever one part of it is over another (round each finger, its end, the thumb), no gaps between bent fingers, and the thumb of a closed hand across them with its nail out",
+            ),
+            (
                 "arrive",
                 "number",
                 "0.35",

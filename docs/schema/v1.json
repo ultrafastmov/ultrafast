@@ -17791,6 +17791,20 @@
                     ],
                     "description": "0..1: darker, as a figure's far hand is (0.2). Default: 0."
                   },
+                  "folds": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "$ref": "#/$defs/animated"
+                      },
+                      {
+                        "$ref": "#/$defs/component_param"
+                      }
+                    ],
+                    "description": "drawn to be seen close, for a hand the shot is about: a line wherever one part of it is over another (round each finger, its end, the thumb), no gaps between bent fingers, and the thumb of a closed hand across them with its nail out. Default: false."
+                  },
                   "in_front": {
                     "anyOf": [
                       {
