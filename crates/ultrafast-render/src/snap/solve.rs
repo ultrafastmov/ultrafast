@@ -117,6 +117,8 @@ pub(crate) struct Held {
     /// What it has stays the way round it was: a bag that is passed on, a cup that
     /// is put down.
     pub keeps: bool,
+    /// It has it by its foot: that stands there.
+    pub on_foot: bool,
     /// Whether that is seen mirrored from when it is taken.
     mirrored: Known<bool>,
     /// Whether it has that the other way round than it would by itself.
@@ -157,6 +159,7 @@ impl Held {
             gripped: false,
             worn: false,
             keeps: false,
+            on_foot: false,
             eases: false,
             tips: None,
             upright: false,
@@ -635,13 +638,20 @@ impl Solved {
         self.turns(i) && self.figure(i, when).unwrap_or_else(|| self.onto(i, when)).det() < 0.0
     }
 
-    /// Whether it is seen mirrored until the first hand `k` takes it: it stands as
-    /// that will have it, its handle to a figure that faces the other way too, so
-    /// that it doesn't turn round as it is taken.
+    /// Whether it stands until the first hand `k` takes it. (What is stuck by
+    /// another point, or has no foot, lies where the film has it: turned round it
+    /// would be beside that.)
+    fn stands_till(&self, k: usize) -> bool {
+        self.holds[k].foot.is_some() && self.holds[..k].iter().all(|h| h.on_foot)
+    }
+
+    /// Whether it is seen mirrored until then: it stands as that hand will have it,
+    /// its handle to a figure that faces the other way too, so that it doesn't turn
+    /// round as it is taken.
     fn waits_mirrored(&self, k: usize) -> bool {
         let from = self.spans[k].from;
         let taken = || self.mirrors(k, When::at(film_time(&self.list, from)));
-        from.is_finite() && self.holds[k].mirrored.or(taken)
+        from.is_finite() && self.stands_till(k) && self.holds[k].mirrored.or(taken)
     }
 
     /// Whether hold `i` has it the other way round than it would by itself.
@@ -650,17 +660,20 @@ impl Solved {
     /// takes it, passes it on, puts it down or throws it, and only changes with who
     /// has it, when that turns round.
     fn other(&self, i: usize) -> bool {
-        let first = self.taker().filter(|k| self.holds[i].keeps && *k != i);
-        let Some(first) = first else { return false };
+        let Some(first) = self.taker().filter(|_| self.holds[i].keeps) else {
+            return false;
+        };
         self.holds[i].other.or(|| {
+            let stands = self.stands_till(first);
             if i < first {
-                return self.waits_mirrored(first) != self.mirrors(i, self.end(i));
+                return stands && self.waits_mirrored(first) != self.mirrors(i, self.end(i));
             }
             let from = self.spans[i].from;
-            if !from.is_finite() {
+            let film = film_time(&self.list, from);
+            // (It stood as that hand has it, or was there from the first.)
+            if !from.is_finite() || i == first && (stands || film <= 0.0) {
                 return false;
             }
-            let film = film_time(&self.list, from);
             self.came_mirrored(i, first, film) != self.mirrors(i, When::at(film))
         })
     }

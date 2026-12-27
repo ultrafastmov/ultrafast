@@ -1595,6 +1595,7 @@ fn solve(
         held.worn = matches!((&line.part, &line.slot), (Part::Point(p), Some(slot)) if slot.is_for(scene, p));
         let grip = matches!(&line.part, Part::Point(p) if sided(p).0 == GRIP);
         held.gripped = grip;
+        held.on_foot = matches!(&line.part, Part::Point(p) if p == used::FOOT);
         let on = match &line.hold.to {
             To::Named(s) => scene.find(line.graph, s).ok(),
             To::Place(_) => None,

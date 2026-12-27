@@ -2479,6 +2479,55 @@ fn what_a_hand_lets_go_of_is_in_it_until_that_opens() {
     }
 }
 
+/// It stands as who takes it first will have it, where that only turns it round on
+/// its foot. Without one, or stuck by another point, it lies as the film has it until
+/// then.
+#[test]
+fn a_thing_waits_turned_round_only_on_its_foot() {
+    let mut parts = parts();
+    parts["sheet"] = json!({"output": "c", "nodes": {"c": art()}, "held": "page",
+        "points": {"grip": {"at": [30, -10], "angle": -90}}});
+    for (thing, stuck, lies, had) in [
+        ("cup", None, -10.0, -10.0),
+        ("cup", Some("put.foot"), -10.0, -10.0),
+        ("cup", Some("put.mouth"), 10.0, 10.0),
+        ("sheet", None, 10.0, -10.0),
+        ("sheet", Some("put.grip"), 10.0, -10.0),
+    ] {
+        let mut nodes = json!({
+            "it": {"op": thing},
+            "put": {"op": "transform", "inputs": {"source": "it"}, "params": {"anchor": [0, 0], "position": [800, 735]}},
+            "her": {"op": "person", "params": {"position": [880, 900], "flip": true}, "items": [
+                {"do": "pick_up", "what": "put", "at": 2}]},
+            "out": {"op": "over", "inputs": ["her", "put"]},
+        });
+        if let Some(what) = stuck {
+            nodes["list"] = snap(json!([{"what": what, "to": [800, 735], "from": 0, "until": 2}]));
+        }
+        let flat = laid(&film(nodes, parts.clone()));
+        let own = &parts[thing]["points"];
+        let at = |t: f64, p: P| {
+            let by = shown_by(&flat, "it/c", &["her/figure/__slot7", "put/__held"], t);
+            lands_by(&flat, "it/c", by, p, t)
+        };
+        for (t, wide) in [(0.5, lies), (1.7, lies), (3.0, had)] {
+            let [a, b] = [[0.0; 2], [10.0, 0.0]].map(|p| at(t, p));
+            assert!(
+                (b[0] - a[0] - wide).abs() < 1e-6,
+                "{thing} {stuck:?}: {} wide at {t}",
+                b[0] - a[0]
+            );
+        }
+        let by = match stuck.map(|s| s.strip_prefix("put.").unwrap()) {
+            Some("mouth") => own["mouth"].clone(),
+            Some("grip") => own["grip"]["at"].clone(),
+            _ => json!([0, 0]),
+        };
+        let there = at(0.5, [by[0].as_f64().unwrap(), by[1].as_f64().unwrap()]);
+        assert!(far(there, [800.0, 735.0]) < 1e-6, "{thing} {stuck:?} lies at {there:?}");
+    }
+}
+
 /// What turns with the hand comes out right for who faces the other way: its line
 /// goes over there by the shorter way, always as long as it is, and it turns round
 /// that. (Not round the one that stands up in it, which would make it short.)
