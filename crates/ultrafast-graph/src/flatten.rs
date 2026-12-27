@@ -82,6 +82,16 @@ pub struct Flat {
 /// many times over must not fill the memory.
 const MAX_NODES: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
 
+/// What a document is laid out for.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    Drawing,
+    /// See [`Document::flatten_unplaced`].
+    Reading,
+    /// See [`Document::flatten_sounds_in`].
+    Hearing,
+}
+
 impl Document {
     /// Whether rendering needs [`Document::flatten`] (components or timing).
     pub fn needs_flatten(&self) -> bool {
@@ -104,7 +114,7 @@ impl Document {
     }
 
     pub fn flatten(&self) -> Result<Flat, DocumentError> {
-        self.flattened(false)
+        self.flattened(For::Drawing)
     }
 
     /// [`Document::flatten`], for what reads the files and sounds of a
@@ -113,13 +123,13 @@ impl Document {
     /// a formula that reads it keeps the name, which has no value. Files,
     /// sounds and when they play are what they will be.
     pub fn flatten_unplaced(&self) -> Result<Flat, DocumentError> {
-        self.flattened(true)
+        self.flattened(For::Reading)
     }
 
-    fn flattened(&self, unplaced: bool) -> Result<Flat, DocumentError> {
+    fn flattened(&self, what: For) -> Result<Flat, DocumentError> {
         if self.uses_shots() {
             let x = self.with_shots();
-            let mut flat = x.doc.flattened(unplaced)?;
+            let mut flat = x.doc.flattened(what)?;
             flat.cue_problems.extend(x.cue_problems);
             return Ok(flat);
         }
@@ -131,6 +141,10 @@ impl Document {
             problems: Vec::new(),
             missing: Vec::new(),
         };
+        let silent = match what {
+            For::Hearing => self.silent(),
+            _ => BTreeSet::new(),
+        };
         let ids = self.expand(
             &self.nodes,
             "",
@@ -141,7 +155,8 @@ impl Document {
             &mut nodes,
             &mut chains,
             &mut cues,
-            unplaced,
+            what != For::Drawing,
+            &silent,
         )?;
         let output = ids
             .get(&self.output)
@@ -174,21 +189,44 @@ impl Document {
     /// [`Document::flatten`], with the words its cues look in read from a
     /// file under `base` (when they were not read before).
     pub fn flatten_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
-        self.flattened_in(base, false)
+        self.flattened_in(base, For::Drawing)
     }
 
-    /// [`Document::flatten_unplaced`], with its cues' words read like that.
-    pub fn flatten_unplaced_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
-        self.flattened_in(base, true)
+    /// [`Document::flatten_unplaced`], with its cues' words read like that, for who
+    /// only listens to it: of the components that hold no sound there is nothing. (A
+    /// long film of many figures is more than fits in the memory at once.)
+    pub fn flatten_sounds_in(&self, base: &std::path::Path) -> Result<Flat, DocumentError> {
+        self.flattened_in(base, For::Hearing)
     }
 
-    fn flattened_in(&self, base: &std::path::Path, unplaced: bool) -> Result<Flat, DocumentError> {
+    /// The components that hold no sound, nor any that do.
+    fn silent(&self) -> BTreeSet<String> {
+        let mut heard: BTreeSet<&str> = BTreeSet::new();
+        loop {
+            let before = heard.len();
+            for (name, c) in &self.components {
+                if c.nodes
+                    .values()
+                    .any(|n| n.op == "audio" || heard.contains(n.op.as_str()))
+                {
+                    heard.insert(name);
+                }
+            }
+            if heard.len() == before {
+                break;
+            }
+        }
+        let silent = self.components.keys().filter(|name| !heard.contains(name.as_str()));
+        silent.cloned().collect()
+    }
+
+    fn flattened_in(&self, base: &std::path::Path, what: For) -> Result<Flat, DocumentError> {
         if !self.cues_unread() {
-            return self.flattened(unplaced);
+            return self.flattened(what);
         }
         let mut read = self.clone();
         let failed = read.load_cues(base).err();
-        let mut flat = read.flattened(unplaced)?;
+        let mut flat = read.flattened(what)?;
         if let Some(message) = failed {
             flat.cue_problems = vec![(String::new(), CueProblem { error: true, message })];
         }
@@ -268,6 +306,7 @@ impl Document {
         chains: &mut HashMap<NodeId, Vec<Timing>>,
         cues: &mut Reader,
         unplaced: bool,
+        silent: &BTreeSet<String>,
     ) -> Result<HashMap<NodeId, NodeId>, DocumentError> {
         let mut ids = HashMap::new();
         for id in graph.keys() {
@@ -319,6 +358,9 @@ impl Document {
             }
             let substituted = substitute(&node.params, params, read, prefix)?;
             match self.components.get(&node.op) {
+                Some(_) if silent.contains(&node.op) => {
+                    out.insert(ids[id].clone(), clear());
+                }
                 Some(comp) => {
                     // A timed instance acts as one layer: inside its window it
                     // shows its output; outside it shows its input as it is
@@ -383,6 +425,7 @@ impl Document {
                         chains,
                         cues,
                         unplaced,
+                        silent,
                     )?;
                     stack.pop();
                     if let Some(t) = windowed {
@@ -667,6 +710,52 @@ mod tests {
             .insert("to".into(), Param::Vector(vec![3.0, 4.0]));
         let (a, b) = (d.flatten().unwrap(), d.flatten_unplaced().unwrap());
         assert_eq!((a.doc.nodes, a.chains), (b.doc.nodes, b.chains));
+    }
+
+    /// Who listens to a film finds its sounds, and when they play, in one of more
+    /// figures than can be laid out at once.
+    #[test]
+    fn a_film_is_heard_without_laying_out_what_is_silent() {
+        let film = |figures: usize| {
+            let row = |of: &str, n: usize| {
+                let all: Vec<String> = (0..n).map(|i| format!(r#""{of}{i}":{{"op":"{of}"}}"#)).collect();
+                all.join(",")
+            };
+            let doc = format!(
+                r##"{{"version":1,"format":{{"width":8,"height":8,"fps":30,"duration":9}},"output":"film",
+                "components":{{
+                  "limb":{{"output":"l","nodes":{{"l":{{"op":"solid"}}}}}},
+                  "figure":{{"output":"limb0","nodes":{{{}}}}},
+                  "crowd":{{"output":"figure0","nodes":{{{}}}}},
+                  "bell":{{"params":{{"at":0}},"output":"a","nodes":{{"p":{{"op":"path"}},
+                    "a":{{"op":"audio","params":{{"src":"bell.wav","start":"$at"}}}}}}}},
+                  "square":{{"output":"all","nodes":{{
+                    "people":{{"op":"crowd","timing":{{"in":0.5}}}},"church":{{"op":"bell","params":{{"at":2}},"timing":{{"offset":1}}}},
+                    "all":{{"op":"over","inputs":["people","church"]}}}}}}}},
+                "nodes":{{"town":{{"op":"square"}},"field":{{"op":"crowd"}},
+                  "music":{{"op":"audio","params":{{"src":"song.wav"}},"timing":{{"in":3}}}},
+                  "film":{{"op":"sequence","items":[{{"source":"field","duration":4}},{{"source":"town"}}]}}}}}}"##,
+                row("limb", 40),
+                row("figure", figures)
+            );
+            Document::from_json(&doc).unwrap()
+        };
+        let heard = |flat: &Flat| -> Vec<(NodeId, Node, Option<Vec<Timing>>)> {
+            let sounds = flat.doc.nodes.iter().filter(|(_, n)| n.op == "audio");
+            sounds
+                .map(|(id, n)| (id.clone(), n.clone(), flat.chains.get(id).cloned()))
+                .collect()
+        };
+        let base = std::path::Path::new(".");
+        let few = film(3);
+        let (all, sounds) = (few.flatten().unwrap(), few.flatten_sounds_in(base).unwrap());
+        assert_eq!(heard(&all).len(), 2);
+        assert_eq!(heard(&all), heard(&sounds));
+        assert!(all.doc.nodes.len() > 240 && sounds.doc.nodes.len() < 20);
+        let many = film(400);
+        let why = many.flatten().unwrap_err().to_string();
+        assert!(why.contains("too many nodes"), "{why}");
+        assert_eq!(heard(&many.flatten_sounds_in(base).unwrap()), heard(&sounds));
     }
 
     #[test]

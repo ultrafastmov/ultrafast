@@ -91,7 +91,7 @@ impl AudioMix {
         let (nodes, chains) = if doc.needs_flatten() {
             // (Nothing is laid out here: the places its parts are given by name
             // aren't known.)
-            flat = doc.flatten_unplaced_in(base_dir).map_err(|e| e.to_string())?;
+            flat = doc.flatten_sounds_in(base_dir).map_err(|e| e.to_string())?;
             (&flat.doc.nodes, Some(&flat.chains))
         } else {
             (&doc.nodes, None)

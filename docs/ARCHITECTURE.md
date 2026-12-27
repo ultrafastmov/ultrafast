@@ -855,11 +855,11 @@ and zero uploads beyond uniforms**.
   10-bit ProRes (sRGB) and EXR (linear, straight alpha that ffmpeg's
   `premultiply` filter premultiplies, as EXR stores it). Opaque outputs are flattened over black in the
   encode kernel, as the hardware paths do. Sound is mixed to a 32-bit float
-  WAV and encoded by ffmpeg; sound alone renders no frames. Another output
-  frame rate samples the document's seconds at that rate; simulations and
-  the motion-blur shutter keep the document's own clock. Quality levels set
-  the motion-blur samples on a fork of the document (the shutter never
-  changes).
+  WAV and encoded by ffmpeg; sound alone renders no frames, and what has none
+  isn't laid out to find it. Another output frame rate samples the document's
+  seconds at that rate; simulations and the motion-blur shutter keep the
+  document's own clock. Quality levels set the motion-blur samples on a fork of
+  the document (the shutter never changes).
 - **Output sizes** (`Renderer::set_output_size`): another size changes the
   pixel density, not the document. Positions stay in the document's frame
   pixels; slots, rasters and intermediates are sized for the view, and the
