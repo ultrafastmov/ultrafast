@@ -344,7 +344,7 @@ pub(crate) fn join(a: &mut Spans, b: &[(f64, f64)]) {
     *a = out;
 }
 
-fn within(a: &[(f64, f64)], w: (f64, f64)) -> Spans {
+pub(crate) fn within(a: &[(f64, f64)], w: (f64, f64)) -> Spans {
     a.iter()
         .map(|&(s, e)| (s.max(w.0), e.min(w.1)))
         .filter(|(s, e)| s < e)
@@ -373,7 +373,7 @@ pub(crate) fn window(chain: &[Timing]) -> (f64, f64) {
 }
 
 /// When each node can reach the output.
-fn on_screen(doc: &Document, chains: &HashMap<NodeId, Vec<Timing>>) -> HashMap<NodeId, Spans> {
+pub(crate) fn on_screen(doc: &Document, chains: &HashMap<NodeId, Vec<Timing>>) -> HashMap<NodeId, Spans> {
     let mut on: HashMap<NodeId, Spans> = HashMap::new();
     let Ok(order) = doc.reachable_topo_order() else {
         return on;

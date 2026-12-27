@@ -1626,6 +1626,63 @@ fn a_moving_picture_on_a_canvas_matches() {
     assert!(worst <= 4 && off < 200, "worst {worst}, {off} off by more than 2");
 }
 
+/// A film of two shots with a glow each, and words over them that move now and then:
+/// each shot is drawn once, and what the film shows is its picture.
+#[test]
+fn a_film_shows_the_pictures_its_glows_are_made_of() {
+    let mut dice = Dice(71);
+    let mut nodes = json!({});
+    for (shot, moving) in [("a", true), ("b", false)] {
+        let mut below = format!("{shot}_bg");
+        nodes[&below] = json!({"op": "solid", "params": {"color": &color(&mut dice)[..7]}});
+        for i in 0..80 {
+            let (x, y) = (dice.of(0.0, W as f64), dice.of(0.0, H as f64));
+            let to = match moving && i % 3 == 0 {
+                true => [x + dice.of(-200.0, 200.0), y + dice.of(-90.0, 90.0)],
+                false => [x, y],
+            };
+            let p = json!({"d": polygon(&mut dice, 5, 0.0, 0.0, 30.0), "color": color(&mut dice),
+                "position": {"keys": [{"t": 0, "v": [x, y], "ease": "linear"}, {"t": 1, "v": to}]}});
+            let (id, over) = (format!("{shot}_p{i}"), format!("{shot}_o{i}"));
+            nodes[&id] = json!({"op": "path", "params": p});
+            nodes[&over] = json!({"op": "over", "inputs": {"fg": id, "bg": below}});
+            below = over;
+        }
+        let [soft, lit] = ["soft", "lit"].map(|k| format!("{shot}_{k}"));
+        nodes[&soft] = json!({"op": "blur", "inputs": {"source": below}, "params": {"radius": 9}});
+        nodes[&lit] = json!({"op": "blend", "params": {"mode": "add", "opacity": 0.2},
+            "inputs": {"fg": soft, "bg": below}});
+    }
+    nodes["film"] = json!({"op": "sequence", "items": [
+        {"id": "a", "source": "a_lit", "duration": 1}, {"id": "b", "source": "b_lit", "duration": 1}]});
+    let pops = |from: f64, x: f64| {
+        json!({"d": "M-60 -20H60V20H-60Z", "color": "#f4f0e0", "position": [x, 90],
+            "scale": {"keys": [{"t": from, "v": 0.5, "ease": "linear"}, {"t": from + 0.2, "v": 1.2}]}})
+    };
+    nodes["word"] = json!({"op": "path", "params": pops(0.4, 100.0)});
+    nodes["next"] = json!({"op": "path", "params": pops(1.4, 200.0)});
+    nodes["words"] = json!({"op": "over", "inputs": ["film", "word", "next"]});
+    let d = doc(&nodes, "words");
+    let mut film = renderer(true);
+    // (Only the shot moves; the word, too; the cut to one that holds still; a word; nothing.)
+    for (t, steps) in [(0.2, true), (0.5, true), (1.0, false), (1.5, true), (1.8, false)] {
+        let (worst, off, report) = both(&d, t, 2);
+        assert_eq!(report.mb_samples > 1, steps, "at {t}");
+        assert!(
+            worst <= 4 && off < 40,
+            "at {t}: worst {worst}, {off} off by more than 2"
+        );
+        let (alone, _) = renderer(true).render_rgba8(&d, t).unwrap();
+        let (drawn, _) = film.render_rgba8(&d, t).unwrap();
+        assert!(alone == drawn, "after other frames, at {t}");
+    }
+    // The shots' canvases, and the film's.
+    assert_eq!(canvases(&film), 3);
+    let plan = film.plan().unwrap();
+    let paths = plan.nodes.iter().filter(|n| n.def.name == "path").count();
+    assert_eq!(paths, 0, "layers of their own");
+}
+
 /// A coast of `n` curves around (x, y).
 fn coast(d: &mut Dice, n: usize, x: f64, y: f64, size: f64) -> String {
     let mut at = |i: usize, near: f64| {
