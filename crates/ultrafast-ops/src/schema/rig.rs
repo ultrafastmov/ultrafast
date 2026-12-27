@@ -133,7 +133,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "wrist_near",
                 "number",
                 "",
-                "0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends; people: 1",
+                "0..1, how loose the wrist of its near arm is: its hand comes a little after the arm, goes past where that stops and settles, its fingers with it, and one that is held up isn't quite still while its figure breathes. As much less as it has something or is kept somewhere. Given at all, a `hand` on that arm also has its forearm go on into the arm however the wrist bends; people: 1",
             ),
             ("wrist_far", "number", "", "the same of the far arm"),
             (

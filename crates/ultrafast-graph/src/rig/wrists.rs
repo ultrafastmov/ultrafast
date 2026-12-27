@@ -1,7 +1,8 @@
 //! Loose wrists: a hand comes a little after the arm that takes it along, goes
-//! past where that stops, and settles. How far it is behind is worked out from
-//! what the figure is told a few moments before (its poses, its joints' own
-//! turns, where it reaches and stands), never from where it was then.
+//! past where that stops, and settles; and one that is held up isn't quite still.
+//! How far it is behind is worked out from what the figure is told a few moments
+//! before (its poses, its joints' own turns, where it reaches and stands), never
+//! from where it was then.
 
 use super::*;
 use std::f64::consts::TAU;
@@ -23,13 +24,17 @@ const WEIGHT: f64 = 1.6;
 /// How far a palm goes in one step, of an arm's length, that is put there at
 /// once (a cut): from where on that counts less, and from where on not at all.
 const PUT: (f64, f64) = (0.35, 0.6);
+/// How far a hand that is held up stirs while its figure breathes, as if it were
+/// that far behind (of the way to its palm); and how far below its shoulder the
+/// palm is (of an arm's length) of one that only hangs, and of one held up.
+const STIRS: f64 = 0.2;
+const HANGS: (f64, f64) = (0.92, 0.45);
 
 /// How loose the hands of a figure are.
 #[derive(Clone, Default)]
 pub(super) struct Loose {
     /// For its near and its far arm, 0..1.
     told: [Option<Param>; 2],
-    /// Those that anything takes along.
     arms: [Option<Arc<Arm>>; 2],
 }
 
@@ -40,13 +45,14 @@ struct Arm {
     chain: Vec<usize>,
     /// Those, and all of the arm.
     with: Vec<bool>,
-    /// Whether what it reaches for is known at any moment, and whether the
-    /// figure itself moves, as its own numbers say.
+    /// Whether what it reaches for is known at any moment, whether the figure
+    /// itself moves, as its own numbers say, and whether anything takes it along.
     reaches: bool,
     moves: bool,
-    /// Where its palm is told to be, at each step: in the figure's own space,
-    /// and in the scene.
-    palms: computed::Moments<[P; 2]>,
+    goes: bool,
+    /// Where its palm is told to be, at each step, in the figure's own space and
+    /// in the scene, and its shoulder in the first.
+    palms: computed::Moments<[P; 3]>,
     /// How far its hand is behind that, own px.
     behind: computed::Moments<P>,
 }
@@ -112,14 +118,14 @@ impl Loose {
         Loose { told, arms }
     }
 
-    /// Whether no hand of it is taken along.
+    /// Whether no hand of it is loose.
     fn none(&self) -> bool {
         self.arms.iter().all(Option::is_none)
     }
 }
 
 impl Arm {
-    /// None when nothing takes it along, or that isn't the figure's own to say.
+    /// None when what takes it along isn't the figure's own to say.
     fn of(rig: &Rig, side: usize) -> Option<Arm> {
         let top = rig.parts.arms[side]?;
         let hand = rig.hand_of(side)?;
@@ -152,12 +158,13 @@ impl Arm {
         let stands: Vec<&Param> = STANDS.iter().filter_map(|k| rig.params.get(*k)).collect();
         let animated = |all: &[&Param]| all.iter().any(|p| p.is_animated());
         let moves = !rig.goes() && animated(&stands) && stands.iter().all(|p| own(p));
-        (steps || animated(&all) || reaches && animated(&reach) || moves).then(|| Arm {
+        Some(Arm {
             hand,
             chain,
             with,
             reaches,
             moves,
+            goes: steps || animated(&all) || reaches && animated(&reach) || moves,
             palms: computed::Moments::new(),
             behind: computed::Moments::new(),
         })
@@ -212,8 +219,9 @@ impl Rig {
         }
     }
 
-    /// Where the palm of an arm is told to be at step `k`.
-    fn palm_told(&self, side: usize, arm: &Arm, k: i64) -> [P; 2] {
+    /// Where the palm of an arm is told to be at step `k`, and its shoulder
+    /// ([`Arm::palms`]).
+    fn palm_told(&self, side: usize, arm: &Arm, k: i64) -> [P; 3] {
         // (Before a film begins all is as it begins.)
         let k = k.max(0);
         if let Some(at) = arm.palms.get(k as u64) {
@@ -226,9 +234,9 @@ impl Rig {
         at
     }
 
-    fn palm_at(&self, side: usize, arm: &Arm, t: f64) -> [P; 2] {
+    fn palm_at(&self, side: usize, arm: &Arm, t: f64) -> [P; 3] {
         let body = self.posed_of(t, Some(&arm.with));
-        let mut at = [0.0; 2];
+        let (mut at, mut shoulder) = ([0.0; 2], [0.0; 2]);
         let (mut turn, mut last): (f64, Option<usize>) = (0.0, None);
         let looks = |v: P, b: usize| [v[0], v[1] * body.short[b]];
         for &b in &arm.chain {
@@ -238,6 +246,9 @@ impl Rig {
                 None => add(bone.pivot, body.whole),
             };
             at = add(add(at, from), body.shift[b]);
+            if self.parts.arms[side] == Some(b) {
+                shoulder = at;
+            }
             turn = turn * (1.0 - bone.hang) + body.turn[b];
             last = Some(b);
         }
@@ -252,10 +263,14 @@ impl Rig {
             at = body::mid(at, self.inward([*x, *y], t), self.reaches_by(side, t));
         }
         if !arm.moves {
-            return [at; 2];
+            return [at, at, shoulder];
         }
         let ([x, y], to) = (at, self.stands_in(t));
-        [at, std::array::from_fn(|i| to[i] * x + to[i + 2] * y + to[i + 4])]
+        [
+            at,
+            std::array::from_fn(|i| to[i] * x + to[i + 2] * y + to[i + 4]),
+            shoulder,
+        ]
     }
 
     /// Where the figure stands in the scene, as [`Rig::root_at`] has it.
@@ -283,7 +298,7 @@ impl Rig {
     }
 
     fn behind_at(&self, side: usize, arm: &Arm, k: i64) -> P {
-        let at: [[P; 2]; LOOKS + 1] = std::array::from_fn(|i| self.palm_told(side, arm, k - i as i64));
+        let at: [[P; 3]; LOOKS + 1] = std::array::from_fn(|i| self.palm_told(side, arm, k - i as i64));
         let sum = |space: usize, long: f64| {
             let mut all = [0.0; 2];
             for (i, much) in counts().iter().enumerate() {
@@ -312,6 +327,33 @@ impl Rig {
         add(own, scene)
     }
 
+    /// How far a hand that is held up stirs at `t`, own px: nobody holds one quite
+    /// still.
+    fn stirs(&self, side: usize, arm: &Arm, t: f64) -> P {
+        let breathe = self.num("breathe", t, 0.0).clamp(0.0, 1.0);
+        let bone = &self.bones[arm.hand];
+        let Some(palm) = bone
+            .tip
+            .map(|tip| length(sub(tip, bone.pivot)))
+            .filter(|_| breathe > 0.0)
+        else {
+            return [0.0; 2];
+        };
+        let u = (t / STEP).fract().rem_euclid(1.0);
+        let [a, b] = [0, 1].map(|i| {
+            let [palm, _, shoulder] = self.palm_told(side, arm, (t / STEP).floor() as i64 + i);
+            (palm[1] - shoulder[1]) / self.parts.arm.max(1e-9)
+        });
+        let up = smooth((HANGS.0 - (a + (b - a) * u)) / (HANGS.0 - HANGS.1));
+        let from = self.seed + 2.4 * side as f64;
+        let goes = |every: f64, from: f64| (t * TAU / every + from).sin();
+        let far = STIRS * palm * breathe * up;
+        [
+            far * (0.6 * goes(2.9, 1.7 * from) + 0.4 * goes(1.2, 3.1 * from + 1.0)),
+            far * (0.6 * goes(3.7, 2.3 * from + 2.0) + 0.4 * goes(1.4, 1.3 * from)),
+        ]
+    }
+
     /// How far a loose hand is behind where its arm has it at `t`, own px: as
     /// far as nothing else has it, nor holds it.
     fn behind(&self, side: usize, t: f64, body: &Body) -> Option<P> {
@@ -333,12 +375,16 @@ impl Rig {
         }
         // Between two steps as a soft line through them goes.
         let (k, u) = ((t / STEP).floor(), (t / STEP).fract().rem_euclid(1.0));
-        let at = |i: i64| self.behind_then(side, arm, k as i64 + i);
+        let at = |i: i64| match arm.goes {
+            true => self.behind_then(side, arm, k as i64 + i),
+            false => [0.0; 2],
+        };
         let [a, b, c, d] = [at(-1), at(0), at(1), at(2)];
+        let stirs = self.stirs(side, arm, t);
         let d: P = std::array::from_fn(|i| {
             let (a, b, c, d) = (a[i], b[i], c[i], d[i]);
             let curve = ((3.0 * (b - c) + d - a) * u + 2.0 * a - 5.0 * b + 4.0 * c - d) * u + c - a;
-            much * (b + 0.5 * u * curve)
+            much * (b + 0.5 * u * curve + stirs[i])
         });
         (length(d) > 1e-3).then_some(d)
     }
@@ -504,6 +550,27 @@ mod tests {
         let kept = person(&format!(r#""wrist_near":1,{UP},"level_arm":[-60,1]"#));
         let hand = |t: f64| kept.at(t)[ROOT + PER_BONE * kept.bone("hand").unwrap() + 2];
         assert!((hand(0.8) - hand(0.95)).abs() < 1e-6, "{} {}", hand(0.8), hand(0.95));
+    }
+
+    #[test]
+    fn a_hand_that_is_held_up_stirs_as_its_figure_breathes() {
+        let of = |params: &str| most(&person(&format!(r#""wrist_near":1,{params}"#)), 0.0, 20.0);
+        let [a, b] = of(r#""breathe":1,"turn_arm":-90"#);
+        assert!((-8.0..-4.0).contains(&a) && (4.0..8.0).contains(&b), "{a} {b}");
+        // It goes slowly.
+        let r = person(r#""wrist_near":1,"breathe":1,"turn_arm":-90"#);
+        for k in 0..600 {
+            let (a, b) = (bent(&r, k as f64 / 30.0), bent(&r, (k + 1) as f64 / 30.0));
+            assert!((a - b).abs() < 1.0, "at {k}: {a} {b}");
+        }
+        // Not one that hangs, nor of what doesn't breathe; and what it has holds it.
+        for still in [
+            r#""breathe":1"#,
+            r#""turn_arm":-90"#,
+            r#""breathe":1,"turn_arm":-90,"holds_arm":1"#,
+        ] {
+            assert_eq!(of(still), [0.0; 2], "{still}");
+        }
     }
 
     #[test]
