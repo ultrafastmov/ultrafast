@@ -596,10 +596,40 @@ fn shows(flat: &Flat, id: &str, through: &str, t: f64) -> bool {
     far(a, b) > 1e-6
 }
 
+/// The one of `ways` by which a picture shows at `t`. (Some may not be there.)
+fn shown_by<'w>(flat: &Flat, id: &str, ways: &[&'w str], t: f64) -> &'w str {
+    let there = |w: &&&str| flat.doc.nodes.keys().any(|id| id.contains(**w));
+    let mut by = ways.iter().filter(there).filter(|w| shows(flat, id, w, t));
+    let (first, more) = (by.next(), by.next());
+    assert!(more.is_none(), "{id} by {first:?} and {more:?} at {t}");
+    first.unwrap_or_else(|| panic!("{id} by none at {t}"))
+}
+
+/// The parts, with a person whose fingers go round what is held as they do in a
+/// pack: at once, when the hand is half closed.
+fn fingers() -> Json {
+    let mut parts = parts();
+    for (art, setting) in [("hand", "cup_near"), ("far", "cup_far")] {
+        let closed = json!({"expr": format!("step(0.5, ${setting})")});
+        parts["person"]["nodes"][art]["params"]["opacity"] = closed;
+    }
+    parts
+}
+
+/// Whether the fingers of a hand (the art `id`) are round something at `t`.
+fn closed(flat: &Flat, id: &str, t: f64) -> bool {
+    // (Always open, it isn't drawn at all.)
+    let n = flat.doc.nodes.get(id);
+    n.is_some_and(|n| n.params["opacity"].eval(t).unwrap()[0] > 0.5)
+}
+
+/// It is among a figure's own drawings from when its fingers close round it until
+/// they open again, whatever else has it by then, and stays where it lies before
+/// it is taken and once it is let go.
 #[test]
 fn what_a_figure_takes_is_drawn_in_its_hand_for_as_long() {
     let man = |x: f64, items: Json| json!({"op": "person", "params": {"position": [x, 900]}, "items": items});
-    let doc = stage(json!({
+    let nodes = json!({
         "cup": {"op": "transform", "inputs": {"source": "mug"}, "params": {"anchor": [0, 0], "position": [760, 700]}},
         "mug": {"op": "cup"}, "desk": {"op": "transform", "inputs": {"source": "t"}, "params": {
             "anchor": [0, 0], "position": [1010, 900], "scale": 1.2}},
@@ -612,29 +642,50 @@ fn what_a_figure_takes_is_drawn_in_its_hand_for_as_long() {
         "things": {"op": "over", "inputs": {"in0": "desk", "in1": "cup"}},
         "out": {"op": "camera2d", "inputs": {"scene": "world"}, "params": {
             "look": {"keys": [[0, [960, 540]], [6, [1200, 640]]]}, "zoom": {"keys": [[0, 1], [6, 1.6]]}}},
-    }));
-    let flat = laid(&doc);
+    });
+    let flat = laid(&film(nodes, fingers()));
     let (own, ann, bob) = ("cup/__held", "ann/figure/__slot", "bob/figure/__slot");
-    for k in 0..360 {
-        let t = k as f64 / 60.0;
-        let there = [own, ann, bob].map(|w| shows(&flat, "mug/c", w, t));
-        let is = match t {
-            t if t < 1.0 => own,
-            t if t < 2.0 => ann,
+    // Where it stands beside the desk, that the camera moves by too.
+    let on_desk = |by: &str, t: f64| {
+        let [o, x] = [[0.0, 0.0], [1.0, 0.0]].map(|p| lands_by(&flat, "t/c", "desk", p, t));
+        let (p, x) = (lands_by(&flat, "mug/c", by, [0.0, 0.0], t), [x[0] - o[0], x[1] - o[1]]);
+        let (p, long) = ([p[0] - o[0], p[1] - o[1]], x[0] * x[0] + x[1] * x[1]);
+        [(p[0] * x[0] + p[1] * x[1]) / long, (p[1] * x[0] - p[0] * x[1]) / long]
+    };
+    let lies = [on_desk(own, 0.0), on_desk(own, 5.9)];
+    assert!(
+        far(lies[0], [-250.0 / 1.2, -200.0 / 1.2]) < 1e-6 && (lies[1][1] + 150.0).abs() < 1e-6,
+        "{lies:?}"
+    );
+    // (At four moments of each frame: they are the frame's as it is taken and let
+    // go, and its own as the fingers close.)
+    let mut near = [0; 2];
+    for k in 0..1440 {
+        let t = k as f64 / 240.0;
+        let frame = (t * 60.0).round() / 60.0;
+        let (is, has) = match frame {
             // (Bob has it in between: then Ann has it again, by what she does.)
-            t if t < 3.0 => bob,
-            t if t < 4.0 => ann,
-            _ => own,
+            f if (2.0..3.0).contains(&f) => (bob, true),
+            f if (1.0..4.0).contains(&f) => (ann, true),
+            _ if closed(&flat, "ann/hand", t) => (ann, false),
+            _ => (own, false),
         };
-        assert_eq!(there, [own, ann, bob].map(|w| w == is), "at {t}");
+        assert_eq!(shown_by(&flat, "mug/c", &[own, ann, bob], t), is, "at {t}");
+        if !has {
+            let after = usize::from(t > 2.0);
+            near[after] += usize::from(is == ann);
+            assert!(far(on_desk(is, t), lies[after]) < 1e-6, "{:?} at {t}", on_desk(is, t));
+            continue;
+        }
         let grip = lands_by(&flat, "mug/c", is, [0.0, -8.0], t);
-        let palm = match is {
-            w if w == ann => lands(&flat, "ann/hand", [40.0, -190.0], t),
-            w if w == bob => lands_by(&flat, "bob/far", "hand_far", [20.0, -190.0], t),
-            _ => continue,
+        let palm = match is == ann {
+            true => lands(&flat, "ann/hand", [40.0, -190.0], t),
+            false => lands_by(&flat, "bob/far", "hand_far", [20.0, -190.0], t),
         };
         assert!(far(grip, palm) < 1e-6, "{} at {t}", far(grip, palm));
     }
+    // (From 0.15 s before until 0.295 s after.)
+    assert!((33..=34).contains(&near[0]) && near[1] == 73, "{near:?}");
     assert!(order(&flat, "ann/figure/__figure", "mug/c", "ann/hand").is_lt());
     assert!(order(&flat, "ann/figure/__figure", "ann/body", "mug/c").is_lt());
     assert!(order(&flat, "bob/figure/__figure", "mug/c", "bob/body").is_lt());
@@ -691,7 +742,7 @@ fn jolts(parts: &Json, thing: &str, grip: f64, at: P, turned: f64, to: P) -> (f6
     let along: Vec<[P; 2]> = (240..1100)
         .map(|k| {
             let t = k as f64 / 240.0;
-            let way = ways.into_iter().find(|w| shows(&flat, "it/c", w, t)).unwrap();
+            let way = shown_by(&flat, "it/c", &ways, t);
             [[0.0, grip], [0.0, 0.0]].map(|p| lands_by(&flat, "it/c", way, p, t))
         })
         .collect();
@@ -938,15 +989,7 @@ fn what_is_put_down_stands_where_the_hand_gets_to_and_stays_there() {
     }));
     let flat = laid(&doc);
     let (own, hand) = ("cup/__held", "man/figure/__slot");
-    let foot = |t: f64| {
-        lands_by(
-            &flat,
-            "mug/c",
-            if t < 1.0 || t >= 4.0 { own } else { hand },
-            [0.0, 0.0],
-            t,
-        )
-    };
+    let foot = |t: f64| lands_by(&flat, "mug/c", shown_by(&flat, "mug/c", &[own, hand], t), [0.0, 0.0], t);
     let grip = |t: f64| lands_by(&flat, "mug/c", hand, [0.0, -8.0], t);
     // It stands on the table's top, in front of who put it there, for good.
     let stands = foot(4.0);
@@ -1355,12 +1398,9 @@ fn a_figure_points_a_pen_it_has() {
         let flat = laid(&film(nodes, pens(true)));
         // (Before its hand has it nobody points it.)
         let way = |t: f64| {
-            let by = if !picks_up {
-                ""
-            } else if t < 1.0 {
-                "put/__held"
-            } else {
-                "man/figure"
+            let by = match picks_up {
+                true => shown_by(&flat, "it/c", &["put/__held", "man/figure"], t),
+                false => "",
             };
             let [grip, tip] = [[0.0, -10.0], [0.0, 0.0]].map(|p| lands_by(&flat, "it/c", by, p, t));
             (tip[1] - grip[1]).atan2(side * (tip[0] - grip[0])).to_degrees()
@@ -1790,15 +1830,23 @@ fn a_figure_knows_whether_its_hands_have_anything() {
         let all = |t: &f64| [of("skull", *t), of("body", *t), of("arm", *t)];
         times.iter().map(all).collect::<Vec<[f64; 3]>>()
     };
-    // Near, far, and a cup in the near one: what has a word of its own.
-    let cup = json!([{"what": "cup1.grip", "to": "man.grip_near", "from": 1, "until": 2}]);
-    let is = told("", cup, &[0.6, 0.85, 1.0, 2.0, 2.2, 2.4]);
+    // Near, far, and a cup in the near one: what has a word of its own. Letting
+    // go, a hand is still round it for a moment.
+    let cup = json!({"what": "cup1.grip", "to": "man.grip_near", "from": 1, "until": 2});
+    let is = told("", json!([cup]), &[0.6, 0.85, 1.0, 2.0, 2.11, 2.295, 2.48]);
     assert_eq!(
-        [is[0], is[2], is[3], is[5]],
-        [[0.0; 3], [1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0; 3]]
+        [is[0], is[2], is[3], is[4], is[6]],
+        [[0.0; 3], [1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0; 3]]
     );
-    for k in [1, 4] {
-        assert!(is[k][0] == is[k][2] && (0.2..0.8).contains(&is[k][0]), "{is:?}");
+    for k in [1, 5] {
+        assert!(is[k][0] == is[k][2] && (is[k][0] - 0.5).abs() < 1e-6, "{is:?}");
+    }
+    // Not round what flies off as it lets go; one that waits first is let go of.
+    for (from, half) in [(2.6, 2.175), (2.7, 2.295)] {
+        let flies = json!({"what": "cup1", "to": [1500, 800], "from": from, "before": 0.6});
+        let is = told("", json!([cup, flies]), &[2.0, half, half + 0.18]);
+        assert_eq!([is[0], is[2]], [[1.0, 0.0, 1.0], [0.0; 3]], "{from}");
+        assert!((is[1][0] - 0.5).abs() < 1e-6, "{from}: {is:?}");
     }
     // One thing after another; and what says nothing, by any point of it, in the
     // other hand.
@@ -2116,13 +2164,7 @@ fn a_thing_knows_when_a_hand_has_it() {
     let said = misses(&doc, Path::new("."));
     assert!(said.is_empty(), "{said:?}");
     let flat = laid(&doc);
-    let by = |t: f64| {
-        if (1.0..3.0).contains(&t) {
-            "ann/figure"
-        } else {
-            "one/__held"
-        }
-    };
+    let by = |t: f64| shown_by(&flat, "p1/c", &["ann/figure", "one/__held"], t);
     // How far its handle lies down, in the pail: 1 all the way.
     let lies = |id: &str, by: &str, t: f64| {
         let of = |what: &str| {
@@ -2137,8 +2179,9 @@ fn a_thing_knows_when_a_hand_has_it() {
         (0.85, 0.5),
         (1.0, 0.0),
         (2.0, 0.0),
-        (2.98, 0.0),
-        (3.35, 1.0),
+        (3.1, 0.0),
+        (3.295, 0.5),
+        (3.48, 1.0),
         (5.0, 1.0),
     ] {
         let lies = lies("p1", by(t), t);
@@ -2220,6 +2263,129 @@ fn a_thing_knows_when_it_is_mirrored() {
             let t = k as f64 / 60.0;
             let step = far(at("book2/c", x, t), at("book2/c", x, t + 1.0 / 60.0));
             assert!(step < 6.0, "{x} goes {step} px at {t}");
+        }
+    }
+}
+
+/// What a hand lets go of is among its figure's drawings until its fingers open:
+/// not what flies off or goes back to where it is drawn, nor what another hand has
+/// by then, or is seen without the figure. The same before it is taken.
+#[test]
+fn what_a_hand_lets_go_of_is_in_it_until_that_opens() {
+    let line = |more: Json| {
+        with(
+            json!({"what": "it.grip", "to": "him.grip_near", "from": 1, "until": 3}),
+            more,
+        )
+    };
+    let to = |more: Json| with(json!({"what": "it.grip", "to": [1300, 800]}), more);
+    let faded = |of: &str, keys: Json| json!({"op": "opacity", "inputs": {"source": of}, "params": {"opacity": {"keys": keys}}});
+    let over = |all: &[&str]| json!({"op": "over", "inputs": all});
+    let him = |more: Json| with(json!({"op": "person", "params": {"position": [700, 900]}}), more);
+    // What there is of it, and whether it is in the hand before that takes it and
+    // after it lets go.
+    for (why, lines, more, nearby) in [
+        ("it stays there", json!([line(json!({}))]), json!({}), [true; 2]),
+        (
+            "it is put on something",
+            json!([line(json!({})), to(json!({"from": 3}))]),
+            json!({}),
+            [true; 2],
+        ),
+        (
+            "thrown",
+            json!([line(json!({})), to(json!({"from": 3.6, "before": 0.6}))]),
+            json!({}),
+            [true, false],
+        ),
+        (
+            "caught",
+            json!([line(json!({"before": 0.6}))]),
+            json!({}),
+            [false, true],
+        ),
+        (
+            "it goes back",
+            json!([line(json!({"then": "back"}))]),
+            json!({}),
+            [true, false],
+        ),
+        (
+            "the other hand takes it",
+            json!([
+                line(json!({})),
+                line(json!({"to": "him.grip_far", "from": 3, "until": 4.5}))
+            ]),
+            json!({}),
+            [true; 2],
+        ),
+        (
+            "it has a place of its own",
+            json!([to(json!({"from": 0, "until": 5})), line(json!({}))]),
+            json!({}),
+            [true, false],
+        ),
+        (
+            "he takes another",
+            json!([
+                line(json!({})),
+                line(json!({"what": "more.grip", "from": 3.4, "until": 4.5}))
+            ]),
+            json!({"more": {"op": "cup"}, "out": over(&["him", "it", "more"])}),
+            [true; 2],
+        ),
+        // He is seen as it is taken and let go, but not as long as it.
+        (
+            "he comes and goes",
+            json!([line(json!({}))]),
+            json!({"who": faded("him", json!([[0.9, 0], [1, 1], [3, 1], [3.1, 0]])), "out": over(&["who", "it"])}),
+            [false; 2],
+        ),
+        (
+            "both go",
+            json!([line(json!({}))]),
+            json!({"both": over(&["him", "it"]), "out": faded("both", json!([[3, 1], [3.1, 0]]))}),
+            [true; 2],
+        ),
+        // What it alone is faded by goes along.
+        (
+            "it goes",
+            json!([line(json!({}))]),
+            json!({"faint": faded("it", json!([[3, 1], [3.1, 0]])), "out": over(&["him", "faint"])}),
+            [true; 2],
+        ),
+        // The film says itself how the hand is, or it has no word for how it has it.
+        (
+            "he is told",
+            json!([line(json!({}))]),
+            json!({"him": him(json!({"params": {"position": [700, 900], "cup_near": 1}}))}),
+            [false; 2],
+        ),
+        (
+            "a stone",
+            json!([line(json!({}))]),
+            json!({"it": {"op": "stone"}}),
+            [false; 2],
+        ),
+    ] {
+        let nodes = json!({"it": {"op": "cup"}, "him": him(json!({})), "list": snap(lines.clone()), "out": over(&["him", "it"])});
+        let flat = laid(&film(with(nodes, more), fingers()));
+        let [own, near, far] = ["it/__held", "him/figure/__slot7", "him/figure/__slot3"];
+        let other = lines[1]["to"] == "him.grip_far";
+        for k in 0..1200 {
+            let t = k as f64 / 240.0;
+            let is = match (t * 60.0).round() / 60.0 {
+                // (Until then it is in the air.)
+                _ if t < 1.0 && why == "caught" => own,
+                f if (1.0..3.0).contains(&f) => near,
+                f if other && (3.0..4.5).contains(&f) => far,
+                f if other && f > 3.0 && closed(&flat, "him/far", t) => far,
+                f if f < 1.0 && nearby[0] && closed(&flat, "him/hand", t) => near,
+                // (The hand stays closed for what it takes next.)
+                f if f > 2.0 && t < 3.295 && !other && nearby[1] && closed(&flat, "him/hand", t) => near,
+                _ => own,
+            };
+            assert_eq!(shown_by(&flat, "it/c", &[own, near, far], t), is, "{why}, at {t}");
         }
     }
 }

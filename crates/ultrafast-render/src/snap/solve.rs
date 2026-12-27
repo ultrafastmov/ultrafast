@@ -2,12 +2,13 @@
 //! hold counts, then transforms multiplied in a known order.
 
 use super::hands::Tips;
+use super::held::Closes;
 use super::places::{self, Beside, P, Point, Spot, Step, When, apply, film_time, local, product, turns};
 use crate::ops::Affine;
 use std::sync::{Arc, OnceLock};
 use ultrafast_graph::computed::{Known, Motion, Shared, guessed};
 use ultrafast_graph::rig::Rig;
-use ultrafast_graph::snap::{self, Hold, Now, Span, Stand, Then, Turn};
+use ultrafast_graph::snap::{self, EARLY, Hold, Now, Span, Stand, Then, Turn};
 use ultrafast_graph::{Computed, Format, NodeId, Param, Timing, used};
 
 /// Seconds an arm or leg takes to get to what it is told to hold, and to let
@@ -71,6 +72,13 @@ pub(crate) struct Held {
     pub by: Point,
     /// The figure it is stuck to has a place for it among its own drawings.
     pub slot: bool,
+    /// What the film shows it by alone, the innermost first (a fade): that goes
+    /// there with it.
+    pub looks: Vec<NodeId>,
+    /// How the hand that has it closes on it, when that says so; and whether it is
+    /// in its slot by that already before it is taken, and still after it is let go.
+    pub closes: Option<Closes>,
+    pub nearby: [bool; 2],
     /// Degrees what is stuck is turned there besides (a pen, along the
     /// fingers).
     pub aside: f64,
@@ -135,6 +143,9 @@ impl Held {
             to,
             by,
             slot: false,
+            looks: Vec::new(),
+            closes: None,
+            nearby: [false; 2],
             aside: 0.0,
             gripped: false,
             worn: false,
@@ -1080,8 +1091,35 @@ impl Solved {
     fn in_slot(&self, when: When) -> Option<usize> {
         let now = self.now(when);
         match now.to {
-            Stand::On(i) if self.holds[i].slot && (now.from == now.to || now.u >= 1.0) => Some(i),
-            _ => None,
+            _ if now.from != now.to && now.u < 1.0 => None,
+            Stand::On(i) if self.holds[i].slot => Some(i),
+            to => self.closed_on(when, to),
+        }
+    }
+
+    /// The hold whose hand is closed on what lies where it is by `to`: that has just
+    /// let go of it there, or is about to take it.
+    fn closed_on(&self, when: When, to: Stand) -> Option<usize> {
+        let (spans, frame) = (&self.spans, local(&self.list, when.frame) + EARLY);
+        let last = match to {
+            Stand::Free => None,
+            Stand::Left(i) => Some(i),
+            // (Put there, not thrown.)
+            Stand::On(k) => {
+                let Span { from, before, .. } = spans[k];
+                let gone = (0..spans.len()).filter(|i| spans[*i].until <= from + EARLY);
+                let last = gone.max_by(|a, b| spans[*a].until.total_cmp(&spans[*b].until));
+                last.filter(|i| from <= spans[*i].until + EARLY || before.unwrap_or(0.0) == 0.0)
+            }
+        };
+        let closed = |i: &usize, side: usize| {
+            let h = &self.holds[*i];
+            h.nearby[side] && h.closes.as_ref().is_some_and(|c| c.at(when))
+        };
+        let next = spans.iter().position(|s| frame < s.from).filter(|i| closed(i, 0));
+        match (last.filter(|i| closed(i, 1)), next) {
+            (Some(l), Some(n)) if spans[n].from - frame < frame - spans[l].until => Some(n),
+            (last, next) => last.or(next),
         }
     }
 

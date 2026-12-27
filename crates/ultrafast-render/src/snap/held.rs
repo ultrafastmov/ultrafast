@@ -7,7 +7,7 @@
 //! how it is turned to who has it (`side`) ([`turned`]).
 
 use super::hands;
-use super::places::{Scene, film_time, local};
+use super::places::{Scene, Spot, When, film_time, local};
 use super::size::{self, SCALED, Sizes};
 use super::solve::{Hangs, Turned};
 use super::{Kind, Mover, nodes_mut};
@@ -16,15 +16,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
 use ultrafast_graph::rig::{HANGS, bringings, is_slot, slot_names};
-use ultrafast_graph::snap::{Hold, Name, Part, To};
+use ultrafast_graph::snap::{EARLY, Hold, Name, Part, To};
 use ultrafast_graph::used::{self, FOOT, GRIP, GRIP_FAR, part_of, placed, sided};
 use ultrafast_graph::{Component, Document, Ease, Item, Key, Node, NodeId, Param, Timing};
 
 /// Ends the id of a list that sticks what an instance is given to it.
 const GIVEN: &str = "/__given";
-/// Seconds before a hand has a thing at which it begins to get ready for it,
-/// and after it lets go until it is as before.
+/// Seconds before a hand has a thing at which it begins to get ready for it; for
+/// how long it is still closed once it has let go; and from then until it is as
+/// before.
 const READY: f64 = 0.3;
+const STAYS: f64 = 0.12;
 const DONE: f64 = 0.35;
 /// What a figure calls the place of what it has in its hand.
 const PALM: [&str; 2] = ["hand", GRIP];
@@ -521,14 +523,20 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
     let mut all: BTreeMap<(String, String), Vec<(f64, f64)>> = BTreeMap::new();
     for g in 0..scene.graphs.len() {
         for (id, n) in scene.nodes(g).iter().filter(|(_, n)| n.op == "snap") {
-            for hold in Hold::all(id, n).0 {
-                let told = [
-                    style(scene, g, &hold).or_else(|| anyhow(scene, g, &hold)),
-                    second(scene, g, &hold),
-                    worn(scene, g, &hold),
-                    had(scene, g, &hold),
+            let lines = Hold::all(id, n).0;
+            for hold in &lines {
+                let in_hand = [
+                    style(scene, g, hold).or_else(|| anyhow(scene, g, hold)),
+                    second(scene, g, hold),
+                    had(scene, g, hold),
                 ];
-                for (component, names, span) in told.into_iter().flatten() {
+                // (A hand is still round what it leaves somewhere.)
+                let still = |(component, names, (from, until)): Given| {
+                    let stays = if flies(scene, g, hold, &lines) { 0.0 } else { STAYS };
+                    (component, names, (from, until + stays))
+                };
+                let told = in_hand.into_iter().flatten().map(still);
+                for (component, names, span) in told.chain(worn(scene, g, hold)) {
                     let has = |k: &String| later.contains(k) && scene.doc.components[&component].params.contains_key(k);
                     for name in names.into_iter().filter(has) {
                         all.entry((component.clone(), name)).or_default().push(span);
@@ -566,6 +574,63 @@ fn styles(scene: &Scene, later: &BTreeSet<String>) -> Vec<(String, String, Param
         .filter_map(kept)
         .map(|((component, name), value)| (component, name, value))
         .collect()
+}
+
+/// Whether what a hold has, or the hand by it, is on its way somewhere as soon as
+/// that lets it go, by one of `lines`: it is thrown, and the hand open.
+fn flies(scene: &Scene, g: usize, hold: &Hold, lines: &[Hold]) -> bool {
+    let at_once = |o: &&Hold| {
+        let (until, before) = (hold.when.until, o.when.before.unwrap_or(0.0));
+        before > 0.0 && o.when.from > until && o.when.from - before <= until + EARLY
+    };
+    let mut next = lines.iter().filter(at_once).peekable();
+    if next.peek().is_none() {
+        return false;
+    }
+    let what = |h: &Hold| scene.moved(g, &h.what).ok();
+    let is_hand = |(k, n): &(usize, Name)| hands::arm(scene, *k, &n.node, &n.part, 0).is_some();
+    let thing = match (what(hold), &hold.to) {
+        (Some(hand), To::Named(to)) if is_hand(&hand) => scene.find(g, to).ok(),
+        (what, _) => what,
+    };
+    let Some((at, thing)) = thing else { return false };
+    next.any(|o| what(o).is_some_and(|(k, n)| (k, n.node) == (at, thing.node.clone())))
+}
+
+/// How a hand closes on a thing it takes by its grip, and opens as it lets go: the
+/// setting of its figure that says so, on the clock of that, and when it has it.
+pub(crate) struct Closes {
+    much: Spot,
+    from: f64,
+    until: f64,
+}
+
+impl Closes {
+    /// The hand of `arm`, by a hold of graph `g` of what is `held` so. None when
+    /// its figure has no such setting, or the film says itself what that is.
+    pub(super) fn of(scene: &Scene, g: usize, hold: &Hold, arm: &hands::Arm, held: &str) -> Option<Closes> {
+        let far = scene.rig(arm.graph, &arm.rig)?.is_far(arm.top);
+        let (component, (from, until)) = on_its_clock(scene, g, hold, arm.graph)?;
+        let own = &scene.doc.components[&component].params;
+        let mut places = used::places(held, if far { "far" } else { "near" });
+        let name = places.find(|k| own.contains_key(k))?;
+        let graph = &scene.graphs[arm.graph];
+        let given = graph.of.as_ref().and_then(|(up, at)| scene.node(*up, at));
+        if given.is_some_and(|n| n.params.contains_key(&name)) {
+            return None;
+        }
+        let much = Spot::new(&own[&name], &graph.chain);
+        Some(Closes { much, from, until })
+    }
+
+    /// Whether it is closed on it at a moment, near when it has it: more than half,
+    /// as a figure draws the fingers over the thing from then on. (Not on what it
+    /// left a while ago, however it is by then.)
+    pub fn at(&self, when: When) -> bool {
+        let t = local(&self.much.clock, when.t) + EARLY;
+        let near = self.from - READY / 2.0 <= t && t <= self.until + STAYS + DONE / 2.0 + 2.0 * EARLY;
+        near && self.much.num(when) >= 0.5
+    }
 }
 
 /// Settings a hold gives a figure, or what that has: its component, their names,

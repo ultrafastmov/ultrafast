@@ -174,10 +174,12 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
   component takes it better as an input, drawn in its own place under the
   fingers: a bone `{ "id": "in_near", "slot": "hand_near", "source": "$holds" }`
   just before the hand's. What is stuck to that point is drawn there too, not
-  in your layers. A shape you cut by, and what you blend, blur, tint or fade by
-  itself, stays in those.
+  in your layers, from when the fingers close on it until they open again; a
+  fade or a tint of its own goes along. A shape you cut by, and what you blend
+  or blur by itself, stays in your layers.
 - The figure's setting called `cup_near` (`pen_near`, `tool_far`) is 1 while it
-  has such a thing: a `with` or a pose on it closes the fingers the right way.
+  has such a thing, and a moment longer once it is put down: a `with` or a pose
+  on it closes the fingers the right way.
   A finer word goes after a dot: `"held": "cup.mug"` is held as a cup, and
   `mug_near` is 1 too, for a figure whose fingers go through a mug's ear. With a
   bone or a point of that name, the thing is there and not in the palm.

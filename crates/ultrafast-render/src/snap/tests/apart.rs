@@ -1,6 +1,6 @@
 //! What is stuck to a figure and seen as something else than a part of it: a
-//! shape the film cuts by, a light, one that is still to fade in. That stays
-//! where the film has it, and the figure doesn't draw it.
+//! shape the film cuts by, a light. That stays where the film has it, and the
+//! figure doesn't draw it. What the film fades or colors by itself goes there so.
 
 use super::held::{order, parts, stage};
 use super::*;
@@ -66,10 +66,11 @@ fn cut(source: &str, matte: &str) -> Json {
 }
 
 /// What each of these films does with a hat, and whether that is worn. One that
-/// says how it is goes by who wears it. A shape that is just stuck there (a
-/// ring round a head) does so only where it looks the same.
+/// says how it is goes by who wears it, and is faded and tinted there as it is by
+/// itself. A shape that is just stuck there (a ring round a head) goes there only
+/// where it looks the same.
 #[test]
-fn what_a_film_cuts_fades_or_lights_by_itself_is_not_worn() {
+fn what_a_film_cuts_blends_or_softens_by_itself_is_not_worn() {
     let over_him = layers(&["man", "it"]);
     let it = |op: &str, params: Json| json!({"it": on(op, "hat", params), "out": over_him});
     let him = |it: Json| json!({"it": it, "out": layers(&["it", "hat"])});
@@ -113,7 +114,7 @@ fn what_a_film_cuts_fades_or_lights_by_itself_is_not_worn() {
         ("soft", it("blur", soft.clone()), false, false),
         ("he is soft", him(on("blur", "man", soft.clone())), false, false),
         ("both are soft", both("blur", soft), true, true),
-        ("red", it("tint", red.clone()), false, false),
+        ("red", it("tint", red.clone()), true, false),
         ("he is red", him(on("tint", "man", red.clone())), false, false),
         ("both are red", both("tint", red), true, true),
         ("lit", it("toon", json!({})), true, false),
@@ -121,13 +122,12 @@ fn what_a_film_cuts_fades_or_lights_by_itself_is_not_worn() {
         ("he is lit", him(on("toon", "man", json!({}))), true, true),
         ("both are lit", both("toon", json!({})), true, true),
         // It isn't there as much as he is.
-        ("faint", it("opacity", faint.clone()), false, false),
+        ("faint", it("opacity", faint.clone()), true, false),
         ("laid on faint", laid_over("over", faint.clone()), false, false),
         ("he is faint", him(on("opacity", "man", faint.clone())), true, false),
         ("both are faint", both("opacity", faint), true, true),
-        ("fades in", faded(json!([[1, 0], [3, 1]])), false, false),
+        ("fades in", faded(json!([[1, 0], [3, 1]])), true, false),
         ("has faded in", faded(json!([[0, 0], [1, 1]])), true, true),
-        ("is never there", faded(json!([[0, 0], [6, 0]])), false, false),
         ("comes later", json!(shown(2.0, 6.0)), false, false),
         ("goes sooner", json!(shown(0.0, 4.0)), false, false),
         ("is there by then", json!(shown(1.0, 5.0)), true, true),
@@ -178,7 +178,8 @@ fn what_a_film_cuts_fades_or_lights_by_itself_is_not_worn() {
 }
 
 /// What a hand has by its grip goes by who has it: it is in his light and is
-/// seen as he is. A film can still hold it back.
+/// seen as he is. A film can still hold it back: what fades or colors it alone goes
+/// along.
 #[test]
 fn what_a_hand_holds_is_seen_as_who_has_it() {
     let over_him = layers(&["man", "it"]);
@@ -200,23 +201,36 @@ fn what_a_hand_holds_is_seen_as_who_has_it() {
         (
             "tinted",
             json!({"it": on("tint", "cup", json!({"color": "#ff0000"})), "out": over_him}),
-            false,
+            true,
         ),
         ("cuts", json!({"it": cut("wall", "cup"), "out": over_him}), false),
         (
             "half there",
             json!({"it": on("opacity", "cup", json!({"opacity": 0.4})), "out": over_him}),
-            false,
+            true,
         ),
         (
             "comes later",
             json!({"it": faded(json!([[0, 0, "hold"], [2, 1]])), "out": over_him}),
-            false,
+            true,
         ),
         (
             "is there by then",
             json!({"it": faded(json!([[0, 0, "hold"], [1, 1]])), "out": over_him}),
             true,
+        ),
+        // (Both of them on their own: his fade is his, and all that he has.)
+        (
+            "both are half there",
+            json!({"it": on("opacity", "cup", json!({"opacity": 0.4})), "who": on("opacity", "man", json!({"opacity": 0.4})),
+                "out": layers(&["who", "it"])}),
+            true,
+        ),
+        (
+            "one more than the other",
+            json!({"it": on("opacity", "cup", json!({"opacity": 0.4})), "who": on("opacity", "man", json!({"opacity": 0.8})),
+                "out": layers(&["who", "it"])}),
+            false,
         ),
     ] {
         let flat = laid(&stage(served(more)));
@@ -267,6 +281,13 @@ fn what_is_taken_in_a_room_leaves_its_place_there() {
                     assert_eq!(has(&flat, "man", "mug/c", t), held, "{why}");
                     assert_eq!(draws(&flat, "cup/__held", "mug/c", t), !held, "{why}");
                 }
+                // (While he only just doesn't have it, too, when it looks the same
+                // in its place there.)
+                for (t, day) in [(0.95, dark != json!(1)), (5.1, dark == json!(0))] {
+                    let there = place == "in_window" && people == "cast" && day;
+                    let why = format!("{place} to {people}, {dark}, at {t}");
+                    assert_eq!(has(&flat, "man", "mug/c", t), there, "{why}");
+                }
             }
         }
     }
@@ -309,6 +330,44 @@ fn what_is_worn_and_cuts_does_both() {
     }
     // (One more picture of it for all of them.)
     assert!(!flat.doc.nodes.contains_key("hat/__held/__apart1"));
+}
+
+/// What fades and colors a thing and nothing else goes with it into a hand, in its
+/// order; a light on it doesn't, nor what something else sees too.
+#[test]
+fn what_is_faded_by_itself_is_so_in_a_hand() {
+    let looks = json!({
+        "lit": on("toon", "cup", json!({})),
+        "pale": on("adjust", "lit", json!({"saturation": 0.4})),
+        "far": on("transform", "pale", json!({"anchor": [0, 0], "position": [30, -20], "scale": 1.1})),
+        "goes": on("opacity", "far", json!({"opacity": {"keys": [[4, 1], [5.2, 0]]}})),
+        "out": layers(&["man", "goes"]),
+    });
+    let flat = laid(&stage(served(looks.clone())));
+    let slot = "man/figure/__slot7";
+    let (mut at, mut ops) = (slot.to_string(), Vec::new());
+    while let Some(n) = flat.doc.nodes.get(&at).filter(|n| n.op != "path") {
+        ops.push(n.op.as_str());
+        at = n.inputs["source"].clone();
+    }
+    assert_eq!(ops, ["opacity", "adjust", "transform", "transform"]);
+    for (own, film) in [("", "goes"), ("/__look1", "pale")] {
+        let params = |id: &str| format!("{:?}", flat.doc.nodes[id].params);
+        assert_eq!(params(&format!("{slot}{own}")), params(film));
+    }
+    for t in [0.5, 1.0, 3.0, 4.5, 5.1, 5.5] {
+        let held = (1.0..5.2).contains(&t);
+        assert_eq!(has(&flat, "man", "mug/c", t), held, "at {t}");
+        assert_eq!(draws(&flat, "goes", "mug/c", t), !held, "at {t}");
+        if (1.0..5.0).contains(&t) {
+            let grip = lands_by(&flat, "mug/c", slot, [0.0, -8.0], t);
+            assert!(far(grip, lands(&flat, "man/hand", [40.0, -190.0], t)) < 1e-6, "at {t}");
+        }
+    }
+    // What it is once it is faded cuts a hole in the wall: it stays.
+    let more = json!({"hole": cut("wall", "goes"), "out": layers(&["hole", "man", "goes"])});
+    let flat = laid(&stage(served(with(looks, more))));
+    assert!(!has(&flat, "man", "mug/c", 3.0) && draws(&flat, "hole", "mug/c", 3.0));
 }
 
 /// One cup in two shots, in another's hand in each: every shot has it in the
@@ -370,8 +429,8 @@ fn a_thing_apart_from_the_hand_behind_him_is_said() {
     };
     let seen = held(json!({"out": layers(&["man", "cup"])}));
     assert_eq!(seen, Vec::<String>::new());
-    let red = on("tint", "cup", json!({"color": "#ff0000"}));
-    let found = held(json!({"it": red, "out": layers(&["man", "it"])}));
+    let soft = on("blur", "cup", json!({"radius": 9}));
+    let found = held(json!({"it": soft, "out": layers(&["man", "it"])}));
     one(
         &found,
         &["which `man` draws behind its body, but it is drawn over `man`"],

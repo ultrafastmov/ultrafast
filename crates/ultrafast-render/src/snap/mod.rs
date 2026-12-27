@@ -32,7 +32,7 @@ pub(crate) use check::wanted;
 
 use crate::looks::{clear, node};
 use crate::schema::{self, may_name};
-use places::{Beside, Laid, P, Point, Scene, Spot, When};
+use places::{Beside, Goes, Laid, P, Point, Scene, Spot, Stuck, When};
 use solve::{Held, Moves, Numbers, Place, Solved, Touching, Windows};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -40,7 +40,7 @@ use std::path::Path;
 use std::sync::Arc;
 use ultrafast_graph::computed::{Computed, Shared};
 use ultrafast_graph::rig::{self, GOES, HELD_BY, LEFT_BY, ON, Rig, done_at, is_slot, slot_names};
-use ultrafast_graph::snap::{self, Hold, Name, Part, Span, To, unscoped};
+use ultrafast_graph::snap::{self, EARLY, Hold, Name, Part, Span, To, unscoped};
 use ultrafast_graph::used::{self, GRIP, GRIP_FAR, part_of, sided};
 use ultrafast_graph::{Document, Flat, Node, NodeId, Param, Timing};
 
@@ -1128,23 +1128,59 @@ type Figures = HashMap<(NodeId, usize), Option<places::Within>>;
 
 /// Settles which holds have a thing (`me`) in a slot of its figure: only where
 /// it looks there as it does in its own place, but for what it is over and
-/// under. One the film cuts something out by, blends or fades stays where the
-/// film has it.
+/// under. One the film cuts something out by, or blends, stays where the film
+/// has it.
 fn in_its_place(laid: &Laid, m: &Mover, me: &str, solved: &mut Solved, figures: &mut Figures) -> Apart {
     let mut apart = Apart::new();
-    let list = m.lines.first().map_or(&[][..], |l| &laid.scene.graphs[l.graph].chain);
+    let (list, fmt) = (&solved.list, &laid.scene.doc.format);
+    let looks = LazyCell::new(|| laid.looks(m.graph, me));
     for (i, h) in solved.holds.iter_mut().enumerate().filter(|(_, h)| h.slot) {
         let figure = m.slot(laid.scene, &h.hold).and_then(|there| {
             let of = |(there, g): &(NodeId, usize)| laid.within(there, *g);
             figures.entry((there, m.graph)).or_insert_with_key(of).as_ref()
         });
-        let when = LazyCell::new(|| places::moments(&h.hold, list, &laid.scene.doc.format));
+        h.slot = false;
+        let Some(figure) = figure else { continue };
+        let when = LazyCell::new(|| places::moments(&h.hold, list, fmt));
+        // (What fades or colors it alone goes there with it.)
         let had = h.gripped || h.worn;
-        let all = figure.map_or(Vec::new(), |f| laid.readers_beside((m.graph, me), had, f, &when));
-        h.slot = all.iter().any(|(_, same)| *same);
-        for (r, _) in all.into_iter().filter(|(_, same)| h.slot && !same) {
-            apart.entry(r.clone()).or_default().push(i);
+        let bare = Stuck {
+            graph: m.graph,
+            held: me,
+            top: me,
+            goes: if had { Goes::Along } else { Goes::Alone },
+        };
+        let whole = looks.last().filter(|_| had).map(|last| Stuck {
+            top: last,
+            goes: Goes::Beside,
+            ..bare
+        });
+        let found = whole.into_iter().chain([bare]).find_map(|it| {
+            let all = laid.readers_beside(&it, figure, &when);
+            all.iter().any(|(_, same)| *same).then_some((it, all))
+        });
+        let Some((mut it, all)) = found else { continue };
+        h.slot = true;
+        if it.top != me {
+            h.looks = looks.iter().map(|id| id.to_string()).collect();
         }
+        for (r, _) in all.iter().filter(|(_, same)| !same) {
+            apart.entry((*r).clone()).or_default().push(i);
+        }
+        // Before it is taken and after it is let go, too, while the hand is closed
+        // on it: when all that sees it there by then sees it as it does now.
+        let Some(closes) = &h.closes else { continue };
+        it.goes = Goes::Beside;
+        let span = solved.spans[i];
+        h.nearby = [true, false].map(|before| {
+            let near = |t: f64| {
+                let l = places::local(list, t) + EARLY;
+                (if before { l < span.from } else { span.until <= l }) && closes.at(When::at(t))
+            };
+            let when = LazyCell::new(|| places::frames(fmt, &near));
+            let then = laid.readers_beside(&it, figure, &when);
+            all.iter().zip(&then).all(|((_, now), (_, then))| *then || !now)
+        });
     }
     apart
 }
@@ -1155,7 +1191,9 @@ fn in_its_place(laid: &Laid, m: &Mover, me: &str, solved: &mut Solved, figures: 
 /// has for one reads it in its own place all the same: a shadow it throws, a mask
 /// it is the shape of as well.
 pub(crate) fn in_slots(flat: &mut Flat, holds: &Holds) {
-    let mut there: BTreeMap<NodeId, Vec<(NodeId, Vec<(String, Param)>)>> = BTreeMap::new();
+    // (What of each thing goes there: that, where it is, and its own looks.)
+    type Shown<'a> = (NodeId, Vec<(String, Param)>, &'a [NodeId]);
+    let mut there: BTreeMap<NodeId, Vec<Shown>> = BTreeMap::new();
     for m in holds.movers.iter().filter(|m| m.kind == Kind::Drawing) {
         let Some(solved) = m.numbers.cell.solved.get() else {
             continue;
@@ -1171,10 +1209,8 @@ pub(crate) fn in_slots(flat: &mut Flat, holds: &Holds) {
             let Some(id) = m.slot(&holds.scene, &h.hold) else {
                 continue;
             };
-            there
-                .entry(id)
-                .or_default()
-                .push((source.clone(), solve::shown(&m.numbers.cell, Place::Slot(i))));
+            let params = solve::shown(&m.numbers.cell, Place::Slot(i));
+            there.entry(id).or_default().push((source.clone(), params, &h.looks));
         }
         let mut copies: BTreeMap<&Vec<usize>, NodeId> = BTreeMap::new();
         for (r, holds) in holds.apart.get(&own).into_iter().flatten() {
@@ -1207,14 +1243,29 @@ pub(crate) fn in_slots(flat: &mut Flat, holds: &Holds) {
         }
         let last = things.len() - 1;
         let mut under: Option<NodeId> = None;
-        for (k, (source, params)) in things.into_iter().enumerate() {
+        for (k, (source, params, looks)) in things.into_iter().enumerate() {
             let mut n = node("transform", [], [("source", source)]);
             n.params.extend(params);
             let alone = last == 0;
             let own = if alone { id.clone() } else { format!("{id}/{k}") };
-            flat.doc.nodes.insert(own.clone(), n);
+            let of = |look: usize| match look == looks.len() {
+                true => own.clone(),
+                false => format!("{own}/__look{look}"),
+            };
+            flat.doc.nodes.insert(of(0), n);
             // (It is worked out on the film's clock.)
-            flat.chains.remove(&own);
+            flat.chains.remove(&of(0));
+            for (at, look) in looks.iter().enumerate() {
+                let Some(mut n) = flat.doc.nodes.get(look).cloned() else {
+                    continue;
+                };
+                n.inputs.values_mut().for_each(|s| *s = of(at));
+                flat.doc.nodes.insert(of(at + 1), n);
+                match flat.chains.get(look).cloned() {
+                    Some(clock) => flat.chains.insert(of(at + 1), clock),
+                    None => flat.chains.remove(&of(at + 1)),
+                };
+            }
             let Some(bg) = under.replace(own.clone()) else { continue };
             let link = if k == last {
                 id.clone()
@@ -1490,6 +1541,7 @@ fn solve(
         {
             held.aside = used::aside(word);
             held.eases = true;
+            held.closes = held::Closes::of(scene, line.graph, &line.hold, &arm, word);
             let rig = scene.rig(arm.graph, &arm.rig);
             let far = rig.as_ref().is_some_and(|rig| rig.is_far(arm.top));
             let faces_us = rig.as_ref().and_then(|rig| rig.faces_us());

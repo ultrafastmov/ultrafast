@@ -807,8 +807,12 @@ pub(crate) const MOMENTS: usize = 2000;
 
 /// The frames a line counts in (`list`: the clock of its list).
 pub(crate) fn moments(hold: &Hold, list: &[Timing], fmt: &Format) -> Vec<When> {
-    let of = |f: &u64| hold.when.holds(local(list, fmt.time_of(*f)));
-    let all: Vec<u64> = (0..fmt.frame_count()).filter(of).collect();
+    frames(fmt, &|t| hold.when.holds(local(list, t)))
+}
+
+/// The frames at whose times (of the film) something is `so`.
+pub(crate) fn frames(fmt: &Format, so: &dyn Fn(f64) -> bool) -> Vec<When> {
+    let all: Vec<u64> = (0..fmt.frame_count()).filter(|f| so(fmt.time_of(*f))).collect();
     let every = all.len().div_ceil(MOMENTS).max(1);
     let some = all.into_iter().step_by(every);
     some.map(|f| When::at(fmt.time_of(f))).collect()
@@ -882,6 +886,32 @@ impl Route {
         });
         faded * turned.product::<f64>()
     }
+}
+
+/// How far something stuck to a figure goes by that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goes {
+    /// It is just stuck there (a ring round a head), and looks as it does.
+    Alone,
+    /// It is held by its grip, or worn on a head by its `head`: it has their light,
+    /// is seen when they are, and has left the layer of the room it was in for
+    /// theirs.
+    Along,
+    /// The same, but it stands in a place of its own yet, or again, or has a look of
+    /// its own: only as long as both are seen as much, and no layer cuts one alone.
+    Beside,
+}
+
+/// Something stuck to a figure, as the film shows it.
+#[derive(Clone, Copy)]
+pub(crate) struct Stuck<'s> {
+    /// The graph it is in.
+    pub graph: usize,
+    /// The transform over it.
+    pub held: &'s str,
+    /// The last of its own [`Laid::looks`] that go there with it, or `held`.
+    pub top: &'s str,
+    pub goes: Goes,
 }
 
 /// How a thing is seen beside another: the transforms over each, from where
@@ -1088,30 +1118,51 @@ impl<'a> Laid<'a> {
         Some(&id[..=end])
     }
 
-    /// The nodes that read a thing stuck to a figure, and whether each shows it
-    /// as it would be seen among that figure's own drawings, but for what it is
-    /// over and under and for a light on the figure. `g`: the graph the thing is
-    /// in. `had`: a hand has it by its grip, a head by its `head`. `when`: the
-    /// moments it is stuck there.
-    pub fn readers_beside(
-        &self,
-        (g, me): (usize, &str),
-        had: bool,
-        figure: &Within,
-        when: Moments,
-    ) -> Vec<(&'a NodeId, bool)> {
-        let Some(&me) = self.index.get(me) else {
+    /// What fades or colors a thing and nothing else, each by its id, the innermost
+    /// first: nothing else reads that thing, or what it makes of it.
+    pub fn looks(&self, g: usize, held: &str) -> Vec<&'a NodeId> {
+        let mut out = Vec::new();
+        let mut at = self.index.get(held).copied();
+        while let Some(s) = at.take() {
+            let mut readers = self.readers(s).into_iter();
+            let (Some(r), None) = (readers.next(), readers.next()) else {
+                // (What several see is not its own any more.)
+                out.pop_if(|last: &mut &NodeId| *last == self.ids[s]);
+                break;
+            };
+            let n = &self.flat.doc.nodes[self.ids[r]];
+            // (What a room does to its layer isn't.)
+            if n.inputs.len() != 1 || self.room(r, g).is_some() {
+                break;
+            }
+            match n.op.as_str() {
+                "opacity" | "adjust" | "levels" | "lut" | "tint" | "color_matrix" | "invert" => out.push(self.ids[r]),
+                "transform" | "toon" | "relight" => {}
+                _ => break,
+            }
+            at = Some(r);
+        }
+        out
+    }
+
+    /// The nodes that read a thing stuck to a figure (or the last of the looks that
+    /// go with it), and whether each shows it as it would be seen among that
+    /// figure's own drawings, but for what it is over and under and for a light on
+    /// the figure. `when`: the moments it is stuck there.
+    pub fn readers_beside(&self, thing: &Stuck, figure: &Within, when: Moments) -> Vec<(&'a NodeId, bool)> {
+        let (Some(&me), Some(&top)) = (self.index.get(thing.held), self.index.get(thing.top)) else {
             return Vec::new();
         };
+        let g = thing.graph;
         // The ways up from each, to where the figure is seen.
         let ways = |first: usize| {
             let mut found: Vec<(Through, &[Through])> = Vec::new();
             let mut seen: HashMap<usize, Vec<Through>> = HashMap::new();
-            let mut ahead = vec![(me, first, Through::default())];
+            let mut ahead = vec![(top, first, Through::default())];
             while let Some((s, r, by)) = ahead.pop() {
                 // (Of a layer of the room that who has it is in, too.)
                 let room = || {
-                    let room = self.room(r, g).filter(|_| had)?;
+                    let room = self.room(r, g).filter(|_| thing.goes != Goes::Alone)?;
                     figure.0.keys().any(|k| self.ids[*k].starts_with(room)).then_some(CUT)
                 };
                 let faded = by.fades.len();
@@ -1119,7 +1170,7 @@ impl<'a> Laid<'a> {
                     continue;
                 };
                 // (How that room shows its own layer stays behind with it.)
-                if room().is_some() {
+                if thing.goes == Goes::Along && room().is_some() {
                     by.fades.truncate(faded);
                 }
                 if let Some(there) = figure.0.get(&r) {
@@ -1130,12 +1181,14 @@ impl<'a> Laid<'a> {
             }
             found
         };
-        let all = self.readers(me).into_iter().map(|r| (r, ways(r)));
-        let all: Vec<_> = all.map(|(r, w)| (r, self.seen_alike(me, &w, had, when), w)).collect();
+        let all = self.readers(top).into_iter().map(|r| (r, ways(r)));
+        let all: Vec<_> = all
+            .map(|(r, w)| (r, self.seen_alike(me, &w, thing.goes, when), w))
+            .collect();
         // (By day by one of them, by night by another.)
         let any = all.iter().any(|(_, alike, _)| *alike);
         let ways: Vec<_> = all.iter().flat_map(|(.., w)| w.iter().cloned()).collect();
-        let together = !any && self.seen_alike(me, &ways, had, when);
+        let together = !any && self.seen_alike(me, &ways, thing.goes, when);
         let same = |(r, alike, w): (usize, bool, Vec<_>)| (self.ids[r], alike || together && !w.is_empty());
         all.into_iter().map(same).collect()
     }
@@ -1143,12 +1196,15 @@ impl<'a> Laid<'a> {
     /// Whether a thing (`me`) is seen by the first of each of `ways` as much as
     /// the figure it is stuck to is by the second, whenever both could be. A
     /// color that only one of them has tells them apart, and a light that the
-    /// thing has alone, which it would lose there. What is held or worn (`had`)
-    /// goes by who has it: it has their light, is seen when they are, and has
-    /// left the layer of the room it was in for theirs.
-    fn seen_alike(&self, me: usize, ways: &[(Through, &[Through])], had: bool, when: Moments) -> bool {
+    /// thing has alone, which it would lose there, when it doesn't go by who has it.
+    fn seen_alike(&self, me: usize, ways: &[(Through, &[Through])], goes: Goes, when: Moments) -> bool {
         let fits = |by: &Through, f: &Through| {
-            (had || by.light & !f.light == 0 && f.light & CUT == 0) && (by.light ^ f.light) & COLORED == 0
+            let light = match goes {
+                Goes::Alone => by.light & !f.light == 0 && f.light & CUT == 0,
+                Goes::Along => true,
+                Goes::Beside => (by.light | f.light) & CUT == 0,
+            };
+            light && (by.light ^ f.light) & COLORED == 0
         };
         let both = |(by, there): &'_ (Through, &[Through])| -> Vec<(Through, Through)> {
             let there = there.iter().filter(|f| fits(by, f));
@@ -1178,7 +1234,7 @@ impl<'a> Laid<'a> {
         for at in when.iter().filter(|at| open(self.window(me), at)) {
             let thing = ways.iter().map(|(by, _)| much(by, at)).fold(0.0, f64::max);
             let figure = ways.iter().map(|(_, f)| much(f, at)).fold(0.0, f64::max);
-            if figure - thing > SEEN || !had && thing - figure > SEEN {
+            if figure - thing > SEEN || goes != Goes::Along && thing - figure > SEEN {
                 return false;
             }
             seen |= figure > SEEN;
