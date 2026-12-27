@@ -130,7 +130,9 @@ One line each. `at` is the moment that counts; the body gets there by then
 
 - `what` sticks the thing to the hand until it is put down, thrown, or another
   figure picks it up. `arm`: near (default), far or both (`apart`: px between
-  the hands). The hand gets to the thing by `at`, so nothing jumps.
+  the hands). The hand gets to the thing by `at`, so nothing jumps. What it has
+  it can `pick_up` with its other hand, or with both: the thing goes over there.
+  `put_down` and `throw` go by the hand that has it.
 - The lines go with the figure into every shot. A shot may leave the thing out
   if it doesn't show the figure go to it; `check` says from when to when it does.
 - A pack person takes these lines as `items` of its node.

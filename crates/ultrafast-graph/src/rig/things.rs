@@ -20,6 +20,8 @@ pub const HELD_BY: &str = "do_held_";
 pub const LEFT_BY: &str = "do_left_";
 /// The figure has a setting of its own for how it holds what it takes.
 pub(super) const POSED: &str = "do_posed_";
+/// The hands (`near`, `far` or `both`) in which it has what it picks up there already.
+pub(super) const HAS: &str = "do_has_";
 /// How a figure goes to what it goes to (see `trip::Stands`), and where on that
 /// a place is that its component names no point for (px on it): params of the
 /// rig, by the param that is for the place.
@@ -46,7 +48,7 @@ pub fn leave_out(n: &mut Node, gone: impl Fn(&str) -> bool) {
     }
     n.items.retain(|i| !is_act(i) || !i.id.as_deref().is_some_and(&gone));
     n.params.retain(|k, _| {
-        let mut of = [GOES, HELD_BY, LEFT_BY, POSED, STANDS, ON].iter();
+        let mut of = [GOES, HELD_BY, LEFT_BY, POSED, HAS, STANDS, ON].iter();
         let act = of.find_map(|p| k.strip_prefix(p));
         !act.is_some_and(|act| gone(act.split_once('/').map_or(act, |a| a.0)))
     });
@@ -179,6 +181,10 @@ pub(super) const BEFORE: &str = "do_before";
 /// How much of a frame that is.
 pub(super) const HALF: f64 = 0.51;
 
+/// Seconds in which a hand goes from where it had a thing to where it has that
+/// besides the other one.
+const OVER: f64 = 0.5;
+
 /// A thing in a hand, or on its way from one.
 struct Event<'a> {
     /// The graph it is in.
@@ -203,6 +209,27 @@ struct Event<'a> {
     lands: f64,
     /// Px of the scene for one of the figure's.
     scale: f64,
+}
+
+impl Event<'_> {
+    /// What its figure has the thing from already as it picks that up: again, or with
+    /// its other hand (too).
+    fn goes_on<'e, 'a>(&self, all: &'e [Event<'a>]) -> Option<&'e Event<'a>> {
+        let before = all.iter().filter(|o| o.thing == self.thing && o.film < self.film);
+        let last = before.max_by(|a, b| a.film.total_cmp(&b.film))?;
+        let mine = (last.graph, last.rig) == (self.graph, self.rig) && last.act.does.takes_hold();
+        (mine && self.act.does == Does::PickUp && self.at < last.until).then_some(last)
+    }
+
+    /// Whether the hand that has it by its grip has it as in `o`.
+    fn as_in(&self, o: &Event) -> bool {
+        self.act.has[0] == o.act.has[0] && self.what == o.what
+    }
+
+    /// The same of the other hand.
+    fn both_as_in(&self, o: &Event) -> bool {
+        self.other.is_some() && o.other.is_some() && self.what == o.what
+    }
 }
 
 /// A clock's own seconds in those it is on.
@@ -764,7 +791,6 @@ impl<'a> Rigs<'a> {
                         has[s] = Some(what.clone());
                     }
                 }
-                let side = if a.arms[0] { 0 } else { 1 };
                 let part = part(doc, graphs, &thing);
                 // (It lands on the point of it that goes there, or stands.)
                 let left = part.filter(|_| !a.does.takes_hold()).map(|c| {
@@ -781,6 +807,7 @@ impl<'a> Rigs<'a> {
                 let held = part.and_then(|c| c.held.as_deref());
                 let long = (a.lands.unwrap_or(a.at + 0.6) - a.at).max(0.05);
                 let at = outside(&n.timing, a.at);
+                let side = usize::from(!a.arms[0]);
                 events.push(Event {
                     graph: k,
                     rig: id.as_str(),
@@ -805,29 +832,34 @@ impl<'a> Rigs<'a> {
     /// The nodes of its graph that change, and lists of holds. `all`: what
     /// every figure of the film does. `settings`: those of the graph's
     /// component.
-    fn changed(
+    fn changed<'e>(
         &self,
         graph: &Graph,
         k: usize,
-        all: &[Event],
+        all: &[Event<'e>],
         settings: Option<&BTreeMap<String, Param>>,
     ) -> Vec<(NodeId, Node)> {
         let mut lists: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+        let after = |e: &Event, o: &Event| {
+            o.thing == e.thing
+                && (o.film > e.film || o.film == e.film && !std::ptr::eq(o, e) && !o.act.does.takes_hold())
+        };
+        // The next thing that happens to it, and when: its figure may have it as it does
+        // for longer (`same`), however often it picks that up.
+        let next = |e: &Event<'e>, same: fn(&Event<'e>, &Event<'e>) -> bool| {
+            let mut last = e;
+            loop {
+                let of = all.iter().filter(|o| after(last, o));
+                let of = of.filter(|o| o.act.does.takes_hold() || (o.graph, o.rig) == (e.graph, e.rig));
+                let at = |o: &Event| if o.graph == k { o.at } else { graph.own(o.film) };
+                let next = of.min_by(|a, b| at(a).total_cmp(&at(b)));
+                match next.filter(|o| o.goes_on(all).is_some_and(|p| std::ptr::eq(p, last)) && same(o, last)) {
+                    Some(o) => last = o,
+                    None => return (next.map_or(f64::INFINITY, at), next, last.until),
+                }
+            }
+        };
         for e in all.iter().filter(|e| e.graph == k) {
-            // The next thing that happens to it.
-            let after = |o: &&Event| {
-                o.thing == e.thing
-                    && (o.film > e.film || o.film == e.film && !std::ptr::eq(*o, e) && !o.act.does.takes_hold())
-            };
-            let next = all
-                .iter()
-                .filter(after)
-                .filter(|o| o.act.does.takes_hold() || (o.graph, o.rig) == (e.graph, e.rig))
-                .map(|o| match o.graph == k {
-                    true => o.at,
-                    false => graph.own(o.film),
-                })
-                .fold(f64::INFINITY, f64::min);
             let mut line = |id: String, what: &str, to: Param, (from, until): (f64, f64), more: &[(&str, Param)]| {
                 let mut params: BTreeMap<String, Param> = [
                     ("what".to_string(), Param::Text(what.to_string())),
@@ -852,10 +884,12 @@ impl<'a> Rigs<'a> {
             let what = e.left.as_ref().unwrap_or(&e.what);
             match e.act.does {
                 Does::PickUp | Does::Hold => {
-                    if let Some(hand) = &e.hand {
+                    let was = e.goes_on(all);
+                    if let Some(hand) = e.hand.as_ref().filter(|_| !was.is_some_and(|o| e.as_in(o))) {
+                        let (next, _, until) = next(e, |a, b| a.as_in(b));
                         // (Put down on a spot, it stays where the hand left it.)
                         let left = |o: &&Event| {
-                            after(o)
+                            after(e, o)
                                 && o.act.does == Does::PutDown
                                 && o.act.named.is_none()
                                 && o.left.is_none()
@@ -867,25 +901,37 @@ impl<'a> Rigs<'a> {
                             true => &[("then", stay)],
                             false => &[],
                         };
-                        let span = (e.at, next.min(e.until));
+                        let span = (e.at, next.min(until));
                         line(id.clone(), what, Param::Text(hand.clone()), span, more);
-                        // The other hand has it by a point of its own.
-                        let has = e.part.is_some_and(|c| c.points.contains_key(GRIP_FAR));
-                        if let Some(other) = e.other.as_ref().filter(|_| has) {
-                            let node = &e.thing.1;
-                            let by = match unscoped(&e.what) {
-                                Some((prefix, _)) => scoped(prefix, &format!("{node}.{GRIP_FAR}")),
-                                None => format!("{node}.{GRIP_FAR}"),
+                    }
+                    // The other hand has it by a point of its own.
+                    let has = e.part.is_some_and(|c| c.points.contains_key(GRIP_FAR));
+                    let other = e.other.as_ref().filter(|_| has && e.hand.is_some());
+                    if let Some(other) = other.filter(|_| !was.is_some_and(|o| e.both_as_in(o))) {
+                        let node = &e.thing.1;
+                        let by = match unscoped(&e.what) {
+                            Some((prefix, _)) => scoped(prefix, &format!("{node}.{GRIP_FAR}")),
+                            None => format!("{node}.{GRIP_FAR}"),
+                        };
+                        let seconds = |s: f64| Param::Number(s);
+                        // (One that had it goes there just after the first has it; one that
+                        // has it alone next goes to where that has it.)
+                        let over = was.is_some_and(|o| o.act.has == [false, true]);
+                        let (before, late) = if over { (OVER - JUST, OVER) } else { (0.6, 0.0) };
+                        let (at, then, until) = next(e, |a, b| a.both_as_in(b));
+                        let alone = then.filter(|o| o.goes_on(all).is_some() && o.act.has == [false, true]);
+                        let until = match alone {
+                            Some(o) => outside(&graph.nodes[o.rig].timing, o.act.at - o.act.before),
+                            None => at.min(until),
+                        };
+                        let more = [("before", seconds(before)), ("after", seconds(0.4))];
+                        let span = (e.at + late, until.max(e.at + late));
+                        for (k, span) in both(&graph.nodes[e.rig], span).into_iter().enumerate() {
+                            let id = match k {
+                                0 => format!("{id}, far"),
+                                k => format!("{id}, far {}", k + 1),
                             };
-                            let seconds = |s: f64| Param::Number(s);
-                            let more = [("before", seconds(0.6)), ("after", seconds(0.4))];
-                            for (k, span) in both(&graph.nodes[e.rig], span).into_iter().enumerate() {
-                                let id = match k {
-                                    0 => format!("{id}, far"),
-                                    k => format!("{id}, far {}", k + 1),
-                                };
-                                line(id, other, Param::Text(by.clone()), span, &more);
-                            }
+                            line(id, other, Param::Text(by.clone()), span, &more);
                         }
                     }
                 }
@@ -894,10 +940,11 @@ impl<'a> Rigs<'a> {
                     let place = e.act.to.as_ref().filter(|_| e.left.is_some());
                     let along = e.act.along.iter().map(|p| ("along", p.clone()));
                     let more: Vec<(&str, Param)> = along.collect();
+                    let span = (e.at, next(e, |a, b| a.as_in(b)).0);
                     if let Some(on) = &e.act.named {
-                        line(id, what, Param::Text(on.clone()), (e.at, next), &more);
+                        line(id, what, Param::Text(on.clone()), span, &more);
                     } else if let Some(on) = place {
-                        line(id, what, on.clone(), (e.at, next), &more);
+                        line(id, what, on.clone(), span, &more);
                     }
                 }
                 Does::Throw => {
@@ -907,6 +954,7 @@ impl<'a> Rigs<'a> {
                         (None, None) => continue,
                     };
                     // Whoever takes it sooner has it by then.
+                    let next = next(e, |a, b| a.as_in(b)).0;
                     let lands = e.lands.min(next).max(e.at + JUST);
                     let long = lands - e.at;
                     // As high as it falls in that time, for a figure 0.9 m to
@@ -949,6 +997,14 @@ impl<'a> Rigs<'a> {
                 if let (None, Some(to)) = (&e.act.named, &e.act.to) {
                     tell(GOES, to.clone());
                 }
+            }
+            if let Some(had) = e.goes_on(all) {
+                let hands = match had.act.has {
+                    [true, true] => "both",
+                    [true, false] => "near",
+                    _ => "far",
+                };
+                tell(HAS, Param::Text(hands.into()));
             }
             // (How it holds that is a setting it has.)
             let word = e.part.and_then(|c| c.held.as_ref()).filter(|_| e.act.does.takes_hold());
@@ -1226,6 +1282,179 @@ mod tests {
             ("||hat".into(), "[90.0, 0.0]".into())
         );
         assert!(!x.nodes["man"].params.contains_key("do_held_take"));
+    }
+
+    /// One that has a thing and takes it again, or with its other hand (too), goes on with
+    /// it: a hand has it by one line for as long as it has it the same way, and only one
+    /// that hasn't goes for it.
+    #[test]
+    fn a_hand_has_what_it_has_until_that_is_let_go() {
+        let film = |acts: &str| {
+            let mut d = doc(&[(
+                "man",
+                &format!(
+                    r#"[{{"id":"arm_far","parent":"torso","pivot":[0,-150]}},
+                    {{"id":"fore_far","parent":"arm_far","pivot":[0,-120],"tip":[0,-90]}},{acts}]"#
+                ),
+            )]);
+            let sack = r#"{"output":"a","nodes":{"a":{"op":"solid"}},"held":"load","points":{"grip":[0,-8],"grip_far":[9,-8]}}"#;
+            d.components = [("sack".to_string(), serde_json::from_str(sack).unwrap())].into();
+            let node = Node {
+                op: "sack".into(),
+                ..Default::default()
+            };
+            d.nodes.insert("sack".into(), node);
+            with_holds(&d).unwrap()
+        };
+        let take = |id: &str, arm: &str, at: f64| {
+            format!(r#"{{"id":"{id}","do":"pick_up","what":"sack.grip","arm":"{arm}","at":{at}}}"#)
+        };
+        let puts = r#"{"do":"put_down","at":8,"to":"table.top"}"#;
+        let [near, far] = ["sack.grip man#fore", "sack.grip man#fore_far"];
+        let (both, put) = ("man#fore_far sack.grip_far", "sack table.top [8.0] - - -");
+        let takes = |arms: &[&str]| -> (Vec<String>, Vec<Act>) {
+            let all: Vec<String> = arms
+                .iter()
+                .enumerate()
+                .map(|(k, arm)| take(&format!("t{k}"), arm, 1.0 + k as f64))
+                .collect();
+            let x = film(&format!("{},{puts}", all.join(",")));
+            (lines(&x, "man/things"), Rig::of(&x.nodes["man"]).0.unwrap().acts)
+        };
+        let line = |s: &str, from: f64, until: f64, before: &str| format!("{s} [{from:?}] [{until:?}] {before} -");
+        for (arms, want, goes) in [
+            (&["near"][..], vec![line(near, 1.0, 8.0, "-")], vec![[true, false]]),
+            (
+                &["near", "near", "near"],
+                vec![line(near, 1.0, 8.0, "-")],
+                vec![[true, false], [false; 2], [false; 2]],
+            ),
+            (
+                &["both", "both"],
+                vec![line(near, 1.0, 8.0, "-"), line(both, 1.0, 8.0, "[0.6]")],
+                vec![[true; 2], [false; 2]],
+            ),
+            // The other one comes to it, and lets go of it.
+            (
+                &["near", "both", "near", "both"],
+                vec![
+                    line(near, 1.0, 8.0, "-"),
+                    line(both, 2.0, 3.0, "[0.6]"),
+                    line(both, 4.0, 8.0, "[0.6]"),
+                ],
+                vec![[true, false], [false, true], [false; 2], [false, true]],
+            ),
+            // It has it alone from then on, by the grip.
+            (
+                &["near", "far", "far"],
+                vec![line(near, 1.0, 2.0, "-"), line(far, 2.0, 8.0, "-")],
+                vec![[true, false], [false, true], [false; 2]],
+            ),
+            // (And goes over to where it has it besides, half a second each way.)
+            (
+                &["far", "both"],
+                vec![
+                    line(far, 1.0, 2.0, "-"),
+                    line(near, 2.0, 8.0, "-"),
+                    line(both, 2.5, 8.0, "[0.499]"),
+                ],
+                vec![[false, true], [true, false]],
+            ),
+        ] {
+            let (lines, acts) = takes(arms);
+            assert_eq!(lines, [&want[..], &[put.to_string()]].concat(), "{arms:?}");
+            let went: Vec<_> = acts.iter().take(arms.len()).map(|a| a.arms).collect();
+            assert_eq!(went, goes, "{arms:?}");
+        }
+        // One that has it besides goes to have it alone.
+        let (lines, acts) = takes(&["both", "far"]);
+        assert_eq!(acts[1].arms, [false, true]);
+        let leaves = 2.0 - acts[1].before;
+        let want = [
+            line(near, 1.0, 2.0, "-"),
+            line(both, 1.0, leaves, "[0.6]"),
+            line(far, 2.0, 8.0, "-"),
+        ];
+        assert_eq!(lines, [&want[..], &[put.to_string()]].concat());
+        // Put down, or taken by the other end, it is taken as ever.
+        let again = film(&format!(
+            r#"{},{{"do":"put_down","at":3,"to":"table.top"}},{}"#,
+            take("one", "near", 1.0),
+            take("two", "near", 5.0)
+        ));
+        let want = [
+            line(near, 1.0, 3.0, "-"),
+            "sack table.top [3.0] [5.0] - -".into(),
+            format!("{near} [5.0] - - -"),
+        ];
+        assert_eq!(super::tests::lines(&again, "man/things"), want);
+        let other = film(&format!(
+            r#"{},{{"id":"two","do":"pick_up","what":"sack.grip_far","at":3}}"#,
+            take("one", "near", 1.0)
+        ));
+        let want = [line(near, 1.0, 3.0, "-"), "sack.grip_far man#fore [3.0] - - -".into()];
+        assert_eq!(super::tests::lines(&other, "man/things"), want);
+    }
+
+    /// It puts down and throws what it has with the hand that has that; when both do, the
+    /// other one lets go of it then too.
+    #[test]
+    fn who_has_it_puts_it_down() {
+        let rig = |acts: &str| {
+            let d = doc(&[(
+                "man",
+                &format!(
+                    r#"[{{"id":"arm_far","parent":"torso","pivot":[0,-150]}},
+                    {{"id":"fore_far","parent":"arm_far","pivot":[0,-120],"tip":[0,-90]}},{acts}]"#
+                ),
+            )]);
+            let x = with_holds(&d).unwrap();
+            (lines(&x, "man/things"), Rig::of(&x.nodes["man"]).0.unwrap())
+        };
+        let take =
+            |what: &str, arm: &str, at: f64| format!(r#"{{"do":"pick_up","what":"{what}","arm":"{arm}","at":{at}}},"#);
+        let two = |near: &str, far: &str| take(near, "near", 1.0) + &take(far, "far", 2.0);
+        let puts = |more: &str| format!(r#"{{"do":"put_down",{more}"at":5,"to":[90,0]}}"#);
+        let throws = r#"{"do":"throw","at":5,"to":[300,0],"lands":5.5}"#.to_string();
+        let (none, near, far) = ([false; 2], [true, false], [false, true]);
+        // What it takes; how that is let go, by which hand, of what; what has something
+        // after that.
+        for (takes, lets_go, by, of, has) in [
+            (take("log", "near", 1.0), puts(""), near, "log", none),
+            (take("log", "far", 1.0), puts(""), far, "log", none),
+            (take("log", "far", 1.0), throws, far, "log", none),
+            (take("log", "both", 1.0), puts(""), near, "log", none),
+            (take("log", "both", 1.0), puts(r#""arm":"far","#), far, "log", none),
+            // The near one, of two; unless the other one's is named, or the hand is.
+            (two("log", "table"), puts(""), near, "log", far),
+            (two("log", "table"), puts(r#""what":"table","#), far, "table", near),
+            (two("log", "table"), puts(r#""arm":"far","#), far, "table", near),
+            // The far one has it alone by then, or the near one nothing any more.
+            (
+                take("log", "both", 1.0) + &take("log", "far", 2.0),
+                puts(""),
+                far,
+                "log",
+                none,
+            ),
+            (
+                take("log", "far", 1.0) + r#"{"do":"pick_up","what":"table","at":2,"until":3},"#,
+                puts(""),
+                far,
+                "log",
+                none,
+            ),
+        ] {
+            let (lines, rig) = rig(&format!("{takes}{lets_go}"));
+            assert_eq!(rig.acts.last().unwrap().arms, by, "{takes}{lets_go}");
+            let until: Vec<_> = lines.iter().filter(|l| l.contains("[5.0]")).collect();
+            assert!(
+                until.len() == 1 && until[0].starts_with(&format!("{of} ")),
+                "{takes}{lets_go}: {lines:?}"
+            );
+            let busy = [0, 1].map(|side| rig.busy(side, 7.0) > 0.5);
+            assert_eq!(busy, has, "{takes}{lets_go}");
+        }
     }
 
     /// The other hand lets go of what the first has at an ear, and only then.

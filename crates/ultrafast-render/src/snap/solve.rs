@@ -473,13 +473,23 @@ impl Solved {
         if matches!(other, Stand::On(k) | Stand::Left(k) if k == i || !taken && self.holds[k].eases) {
             return 0.0;
         }
-        let (was, has) = (self.faced(other, when), self.faced(Stand::On(i), when));
+        let was = self.faced(self.by_then(other, when), when);
+        let has = self.faced(Stand::On(i), when);
         if (was.det() < 0.0) != (has.det() < 0.0) {
             return 1.0;
         }
         let by = numbers(has)[2] - numbers(was)[2];
         let x = ((((by + 180.0).rem_euclid(360.0) - 180.0).abs() - 30.0) / 40.0).clamp(0.0, 1.0);
         x * x * (3.0 - 2.0 * x)
+    }
+
+    /// Where it stands by then: a hold that is over has left it. (What had it goes
+    /// elsewhere, perhaps to where this is.)
+    fn by_then(&self, s: Stand, when: When) -> Stand {
+        match s {
+            Stand::On(k) if self.spans[k].until <= local(&self.list, when.t) => Stand::Left(k),
+            s => s,
+        }
     }
 
     /// How a hand has what hold `i` moves once that is turned to it (or until it
@@ -588,7 +598,7 @@ impl Solved {
                 .filter(|k| self.spans[*k].then == Then::Stay && self.holds[*k].hold.size == self.holds[i].hold.size);
             let was = before.map_or(1.0, |k| {
                 let until = self.spans[k].until.min(from);
-                let end = When::at(film_time(&self.list, until));
+                let end = When::just_before(film_time(&self.list, until));
                 self.size(k, end) * self.since(k, end, when).det().abs().sqrt()
             });
             match there(when) {
@@ -1234,7 +1244,8 @@ impl Solved {
         let p = apply(m, q);
         let figure = self.figure(i, when).map_or(Affine::IDENTITY, turns);
         let to = figure.mul(self.turned(i, taken));
-        let (was, round) = (self.drawn(other, when), self.round(i, when));
+        let was = self.drawn(self.by_then(other, when), when);
+        let round = self.round(i, when);
         let was = round.map_or(was, |round| was.mul(round));
         let turn = turned_round(turns(was), to, u, || self.line(i, when));
         let back = Affine::translate(-q[0], -q[1]);

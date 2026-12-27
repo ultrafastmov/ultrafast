@@ -16010,7 +16010,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "the upper bone of an arm: which one. A `do`: the arms that do it (near unless it says)"
+                      "description": "the upper bone of an arm: which one. A `do`: the arms that do it (near unless it says; put_down, throw: the one that has the thing)"
                     },
                     "at": {
                       "anyOf": [

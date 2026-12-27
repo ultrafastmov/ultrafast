@@ -1037,6 +1037,7 @@ impl Rig {
         }
         acts::in_order(&mut acts);
         acts.sort_by(|a, b| a.at.total_cmp(&b.at));
+        acts::by_who_has(&mut acts);
         acts::in_turn(&mut acts);
         if bad.iter().any(|w| w.error) {
             bad.extend(said);

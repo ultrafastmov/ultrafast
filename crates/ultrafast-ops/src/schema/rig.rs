@@ -226,7 +226,7 @@ pub(super) const OPS: &[OpSchema] = &[
                 "arm",
                 "enum(near|far|both)",
                 "by its name, or what is drawn last",
-                "the upper bone of an arm: which one. A `do`: the arms that do it (near unless it says)",
+                "the upper bone of an arm: which one. A `do`: the arms that do it (near unless it says; put_down, throw: the one that has the thing)",
             ),
             (
                 "toe",

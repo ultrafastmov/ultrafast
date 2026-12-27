@@ -99,8 +99,15 @@ pub(super) struct Act {
     pub arc: Option<f64>,
     /// Seconds before its moment at which a thing it takes is looked at.
     pub early: f64,
-    /// Which arms: near, far.
+    /// Which arms: near, far. (Whether that is said: see [`by_who_has`].)
     pub arms: [bool; 2],
+    said: bool,
+    /// Which have what it takes from then on, and which had that already: those don't
+    /// go for it.
+    pub has: [bool; 2],
+    pub had: [bool; 2],
+    /// Until when each has it: see [`by_who_has`].
+    lasts: [f64; 2],
     pub carry: Option<P>,
     /// Px between its hands.
     pub apart: Option<f64>,
@@ -200,12 +207,18 @@ impl Act {
             let p = params.get(&format!("{}{name}/{what}", super::things::GOES))?;
             (!matches!(p, Param::Text(_))).then(|| p.clone())
         };
-        let arms = match text(p, "arm") {
-            None | Some("near") => [true, false],
-            Some("far") => [false, true],
-            Some("both") => [true, true],
-            Some(s) => return Err(format!("unknown `arm` `{s}` (near | far | both)")),
+        let hands = |s: &str| match s {
+            "near" => Ok([true, false]),
+            "far" => Ok([false, true]),
+            "both" => Ok([true, true]),
+            s => Err(format!("unknown `arm` `{s}` (near | far | both)")),
         };
+        let has = hands(text(p, "arm").unwrap_or("near"))?;
+        let had = text(params, &format!("{}{name}", super::things::HAS)).map_or(Ok([false; 2]), hands)?;
+        // (The far one that has it besides goes to where the near one did, to have it
+        // alone.)
+        let stays = |side: usize| had[side] && !(side == 1 && had[0] && !has[0]);
+        let arms = std::array::from_fn(|side| has[side] && !stays(side));
         Ok(Act {
             does,
             way,
@@ -221,6 +234,10 @@ impl Act {
             arc: number(p, "arc"),
             early: number(params, super::things::BEFORE).unwrap_or(JUST).max(JUST),
             arms,
+            said: p.contains_key("arm"),
+            has,
+            had,
+            lasts: [until; 2],
             carry: pair(p, "carry"),
             apart: number(p, "apart"),
             size: number(p, "size").unwrap_or(1.0).clamp(0.0, 2.0),
@@ -251,6 +268,11 @@ impl Act {
             there: Known::default(),
             left: Known::default(),
         })
+    }
+
+    /// Whether a hand goes anywhere for it.
+    pub fn goes(&self) -> bool {
+        self.arms != [false; 2]
     }
 
     /// What messages about a thing it holds call it.
@@ -341,6 +363,71 @@ pub(super) fn in_order(acts: &mut [Act]) {
             a.at = at;
         }
         at = a.at.max(0.0);
+    }
+}
+
+/// Which hand puts something down or throws it, when that isn't said (they come one after
+/// another): the one that has it, the near one when both do. And until when each has what
+/// it takes: until the figure has that no more, or goes on with it in its other hand alone.
+pub(super) fn by_who_has(acts: &mut [Act]) {
+    // (A thing, or a point of it.)
+    let same = |a: &str, b: &str| {
+        let of = |a: &str, b: &str| {
+            a.strip_prefix(b)
+                .is_some_and(|r| r.is_empty() || r.starts_with(['.', '#']))
+        };
+        of(a, b) || of(b, a)
+    };
+    // By which of them each hand has what it has: it may take that more than once.
+    let mut has: [Vec<usize>; 2] = Default::default();
+    for k in 0..acts.len() {
+        let (before, now) = acts.split_at_mut(k);
+        let a = &mut now[0];
+        let ends = |by: &[usize], side: usize, t: f64, before: &mut [Act]| {
+            by.iter()
+                .for_each(|i| before[*i].lasts[side] = before[*i].lasts[side].min(t));
+        };
+        let there = |side: usize| has[side].last().filter(|i| a.at <= before[**i].lasts[side]);
+        let what = |side: usize| there(side).and_then(|i| before[*i].what.as_deref());
+        match a.does {
+            Does::PickUp | Does::Hold => {
+                let had = [0, 1].map(|side| {
+                    let it = a.what.as_deref().zip(what(side));
+                    a.had[side] || it.is_some_and(|(a, b)| same(a, b))
+                });
+                for side in 0..2 {
+                    match (a.has[side], had[side]) {
+                        (true, true) => has[side].iter().for_each(|i| before[*i].lasts[side] = a.until),
+                        (true, false) => has[side].clear(),
+                        (false, true) => ends(&std::mem::take(&mut has[side]), side, a.at, before),
+                        (false, false) => {}
+                    }
+                    if a.has[side] {
+                        has[side].push(k);
+                    }
+                }
+            }
+            Does::PutDown | Does::Throw => {
+                // (What that is isn't always said, by this or as it was taken.)
+                let by = (0..2).find(|s| there(*s).is_some() && (!a.said || a.arms[*s]));
+                let it = a.what.as_deref().or(by.and_then(what));
+                let had = [0, 1].map(|side| match it.zip(what(side)) {
+                    Some((it, what)) => same(it, what),
+                    None => a.what.is_none() && by == Some(side),
+                });
+                if !a.said && had == [false, true] {
+                    (a.arms, a.has) = (had, had);
+                }
+                for side in (0..2).filter(|s| had[*s] || a.arms[*s]) {
+                    let by = std::mem::take(&mut has[side]);
+                    // (It has a way back of its own.)
+                    if !a.arms[side] {
+                        ends(&by, side, a.at, before);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -547,6 +634,7 @@ impl Rig {
                 _ if a.way.is_some() => low = self.gets_low(a, t, low, body, stands),
                 // (Nothing but its hand goes there.)
                 Does::Hold | Does::Bring => {}
+                Does::PickUp if !a.goes() => {}
                 // (It has jumped back for good.)
                 Does::Startle => self.startles(a, t, body, stands),
                 Does::Throw if t > a.throwing().0 && t < a.throwing().1 => self.throws(a, t, body, stands),
@@ -790,8 +878,12 @@ impl Rig {
 
     // -- picking up, putting down, carrying ---------------------------------
 
-    /// How far it must bend for its hands to get there.
+    /// How far it must bend for its hands to get there. (Not for what it has in its
+    /// other hand: that goes along.)
     fn need(&self, a: &Act) -> Bend {
+        if a.had != [false; 2] {
+            return Bend::default();
+        }
         a.need.or(|| {
             let mut body = self.posed(a.at);
             let stands = self.stands(a.at, &body);
@@ -885,7 +977,7 @@ impl Rig {
                 }
             },
             |a: &Act| match a.does {
-                Does::PickUp => a.after.min((a.until - a.at - GRAB).max(0.0)),
+                Does::PickUp => a.after.min((a.lasts[side] - a.at - GRAB).max(0.0)),
                 Does::PutDown => 0.7 * a.after,
                 _ => 0.0,
             },
@@ -929,9 +1021,10 @@ impl Rig {
                         a.at + GRAB + back,
                         if a.posed { Spot::Free } else { Spot::Carry(a) },
                     );
-                    if a.until < next && !a.posed {
-                        go(&mut keys, a.until, Spot::Carry(a));
-                        go(&mut keys, (a.until + 0.5).min(next), Spot::Free);
+                    let until = a.lasts[side];
+                    if until < next && !a.posed {
+                        go(&mut keys, until, Spot::Carry(a));
+                        go(&mut keys, (until + 0.5).min(next), Spot::Free);
                     }
                 }
                 Does::PutDown if comes => go(&mut keys, a.at + GRAB + back, Spot::Free),
@@ -1281,11 +1374,11 @@ impl Rig {
     pub(super) fn busy(&self, side: usize, t: f64) -> f64 {
         let mut on = 0.0;
         let mut goes = |to: f64, from: f64| on += (to - on) * smooth((t - from) / 0.25);
-        for a in self.acts.iter().filter(|a| a.arms[side]) {
+        for a in self.acts.iter().filter(|a| a.has[side]) {
             match a.does {
                 Does::PickUp | Does::Hold => {
                     goes(1.0, a.at - a.before);
-                    goes(0.0, a.until);
+                    goes(0.0, a.lasts[side]);
                 }
                 Does::PutDown => goes(0.0, a.at + a.after - 0.25),
                 Does::Throw => goes(0.0, a.at),
@@ -1301,8 +1394,8 @@ impl Rig {
         for a in &self.acts {
             match a.does {
                 Does::Climb if t >= a.at - 0.1 => return true,
-                _ if !a.arms[side] || t < a.at => {}
-                Does::PickUp | Does::Hold => has = t < a.until,
+                _ if !a.has[side] || t < a.at => {}
+                Does::PickUp | Does::Hold => has = t < a.lasts[side],
                 Does::PutDown | Does::Throw => has = false,
                 _ => {}
             }

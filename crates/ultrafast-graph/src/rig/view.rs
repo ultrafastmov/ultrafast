@@ -613,7 +613,7 @@ impl Rig {
             }
         }
         if let Some(only) = hands {
-            let takes = |a: &&Act| matches!(a.does, Does::PickUp | Does::PutDown);
+            let takes = |a: &&Act| matches!(a.does, Does::PickUp | Does::PutDown) && a.goes();
             for a in self.acts.iter().filter(takes).filter(|_| sees) {
                 self.glances(a, t, &mut body);
             }

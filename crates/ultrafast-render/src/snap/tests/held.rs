@@ -2657,6 +2657,141 @@ fn taken_by(who: &str, arms: &[&str]) -> Document {
     doc
 }
 
+/// Where the palms of its near and its far hand are, how those are turned, and where
+/// what it takes is: by its grip, and by its foot.
+fn hands_and_thing(flat: &Flat, who: &str, t: f64) -> [P; 6] {
+    let [(near, by, a), (far_, far_by, b)] = match who {
+        "faces" => [
+            ("man/arm", "hand_near", [-21.0, -87.0]),
+            ("man/arm", "hand_far", [21.0, -87.0]),
+        ],
+        _ => [
+            ("man/hand", "", [40.0, -190.0]),
+            ("man/far", "hand_far", [20.0, -190.0]),
+        ],
+    };
+    let ways: Vec<String> = flat
+        .doc
+        .nodes
+        .keys()
+        .filter(|k| k.starts_with("man/figure/__slot"))
+        .cloned()
+        .collect();
+    let part = |w: &&str| !ways.iter().any(|o| o.starts_with(&format!("{w}/")));
+    let mut ways: Vec<&str> = ways.iter().map(|w| w.as_str()).filter(part).collect();
+    ways.push("bag/__held");
+    let way = shown_by(flat, "it/c", &ways, t);
+    let up = |p: P| [p[0], p[1] - 10.0];
+    [
+        lands_by(flat, near, by, a, t),
+        lands_by(flat, near, by, up(a), t),
+        lands_by(flat, far_, far_by, b, t),
+        lands_by(flat, far_, far_by, up(b), t),
+        lands_by(flat, "it/c", way, [-20.0, -10.0], t),
+        lands_by(flat, "it/c", way, [0.0, 0.0], t),
+    ]
+}
+
+/// How far each of them goes at most in a frame, and each hand turns (degrees).
+fn strides(all: &[[P; 6]]) -> (f64, f64) {
+    let way = |a: &[P; 6], i: usize| (a[i + 1][1] - a[i][1]).atan2(a[i + 1][0] - a[i][0]).to_degrees();
+    let mut most = (0.0f64, 0.0f64);
+    for w in all.windows(2) {
+        for i in 0..6 {
+            most.0 = most.0.max(far(w[0][i], w[1][i]));
+        }
+        for i in [0, 2] {
+            let by = way(&w[1], i) - way(&w[0], i);
+            most.1 = most.1.max(((by + 180.0).rem_euclid(360.0) - 180.0).abs());
+        }
+    }
+    most
+}
+
+/// Told to take what it has in that hand already, or in both, a figure moves as if it
+/// weren't.
+#[test]
+fn what_it_has_it_does_not_go_for_again() {
+    for (who, arm) in ["person", "faces"]
+        .iter()
+        .flat_map(|w| ["near", "far", "both"].map(|a| (*w, a)))
+    {
+        let (once, again) = (taken_by(who, &[arm]), taken_by(who, &[arm, arm, arm]));
+        let (once, again) = (laid(&once), laid(&again));
+        for k in 0..390 {
+            let t = k as f64 / 60.0;
+            let (a, b) = (hands_and_thing(&once, who, t), hands_and_thing(&again, who, t));
+            assert!(
+                (0..6).all(|i| far(a[i], b[i]) < 1e-9),
+                "{who} {arm} at {t}: {a:?} {b:?}"
+            );
+        }
+    }
+}
+
+/// A thing goes from one hand to the other, to both, and back: it stays with those,
+/// nothing jumps or turns over, and once it is put down both hands are where they
+/// were. (Whichever has it puts it down, and none is left in the air.)
+#[test]
+fn a_thing_goes_from_hand_to_hand() {
+    for (who, arms) in ["person", "faces"].iter().flat_map(|w| {
+        [
+            &["both"][..],
+            &["far"],
+            &["near", "both", "far", "near"],
+            &["far", "both", "near"],
+            &["far", "both"],
+            &["both", "near"],
+            &["both", "far"],
+            &["near", "both", "near"],
+        ]
+        .map(|a| (*w, a))
+    }) {
+        let doc = taken_by(who, arms);
+        let (done, came) = std::sync::mpsc::channel();
+        let looked = doc.clone();
+        std::thread::spawn(move || done.send(misses(&looked, Path::new("."))));
+        let said = came.recv_timeout(std::time::Duration::from_secs(120)).expect("no end");
+        assert!(said.is_empty(), "{who} {arms:?}: {said:?}");
+        let flat = laid(&doc);
+        let all: Vec<_> = (0..390).map(|k| hands_and_thing(&flat, who, k as f64 / 60.0)).collect();
+        let (px, turn) = strides(&all);
+        assert!(
+            px < 10.0 && turn < 12.0,
+            "{who} {arms:?}: {px} px, {turn} degrees in a frame"
+        );
+        for (k, arm) in arms.iter().enumerate() {
+            let until = if k + 1 < arms.len() { 2.0 + k as f64 } else { 5.0 };
+            let of = |t: f64| all[(t * 60.0).round() as usize];
+            for t in [1.0 + k as f64, 1.5 + k as f64, until - 0.05] {
+                let [near, _, other, _, grip, _] = of(t);
+                let has = if *arm == "far" { other } else { near };
+                assert!(
+                    far(has, grip) < 1e-6,
+                    "{who} {arms:?}: {} px off at {t}",
+                    far(has, grip)
+                );
+            }
+            // (The other one has it by a place of its own, or next to that: once it has
+            // gone over there, when it had it alone.)
+            let scale = if who == "faces" { 1.5 } else { 1.0 };
+            let over = k > 0 && arms[k - 1] == "far";
+            let [.., other, _, grip, _] = of(1.0 + k as f64 + if over { 0.6 } else { 0.2 });
+            let apart = far(other, grip) / scale;
+            assert!(
+                *arm != "both" || (20.0..41.0).contains(&apart),
+                "{who} {arms:?}: {apart} px apart"
+            );
+        }
+        let ([a, _, b, _, _, foot], last) = (all[0], all[389]);
+        assert!(
+            far(a, last[0]) < 1e-6 && far(b, last[2]) < 1e-6,
+            "{who} {arms:?}: {last:?}"
+        );
+        assert!(far(foot, last[5]) < 1e-6, "{who} {arms:?}: {last:?}");
+    }
+}
+
 /// How much a hand goes somewhere is told by when it does, for every hand: as much as
 /// it does where it gets there, and as much for the other hand on something the first
 /// holds out to its side, where that hardly comes. (Asked for with where that is,
