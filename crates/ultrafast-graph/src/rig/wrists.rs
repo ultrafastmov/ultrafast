@@ -227,11 +227,10 @@ impl Rig {
         if let Some(at) = arm.palms.get(k as u64) {
             return at;
         }
-        let (at, known) = computed::settled(|| self.palm_at(side, arm, k as f64 * STEP));
-        if known {
-            arm.palms.put(k as u64, at);
+        match computed::lasting(|| self.palm_at(side, arm, k as f64 * STEP)) {
+            (at, true) => arm.palms.put(k as u64, at),
+            (at, false) => at,
         }
-        at
     }
 
     fn palm_at(&self, side: usize, arm: &Arm, t: f64) -> [P; 3] {
@@ -290,11 +289,10 @@ impl Rig {
         if let Some(d) = arm.behind.get(k as u64) {
             return d;
         }
-        let (d, known) = computed::settled(|| self.behind_at(side, arm, k));
-        if known {
-            arm.behind.put(k as u64, d);
+        match computed::lasting(|| self.behind_at(side, arm, k)) {
+            (d, true) => arm.behind.put(k as u64, d),
+            (d, false) => d,
         }
-        d
     }
 
     fn behind_at(&self, side: usize, arm: &Arm, k: i64) -> P {
@@ -458,6 +456,7 @@ impl Rig {
 
 #[cfg(test)]
 mod tests {
+    use super::super::acts::tests::does;
     use super::super::tests::{close, spot};
     use super::*;
 
@@ -625,6 +624,34 @@ mod tests {
         let r = person(&format!(r#""wrist_near":1,{UP}"#));
         let is = told(&r, 0.6);
         assert!(is[2] < -0.2 && is[3].abs() < 0.2 && bent(&r, 0.6) > 2.0, "{is:?}");
+    }
+
+    #[test]
+    fn what_a_hand_is_told_for_nothing_isnt_kept() {
+        use crate::computed::{Motion, Shared, whole};
+        // Something that asks where somebody stands, then how for nothing, as it
+        // waits for itself, and then in earnest.
+        struct Asks(Rig, OnceLock<Arc<Shared>>);
+        impl Motion for Arc<Asks> {
+            fn at(&self, t: f64) -> Vec<f64> {
+                self.0.root_at(t);
+                assert_eq!(whole(|| (self.1.get().unwrap().at(t), self.0.at(t))), None);
+                self.0.at(t)
+            }
+        }
+        // Who sets off, its arms swinging.
+        let walks = || {
+            does(
+                r#""wrist_near":1"#,
+                r#"{"id":"hand","parent":"fore","pivot":[0,-90],"tip":[0,-80],"source":"a"},
+                {"do":"walk","from":0.5,"to":[400,0]}"#,
+            )
+        };
+        let asks = Arc::new(Asks(walks(), OnceLock::new()));
+        let all = Shared::new(asks.clone());
+        asks.1.set(all.clone()).ok();
+        assert_eq!(*all.at(1.0), walks().at(1.0));
+        assert!(bent(&walks(), 1.0).abs() > 1.0, "{}", bent(&walks(), 1.0));
     }
 
     #[test]
