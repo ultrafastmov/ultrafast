@@ -316,7 +316,8 @@ prefix-sums it into coverage. Fill rules: nonzero, even-odd.
   there too, wherever a camera over the shader puts that.
 - A layer that more than 8 transforms show at once is drawn once for all of
   them, as finely as the one that shows it biggest needs (in steps of a fifth,
-  at most four frames of texels), and sampled by each.
+  at most four frames of texels), and sampled by each. So are copies and
+  particles.
 
 ### Canvases
 

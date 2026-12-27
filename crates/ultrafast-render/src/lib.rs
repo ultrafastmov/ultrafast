@@ -678,13 +678,13 @@ struct Active {
     /// Where each group's output can be non-transparent (frame px), as the
     /// last pass that ran it found.
     bounds: Vec<ops::Rect>,
-    /// Per blur group and per vector group: the fused groups reading it, when
-    /// every reader can sample it at whatever resolution it is drawn at (fused
-    /// groups outside their loops, and blurs); None when it must have the
-    /// view's.
+    /// Per blur group and per group of a vector layer, copies or particles: the
+    /// fused groups reading it, when every reader can sample it at whatever
+    /// resolution it is drawn at (fused groups outside their loops, and blurs);
+    /// None when it must have the view's.
     low_readers: Vec<Option<Vec<usize>>>,
-    /// How finely each vector group was drawn last, and in which frame (its
-    /// motion-blur samples share that).
+    /// How finely each of these but the blurs was drawn last, and in which frame
+    /// (its motion-blur samples share that).
     fine: Vec<(u64, f64)>,
     /// Where each group drew anything when it was drawn last (frame px): it is
     /// taken to be as large whether it was kept or not, so what reads it comes
@@ -5061,7 +5061,7 @@ impl Renderer {
             let texel = match drawn_path {
                 Some(_) if fine[gi].0 == self.frame_no => px / fine[gi].1 as f32,
                 Some(rc) => {
-                    let f = self.fineness(plan, gi, rc, doc, when, need, low_readers[gi].as_deref())?;
+                    let f = self.raster_fineness(plan, gi, rc, doc, when, need, low_readers[gi].as_deref())?;
                     fine[gi] = (self.frame_no, f);
                     px / f as f32
                 }
@@ -5260,7 +5260,8 @@ impl Renderer {
                 GroupKind::Particles => {
                     let prev = raster[gi].take();
                     let sprite = inputs.first().cloned();
-                    let placed = self.encode_particles(plan, g, sprite, prev, need, doc, t, list)?;
+                    let (readers, fine) = (low_readers[gi].as_deref(), &mut fine[gi]);
+                    let placed = self.encode_particles(plan, gi, sprite, prev, need, readers, fine, doc, t, list)?;
                     content[gi] = extent(&placed);
                     raster[gi] = Some(placed);
                     report.kernels_run += 1;
@@ -6438,14 +6439,16 @@ fn live_unless(
     (live, groups)
 }
 
-/// Per blur group and per vector group, the fused groups reading it when every
-/// reader samples its inputs where it needs them (fused groups outside their
-/// loops, which read layer textures texel for texel, blurs, stacks and
-/// canvases): such a blur can stay at the reduced resolution it is computed at,
-/// such a layer be drawn finer, or coarser. Never the output.
+/// Per blur group and per group of a vector layer, copies or particles, the
+/// fused groups reading it when every reader samples its inputs where it needs
+/// them (fused groups outside their loops, which read layer textures texel for
+/// texel, blurs, stacks and canvases): such a blur can stay at the reduced
+/// resolution it is computed at, such a layer be drawn finer, or coarser. Never
+/// the output.
 fn low_readers(plan: &Plan) -> Vec<Option<Vec<usize>>> {
     let kept = |(g, group): (usize, &plan::Group)| {
-        (matches!(group.kind, GroupKind::Blur | GroupKind::Raster) && g + 1 < plan.groups.len()).then(Vec::new)
+        let any = matches!(group.kind, GroupKind::Blur | GroupKind::Raster | GroupKind::Particles);
+        (any && g + 1 < plan.groups.len()).then(Vec::new)
     };
     let mut out: Vec<Option<Vec<usize>>> = plan.groups.iter().enumerate().map(kept).collect();
     for (c, gr) in plan.groups.iter().enumerate() {

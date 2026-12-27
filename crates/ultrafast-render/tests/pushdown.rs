@@ -442,6 +442,80 @@ fn a_layer_shown_many_times_at_once_is_whole_and_sharp() {
         }
     }
 }
+
+/// Nine cameras at once over one layer of `kind`, each on its own part of it,
+/// `apart` px from the last one's: of one layer, or a layer each.
+fn looks_at(kind: &str, apart: f64, scale: f64, shared: bool) -> Value {
+    let long = 8.0 * apart + 600.0;
+    let layer = match kind {
+        "copies" => {
+            let at: Vec<f64> = (0..(long / 40.0) as usize)
+                .flat_map(|k| [40.0 * k as f64 - 280.0, 60.0])
+                .collect();
+            json!({"op": "instances", "inputs": {"source": "tuft"}, "params": {"points": at}})
+        }
+        _ => json!({"op": "particles", "params": {"seed": 4, "rate": long / 20.0, "life": [2, 2],
+            "position": [long / 2.0 - 300.0, 30], "emitter_size": [long, 40], "speed": [0, 4], "size": [20, 20]}}),
+    };
+    let mut nodes = json!({
+        "bg": {"op": "solid", "params": {"color": "#102030"}},
+        // (Of one still path all copies would be one, too.)
+        "leaf": {"op": "path", "params": {"d": "M 0 0 L -12 -30 L 12 -30 Z", "color": "#ffffff"}},
+        "stem": {"op": "path", "params": {"d": "M -8 0 L -8 -40 L 8 -40 L 8 0 Z", "color": "#f0a040"}},
+        "tuft": over("leaf", "stem"),
+    });
+    let mut under = "bg".to_string();
+    for i in 0..9 {
+        let name = if shared {
+            "field".to_string()
+        } else {
+            format!("field{i}")
+        };
+        nodes[&name] = layer.clone();
+        let y = 26.0 + 16.0 * i as f64;
+        let on = json!({"keys": [{"t": 0, "v": [150, y]}, {"t": 1, "v": [170, y]}]});
+        nodes[format!("t{i}")] = put(&name, [apart * i as f64, 40.0], on, json!(scale), 0.0);
+        nodes[format!("o{i}")] = over(&format!("t{i}"), &under);
+        under = format!("o{i}");
+    }
+    nodes["out"] = over(&under, "bg");
+    nodes
+}
+
+/// So are copies and particles, however far apart the places are that the
+/// cameras show.
+#[test]
+fn copies_shown_many_times_at_once_are_whole_and_sharp() {
+    for kind in ["copies", "particles"] {
+        for (name, apart, scale) in [
+            ("shown small, far apart", 1200.0, 0.3),
+            ("as drawn", 300.0, 1.0),
+            ("all of one place, shown big", 0.0, 2.0),
+        ] {
+            for mb in [None, Some(4)] {
+                let draw = |shared: bool| {
+                    let mut r = Renderer::new(Device::new().unwrap()).unwrap();
+                    let d = doc_with(looks_at(kind, apart, scale, shared), "out", mb);
+                    r.render_rgba8(&d, 0.5).unwrap().0
+                };
+                let (got, want) = (draw(true), draw(false));
+                let lit = |px: &[u8]| px.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>();
+                let (l, w) = (lit(&got), lit(&want));
+                assert!(w > 1.5 * 16.0 * (W * H) as f64, "{kind}, {name}: in the picture ({w})");
+                assert!(
+                    (l / w - 1.0).abs() < 0.03,
+                    "{kind}, {name}, motion blur {mb:?}: {l} and {w}"
+                );
+                let (s, w) = (sharpness(&got), sharpness(&want));
+                assert!(
+                    s > 0.85 * w,
+                    "{kind}, {name}, motion blur {mb:?}: sharpness {s}, {w} drawn each"
+                );
+            }
+        }
+    }
+}
+
 /// A figure drawn around `o` in its own space, put into the frame by the
 /// transforms over it: the picture is the same wherever `o` is.
 fn placed(o: [f64; 2], make: &dyn Fn([f64; 2]) -> Value) -> Value {
