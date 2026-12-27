@@ -15,6 +15,7 @@ use crate::Vals;
 use crate::rig::Rig;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Something computed from time, whole: many numbers at once.
@@ -111,9 +112,9 @@ struct Probe {
 }
 
 /// Whether what is being worked out is for nothing: it goes round, for one that
-/// can do nothing with that.
+/// can do nothing with that, or too often.
 pub(crate) fn is_void() -> bool {
-    PROBES.with_borrow(|p| p.last().is_some_and(|p| p.void))
+    ring::too_often() || PROBES.with_borrow(|p| p.last().is_some_and(|p| p.void))
 }
 
 /// Notes that what is being worked out waits for the `from`th of what is.
@@ -197,19 +198,26 @@ fn probed<T>(f: impl FnOnce() -> T, whole: bool) -> (T, bool) {
     let v = f();
     let round = ROUND.replace(before);
     drop(began);
-    (v, void || round.first < from)
+    (v, void || round.first < from || ring::too_often())
 }
 
 /// Works out `f`, and whether that holds for good: all it asked for is known,
 /// and none of it is being worked out already.
 pub fn lasting<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let depth = BUSY.with_borrow(Vec::len);
+    let (v, known, round) = waiting(f);
+    (v, known && round.first >= depth && !is_void())
+}
+
+/// Works out `f`, whether every number that asked for is known, and for which of the
+/// motions being worked out that waited.
+fn waiting<T>(f: impl FnOnce() -> T) -> (T, bool, Round) {
     let before = ROUND.replace(Round::NONE);
     let (v, known) = settled(f);
     let round = ROUND.get();
     // (Who asks for this is told so too.)
     ROUND.set(round.or(before));
-    (v, known && round.first >= depth && !is_void())
+    (v, known, round)
 }
 
 /// What was worked out while nothing from before counts, by which motion and
@@ -326,6 +334,8 @@ pub struct Shared {
     beside: Moments<f64>,
     /// The motions it was found to wait for itself through.
     ring: Mutex<Option<Vec<String>>>,
+    /// It took more than it may ([`ring::too_often`]).
+    long: AtomicBool,
     /// What [`Shared::holds`] was last asked, and what it said.
     held: Mutex<Option<([u64; 2], bool)>>,
 }
@@ -338,6 +348,7 @@ impl Shared {
             kept: Moments::new(),
             beside: Moments::new(),
             ring: Mutex::new(None),
+            long: AtomicBool::new(false),
             held: Mutex::new(None),
         })
     }
@@ -380,6 +391,7 @@ impl Shared {
         let mine = BUSY.with_borrow_mut(|b| {
             if b.is_empty() {
                 found::begin();
+                ring::may(self.long.load(Ordering::Relaxed));
             }
             b.push(Working {
                 of: me,
@@ -395,13 +407,20 @@ impl Shared {
         let noting = ring::Noting::of(who, gives_way);
         let mut v = Arc::new(self.motion.at(t));
         let noted = noting.done();
+        let too_often = ring::too_often();
+        if too_often {
+            self.long.store(true, Ordering::Relaxed);
+            self.waited(ring::waited);
+        }
         drop(busy);
         let guessed = GUESSES.get() != guesses;
         let round = ROUND.get().before(mine);
         ROUND.set(round.or(before));
         // (What waited for what waits for it, or isn't known yet, may come out
         // otherwise next time.)
-        let lasts = round.first >= mine && !guessed;
+        // (What was asked for is what it came to all the same: else that would be asked
+        // for again and again.)
+        let lasts = round.first >= mine && !guessed && (!too_often || mine == 0);
         let afresh = FRESH.with_borrow(Option::is_some);
         if lasts {
             match afresh {
@@ -410,7 +429,7 @@ impl Shared {
             }
             ring::knows(Ask::Known(who), || Told::Numbers(v.clone()));
         }
-        if let Some(noted) = noted.filter(|_| afresh || !lasts) {
+        if let Some(noted) = noted.filter(|_| (afresh || !lasts) && !too_often) {
             ring::remember(who, noted, &v, lasts, round, guessed);
         }
         v
@@ -460,13 +479,20 @@ impl Shared {
 
     /// Notes the ring it is in: what is being worked out since `from`.
     fn goes_round(&self, from: usize) {
+        self.waited(|| {
+            let names = BUSY.with_borrow(|b| b[from..].iter().map(|w| w.name.to_string()).collect::<Vec<_>>());
+            names.into_iter().filter(|n| !n.is_empty()).collect()
+        });
+    }
+
+    /// Notes what it waited for itself through, unless that is known.
+    fn waited(&self, names: impl FnOnce() -> Vec<String>) {
         if self.motion.gives_way() {
             return;
         }
         let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         if ring.is_none() {
-            let names = BUSY.with_borrow(|b| b[from..].iter().map(|w| w.name.to_string()).collect::<Vec<_>>());
-            *ring = Some(names.into_iter().filter(|n| !n.is_empty()).collect());
+            *ring = Some(names());
         }
     }
 

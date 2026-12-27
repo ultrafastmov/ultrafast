@@ -6,7 +6,8 @@
 //! that: worked out anew every time, it takes for ever. So while something goes
 //! round, all that a motion asks is noted with what it was told, and what came of
 //! it is remembered with that. Where it would be told the same again, the same
-//! comes of it.
+//! comes of it. (And where it is told something else every time, as each of many
+//! moments waits for all others in every order of those, that ends: see [`too_often`].)
 
 use super::{BUSY, FRESH, PROBES, Round, goes_to, working};
 use std::cell::{Cell, RefCell};
@@ -15,6 +16,11 @@ use std::sync::Arc;
 
 /// So much is remembered at most, asks and numbers, and then all forgotten.
 const MOST: usize = 1 << 20;
+
+/// So often is one motion worked out for a moment, at most, for one that is asked
+/// for: 50 times is much for a film that makes sense. And so often for one that took
+/// more before.
+const TIMES: [u32; 2] = [300, 20];
 
 /// A motion, or what tells a figure's arm where to reach, at a moment.
 pub(crate) type Who = (usize, u64);
@@ -163,6 +169,8 @@ struct Ring {
     came: HashMap<(Who, bool), Vec<Came>>,
     /// How much that is, in all.
     many: usize,
+    /// How often each was worked out.
+    times: HashMap<Who, u32>,
     /// [`LEARNT`] since when.
     since: u64,
 }
@@ -232,6 +240,10 @@ thread_local! {
     static LEARNT: Cell<u64> = const { Cell::new(0) };
     static UNDER: RefCell<Vec<Under>> = const { RefCell::new(Vec::new()) };
     static ASIDE: Cell<Option<Aside>> = const { Cell::new(None) };
+    /// How often one may be worked out ([`TIMES`]). None: one was too often.
+    static MAY: Cell<Option<u32>> = const { Cell::new(Some(TIMES[0])) };
+    /// What waited for each other then.
+    static WAITED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -289,6 +301,42 @@ pub(super) fn begin() {
 /// All is worked out.
 pub(super) fn end() {
     RING.set(None);
+    may(false);
+}
+
+/// Something sets off to be worked out. `long`: something that took too long before.
+pub(super) fn may(long: bool) {
+    MAY.set(Some(TIMES[usize::from(long)]));
+}
+
+/// Whether some motion was worked out too often. What isn't known by then is told as it
+/// is by itself, and nothing of that is kept but what was asked for at first.
+pub(super) fn too_often() -> bool {
+    MAY.get().is_none()
+}
+
+/// What waited for each other when that was so: by name, what waits for itself first.
+pub(super) fn waited() -> Vec<String> {
+    WAITED.with_borrow(Vec::clone)
+}
+
+/// Notes that `me` is worked out once more.
+fn once_more(ring: &mut Ring, me: Who) {
+    #[cfg(test)]
+    if FORGETS.get() {
+        return;
+    }
+    let times = ring.times.entry(me).or_default();
+    *times += 1;
+    if MAY.get().is_none_or(|most| *times <= most) {
+        return;
+    }
+    MAY.set(None);
+    let names = BUSY.with_borrow(|b| b.iter().map(|w| w.name.to_string()).collect::<Vec<_>>());
+    let again = |k: &usize| !names[*k].is_empty() && names[..*k].contains(&names[*k]);
+    let again: Vec<String> = (0..names.len()).filter(again).map(|k| names[k].clone()).collect();
+    let all = || names.into_iter().filter(|n| !n.is_empty()).collect();
+    WAITED.set(if again.is_empty() { all() } else { again });
 }
 
 /// Notes what was asked, and what was `told`.
@@ -392,6 +440,7 @@ impl Noting {
     pub fn of(me: Who, gives_way: bool) -> Noting {
         let note = RING.with_borrow_mut(|ring| {
             let ring = ring.as_mut()?;
+            once_more(ring, me);
             let mut note = Note::new();
             // (What it asks itself is its own affair.)
             for own in [
@@ -698,6 +747,32 @@ mod tests {
         let list: Vec<Arc<Shared>> = of.into_iter().enumerate().map(sum).collect();
         all.set(list.clone()).ok();
         (list, times)
+    }
+
+    /// Each of thirty asks for all others, at the same moment: in every order of them
+    /// that would never end. It does, says so, and is quick from then on; and who has
+    /// nothing to do with them is what it is.
+    #[test]
+    fn what_waits_for_too_many_others_ends() {
+        let ask = |k: usize| (How::Plainly, k, 0.0, 0.01);
+        let mut of: Vec<Vec<_>> = (0..30)
+            .map(|k| (0..30).filter(|o| *o != k).map(ask).collect())
+            .collect();
+        of.push(vec![(How::Plainly, 31, 0.0, 1.0)]);
+        of.push(vec![]);
+        let (all, times) = sums(of);
+        let is = all[0].at(1.0);
+        assert!(is[0].is_finite());
+        let first = times.swap(0, Ordering::Relaxed);
+        assert!((1000..MANY).contains(&first), "{first} times");
+        assert_eq!(all[0].at(1.0), is);
+        assert_eq!(times.load(Ordering::Relaxed), 0);
+        let named = all[0].ring().unwrap();
+        assert!(named.len() > 1 && named.iter().all(|n| n.starts_with('n')), "{named:?}");
+        assert!(all[0].at(2.0)[0].is_finite());
+        let then = times.swap(0, Ordering::Relaxed);
+        assert!(then * 5 < first, "{then} times, {first} before");
+        assert_eq!((all[30].at(1.0)[0], all[30].ring()), (2.0, None));
     }
 
     /// Each of forty asks the next one twice, and the last the first: worked out
