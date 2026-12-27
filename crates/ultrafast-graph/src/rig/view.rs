@@ -1199,7 +1199,7 @@ struct Comes {
     leg: f64,
     usual: f64,
     /// Own px gone at each moment of a grid.
-    gone: RwLock<Vec<f64>>,
+    gone: Further<Vec<f64>>,
 }
 
 /// Seconds between those moments, and when they begin.
@@ -1225,21 +1225,17 @@ impl Comes {
             let (a, b) = (*all.get(k)?, *all.get(k + 1)?);
             Some(a + (b - a) * (at - k as f64))
         };
-        let mut all = {
-            let kept = self.gone.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(v) = read(&kept) {
-                return v;
-            }
-            kept.clone()
-        };
+        if let Some(v) = self.gone.with(read) {
+            return v;
+        }
         // (Not held while it is worked out: what that asks for may ask. A few
         // seconds at a time.)
+        let mut all = self.gone.with(|all| Some(all.clone())).unwrap_or_default();
         let more = (k + 2).next_multiple_of(512);
         let ((_, round), known) = computed::settled(|| computed::probe(|| self.further(&mut all, more)));
         let gone = read(&all).unwrap_or(0.0);
-        let mut kept = self.gone.write().unwrap_or_else(|e| e.into_inner());
-        if known && !round && kept.len() < all.len() {
-            *kept = all;
+        if known && !round {
+            self.gone.put(all, |all| all.len() as f64);
         }
         gone
     }

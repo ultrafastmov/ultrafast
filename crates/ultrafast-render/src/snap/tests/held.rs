@@ -1638,6 +1638,92 @@ fn hands_are_where_they_are_whoever_asks_first() {
     });
 }
 
+/// Something for two hands is where it is as they take it and leave it, and so is
+/// whose they are, who bends for that: whichever moment is asked for first, and by
+/// however many threads.
+#[test]
+fn two_hands_take_a_thing_the_same_way_whoever_asks_first() {
+    let mut parts = parts();
+    // (There is a way to hold it that comes and goes.)
+    parts["sack"]["held"] = json!("cup");
+    let nodes = json!({
+        "bag": {"op": "sack", "params": {"position": [800, 750]}},
+        "table1": {"op": "table", "params": {"position": [800, 900]}},
+        "man": {"op": "person", "params": {"position": [700, 900]}, "items": [
+            {"do": "pick_up", "what": "bag", "at": 1}, {"do": "put_down", "to": "table1.top", "at": 3}]},
+        "out": {"op": "over", "inputs": ["table1", "man", "bag"]},
+    });
+    let doc = film(nodes, parts);
+    // Every number of it at a moment, of a film nobody asked yet.
+    let anew = || lay_for(None, &doc).0;
+    let at = |flat: &Flat, k: usize| {
+        let of = |params: &BTreeMap<String, Param>| {
+            let all = params.values().map(|p| p.eval(k as f64 / 20.0));
+            all.collect::<Vec<_>>()
+        };
+        let all = flat
+            .doc
+            .nodes
+            .values()
+            .map(|n| (of(&n.params), n.items.iter().map(|i| of(&i.params)).collect::<Vec<_>>()));
+        all.collect::<Vec<_>>()
+    };
+    let flat = anew();
+    let up: Vec<_> = (0..80).map(|k| at(&flat, k)).collect();
+    let flat = anew();
+    for k in (0..80).rev() {
+        assert!(at(&flat, k) == up[k], "{k}, asked from the last on");
+    }
+    for _ in 0..8 {
+        let (flat, next) = (anew(), std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    while let k @ 0..80 = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                        assert!(at(&flat, k) == up[k], "{k}, asked with others");
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// People in a row, each with a hand on the next one's and that one's on his: each
+/// waits for all others. Looking for what went wrong with that comes to an end, and
+/// says so.
+#[test]
+fn a_row_of_people_who_wait_for_each_other_is_told_so() {
+    const MANY: usize = 8;
+    let mut nodes = json!({"body": art(), "arm": art(), "hand": art()});
+    for k in 0..MANY {
+        let mut items = vec![json!({"id": "torso", "source": "body", "pivot": [0, -120]})];
+        for (side, x) in [("far", -20), ("near", 20)] {
+            items.extend([
+                json!({"id": format!("arm_{side}"), "parent": "torso", "source": "arm", "pivot": [x, -320]}),
+                json!({"id": format!("fore_{side}"), "parent": format!("arm_{side}"), "source": "arm", "pivot": [x, -260]}),
+                json!({"id": format!("hand_{side}"), "parent": format!("fore_{side}"), "source": "hand",
+                    "pivot": [x, -200], "tip": [x, -190]}),
+            ]);
+        }
+        nodes[format!("m{k}")] = json!({"op": "rig", "params": {"position": [200 + 130 * k, 900]}, "items": items});
+    }
+    let pairs = (1..MANY).flat_map(|k| {
+        let (a, b) = (format!("m{}.hand_near", k - 1), format!("m{k}.hand_far"));
+        [json!({"what": a, "to": b}), json!({"what": b, "to": a})]
+    });
+    nodes["holds"] = snap(pairs.collect());
+    nodes["out"] = json!({"op": "over", "inputs": (0..MANY).map(|k| format!("m{k}")).collect::<Vec<_>>()});
+    let mut doc = film(nodes, json!({}));
+    doc.format.duration = 0.5;
+    let (done, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(misses(&doc, Path::new("."))));
+    let said = said.recv_timeout(std::time::Duration::from_secs(120)).expect("no end");
+    assert!(
+        said.iter().any(|p| p.message.contains("wait for each other")),
+        "{said:?}"
+    );
+}
+
 #[test]
 fn a_figure_knows_what_it_wears() {
     let mut parts = parts();

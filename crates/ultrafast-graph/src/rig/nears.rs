@@ -381,7 +381,7 @@ impl Paths {
 impl Motion for Paths {
     /// How many ways, those, and when what has it low ends.
     fn at(&self, _: f64) -> Vec<f64> {
-        super::body::alone(|| {
+        crate::computed::alone(|| {
             let (ways, ends) = self.ways();
             let mut out = vec![ways.len() as f64];
             ways.iter().for_each(|w| w.write(&mut out));

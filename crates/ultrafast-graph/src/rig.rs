@@ -6,7 +6,7 @@
 //! unless it says otherwise. [`Rig::at`] gives each bone's place as a plain
 //! transform, so nothing here knows how bones are drawn.
 
-use crate::computed::{self, Motion};
+use crate::computed::{self, Ask, Further, Known, Motion, Once};
 use crate::{Item, Node, Param, used};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -183,15 +183,15 @@ impl When {
 
 /// All ways round: by the side of the hand, what turns it ([`Rounds::to`]) and
 /// when that is halfway there.
-type AllWays = HashMap<(usize, usize, u64), Ways>;
+type AllWays = HashMap<WayOf, Arc<Ways>>;
 
 /// How far round something turns a hand, and which way, as it comes to have it or
 /// lets go of it: at the half of it, and where that is needed from moment to
 /// moment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 struct Ways {
-    half: f64,
-    all: Option<Arc<Moments>>,
+    half: Known<f64>,
+    all: Known<Arc<Moments>>,
 }
 
 #[derive(Debug)]
@@ -561,7 +561,7 @@ pub struct Rig {
     /// How its arms give.
     supple: arms::Supple,
     /// Every step it takes as it travels, once it is asked.
-    steps: Arc<RwLock<Option<Arc<gait::Plan>>>>,
+    steps: Arc<Further<Arc<gait::Plan>>>,
     /// Which way round what turns a hand does that, once that is asked: which
     /// arm, by what, and when it is there by half.
     rounds: Arc<RwLock<AllWays>>,
@@ -569,7 +569,7 @@ pub struct Rig {
     /// itself, what that said last, and that once all is known.
     ways: Option<Arc<crate::computed::Shared>>,
     guess: Arc<RwLock<Option<Arc<trip::Trip>>>>,
-    trip: std::sync::OnceLock<Arc<trip::Trip>>,
+    trip: Known<Arc<trip::Trip>>,
     /// How much lower in the picture what is ahead of it is, of how far ahead:
     /// 0 seen from the side; over 0 it faces us, under 0 it has its back to us.
     slope: f64,
@@ -1692,7 +1692,11 @@ impl Rig {
         if self.goes() {
             let trip = self.trip()?;
             if let Some(plan) = trip.steps.get() {
-                return Some(plan.clone());
+                return Some(plan);
+            }
+            // (Worked out for nothing, it would be kept all the same.)
+            if computed::is_void() {
+                return None;
             }
             let gone = gait::Gone {
                 at: &|t| trip.gone(t),
@@ -1701,7 +1705,7 @@ impl Rig {
             };
             let plan = gait::Plan::new(&self.stepped(trip.gaits(), gone), t);
             // (Not held while it is worked out: what that asks for may ask.)
-            return Some(trip.steps.get_or_init(|| Arc::new(plan)).clone());
+            return Some(trip.steps.set(Arc::new(plan)));
         }
         if matches!(self.gait, Gait::None | Gait::Idle) {
             return None;
@@ -1710,13 +1714,12 @@ impl Rig {
         // says: own px.)
         let comes = self.params.get(view::COMES);
         let travel = comes.or(self.params.get("travel")).filter(|p| p.is_animated())?;
-        let known = |p: &Option<Arc<gait::Plan>>| p.as_ref().filter(|p| t <= p.until).cloned();
-        if let Some(p) = self.steps.read().ok().and_then(|p| known(&p)) {
+        if let Some(p) = self.steps.with(|p| (t <= p.until).then(|| p.clone())) {
             return Some(p);
         }
         // (A `travel` that never ends is worked out further each time. Not held
         // while it is worked out: what that asks for may ask.)
-        let was = self.steps.read().ok().and_then(|p| Some(p.as_ref()?.until));
+        let was = self.steps.with(|p| Some(p.until));
         let until = was.map_or(t, |until| 2.0 * until.max(t));
         let scale = self.params.get("scale");
         let at = |t: f64| {
@@ -1746,8 +1749,8 @@ impl Rig {
         let gaits = || self.nears_so().unwrap_or_else(|| vec![(f64::NEG_INFINITY, self.gait)]);
         let ((plan, round), known) =
             computed::settled(|| computed::probe(|| Arc::new(gait::Plan::new(&self.stepped(gaits(), gone), until))));
-        if let Some(mut kept) = self.steps.write().ok().filter(|_| known && !round) {
-            *kept = Some(plan.clone());
+        if known && !round {
+            self.steps.put(plan.clone(), |p| p.until);
         }
         Some(plan)
     }
@@ -2635,25 +2638,21 @@ impl Rig {
             ..how
         };
         let asked = |b: usize| how.only.is_none_or(|o| o[b]);
-        if late
-            && !Following::already(self)
-            && self
-                .bones
-                .iter()
-                .enumerate()
-                .any(|(b, bone)| bone.lag > 0.0 && asked(b))
-        {
-            return self.follow(t, body, how);
+        let lags = |(b, bone): (usize, &Bone)| bone.lag > 0.0 && asked(b);
+        // (What it reaches for may be drawn on it: asked where it was a
+        // moment before, it isn't late again, or that goes on for ever.)
+        let once = (late && self.bones.iter().enumerate().any(lags))
+            .then(|| Once::start(Ask::Late(self as *const Rig as usize)))
+            .flatten();
+        match once {
+            Some(_) => self.follow(t, body, how),
+            None => self.place(t, &body, how),
         }
-        self.place(t, &body, how)
     }
 
     /// The same with bones that follow late: each keeps some of where what
     /// holds it pointed, and drags behind as it is carried along.
     fn follow(&self, t: f64, mut body: Body, how: How) -> Vec<Placed> {
-        // (What it reaches for may be drawn on it: asked where it was a
-        // moment before, it isn't late again, or that goes on for ever.)
-        let _following = Following::start(self);
         let now = self.solve(t, false, how);
         let root = |t: f64| {
             let (at, s) = self.root(t);
@@ -2697,15 +2696,12 @@ impl Rig {
     /// how it was to how it is then it goes the short way (see
     /// [`Rig::before_it`]), whatever the rest of the figure does meanwhile.
     fn way(&self, arm: usize, k: usize, t: f64, (a, b): (f64, f64), when: Option<When>, how: How) -> Option<f64> {
-        let when = when.filter(|_| how.round > k)?;
+        // (Worked out for nothing, it would be kept all the same.)
+        let when = when.filter(|_| how.round > k && !computed::is_void())?;
         let side = self.parts.arms.iter().position(|a| *a == Some(arm))?;
         let key = (side, k, when.half.to_bits());
         let kept = self.rounds.read().ok().and_then(|r| r.get(&key).cloned());
-        let keep = |ways: Ways| {
-            if let Ok(mut rounds) = self.rounds.write() {
-                rounds.insert(key, ways);
-            }
-        };
+        let kept = kept.or_else(|| Some(self.rounds.write().ok()?.entry(key).or_default().clone()))?;
         let hand = self.child[self.child[arm]?]?;
         // (How far it leans for what its arms reach makes no odds, and that may
         // wait for this hand.)
@@ -2721,13 +2717,17 @@ impl Rig {
                 self.placed(*t, &self.told(*t, false), how, &mut turns);
                 turns[side]
             };
-            computed::settled(|| computed::probe(|| body::alone(|| t.iter().map(at).collect::<Vec<_>>())))
+            computed::alone(|| t.iter().map(at).collect::<Vec<_>>())
         };
-        let half = match &kept {
-            Some(ways) => ways.half,
+        let half = match kept.half.get() {
+            Some(half) => half,
             None => {
-                let ((all, round), known) = at(&[when.none, when.half, when.whole]);
-                let [none, half, whole] = all[..].try_into().ok()?;
+                // (Where this hand has a thing, the other one may wait for that,
+                // and this one for the other: asked for again as it is worked out,
+                // it isn't known.)
+                let _turning = Once::start(Ask::Way(Arc::as_ptr(&self.rounds) as usize, key))?;
+                let (all, known) = computed::settled(|| computed::whole(|| at(&[when.none, when.half, when.whole])));
+                let [none, half, whole] = all?[..].try_into().ok()?;
                 let from = if k == LAST { none.own } else { none.base };
                 let ([own, then, w], [_, to, _]) = (half.to[k]?, whole.to[k]?);
                 let there = from + self.before_it(arm, from, to) * w;
@@ -2736,11 +2736,10 @@ impl Rig {
                 let way = [short, short - std::f64::consts::TAU * short.signum()]
                     .into_iter()
                     .min_by(|x, y| off(x).total_cmp(&off(y)))?;
-                if round || !known {
-                    return (!round).then(|| as_before(a, b, way));
+                if !known {
+                    return Some(as_before(a, b, way));
                 }
-                keep(Ways { half: way, all: None });
-                way
+                kept.half.set(way)
             }
         };
         let d = as_before(a, b, half);
@@ -2749,17 +2748,12 @@ impl Rig {
         if (d - half).abs() < 2.0 {
             return Some(d);
         }
-        let all = kept.and_then(|ways| ways.all).unwrap_or_else(|| {
-            let all = Arc::new(Moments::new(when, half, |t| {
-                let ((all, _), _) = at(&[t]);
+        let all = kept.all.get().unwrap_or_else(|| {
+            kept.all.set(Arc::new(Moments::new(when, half, |t| {
+                let (all, _) = computed::probe(|| at(&[t]));
                 let [a, b, _] = all[0].to[k]?;
                 Some((a, b))
-            }));
-            keep(Ways {
-                half,
-                all: Some(all.clone()),
-            });
-            all
+            })))
         });
         Some(as_before(a, b, all.at(t)))
     }
@@ -3286,36 +3280,9 @@ impl Rig {
     }
 }
 
-thread_local! {
-    /// The figures whose late bones are being worked out.
-    static FOLLOWING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// While this is there, a figure's late bones are being worked out.
-struct Following(usize);
-
-impl Following {
-    fn start(rig: &Rig) -> Following {
-        let me = rig as *const Rig as usize;
-        FOLLOWING.with_borrow_mut(|all| all.push(me));
-        Following(me)
-    }
-
-    fn already(rig: &Rig) -> bool {
-        let me = rig as *const Rig as usize;
-        FOLLOWING.with_borrow(|all| all.contains(&me))
-    }
-}
-
-impl Drop for Following {
-    fn drop(&mut self) {
-        FOLLOWING.with_borrow_mut(|all| {
-            if let Some(i) = all.iter().rposition(|x| *x == self.0) {
-                all.remove(i);
-            }
-        });
-    }
-}
+/// A way round of a hand ([`Rig::way`]): on which side, by what, and when that
+/// is there by half.
+type WayOf = (usize, usize, u64);
 
 /// Random but always the same, 0..1.
 fn hash(a: f64, b: f64) -> f64 {

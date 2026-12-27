@@ -3,8 +3,7 @@
 //! enough.
 
 use super::*;
-use crate::computed;
-use std::cell::{Cell, RefCell};
+use crate::computed::{self, Ask, Once, same};
 
 /// What a figure is told at a moment, before its arms and legs are solved.
 #[derive(Debug, Clone)]
@@ -138,54 +137,9 @@ const BEHIND: f64 = 0.16;
 /// How much of a lean its hips take.
 const HIPS: f64 = 0.3;
 
-thread_local! {
-    /// What arms reach for that is being asked where it is, so that the body
-    /// knows how far to lean: which, when, and whether that asked where this
-    /// body is.
-    static ASKED: RefCell<Vec<(usize, f64, bool)>> = const { RefCell::new(Vec::new()) };
-    /// A figure that is put a little aside, to see what goes along with it:
-    /// whose arm reaches so, when, and how far.
-    static ASIDE: Cell<Option<(usize, f64, f64)>> = const { Cell::new(None) };
-}
-
-/// While this is there, a figure is aside.
-struct Tried(Option<(usize, f64, f64)>);
-
-impl Tried {
-    fn aside(key: usize, t: f64, by: f64) -> Tried {
-        Tried(ASIDE.replace(Some((key, t, by))))
-    }
-}
-
-impl Drop for Tried {
-    fn drop(&mut self) {
-        ASIDE.set(self.0);
-    }
-}
-
-/// Works out `f` by itself: as if nothing reached for anything yet, and nothing
-/// were tried.
-pub(super) fn alone<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(Vec<(usize, f64, bool)>, Option<(usize, f64, f64)>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            ASKED.set(std::mem::take(&mut self.0));
-            ASIDE.set(self.1);
-        }
-    }
-    let _back = Back(ASKED.take(), ASIDE.take());
-    f()
-}
-
 /// What tells numbers that are worked out from others.
 fn key(of: &std::sync::Arc<computed::Shared>) -> usize {
     std::sync::Arc::as_ptr(of) as usize
-}
-
-/// Whether two moments are one. (A moment that is taken to another clock and
-/// back may not be the same to the last bit.)
-fn same(a: f64, b: f64) -> bool {
-    (a - b).abs() < 1e-7
 }
 
 impl Parts {
@@ -539,7 +493,7 @@ impl Rig {
             let arms = self.parts.arms.iter().flatten();
             arms.filter_map(|a| self.told_by(*a)).any(|of| key(of) == k)
         };
-        match ASIDE.get() {
+        match computed::put_aside() {
             Some((k, when, by)) if same(when, t) && mine(k) => by,
             _ => 0.0,
         }
@@ -552,8 +506,7 @@ impl Rig {
             return 0.0;
         };
         let at = |by: f64| {
-            let _tried = Tried::aside(k, t, by);
-            let (v, _) = computed::probe(|| computed::afresh(&place));
+            let (v, _) = computed::aside(Some((k, t, by)), || computed::probe(|| computed::afresh(&place)));
             v.map(|to| to[0])
         };
         let goes = at(0.0).zip(at(1.0)).map_or(1.0, |(a, b)| b - a);
@@ -581,31 +534,24 @@ impl Rig {
             let (to, much) = told()?;
             return Some((self.inward(to, t), much));
         };
-        let k = key(by);
-        let asked = ASKED.with_borrow_mut(|all| {
-            let was = all.iter_mut().find(|x| x.0 == k && same(x.1, t));
-            was.map(|x| x.2 = true).is_some()
-        });
-        if asked {
-            return None;
-        }
-        ASKED.with_borrow_mut(|all| all.push((k, t, false)));
+        // (Where that is may depend on where this body is.)
+        let asked = Once::start(Ask::Reached((key(by), t.to_bits())))?;
         let along = by.beside(t, || {
             // (What is known asks for nothing, and another thread may find it
             // out meanwhile: whether it would ask is found out afresh.)
-            let (_, round) = computed::probe(|| computed::afresh(told));
-            let own = ASKED.with_borrow(|all| all.last().is_some_and(|x| x.2));
-            match (round, own) {
+            let round = computed::whole(|| computed::afresh(told)).is_none();
+            match (round, asked.again()) {
                 (true, _) => None,
                 (false, false) => Some(0.0),
                 // (While something is tried, it doesn't lean at all.)
-                (false, true) if ASIDE.get().is_some() => Some(1.0),
+                (false, true) if computed::put_aside().is_some() => Some(1.0),
                 (false, true) => Some(self.goes_along(a, t, place)),
             }
         });
-        let (got, round) = computed::probe(told);
-        ASKED.with_borrow_mut(|all| all.pop());
-        let leans = 1.0 - along.filter(|_| !round)?;
+        let got = computed::whole(told);
+        drop(asked);
+        let got = got?;
+        let leans = 1.0 - along?;
         let (to, much) = got.filter(|_| leans > 0.0)?;
         Some((self.inward(to, t), much * leans))
     }

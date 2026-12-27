@@ -2,6 +2,15 @@
 //! per moment from a few keys, and every layer it moves reads its own
 //! numbers from that. Never written in documents: expansion makes them.
 
+mod found;
+mod ring;
+
+use found::Found;
+pub(crate) use found::Further;
+pub use found::Known;
+use ring::Told;
+pub(crate) use ring::{Ask, Once, alone, aside, learnt, put_aside, same};
+
 use crate::Vals;
 use crate::rig::Rig;
 use std::cell::{Cell, RefCell};
@@ -78,44 +87,123 @@ fn working(busy: &[Working], of: *const Shared, key: u64) -> Option<usize> {
 thread_local! {
     /// The motions being worked out, outermost first.
     static BUSY: RefCell<Vec<Working>> = const { RefCell::new(Vec::new()) };
-    /// How many were when each [`probe`] began.
-    static PROBES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    /// The outermost of them that was asked again: what was worked out since
-    /// holds only for now.
-    static ROUND: Cell<usize> = const { Cell::new(NOT_ROUND) };
+    /// Who wants to know whether something goes round, outermost first.
+    static PROBES: RefCell<Vec<Probe>> = const { RefCell::new(Vec::new()) };
+    /// Those of them that were asked again: what was worked out since the
+    /// outermost of those holds only for now.
+    static ROUND: Cell<Round> = const { Cell::new(Round::NONE) };
 }
 
-const NOT_ROUND: usize = usize::MAX;
+/// See [`probe`].
+struct Probe {
+    /// How many motions were being worked out when it began.
+    from: usize,
+    /// It can do nothing with what does ([`whole`]).
+    whole: bool,
+    /// That does, or it is worked out for one of which that is known.
+    void: bool,
+}
+
+/// Whether what is being worked out is for nothing: it goes round, for one that
+/// can do nothing with that.
+pub(crate) fn is_void() -> bool {
+    PROBES.with_borrow(|p| p.last().is_some_and(|p| p.void))
+}
+
+/// Notes that what is being worked out waits for the `from`th of what is.
+fn goes_to(from: usize) {
+    ROUND.set(ROUND.get().or(Round::to(from)));
+    PROBES.with_borrow_mut(|p| {
+        if let Some(p) = p.last_mut() {
+            p.void |= p.whole && from < p.from;
+        }
+    });
+}
+
+/// Some of the motions being worked out.
+#[derive(Debug, Clone, Copy)]
+struct Round {
+    /// The outermost.
+    first: usize,
+    /// Each of them, a bit each (of the first so many).
+    all: u64,
+}
+
+impl Round {
+    const NONE: Round = Round {
+        first: usize::MAX,
+        all: 0,
+    };
+
+    fn to(k: usize) -> Round {
+        Round {
+            first: k,
+            all: ring::bit(k),
+        }
+    }
+
+    fn or(self, o: Round) -> Round {
+        Round {
+            first: self.first.min(o.first),
+            all: self.all | o.all,
+        }
+    }
+
+    /// Those of them that are before the `k`th.
+    fn before(self, k: usize) -> Round {
+        match self.first < k {
+            true => Round {
+                first: self.first,
+                all: self.all & ring::bit(k).wrapping_sub(1),
+            },
+            false => Round::NONE,
+        }
+    }
+}
 
 /// Works out `f`, and whether that came back to what is being worked out
 /// already (then it can't be had, and what it gave means nothing).
 pub fn probe<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    probed(f, false)
+}
+
+/// The same for who can do nothing with what goes round: then the rest of it
+/// isn't worked out.
+pub fn whole<T>(f: impl FnOnce() -> T) -> Option<T> {
+    if is_void() {
+        return None;
+    }
+    let (v, round) = probed(f, true);
+    (!round).then_some(v)
+}
+
+fn probed<T>(f: impl FnOnce() -> T, whole: bool) -> (T, bool) {
     struct Began;
     impl Drop for Began {
         fn drop(&mut self) {
             PROBES.with_borrow_mut(|p| p.pop());
         }
     }
-    let depth = BUSY.with_borrow(Vec::len);
-    PROBES.with_borrow_mut(|p| p.push(depth));
+    let (from, void) = (BUSY.with_borrow(Vec::len), is_void());
+    PROBES.with_borrow_mut(|p| p.push(Probe { from, whole, void }));
     let began = Began;
-    let before = ROUND.replace(NOT_ROUND);
+    let before = ROUND.replace(Round::NONE);
     let v = f();
     let round = ROUND.replace(before);
     drop(began);
-    (v, round < depth)
+    (v, void || round.first < from)
 }
 
 /// Works out `f`, and whether that holds for good: all it asked for is known,
 /// and none of it is being worked out already.
 pub fn lasting<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let depth = BUSY.with_borrow(Vec::len);
-    let before = ROUND.replace(NOT_ROUND);
+    let before = ROUND.replace(Round::NONE);
     let (v, known) = settled(f);
     let round = ROUND.get();
     // (Who asks for this is told so too.)
-    ROUND.set(round.min(before));
-    (v, known && round >= depth)
+    ROUND.set(round.or(before));
+    (v, known && round.first >= depth && !is_void())
 }
 
 /// What was worked out while nothing from before counts, by which motion and
@@ -141,6 +229,7 @@ pub fn afresh<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _ends = Ends(FRESH.replace(Some(Fresh::default())));
+    let _nothing = ring::Nothing::known();
     f()
 }
 
@@ -153,6 +242,7 @@ thread_local! {
 /// worked out from it now is not kept.
 pub fn guessed() {
     GUESSES.set(GUESSES.get() + 1);
+    ring::begin();
 }
 
 /// Works out `f`, and whether every number that asked for is known.
@@ -167,7 +257,14 @@ struct Busy;
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        BUSY.with_borrow_mut(|b| b.pop());
+        let last = BUSY.with_borrow_mut(|b| {
+            b.pop();
+            b.is_empty()
+        });
+        if last {
+            ring::end();
+            found::end();
+        }
     }
 }
 
@@ -179,34 +276,38 @@ const KEPT: usize = 192;
 const PARTS: usize = 8;
 
 /// Something about the last few moments it was asked for.
-pub(crate) struct Moments<T>([Mutex<VecDeque<(u64, T)>>; PARTS]);
+pub(crate) struct Moments<T>([Mutex<Part<T>>; PARTS]);
+
+/// By moment (the bits of its time), the last one that was found out last.
+type Part<T> = VecDeque<(u64, Found<T>)>;
 
 impl<T: Clone> Moments<T> {
     pub(crate) fn new() -> Self {
         Moments(std::array::from_fn(|_| Mutex::new(VecDeque::new())))
     }
 
-    /// The part the moment `key` (the bits of its time) is in.
-    fn part(&self, key: u64) -> std::sync::MutexGuard<'_, VecDeque<(u64, T)>> {
+    /// The part the moment `key` is in.
+    fn part(&self, key: u64) -> std::sync::MutexGuard<'_, Part<T>> {
         let k = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PARTS.ilog2());
         self.0[k as usize].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn get(&self, key: u64) -> Option<T> {
         let part = self.part(key);
-        part.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        part.iter().rev().find(|(k, _)| *k == key)?.1.told().cloned()
     }
 
-    pub(crate) fn put(&self, key: u64, v: T) {
+    /// Keeps that, unless another thread found it out first: what is kept.
+    pub(crate) fn put(&self, key: u64, v: T) -> T {
         let mut part = self.part(key);
-        // (Another may have found it out meanwhile.)
-        if part.iter().any(|(k, _)| *k == key) {
-            return;
-        }
-        if part.len() >= KEPT / PARTS {
-            part.pop_front();
-        }
-        part.push_back((key, v));
+        let is = part.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+            if part.len() >= KEPT / PARTS {
+                part.pop_front();
+            }
+            part.push_back((key, Found::new(v)));
+            part.len() - 1
+        });
+        part[is].1.mine().clone()
     }
 }
 
@@ -239,48 +340,73 @@ impl Shared {
         let t = self.motion.moment(t);
         let key = t.to_bits();
         let me = std::ptr::from_ref(self);
+        let who = (me as usize, key);
         // (No lock is held while it is worked out: that may ask other motions,
         // and those this one.)
-        if let Some(v) = self.known(key) {
+        let known = self.known(key);
+        if is_void() {
+            return known.unwrap_or_else(|| Arc::new(self.motion.rest(t)));
+        }
+        ring::asked(Ask::Known(who), || known.clone().map_or(Told::No, Told::Numbers));
+        if let Some(v) = known {
             return v;
         }
-        if let Some(from) = BUSY.with_borrow(|b| working(b, me, key)) {
-            ROUND.set(ROUND.get().min(from));
+        let gives_way = self.motion.gives_way();
+        let busy = BUSY.with_borrow(|b| working(b, me, key));
+        if busy.is_some() {
+            ring::begin();
+        }
+        ring::asked_now(match gives_way {
+            true => Ask::GivesWay(who),
+            false => Ask::Busy(who),
+        });
+        if let Some(from) = busy {
+            goes_to(from);
             // (A probe finds that out, and does without.)
-            if !PROBES.with_borrow(|p| p.iter().any(|d| *d > from)) {
+            if !PROBES.with_borrow(|p| p.iter().any(|p| p.from > from)) {
                 self.goes_round(from);
             }
             return Arc::new(self.motion.rest(t));
         }
+        if let Some(was) = ring::before(who) {
+            return was;
+        }
         let mine = BUSY.with_borrow_mut(|b| {
+            if b.is_empty() {
+                found::begin();
+            }
             b.push(Working {
                 of: me,
                 key,
                 name: self.name.clone(),
-                gives_way: self.motion.gives_way(),
+                gives_way,
             });
             b.len() - 1
         });
-        let before = ROUND.replace(NOT_ROUND);
         let busy = Busy;
         let guesses = GUESSES.get();
-        let v = Arc::new(self.motion.at(t));
+        let before = ROUND.replace(Round::NONE);
+        let noting = ring::Noting::of(who, gives_way);
+        let mut v = Arc::new(self.motion.at(t));
+        let noted = noting.done();
         drop(busy);
-        let round = ROUND.get();
-        if round < mine {
-            // It waited for what waits for it: next time it may not.
-            ROUND.set(round.min(before));
-            return v;
+        let guessed = GUESSES.get() != guesses;
+        let round = ROUND.get().before(mine);
+        ROUND.set(round.or(before));
+        // (What waited for what waits for it, or isn't known yet, may come out
+        // otherwise next time.)
+        let lasts = round.first >= mine && !guessed;
+        let afresh = FRESH.with_borrow(Option::is_some);
+        if lasts {
+            match afresh {
+                true => ring::put_afresh(Ask::Known(who), &Told::Numbers(v.clone())),
+                false => v = self.kept.put(key, v),
+            }
+            ring::knows(Ask::Known(who), || Told::Numbers(v.clone()));
         }
-        ROUND.set(before);
-        if GUESSES.get() != guesses {
-            return v;
+        if let Some(noted) = noted.filter(|_| afresh || !lasts) {
+            ring::remember(who, noted, &v, lasts, round, guessed);
         }
-        let fresh = FRESH.with_borrow_mut(|f| f.as_mut().map(|f| f.kept.insert((me as usize, key), v.clone())));
-        if fresh.is_some() {
-            return v;
-        }
-        self.kept.put(key, v.clone());
         v
     }
 
@@ -299,16 +425,29 @@ impl Shared {
         if let Some(v) = self.beside.get(key) {
             return Some(v);
         }
-        if let Some(v) = FRESH.with_borrow(|f| f.as_ref()?.beside.get(&me).copied()) {
-            return v;
+        let afresh = FRESH.with_borrow(Option::is_some);
+        if afresh {
+            let known = FRESH.with_borrow(|f| f.as_ref()?.beside.get(&me).copied());
+            ring::asked(Ask::Beside(me), || known.map_or(Told::No, Told::Beside));
+            if let Some(v) = known {
+                return v;
+            }
+        }
+        if is_void() {
+            return None;
         }
         let guesses = GUESSES.get();
         let v = work();
-        let fresh = FRESH.with_borrow_mut(|f| f.as_mut().map(|f| f.beside.insert(me, v)));
-        if let (None, Some(v)) = (fresh, v)
-            && GUESSES.get() == guesses
-        {
-            self.beside.put(key, v);
+        if is_void() {
+            return None;
+        }
+        if afresh {
+            ring::put_afresh(Ask::Beside(me), &Told::Beside(v));
+            ring::knows(Ask::Beside(me), || Told::Beside(v));
+        } else if let Some(v) = v.filter(|_| GUESSES.get() == guesses) {
+            let v = self.beside.put(key, v);
+            learnt();
+            return Some(v);
         }
         v
     }

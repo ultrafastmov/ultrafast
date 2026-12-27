@@ -9,7 +9,6 @@
 use super::acts::{Act, Does};
 use super::*;
 use crate::computed;
-use std::sync::OnceLock;
 
 /// How it goes to what it goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -259,7 +258,7 @@ pub(super) struct Trip {
     /// is all that is known.
     start: Option<P>,
     /// Every step it takes.
-    pub steps: OnceLock<Arc<gait::Plan>>,
+    pub steps: Known<Arc<gait::Plan>>,
 }
 
 /// The piece of `px` (what comes up to each of equal parts of 1) that `x` is
@@ -306,7 +305,7 @@ impl Trip {
             turns,
             ends: ends.into_iter().map(|e| (e.0 as usize, e.1)).collect(),
             start: start.first().map(|p| [p.0, p.1]),
-            steps: OnceLock::new(),
+            steps: Known::default(),
         }
     }
 
@@ -751,7 +750,7 @@ impl Ways {
 
 impl Motion for Ways {
     fn at(&self, _: f64) -> Vec<f64> {
-        super::body::alone(|| self.work())
+        crate::computed::alone(|| self.work())
     }
 
     /// (Asked for on the way to its own numbers: somebody goes to somebody who
@@ -801,7 +800,7 @@ impl Rig {
     pub(super) fn trip(&self) -> Option<Arc<Trip>> {
         let ways = self.ways.as_ref().filter(|_| self.deep.is_none())?;
         if let Some(known) = self.trip.get() {
-            return Some(known.clone());
+            return Some(known);
         }
         let ((v, round), known) = computed::settled(|| computed::probe(|| ways.at(0.0)));
         let scale = self.params.get("scale");
@@ -809,13 +808,14 @@ impl Rig {
         let last = self.guess.read().ok().and_then(|g| g.clone()).filter(|g| g.of == *v);
         let trip = last.unwrap_or_else(|| {
             let trip = Arc::new(Trip::of(&v, scale));
-            if let Ok(mut g) = self.guess.write() {
+            if let Some(mut g) = self.guess.write().ok().filter(|_| !computed::is_void()) {
                 *g = Some(trip.clone());
+                computed::learnt();
             }
             trip
         });
         if known && !round && !v.is_empty() {
-            return Some(self.trip.get_or_init(|| trip).clone());
+            return Some(self.trip.set(trip));
         }
         Some(trip)
     }

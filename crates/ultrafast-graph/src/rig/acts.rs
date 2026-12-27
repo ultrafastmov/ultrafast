@@ -9,7 +9,6 @@ use super::low::{Low, Way};
 use super::trip::{Going, Stands, Turns};
 use super::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Does {
@@ -126,10 +125,10 @@ pub(super) struct Act {
     pub going: Going,
     /// How far it must bend for it, and where what holds its arms is then
     /// (and its turn), once known.
-    pub need: OnceLock<Bend>,
-    pub there: OnceLock<(P, f64)>,
+    pub need: Known<Bend>,
+    pub there: Known<(P, f64)>,
     /// The same as its hand leaves with it.
-    pub left: OnceLock<(P, f64)>,
+    pub left: Known<(P, f64)>,
 }
 
 /// [`Does::Bring`] with a fingertip, whatever the hand holds.
@@ -248,9 +247,9 @@ impl Act {
                 turns,
                 scale: p.get("scale").cloned(),
             },
-            need: OnceLock::new(),
-            there: OnceLock::new(),
-            left: OnceLock::new(),
+            need: Known::default(),
+            there: Known::default(),
+            left: Known::default(),
         })
     }
 
@@ -788,11 +787,7 @@ impl Rig {
 
     /// How far it must bend for its hands to get there.
     fn need(&self, a: &Act) -> Bend {
-        if let Some(need) = a.need.get() {
-            return *need;
-        }
-        // (Not held while it is worked out: what that asks for may ask for it.)
-        let (need, lasts) = computed::lasting(|| {
+        a.need.or(|| {
             let mut body = self.posed(a.at);
             let stands = self.stands(a.at, &body);
             self.all_low(a.at, &mut body, &stands);
@@ -800,11 +795,7 @@ impl Rig {
             let of = |side: usize| Some(self.bend(self.parts.arms[side]?, to(side)?, &body, a.at, 0.91, true));
             let arms = (0..2).filter(|s| a.arms[*s]).filter_map(of);
             arms.fold(Bend::default(), Bend::or)
-        });
-        if lasts {
-            let _ = a.need.set(need);
-        }
-        need
+        })
     }
 
     /// Where a thing is taken or left, own px.
@@ -991,13 +982,7 @@ impl Rig {
             };
             // (Asked for as it is worked out, by a hand on what this one has:
             // that goes round once, and stops elsewhere.)
-            let there = known.get().copied().unwrap_or_else(|| {
-                let (there, lasts) = computed::lasting(|| self.holder(arm, &self.trunk(t, true).0));
-                if lasts {
-                    let _ = known.set(there);
-                }
-                there
-            });
+            let there = known.or(|| self.holder(arm, &self.trunk(t, true).0));
             let of = |p: P, (at, turn): (P, f64)| turned(sub(p, at), -turn);
             on(mid(of(place, there), of(q, now), u))
         };
