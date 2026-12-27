@@ -1683,6 +1683,56 @@ fn a_film_shows_the_pictures_its_glows_are_made_of() {
     assert_eq!(paths, 0, "layers of their own");
 }
 
+/// The second shot of a film: it cuts to a scene whose camera goes past a soft light,
+/// and has a glow. That scene is a canvas of its own for the moment of the cut, and
+/// part of the shot's: on both the light is where the camera has it at that time of
+/// the shot.
+#[test]
+fn a_soft_light_is_where_the_camera_of_its_shot_is() {
+    let mut dice = Dice(79);
+    let mut nodes = json!({});
+    // (Of several things: a picture.)
+    for (id, d) in [("beam", "M90 20h60l40 120h-60z"), ("lamp", "M200 30h50v50h-50z")] {
+        nodes[id] = json!({"op": "path", "params": {"d": d, "color": "#807050"}});
+    }
+    nodes["both"] = json!({"op": "over", "inputs": {"fg": "beam", "bg": "lamp"}});
+    nodes["light"] = json!({"op": "blur", "inputs": {"source": "both"}, "params": {"radius": 8}});
+    for scene in ["a", "b"] {
+        nodes[scene] = json!({"op": "solid", "params": {"color": "#405060"}});
+        let mut layers = vec![scene.to_string()];
+        for i in 0..40 {
+            let (x, y) = (dice.of(0.0, W as f64), dice.of(0.0, H as f64));
+            let id = format!("{scene}{i}");
+            let d = polygon(&mut dice, 5, x, y, 24.0);
+            nodes[&id] = json!({"op": "path", "params": {"d": d, "color": color(&mut dice)}});
+            layers.push(id);
+        }
+        if scene == "b" {
+            layers.insert(30, "light".into());
+        }
+        nodes[format!("{scene}_all")] = json!({"op": "over", "inputs": layers});
+    }
+    let goes = json!({"keys": [{"t": 0, "v": [0, 0], "ease": "linear"}, {"t": 1, "v": [-80, 30]}]});
+    let more = json!({
+        "placed": {"op": "transform", "inputs": {"source": "b_all"}, "params": {"position": goes, "anchor": [0, 0]}},
+        "cut": {"op": "transition", "inputs": {"a": "a_all", "b": "placed"},
+            "params": {"kind": "crossfade", "at": 0.2, "duration": 0.001}},
+        "glow": {"op": "blur", "inputs": {"source": "cut"}, "params": {"radius": 9}},
+        "shot": {"op": "blend", "params": {"mode": "add", "opacity": 0.2}, "inputs": {"fg": "glow", "bg": "cut"}},
+        "film": {"op": "sequence", "items": [
+            {"id": "a", "source": "a_all", "duration": 0.75}, {"id": "b", "source": "shot", "duration": 1.25}]},
+    });
+    nodes.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let d = doc(&nodes, "film");
+    for t in [1.0, 1.3, 1.7] {
+        let (worst, off, _) = both(&d, t, 2);
+        assert!(
+            worst <= 4 && off < 40,
+            "at {t}: worst {worst}, {off} off by more than 2"
+        );
+    }
+}
+
 /// A coast of `n` curves around (x, y).
 fn coast(d: &mut Dice, n: usize, x: f64, y: f64, size: f64) -> String {
     let mut at = |i: usize, near: f64| {

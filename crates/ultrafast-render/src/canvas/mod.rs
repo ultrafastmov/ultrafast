@@ -1058,8 +1058,15 @@ pub(crate) fn take(flat: &mut Flat, fonts: &mut geom::Fonts, base: &Path) -> Vec
         made.push(canvas);
     }
     stamped(&plan, &parts, &mut made);
-    for (id, n, clock) in plan.added {
-        match clock.and_then(|c| flat.chains.get(&c).cloned()) {
+    // (Whose clock each has is asked before any is put in: a scene that is a canvas
+    // now has none any more, and others are placed as it was.)
+    let clocks: Vec<Option<Vec<Timing>>> = plan
+        .added
+        .iter()
+        .map(|(_, _, clock)| flat.chains.get(clock.as_ref()?).cloned())
+        .collect();
+    for ((id, n, _), clock) in plan.added.into_iter().zip(clocks) {
+        match clock {
             Some(c) => flat.chains.insert(id.clone(), c),
             None => flat.chains.remove(&id),
         };

@@ -339,7 +339,8 @@ fast drawn one by one, and are.
   film's finishing looks and what lies under its lowest path, which are drawn
   once a frame anyway. A scene that something else needs as a picture (a shot,
   for its glow) is a canvas of its own, and one that shows it as well (the film)
-  shows that picture: it is drawn once. Groups may be up to 180 deep in one
+  shows that picture. Each canvas inherits the timing of the original shot
+  before any of its layers are replaced. Groups may be up to 180 deep in one
   another. Of those that are faded, masked or changed as one, and not just laid
   over what is below them, a canvas holds 31, each in the one before, and a
   picture of what is deeper.
