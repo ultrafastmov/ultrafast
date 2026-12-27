@@ -282,7 +282,7 @@
           "type": "array"
         },
         "held": {
-          "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long, and has it at its point `cup_near` when there is one, else in its hand; `cup.mug` is held as a cup, by a figure that may have `mug_near` too",
+          "description": "how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long, and has it at its point `cup_near` when there is one, else in its hand; `cup.mug` is held as a cup, by a figure that may have `mug_near` too; who has a `staff.stick` walks with it",
           "type": "string"
         },
         "inputs": {
@@ -16119,6 +16119,20 @@
                       ],
                       "description": "pick_up: where it holds it, px as drawn at rest"
                     },
+                    "covers": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a bone: the upper bone of an arm; this shows only while the elbow of that is under it. For a cloth that lies over an upper arm (a shawl, a towel on a shoulder): its art again, on a bone of its own over the forearm (the cloth's `parent` and `pivot`), so that the forearm comes out from under it. Of a figure seen from the side, while the elbow isn't ahead of its shoulder and the forearm isn't lifted past level; an end of the cloth that hangs ahead of the shoulder (its `pivot` ahead of that arm's), while the elbow comes ahead and the forearm hangs. Seen from the front or from behind, while the forearm hangs"
+                    },
                     "do": {
                       "anyOf": [
                         {
@@ -16162,6 +16176,20 @@
                         }
                       ],
                       "description": "a bone: cloth over the legs (skirt, robe, cloak), 0..1 how much it goes with them; its paths bend below the hips; a long skirt with `hang` too (.85) also falls from the knees as the figure sits"
+                    },
+                    "far_on": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a pose: the same of its far hand"
                     },
                     "from": {
                       "anyOf": [
@@ -16299,6 +16327,20 @@
                       ],
                       "description": "a bone: it turns (head) or shifts (eyes) toward `look`"
                     },
+                    "mirrored": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a bone: a place for what a hand has, seen the other way round there: a jug in the other hand of a figure that faces us, its handle to that hand too"
+                    },
                     "mouth": {
                       "anyOf": [
                         {
@@ -16312,6 +16354,20 @@
                         }
                       ],
                       "description": "a bone: it opens when the figure talks"
+                    },
+                    "near_on": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a pose: the bone its near hand is at in it (`head`: its chin is on its fist): the hand goes along with that as the figure nods, looks up or turns its head"
                     },
                     "parent": {
                       "anyOf": [

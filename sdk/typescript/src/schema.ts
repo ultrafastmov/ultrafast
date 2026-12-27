@@ -99,7 +99,7 @@ export type Color = HexColor | [number, number, number] | [number, number, numbe
 export interface Component {
   /** where it draws, around its own (0, 0): left, top, right, bottom px; a figure that walks to it stops beside that */
   bounds?: [number, number, number, number];
-  /** how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long, and has it at its point `cup_near` when there is one, else in its hand; `cup.mug` is held as a cup, by a figure that may have `mug_near` too */
+  /** how a hand has it by its `grip`, in a word (cup, pen): a figure that takes it has its setting `cup_near` (or `cup_far`) at 1 for as long, and has it at its point `cup_near` when there is one, else in its hand; `cup.mug` is held as a cup, by a figure that may have `mug_near` too; who has a `staff.stick` walks with it */
   held?: string;
   /** image input port names */
   inputs?: string[];
