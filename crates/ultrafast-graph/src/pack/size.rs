@@ -46,7 +46,7 @@ pub const MOST_IN_PART: Size = Size {
     effects: 64,
     points: 400,
     letters: 50_000,
-    values: 200_000,
+    values: 1_000_000,
     largest: u64::MAX,
     spoken: u64::MAX,
 };
@@ -744,6 +744,10 @@ mod tests {
             keys.join(",")
         ));
         assert_eq!(s.values, 3_000 * 3 + 3);
+        // A room with people in it holds many: they are only held.
+        let of = |values: u64| Size { values, ..s }.too_much();
+        assert_eq!(of(900_000), None);
+        assert!(of(1_100_000).is_some_and(|why| why.contains("1100000 numbers and letters (at most 1000000)")));
         let s = graph(r#"{"a": {"op": "solid", "params": {"x": {"expr": ["sin(t)", "cos(t) + 1"]}}}}"#);
         assert_eq!(s.values, 6 + 10);
         // In bones as well.
