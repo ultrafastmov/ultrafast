@@ -22,9 +22,17 @@ const OVER: f64 = 2.5;
 const BEYOND: f64 = 3.5;
 /// Lines this long (mm) with all they touch don't show yet; three times as long ones
 /// show all.
-const LEAST: f64 = 2.5;
+const LEAST: f64 = 4.0;
 /// How far behind all else what fills it is, mm.
 const DEEP: f64 = 200.0;
+/// How far across a pit among the fingers is, mm, to have no lines round it yet, and
+/// to have them all: a finger that is curled up has one that would look scribbled on it.
+const PIT: [f64; 2] = [17.0, 23.0];
+/// The ways it is looked across: straight on, and to both sides of that.
+const ACROSS: [[f64; 2]; 5] = [[1.0, 0.0], [0.82, 0.57], [0.82, -0.57], [0.36, 0.93], [0.36, -0.93]];
+/// Each point of a line goes between those this many before and after it, once for each,
+/// for the line to be round.
+const ROUND: [usize; 3] = [1, 2, 3];
 /// How long a line's pieces are at most, mm.
 const PIECE: f64 = 3.0;
 /// Where the thumb is among the fingers, and the palm.
@@ -158,6 +166,8 @@ struct Grid<'a> {
     wide: usize,
     high: usize,
     nearest: Vec<u8>,
+    /// How far toward us that is.
+    heights: Vec<f64>,
 }
 
 const NONE: u8 = u8::MAX;
@@ -212,7 +222,47 @@ impl<'a> Grid<'a> {
             wide,
             high,
             nearest,
+            heights,
         }
+    }
+
+    /// How far across what lies below `level` is from `q`, mm, about the way `out`: as
+    /// far as it goes on the farthest, and as far as counts where it goes on to the
+    /// hand's outline.
+    fn across(&self, q: [f64; 2], out: [f64; 2], level: f64) -> f64 {
+        let most = (PIT[1] / GRID).ceil() as usize + 1;
+        let mut far: f64 = 0.0;
+        for [c, s] in ACROSS {
+            let way = [c * out[0] - s * out[1], s * out[0] + c * out[1]];
+            let mut before = f64::NEG_INFINITY;
+            let mut long = PIT[1];
+            for k in 1..=most {
+                let [i, j] = [0, 1].map(|i| (q[i] + way[i] * k as f64 * GRID - self.from[i]) / GRID);
+                let (i, j) = (i.round(), j.round());
+                if i < 0.0 || j < 0.0 || i >= self.wide as f64 || j >= self.high as f64 {
+                    break;
+                }
+                let here = self.heights[j as usize * self.wide + i as usize];
+                if here == f64::NEG_INFINITY {
+                    break;
+                }
+                if here > level {
+                    let part = if before.is_finite() {
+                        (level - before) / (here - before)
+                    } else {
+                        0.5
+                    };
+                    long = (k as f64 - 1.0 + part.clamp(0.0, 1.0)) * GRID;
+                    break;
+                }
+                before = here;
+            }
+            far = far.max(long);
+            if far >= PIT[1] {
+                break;
+            }
+        }
+        far
     }
 
     fn at(&self, i: usize, j: usize) -> [f64; 2] {
@@ -258,11 +308,23 @@ impl<'a> Grid<'a> {
         let at = between((u0 + u1) / 2.0);
         // (How near each is, at its very edge too, and how far apart they are.)
         let apart = -b.within(at).min(0.0);
-        let over = a.top(at, 0.1) - b.top(at, 0.1 + apart);
+        let tops = [a.top(at, 0.1), b.top(at, 0.1 + apart)];
+        let over = tops[0] - tops[1];
         let (up, under) = if over >= 0.0 { (a, b) } else { (b, a) };
+        let mut clear = self.clear(up, under, over.abs(), at).min(ALL - 4.0 * apart);
+        // (Nor round what is seen of the rest between fingers that are curled up.)
+        let deep = smooth((over.abs() - OVER) / OVER);
+        if clear > -ALL && deep > 0.0 {
+            let out = up.from(up.along(at), at);
+            let long = out[0].hypot(out[1]).max(1e-6);
+            let level = tops[0].max(tops[1]) - 0.4 * over.abs();
+            let far = self.across(at, [out[0] / long, out[1] / long], level);
+            let shows = 2.0 * ALL * (far - PIT[0]) / (PIT[1] - PIT[0]) - ALL;
+            clear = clear.min(ALL + (shows - ALL) * deep);
+        }
         Some(Crossing {
             at,
-            clear: self.clear(up, under, over.abs(), at).min(ALL - 4.0 * apart),
+            clear,
             fingers: [up.finger, under.finger],
         })
     }
@@ -479,6 +541,36 @@ fn net(g: &Grid) -> Net {
 /// A point of a line, how clear that is there and how far along it.
 type Point = ([f64; 2], f64, f64);
 
+/// The same line as a hand draws it: round where its parts meet at a corner. It begins
+/// and ends where it did, and what goes round goes on doing so.
+fn rounded(line: &mut [Point]) {
+    let last = line.len() - 1;
+    let whole = last > 2 && line[0].0 == line[last].0;
+    let mut was: Vec<[f64; 2]> = line.iter().map(|p| p.0).collect();
+    let mut now = was.clone();
+    for far in ROUND.into_iter().filter(|far| *far <= last) {
+        // (Beyond an end it goes on as it came there, turned round, so the end stays.)
+        let at = |k: isize| match (k, last as isize) {
+            (k, last) if whole => was[k.rem_euclid(last) as usize],
+            (k, _) if k < 0 => [0, 1].map(|i| 2.0 * was[0][i] - was[-k as usize][i]),
+            (k, last) if k > last => [0, 1].map(|i| 2.0 * was[last as usize][i] - was[(2 * last - k) as usize][i]),
+            (k, _) => was[k as usize],
+        };
+        for (k, now) in now.iter_mut().enumerate() {
+            let [a, b, c] = [-1, 0, 1].map(|side| at(k as isize + side * far as isize));
+            *now = [0, 1].map(|i| 0.25 * (a[i] + c[i]) + 0.5 * b[i]);
+        }
+        std::mem::swap(&mut was, &mut now);
+    }
+    let mut far = 0.0;
+    for (k, p) in line.iter_mut().enumerate() {
+        if k > 0 {
+            far += (was[k][0] - was[k - 1][0]).hypot(was[k][1] - was[k - 1][1]);
+        }
+        (p.0, p.2) = (was[k], far);
+    }
+}
+
 /// What shows of them, cut into pieces.
 fn cut(net: &Net) -> Vec<[[f64; 2]; EACH / 2]> {
     // (With what it touches of the others.)
@@ -517,6 +609,7 @@ fn cut(net: &Net) -> Vec<[[f64; 2]; EACH / 2]> {
         }
         shown.extend(Some(now).filter(|l| l.len() > 1).map(|l| (l, whole(line.len() - 1))));
     }
+    shown.iter_mut().for_each(|(l, _)| rounded(l));
     let long = |l: &[Point]| l[l.len() - 1].2;
     let mut touching = vec![0.0; net.touch.len()];
     shown.iter().for_each(|(l, whole)| touching[*whole] += long(l));
