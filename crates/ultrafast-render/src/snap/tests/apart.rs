@@ -185,8 +185,13 @@ fn what_a_hand_holds_is_seen_as_who_has_it() {
     let over_him = layers(&["man", "it"]);
     let him = |it: Json| json!({"it": it, "out": layers(&["it", "cup"])});
     let faded = |keys: Json| on("opacity", "cup", json!({"opacity": {"keys": keys}}));
+    let shown = |timing: Json| json!({"man": with(served(json!({}))["man"].clone(), json!({"timing": timing})), "out": layers(&["man", "cup"])});
+    let half = json!({"op": "mix", "inputs": {"a": "wall", "b": "man"}, "params": {"t": 0.5}});
     for (why, more, held) in [
         ("over him", json!({"out": layers(&["man", "cup"])}), true),
+        ("he comes", shown(json!({"in": 0.7})), true),
+        ("he goes", shown(json!({"out": 4.2})), true),
+        ("he turns into a wall", him(half), false),
         (
             "lit",
             json!({"it": on("toon", "cup", json!({})), "out": over_him}),

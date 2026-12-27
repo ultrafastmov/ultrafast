@@ -2342,6 +2342,12 @@ fn what_a_hand_lets_go_of_is_in_it_until_that_opens() {
             [false; 2],
         ),
         (
+            "he is gone",
+            json!([line(json!({}))]),
+            json!({"him": him(json!({"timing": {"out": 3.1}}))}),
+            [true, false],
+        ),
+        (
             "both go",
             json!([line(json!({}))]),
             json!({"both": over(&["him", "it"]), "out": faded("both", json!([[3, 1], [3.1, 0]]))}),

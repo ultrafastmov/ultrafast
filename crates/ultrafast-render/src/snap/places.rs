@@ -1056,6 +1056,8 @@ impl<'a> Laid<'a> {
                 _ => return None,
             },
             "adjust" | "levels" | "lut" | "tint" | "color_matrix" | "invert" => COLORED,
+            // (A timed instance shows through its gate.)
+            "mix" if id.ends_with("/__gate") && on("b") => 0,
             "mask" | "crop" | "blur" if on("source") => room()?,
             _ => return None,
         };
