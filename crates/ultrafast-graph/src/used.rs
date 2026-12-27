@@ -23,6 +23,8 @@ pub const EDGE: &str = "edge";
 const UPRIGHT: &[&str] = &["cup", "bag", "staff", "page", "tray", "load", "head", "shield", "above"];
 /// One that goes along the fingers, not where the thumb points.
 const PEN: &str = "pen";
+/// The finer word for a staff that is a stick to walk with.
+const STICK: &str = "stick";
 /// How far down a thumb points along a tool (degrees) before the hand has it
 /// the other way round, its thumb up: a spoon that goes in a pot.
 const DOWN: f64 = 40.0;
@@ -88,6 +90,12 @@ pub fn handle_ahead(held: &str, c: &Component) -> Option<bool> {
 /// goes into it nor ends a little above it ([`slides`]).
 pub fn stands(held: &str) -> bool {
     kind(held) == "staff"
+}
+
+/// Whether that is a stick its holder walks with (`staff.stick`): it is set down
+/// and stays there as they go past, a step and a step, its hand with it.
+pub fn walks(held: &str) -> bool {
+    stands(held) && words(held).next() == Some(STICK)
 }
 
 /// Whether what is held so hangs below its hand: one longer than that is high
@@ -576,6 +584,8 @@ mod tests {
         assert!(upright("above") && upright("cup") && !upright("over") && !upright("tool"));
         // (A finer word says nothing here.)
         assert!(upright("cup.mug") && !upright("tool.cup") && !turned_for("pen.coin") && stands("staff.spear"));
+        // (But of a staff: one that is walked with.)
+        assert!(walks("staff.stick") && !walks("staff") && !walks("staff.spear") && !walks("tool.stick"));
         assert_eq!(
             places("tool.knife", "far").collect::<Vec<_>>(),
             ["knife_far", "tool_far"]

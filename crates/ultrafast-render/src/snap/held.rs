@@ -314,7 +314,7 @@ pub(super) fn hang(d: &mut Document, scene: &Scene, movers: &[Mover]) {
         // (A stick, when it says where it ends: it slips no further.)
         let hangs = |c: &&Component| {
             let has = |p: &str| c.points.contains_key(p);
-            let so = |w: &str| used::hangs(w) || used::stands(w) && has(used::END);
+            let so = |w: &str| used::hangs(w) || used::walks(w) || used::stands(w) && has(used::END);
             has(FOOT) && c.held.as_deref().is_some_and(so)
         };
         if part.filter(hangs).is_none() {
@@ -345,7 +345,7 @@ pub(super) fn hang(d: &mut Document, scene: &Scene, movers: &[Mover]) {
         let Some(rig) = scene.rig(g, &id) else { continue };
         if let Some(n) = nodes_mut(d, scene.graphs[g].component.as_deref()).get_mut(&id) {
             let of = Shared::new(h);
-            let long = Param::Computed(Computed { of, from: 0, len: 3 });
+            let long = Param::Computed(Computed { of, from: 0, len: 4 });
             n.params.insert(format!("{HANGS}{}", rig.name(top)), long);
         }
     }

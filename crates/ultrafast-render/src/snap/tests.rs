@@ -3040,6 +3040,62 @@ fn an_arm_that_holds_something_does_not_swing_as_it_walks() {
     assert!(free > 10.0 && held < 1.0, "{free} {held}");
 }
 
+/// A stick its holder walks with is set down with the foot of the other side and
+/// stays there as long as that does, off the ground in between; it leans over its
+/// foot, its hand on it by its grip. Any other staff goes along upright.
+#[test]
+fn a_walking_stick_is_set_down_and_passed() {
+    let dot = json!({"op": "shape", "params": {"size": [4, 4]}});
+    for (side, hand, held, on) in [
+        (1.0, "near", "staff.stick", true),
+        (-1.0, "near", "staff.stick", true),
+        (1.0, "far", "staff.stick", true),
+        (1.0, "near", "staff", false),
+    ] {
+        let walks = json!({"params": {"flip": side < 0.0, "gait": "walk", "position": [900.0 - 400.0 * side, 800],
+            "travel": {"keys": [[0, 0, "linear"], [6, 900.0 * side]]}}});
+        let man = with(person(json!([0, 800]), json!([])), walks);
+        let stick = json!({"output": "c", "nodes": {"c": art()}, "held": held,
+            "points": {"grip": {"at": [0, -205], "angle": -90}, "foot": [0, 0], "top": [0, -270]}});
+        let nodes = json!({"dot": dot, "stick": {"op": "stick"}, "man": man, "out": {"op": "over", "inputs": ["man", "stick"]},
+            "holds": snap(json!([{"what": "stick.grip", "to": format!("man#hand_{hand}")}]))});
+        let f = laid(&film(nodes, json!({"stick": stick})));
+        let other = if hand == "near" { "far" } else { "near" };
+        let at = |y: f64, t: f64| lands(&f, "stick/c", [0.0, y], t);
+        let sole = |t: f64| lands_by(&f, "dot", &format!("man/shin_{other}"), [0.0, 0.0], t);
+        let palm = |t: f64| lands_by(&f, "dot", &format!("man/hand_{hand}"), [0.0, -176.0], t);
+        let (mut still, mut leans, mut up) = (0, [0.0f64; 2], 0.0f64);
+        for k in 120..300 {
+            let (t, next) = (k as f64 / 60.0, (k + 1) as f64 / 60.0);
+            assert!(
+                far(at(-205.0, t), palm(t)) < 3.0 || !on,
+                "{held} at {t}: {:?} {:?}",
+                at(-205.0, t),
+                palm(t)
+            );
+            let leant = side * (at(-240.0, t)[0] - at(0.0, t)[0]) / 240.0;
+            leans = [leans[0].min(leant), leans[1].max(leant)];
+            up = up.max(800.0 - at(0.0, t)[1]);
+            if far(sole(t), sole(next)) < 0.01 {
+                still += 1;
+                if on {
+                    assert!(
+                        far(at(0.0, t), at(0.0, next)) < 0.2 && (at(0.0, t)[1] - 800.0).abs() < 0.2,
+                        "{t}"
+                    );
+                }
+            }
+        }
+        assert!(still > 80, "{still}");
+        if on {
+            assert!(leans[0] < -0.08 && leans[1] > 0.12, "{leans:?}");
+            assert!((4.0..14.0).contains(&up), "{up}");
+        } else {
+            assert!(leans[0].abs().max(leans[1].abs()) < 1e-6 && up < 0.01, "{leans:?} {up}");
+        }
+    }
+}
+
 /// What looks wrong with a walk is said, of the node written.
 #[test]
 fn a_walk_that_looks_wrong_is_said() {

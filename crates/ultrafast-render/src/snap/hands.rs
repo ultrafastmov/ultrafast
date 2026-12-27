@@ -212,6 +212,8 @@ struct Has {
     turns: bool,
     /// It puts it down: that is upright again then.
     puts: bool,
+    /// Its holder walks with it.
+    walks: bool,
     /// As much as the film says from moment to moment that it has it, by its
     /// figure's setting for that.
     said: Option<Spot>,
@@ -309,6 +311,8 @@ struct Upright {
     brings: Vec<Brought>,
     tilt: Option<Param>,
     own: Vec<Timing>,
+    /// Whose hand it is, and of which arm (1: the far one).
+    of: (Arc<Rig>, usize),
 }
 
 impl Upright {
@@ -417,7 +421,12 @@ impl Motion for Upright {
         let tilt = leans(&self.tilt, t);
         for h in &self.has {
             let w = self.much(h, t);
-            turn += w * (h.turn + if h.always { tilt } else { 0.0 });
+            let leans = if h.walks {
+                self.of.0.leans_with(self.of.1, t)
+            } else {
+                0.0
+            };
+            turn += w * (h.turn + leans + if h.always { tilt } else { 0.0 });
             all += w;
             much = f64::max(much, w);
         }
@@ -677,6 +686,7 @@ impl Hands {
                 always: used::upright(&word),
                 turns: used::turned_for(&word),
                 puts: next.next().is_some(),
+                walks: used::walks(&word),
             })
         };
         let mut all: Vec<Brought> = Vec::new();
@@ -881,6 +891,7 @@ impl Hands {
                 brings: all,
                 tilt,
                 own,
+                of: (rig.clone(), side),
             }),
             from: 0,
             len: 2,

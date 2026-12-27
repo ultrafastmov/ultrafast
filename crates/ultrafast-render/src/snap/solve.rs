@@ -107,6 +107,8 @@ pub(crate) struct Held {
     pub end: Option<Point>,
     /// It stands on the ground, or is above it: a staff.
     pub stands: bool,
+    /// And who has it walks with it: a stick.
+    pub walks: bool,
     /// What the hand takes it with, when it is had elsewhere on that arm (a
     /// shield, not in the palm): from there it goes to its place, and back to be
     /// left.
@@ -174,6 +176,7 @@ impl Held {
             foot: None,
             end: None,
             stands: false,
+            walks: false,
             palm: None,
             side: 0.0,
             mirrored: Known::default(),
@@ -800,7 +803,8 @@ impl Solved {
         if fy <= y || long < 1e-9 {
             return m;
         }
-        let up = -used::slips(-fy, fy - y, long) * (1.0 - brought) / (fy - y).max(0.35 * long);
+        let off = self.strides(i, when).map_or(0.0, |[_, up]| up);
+        let up = -used::slips(-fy - off, fy - y, long) * (1.0 - brought) / (fy - y).max(0.35 * long);
         // (Not out of the hand: that goes down with its end.)
         let up = self.beyond(i, when).map_or(up, |far| up.max(-far));
         let ([a, b], [ox, oy]) = (apply(figure, [-(fx - x) * up, -(fy - y) * up]), apply(figure, [0.0; 2]));
@@ -848,7 +852,8 @@ impl Solved {
             let kept = kept.zip(h.by.angle).and_then(|((tips, much), by)| {
                 let figure = self.figure(i, when)?;
                 let side = if about { -1.0 } else { 1.0 };
-                let (to, from) = (upright(own, by) + side * tips.at(when.t), way(own, by));
+                let tips = tips.at(when.t) + self.leans_over(i, when, figure);
+                let (to, from) = (upright(own, by) + side * tips, way(own, by));
                 let s = match h.hold.size {
                     true => h.fit().unwrap_or(1.0),
                     false => self.size(i, when) / figure.det().abs().sqrt().max(1e-9),
@@ -892,12 +897,36 @@ impl Solved {
         Affine::scale(s, s)
     }
 
+    /// How far ahead of the hand of hold `i` the foot of a stick is that its holder
+    /// walks with, and how far off the ground, px of its figure ([`Rig::strides`]).
+    fn strides(&self, i: usize, when: When) -> Option<[f64; 2]> {
+        let h = &self.holds[i];
+        let Some(Step::Bone { rig, bone, chain }) = h.to.steps.last().filter(|_| h.walks) else {
+            return None;
+        };
+        let far = rig.limb(*bone).is_some_and(|arm| rig.is_far(arm));
+        let brought = h.tips.as_ref().map_or(0.0, |tips| tips.there(when.t));
+        let of = rig.strides(usize::from(far), local(chain, when.t))?;
+        Some(of.map(|v| v * (1.0 - brought)))
+    }
+
+    /// Degrees such a stick leans in that hand, in `figure`: over its foot.
+    fn leans_over(&self, i: usize, when: When, figure: Affine) -> f64 {
+        // (Where its hand is is asked only for one of those.)
+        let of = || {
+            let [x, up] = self.strides(i, when)?;
+            let high = -apply(figure.inverse()?, self.spot(i, when))[1] - up;
+            (high > x.abs()).then(|| -x.atan2(high).to_degrees())
+        };
+        of().unwrap_or(0.0)
+    }
+
     /// How far below the hand of `arm` (its figure's graph and node, and its
     /// top bone) what that has by its grip ends, in the px the figure is drawn
     /// in, by the hold nearest to the moment `film`; of a stick that ends just
-    /// above the hand, how long it is below it, too, and above it. And how far
-    /// off that hold is, seconds.
-    fn hangs(&self, arm: &(usize, NodeId, usize), film: f64) -> Option<(f64, [f64; 3])> {
+    /// above the hand, how long it is below it, too, and above it, and whether its
+    /// holder walks with it (1). And how far off that hold is, seconds.
+    fn hangs(&self, arm: &(usize, NodeId, usize), film: f64) -> Option<(f64, [f64; 4])> {
         let t = local(&self.list, film);
         let off = |s: &Span| (s.from - t).max(t - s.until).max(0.0);
         let mine = |i: &usize| {
@@ -940,9 +969,10 @@ impl Solved {
         let all = match h.stands {
             true => {
                 let long = s * below[0].hypot(below[1]);
-                [down, long, self.beyond(i, when)? * long]
+                let beyond = self.beyond(i, when).or(h.walks.then_some(0.0))?;
+                [down, long, beyond * long, f64::from(u8::from(h.walks))]
             }
-            false => [down.max(0.0), 0.0, 0.0],
+            false => [down.max(0.0), 0.0, 0.0, 0.0],
         };
         Some((off(span), all))
     }
@@ -1453,7 +1483,7 @@ impl Motion for Turned {
     }
 
     fn rest(&self, _: f64) -> Vec<f64> {
-        vec![0.0; 3]
+        vec![0.0; 4]
     }
 }
 
@@ -1472,11 +1502,11 @@ impl Motion for Hangs {
         let film = film_time(&self.chain, t);
         let all = self.things.iter().filter_map(|c| c.known()?.hangs(&self.arm, film));
         let near = all.min_by(|a, b| a.0.total_cmp(&b.0));
-        near.map_or([0.0; 3], |n| n.1).to_vec()
+        near.map_or([0.0; 4], |n| n.1).to_vec()
     }
 
     fn rest(&self, _: f64) -> Vec<f64> {
-        vec![0.0; 3]
+        vec![0.0; 4]
     }
 }
 

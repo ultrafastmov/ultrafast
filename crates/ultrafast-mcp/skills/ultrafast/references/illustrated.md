@@ -192,6 +192,9 @@ second hand, and `mouth`, `lip`, `tip` and `foot` are what goes somewhere.
   had so by a handle at its side (`cup.handle`) has that to the hand, whichever
   side it is drawn at. Of who faces us the bone of the hand on the right says
   `"mirrored": true`: its handle is to that hand, too.
+  `staff.stick` is a stick to walk with: seen from the side, who walks sets it
+  down with the foot of the other side and goes past it, the hand with it. Any
+  other `staff` is carried along upright.
   `has_near` and `has_far` are 1 while that hand has anything, whatever its word.
 - A thing is told, too, by settings it has: `in_hand` is 1 while a hand has it (a
   bucket's handle goes up), `turned_by` the degrees that turns it (what a jug

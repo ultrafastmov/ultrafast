@@ -21,6 +21,12 @@ const DANGLES: [f64; 3] = [0.35, 3.6, 2.9];
 const KNEE: f64 = 0.2;
 /// The same of an ankle whose foot lies on its top, or its side.
 const FOOT: f64 = 0.19;
+/// How much of the way the foot of a stick goes as somebody walks with it its
+/// hand goes with that, and how far off the ground it is swung ahead, and
+/// carried by who runs (of how tall they are).
+const HAND_GOES: f64 = 0.45;
+const STICK_UP: f64 = 0.03;
+const CARRIED_UP: f64 = 0.05;
 
 /// Of a leg's length: how far its hips are from what it sits on, where its
 /// art doesn't say.
@@ -655,7 +661,10 @@ impl Rig {
         for (side, arm) in self.parts.arms.iter().enumerate() {
             let has = self.hangs[side].as_ref().and_then(|p| p.eval(t));
             match (arm, has.as_deref()) {
-                (Some(arm), Some([down, long, beyond])) if *long > 0.0 => {
+                (Some(arm), Some([_, long, _, walks])) if *long > 0.0 && *walks > 0.0 => {
+                    self.sets_down(side, *arm, *long, t, body);
+                }
+                (Some(arm), Some([down, long, beyond, _])) if *long > 0.0 => {
                     self.lowered(side, *arm, [*down, *long, *beyond], t, body);
                 }
                 (Some(arm), Some([long, ..])) if *long > 0.0 => self.lifted(side, *arm, *long, t, body),
@@ -701,6 +710,59 @@ impl Rig {
         if by > 0.0 {
             self.rests_at(arm, [hand[0], hand[1] + by], free, body);
         }
+    }
+
+    /// How it walks with a stick in the hand of that side: how far ahead of its
+    /// hand the foot of that is, and how far off the ground (own px). It goes
+    /// with the foot of the other side: it is set down with that, stays there
+    /// as the body goes past, and is lifted and swung ahead with it. Its hand
+    /// goes some of the way.
+    pub fn strides(&self, side: usize, t: f64) -> Option<[f64; 2]> {
+        let [x, up] = self.steps_with(side, t)?;
+        Some([(1.0 - HAND_GOES) * x, up])
+    }
+
+    /// Degrees that stick leans, about: over its foot, from a hand at the height of
+    /// its waist.
+    pub fn leans_with(&self, side: usize, t: f64) -> f64 {
+        let x = self.strides(side, t).map_or(0.0, |[x, _]| x);
+        -x.atan2(0.55 * self.tall()).to_degrees()
+    }
+
+    /// The same of how far that foot is ahead of where it is as it stands.
+    fn steps_with(&self, side: usize, t: f64) -> Option<[f64; 2]> {
+        if self.slope != 0.0 || self.is_deep() || self.legs > 2 {
+            return None;
+        }
+        let other = if side == 0 { Leg::Far } else { Leg::Near };
+        let leg = (self.parts.legs.iter()).position(|b| self.bones[*b].leg == Some(other))?;
+        let plan = self.plan(t)?;
+        let foot = plan.foot(leg, t, self.went(t, &plan));
+        // (Who runs carries it.)
+        let walks = plan.by(t, |g| if g == Gait::Walk { 1.0 } else { 0.0 });
+        let runs = plan.by(t, |g| if g == Gait::Run { 1.0 } else { 0.0 }) * smooth(plan.vigor(t) / 0.3);
+        let up = self.tall() * (STICK_UP * foot.arc * walks + CARRIED_UP * runs);
+        Some([foot.x * walks, up])
+    }
+
+    /// A stick it walks with is in its hand where that has it by its grip, or a
+    /// little over its elbow, and takes the hand along as it is set down and
+    /// swung ahead ([`Rig::strides`]).
+    fn sets_down(&self, side: usize, arm: usize, long: f64, t: f64, body: &mut Body) {
+        let low = self.low(t);
+        let Some((hand, free)) = self.at_rest(side, arm, &low, t, body) else {
+            return;
+        };
+        let [x, up] = self.steps_with(side, t).unwrap_or_default();
+        let ground = self.under_its_hands(&low);
+        let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
+        let high = long.min(ground - shoulder[1] - 0.4 * self.parts.arm).max(0.0);
+        let aside = (1.0 - HAND_GOES) * x;
+        let to = [
+            hand[0] + HAND_GOES * x,
+            ground - up - (high * high - aside * aside).max(0.0).sqrt(),
+        ];
+        self.rests_at(arm, to, free * (1.0 - smooth(low.down / 0.3)), body);
     }
 
     fn lifted(&self, side: usize, arm: usize, long: f64, t: f64, body: &mut Body) {
