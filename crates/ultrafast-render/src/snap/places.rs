@@ -660,6 +660,12 @@ impl Step {
     }
 }
 
+/// Whether what is on the last of `steps` is seen the other way round there: it
+/// is a place of a figure that says so.
+pub(crate) fn mirrors(steps: &[Step]) -> bool {
+    matches!(steps.last(), Some(Step::Bone { rig, bone, .. }) if rig.mirrors(*bone))
+}
+
 /// Every step of `steps` (outermost first) as one.
 pub(crate) fn product(steps: &[Step], fmt: &Format, when: When) -> Affine {
     steps.iter().fold(Affine::IDENTITY, |m, s| m.mul(s.affine(fmt, when)))

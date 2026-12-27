@@ -1909,6 +1909,82 @@ fn a_thing_stays_the_way_round_it_is_whoever_has_it() {
     }
 }
 
+/// Of somebody who faces us the one hand has a jug's handle at its one side, the
+/// other one at its other, the jug toward the middle: the place for that says so. It
+/// stands so until it is taken, is upright and leans as the figure says, is brought
+/// by its rim, and turns round from hand to hand.
+#[test]
+fn the_other_hand_of_one_who_faces_us_has_a_jug_the_other_way_round() {
+    let mut parts = parts();
+    parts["jug"] = json!({"output": "c", "nodes": {"c": art()}, "held": "cup.handle", "bounds": [-20, -76, 20, 0],
+        "points": {"grip": {"at": [-22, -12], "angle": -90}, "foot": [0, 0], "rim": [0, -76], "mouth": [-12, -76]}});
+    let mut faces = faces();
+    for (side, x) in [("near", -21), ("far", 21)] {
+        let items = faces["nodes"]["figure"]["items"].as_array_mut().unwrap();
+        items.push(
+            json!({"id": format!("handle_{side}"), "parent": format!("hand_{side}"), "pivot": [x, -90], "angle": -90,
+            "mirrored": side == "far"}),
+        );
+        items.retain(|i| i["id"] != "in_near");
+        faces["points"][format!("handle_{side}")] =
+            json!({"on": format!("figure#handle_{side}"), "at": [x, -90], "angle": -90});
+    }
+    let items = faces["nodes"]["figure"]["items"].as_array_mut().unwrap();
+    items.push(json!({"id": "in_near", "slot": "handle_near", "source": "$holds"}));
+    items.push(json!({"id": "in_far", "slot": "handle_far"}));
+    parts["faces"] = faces;
+    // (Its hand has it all the while, or passes it on.)
+    let brings = json!({"do": "bring", "to": "mouth", "at": 2, "until": 2.6, "arm": "far"});
+    let passes = json!({"do": "pick_up", "what": "put", "at": 5, "arm": "near"});
+    for (left, passed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let then = if passed { &passes } else { &brings };
+        let doc = film(
+            json!({
+                "it": {"op": "jug"},
+                "put": {"op": "transform", "inputs": {"source": "it"},
+                    "params": {"anchor": [0, 0], "position": [900, 800]}},
+                "a": {"op": "faces", "params": {"position": [900, 900], "flip": left,
+                    "tilt_far": {"keys": [[3.2, 0], [3.4, if passed { 0 } else { 20 }]]}},
+                    "items": [{"do": "pick_up", "what": "put", "at": 1, "arm": "far"}, then]},
+                "out": {"op": "over", "inputs": ["a", "put"]},
+            }),
+            parts.clone(),
+        );
+        let said = misses(&doc, Path::new("."));
+        assert!(said.is_empty(), "{left}: {said:?}");
+        let flat = laid(&doc);
+        let slots = ["a/figure/__slot14", "a/figure/__slot15", "put/__held"];
+        let at = |p: P, t: f64| lands_by(&flat, "it/c", shown_by(&flat, "it/c", &slots, t), p, t);
+        // (To the right of the picture, or to its left when the figure is turned round.)
+        let side = if left { -1.0 } else { 1.0 };
+        let last = if passed { ("near", -1.0) } else { ("far", 1.0) };
+        for (t, (arm, out)) in [(0.2, ("", 1.0)), (1.6, ("far", 1.0)), (3.0, ("far", 1.0)), (6.0, last)] {
+            let [grip, foot] = [[-22.0, -12.0], [0.0, 0.0]].map(|p| at(p, t));
+            if passed || t < 3.2 {
+                let there = [grip[0] - foot[0], grip[1] - foot[1]];
+                assert!(
+                    far(there, [side * out * 22.0, -12.0]) < 0.01,
+                    "{left} at {t}: {there:?}"
+                );
+            }
+            if !arm.is_empty() {
+                let palm = lands_by(&flat, "a/arm", &format!("a/figure/hand_{arm}"), [out * 21.0, -90.0], t);
+                assert!(far(palm, grip) < 1e-6, "{left} at {t}: {palm:?} {grip:?}");
+            }
+        }
+        if !passed {
+            let lips = lands(&flat, "a/skull", [0.0, -165.0], 2.3);
+            let rim = at([0.0, -76.0], 2.3);
+            assert!(far(rim, lips) < 0.5, "{left}: {rim:?} {lips:?}");
+            // (It leans as the figure is drawn, whichever hand has it: 20 degrees clockwise.)
+            let [top, foot] = [[0.0, -76.0], [0.0, 0.0]].map(|p| at(p, 4.0));
+            let lean = (top[0] - foot[0]).atan2(foot[1] - top[1]).to_degrees();
+            assert!((lean - side * 20.0).abs() < 0.01, "{left}: {lean}");
+        }
+        same_whoever_asks(&doc);
+    }
+}
+
 /// People in a row, each with a hand on the next one's and that one's on his: each
 /// waits for all others. Looking for what went wrong with that comes to an end, and
 /// says so.

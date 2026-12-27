@@ -428,6 +428,8 @@ struct Bone {
     /// A stick, its tip its foot: that goes in no ground, and stands on it
     /// when it ends near it.
     stands: bool,
+    /// What a hand has on it is seen the other way round.
+    mirrored: bool,
     turn: Option<Param>,
     long: Option<Param>,
     shift: Option<Param>,
@@ -467,6 +469,7 @@ impl Bone {
             shows: None,
             again: false,
             stands: false,
+            mirrored: false,
             turn: None,
             long: None,
             shift: None,
@@ -659,7 +662,7 @@ fn pair(params: &BTreeMap<String, Param>, k: &str) -> Option<P> {
 /// What an item says besides which bone it is and the angles of a pose.
 const BONE_KEYS: &[&str] = &[
     "parent", "pivot", "tip", "angle", "bend", "leg", "arm", "toe", "drape", "hang", "swing", "lag", "looks", "blink",
-    "mouth", "breath", "raised", "shows", "stands",
+    "mouth", "breath", "raised", "shows", "stands", "mirrored",
 ];
 /// The key of an item that is a place for what the figure has: the points (or
 /// bones) that things are on, in words.
@@ -897,6 +900,7 @@ impl Rig {
                 shows,
                 again: false,
                 stands: on(p, "stands").unwrap_or(false),
+                mirrored: on(p, "mirrored").unwrap_or(false),
                 turn: of("turn_"),
                 long: of(LONG),
                 shift: of("move_"),
@@ -1575,6 +1579,12 @@ impl Rig {
     /// the front or from behind: 1 right, -1 left.
     pub fn arm_out(&self, side: usize) -> Option<f64> {
         self.deep.as_ref().and(self.parts.arms[side]).map(|arm| self.out(arm))
+    }
+
+    /// Whether what a hand has on bone `b` is seen the other way round: a jug's
+    /// handle is to the other hand of somebody who faces us, too.
+    pub fn mirrors(&self, b: usize) -> bool {
+        self.bones[b].mirrored
     }
 
     /// Whether `b` is the top of its far arm.

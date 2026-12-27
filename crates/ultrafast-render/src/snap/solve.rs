@@ -646,9 +646,11 @@ impl Solved {
         self.holds.iter().position(|h| h.eases)
     }
 
-    /// Whether hold `i` by itself has it seen mirrored: as who or what has it is.
+    /// Whether hold `i` by itself has it seen mirrored: as who or what has it is, or
+    /// the other way round on a place that says so.
     fn mirrors(&self, i: usize, when: When) -> bool {
-        self.turns(i) && self.figure(i, when).unwrap_or_else(|| self.onto(i, when)).det() < 0.0
+        let mirrored = || self.figure(i, when).unwrap_or_else(|| self.onto(i, when)).det() < 0.0;
+        self.turns(i) && mirrored() != places::mirrors(&self.holds[i].to.steps)
     }
 
     /// Whether it stands until the first hand `k` takes it. (What is stuck by
@@ -826,18 +828,20 @@ impl Solved {
             };
             // As if it were drawn on it: turned, and mirrored, with it.
             let onto = self.onto(i, when);
+            let across = places::mirrors(&h.to.steps);
             // (Kept upright: as the figure is, not as its hand is. What isn't is
             // so where the hand brings it, however far a wrist turns.)
             let much = |tips: &Tips| if h.upright { 1.0 } else { tips.there(when.t) };
             let kept = h.tips.as_ref().map(|tips| (tips, much(tips))).filter(|k| k.1 > 0.0);
             let kept = kept.zip(h.by.angle).and_then(|((tips, much), by)| {
                 let figure = self.figure(i, when)?;
-                let (to, from) = ((upright(own, by) + tips.at(when.t)).to_radians(), way(own, by));
+                let side = if across { -1.0 } else { 1.0 };
+                let (to, from) = (upright(own, by) + side * tips.at(when.t), way(own, by));
                 let s = match h.hold.size {
                     true => h.fit().unwrap_or(1.0),
                     false => self.size(i, when) / figure.det().abs().sqrt().max(1e-9),
                 };
-                let on_it = turns(figure).mul(Affine::rotate(to - from));
+                let on_it = (turns(figure).mul(Affine::scale(side, 1.0))).mul(Affine::rotate(to.to_radians() - from));
                 Some((on_it.mul(Affine::scale(s, s)), much))
             });
             if let Some((stands, 1.0..)) = kept {
@@ -861,7 +865,7 @@ impl Solved {
                 let on_it = turns(onto).mul(Affine::rotate(to + extra - from));
                 return there(on_it.mul(Affine::scale(fit, fit)));
             }
-            let flip = if onto.det() < 0.0 { -1.0 } else { 1.0 };
+            let flip = if (onto.det() < 0.0) != across { -1.0 } else { 1.0 };
             let (to, from) = match h.to.angle.zip(h.by.angle) {
                 Some((to, by)) => (way(onto, to), way(own, by)),
                 None => (way(onto, 0.0), 0.0),

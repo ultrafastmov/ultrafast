@@ -16299,6 +16299,20 @@
                       ],
                       "description": "a bone: it turns (head) or shifts (eyes) toward `look`"
                     },
+                    "mirrored": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "$ref": "#/$defs/animated"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ],
+                      "description": "a bone: a place for what a hand has, seen the other way round there: a jug in the other hand of a figure that faces us, its handle to that hand too"
+                    },
                     "mouth": {
                       "anyOf": [
                         {

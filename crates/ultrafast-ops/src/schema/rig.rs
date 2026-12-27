@@ -280,6 +280,12 @@ pub(super) const OPS: &[OpSchema] = &[
                 "a bone: a stick or a staff in a hand, its `tip` its foot: where that would go into the ground (its owner sits down), it slides up through the hand and stands there",
             ),
             (
+                "mirrored",
+                "bool",
+                "false",
+                "a bone: a place for what a hand has, seen the other way round there: a jug in the other hand of a figure that faces us, its handle to that hand too",
+            ),
+            (
                 "pose",
                 "text",
                 "",
