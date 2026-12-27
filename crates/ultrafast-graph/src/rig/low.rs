@@ -604,6 +604,30 @@ impl Rig {
         Some((mid(to, at, down), much + (1.0 - much) * down))
     }
 
+    /// 0..1, how much the way of a hand goes into the ground: down there, and lower
+    /// than it begins and ends. `from`: its shoulder; `way`: where it is, 0..1 of
+    /// the way.
+    pub(super) fn digs(&self, from: P, way: impl Fn(f64) -> P, t: f64) -> f64 {
+        let low = self.low(t);
+        let hips = add(self.parts.hip, low.by);
+        let down = |p: P| match low.lies == 0.0 {
+            true => p[1],
+            false => add(hips, turned(sub(p, hips), -low.lies))[1],
+        };
+        let long = self.parts.arm.max(1e-9);
+        let ground = low.ground - 0.1 * long;
+        // (Who only bends down is up again by when its hand would be that low.)
+        let lower = smooth(low.by[1] / (0.3 * self.parts.leg.max(1e-9)));
+        if lower == 0.0 || down(from) + 1.5 * long < ground {
+            return 0.0;
+        }
+        let ends = [0.0, 1.0].map(|w| down(way(w)));
+        let lowest = (1..8)
+            .map(|k| down(way(f64::from(k) / 8.0)))
+            .fold(f64::NEG_INFINITY, f64::max);
+        lower * smooth((lowest - ends[0].max(ends[1]).max(ground)) / (0.3 * long))
+    }
+
     /// Where the hand of an arm is, as that is posed: before anything brings
     /// it somewhere.
     pub(super) fn hangs_at(&self, arm: usize, body: &Body, t: f64) -> Option<P> {
@@ -1244,6 +1268,83 @@ mod tests {
         close(near(&busy, 3.0), near(&plain, 3.0), 1.0);
     }
 
+    /// Whoever is low takes things from the ground by them and puts them there: their
+    /// hands go there and home over the ground, neither fast nor with elbows that leap,
+    /// and one with nothing to do stays where it rests. So it is with an arm that is
+    /// posed to hold what it takes or puts down, too, as that begins or ends while its
+    /// hand is on its way.
+    #[test]
+    fn hands_of_who_is_low_go_over_the_ground() {
+        let chair = r#""do":"sit","to":[-48,-50]"#;
+        let low = LOW.into_iter().filter(|act| !act.contains("lie")).chain([chair]);
+        let does_what = |act| ["pick_up", "put_down"].map(|what| (act, what));
+        let places = [35, 65, 95].into_iter().flat_map(|x| [[x, 0], [x, -30]]);
+        let all: Vec<_> = low.flat_map(does_what).collect();
+        for ([x, y], (act, what)) in places.flat_map(|p| all.iter().map(move |a| (p, *a))) {
+            // How far an elbow, a hand (px) and a forearm (degrees) go at most from one
+            // picture to the next. (The free hand of who sits on the ground slides along a
+            // leg as it leans over that.)
+            let slides = act.contains("floor") || act.contains("heels");
+            let most = if slides { [9.5, 11.5, 12.0] } else { [5.5, 5.2, 9.0] };
+            for holds in [false, true] {
+                let (from, to, was, is) = match what {
+                    "pick_up" => (1.35, 1.65, 0, 1),
+                    _ => (2.35, 2.65, 1, 0),
+                };
+                let turns = |deg: i32| format!(r#"{{"keys":[[{from},{}],[{to},{}]]}}"#, deg * was, deg * is);
+                let posed = match holds {
+                    true => format!(r#","turn_arm":{},"turn_fore":{}"#, turns(-20), turns(-70)),
+                    false => String::new(),
+                };
+                let r = does(
+                    &format!(r#""stretch":1.15,"rise":1,"elbows":"loose"{posed}"#),
+                    &format!(r#"{{{act}}},{{"do":"{what}","at":2,"to":[{x},{y}]}}"#),
+                );
+                let arms = [["arm", "fore"], ["arm_f", "fore_f"]].map(|a| a.map(|id| r.bone(id).unwrap()));
+                // (Where an elbow and a hand are from their shoulder, how low that hand
+                // is, how its forearm is turned, and how long that is drawn.)
+                let seen = |t: f64| {
+                    let all = r.at(t);
+                    arms.map(|arm| {
+                        let [upper, fore] = arm.map(|k| &all[ROOT + PER_BONE * k..][..PER_BONE]);
+                        let elbow = [fore[0] - upper[0], fore[1] - upper[1]];
+                        let hand = add(elbow, turned([0.0, 30.0 * fore[4]], fore[2].to_radians()));
+                        (elbow, hand, upper[1] + hand[1], fore[2].to_radians(), fore[4])
+                    })
+                };
+                // (Bent down as far as it goes, how it holds a thing has its hand a little
+                // in the ground.)
+                let deep = if holds { 8.0 } else { 5.0 };
+                let mut was = seen(1.0);
+                for k in 61..240 {
+                    let t = f64::from(k) / 60.0;
+                    let now = seen(t);
+                    for (a, b) in was.iter().zip(&now) {
+                        let [elbow, hand] = [length(sub(a.0, b.0)), length(sub(a.1, b.1))];
+                        let turns = toward(a.3, b.3).abs().to_degrees() * a.4.min(b.4).min(1.0);
+                        assert!(
+                            elbow < most[0] && hand < most[1] && turns < most[2] && b.2 < deep,
+                            "{act} {what} {x},{y} {holds} at {t}: elbow {elbow}, hand {hand}, {turns} deg, low {}",
+                            b.2
+                        );
+                    }
+                    was = now;
+                }
+            }
+        }
+    }
+
+    /// Who only bends down is up again by when its hand would be in the ground.
+    #[test]
+    fn a_way_through_the_ground_counts_for_who_is_low() {
+        let takes = r#"{"do":"pick_up","at":2,"to":[60,0]}"#;
+        let ways = [0.0, 40.0].map(|deep| move |w: f64| [40.0 + 20.0 * w, deep * (FRAC_PI_2 * 2.0 * w).sin()]);
+        for (first, digs) in [("", 0.0), (r#"{"do":"squat"},"#, 1.0), (r#"{"do":"kneel"},"#, 1.0)] {
+            let r = does("", &format!("{first}{takes}"));
+            assert_eq!(ways.map(|way| r.digs([20.0, -50.0], way, 2.0)), [0.0, digs], "{first}");
+        }
+    }
+
     #[test]
     fn a_stick_slides_up_through_the_hand_of_who_sits_down() {
         let stick = |more: &str| {
@@ -1276,6 +1377,28 @@ mod tests {
             let elbow = |id: &str| spot(&r, id, [0.0, -120.0], 1.0)[0] - spot(&r, "arm", [0.0, -150.0], 1.0)[0];
             let (near, far) = (elbow("fore"), elbow("fore_f"));
             assert!(far > 0.0 && far > near, "{how}: {near} {far}");
+        }
+        // Nor as it leans over for something: that hand slides along its leg.
+        for act in [
+            r#""do":"sit","to":[-48,-50]"#,
+            r#""do":"sit","how":"heels""#,
+            r#""do":"sit","how":"out""#,
+        ] {
+            let r = does(
+                r#""stretch":1.15,"rise":1,"elbows":"loose""#,
+                &format!(r#"{{{act}}},{{"do":"put_down","at":2,"to":[65,0]}}"#),
+            );
+            // (How far it is behind the line from its hips to its shoulder.)
+            let behind = |t: f64| {
+                let parts = [("hips", -100.0), ("arm_f", -150.0), ("fore_f", -120.0)];
+                let [hips, shoulder, elbow] = parts.map(|(id, y)| spot(&r, id, [0.0, y], t));
+                let (back, arm) = (sub(shoulder, hips), sub(elbow, shoulder));
+                (arm[0] * back[1] - arm[1] * back[0]) / length(back)
+            };
+            let most = (60..180)
+                .map(|k| behind(f64::from(k) / 60.0))
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(most < behind(1.0) + 1.0, "{act}: {} {most}", behind(1.0));
         }
     }
 

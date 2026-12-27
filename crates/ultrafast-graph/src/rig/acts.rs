@@ -754,9 +754,9 @@ impl Rig {
         }
     }
 
-    /// The place on a leg where an arm rests with an easy bend: on the thigh,
-    /// or when that is too near, on the knee or the shin.
-    fn rest(&self, side: usize, arm: usize, body: &Body, stands: &[Option<Stand>]) -> Option<P> {
+    /// The upper side of the leg an arm rests on: along its thigh (0..1) and its
+    /// shin (1..2).
+    fn along_a_leg(&self, side: usize, body: &Body, stands: &[Option<Stand>]) -> Option<impl Fn(f64) -> P + use<>> {
         // (Near arm, near leg.)
         let legs = &self.parts.legs;
         let leg = *legs.iter().rev().nth(side).or(legs.first())?;
@@ -770,8 +770,7 @@ impl Rig {
         let way = |a: f64| [a.cos(), a.sin()];
         let knee = add(hip, [way(upper)[0] * thigh, way(upper)[1] * thigh]);
         let over = 0.8 * self.rump().min(super::low::RUMP * self.parts.leg);
-        // Along the leg, 0..1 the thigh, 1..2 the shin, on its upper side.
-        let on = |s: f64| {
+        Some(move |s: f64| {
             let turn = smooth((s - 0.85) / 0.3);
             let a = upper + toward(upper, lower) * turn;
             let p = match s < 1.0 {
@@ -782,7 +781,13 @@ impl Rig {
                 ),
             };
             [p[0] + a.sin() * over, p[1] - a.cos() * over]
-        };
+        })
+    }
+
+    /// The place on a leg where an arm rests with an easy bend, as
+    /// [`Self::along_a_leg`] has it: on the thigh, or when that is too near, on the
+    /// knee or the shin.
+    fn easy_on_a_leg(&self, side: usize, arm: usize, body: &Body, on: impl Fn(f64) -> P) -> f64 {
         let shoulder = self.joint(arm, body, 0.0, [0.0; 2]).0;
         // (The far one is straighter: its elbow would stand out behind its
         // back.)
@@ -803,7 +808,7 @@ impl Rig {
             sum += w * s;
             all += w;
         }
-        Some(on(sum / all))
+        sum / all
     }
 
     /// Hands with nothing to do rest on its legs as it sits, or stoops low,
@@ -817,14 +822,40 @@ impl Rig {
         }
         // (Bent down so far that its legs are at its chest, they hang.)
         let folded = smooth((body.tipped.to_degrees() - 48.0) / 24.0);
+        // (Who squats and leans over its legs for something has its shoulders over its
+        // knees: a hand stays where it is on a leg without that, and comes back there.
+        // That of who sits slides along: its elbow would stand out behind its back.)
+        let squats = low.rests * (1.0 - low.sits) * (1.0 - low.kneels);
+        let calm = (squats > 0.0 && bent != Bend::default()).then(|| {
+            let mut calm = self.posed(t);
+            self.all_low(t, &mut calm, stands);
+            for (end, stand) in calm.ends.iter_mut().zip(stands) {
+                if let (Some(end), Some(stand)) = (end, stand) {
+                    end.to = mid(stand.to, end.to, end.much);
+                }
+            }
+            (calm, squats * smooth(bent.much() / 0.1))
+        });
         for (side, arm) in self.parts.arms.iter().enumerate() {
             let Some(arm) = *arm else { continue };
-            let on = (sits > 0.0).then(|| self.rest(side, arm, body, stands)).flatten();
+            let on = (sits > 0.0).then(|| {
+                let on = self.along_a_leg(side, body, stands)?;
+                let mut s = self.easy_on_a_leg(side, arm, body, &on);
+                if let Some((calm, much)) = &calm {
+                    let was = self.easy_on_a_leg(side, arm, calm, self.along_a_leg(side, calm, stands)?);
+                    s += (was - s) * much;
+                }
+                Some(on(s))
+            });
+            let on = on.flatten();
             let on = on.map(|on| {
                 let [x, y] = self.joint(arm, body, 0.0, [0.0; 2]).0;
                 let (long, ground) = (self.parts.arm, low.ground);
                 let hangs = [x + 0.12 * long, (y + 0.94 * long).min(ground - 0.1 * long).max(y)];
-                mid(on, hangs, folded.max(self.fetches(side, t) * (1.0 - low.rests)))
+                // (Nor does it rest behind its shoulder.)
+                let behind = smooth(((x - on[0]) / long.max(1e-9) - 0.05) / 0.3) * smooth(bent.much() / 0.1);
+                let hung = folded.max(self.fetches(side, t) * (1.0 - low.rests));
+                mid(on, hangs, hung.max(behind))
             });
             let sat = on.map(|to| (self.armrest(side, arm, to, body, t), sits));
             let lies = self.lies_with(side, arm, body, &low, t);
@@ -837,8 +868,16 @@ impl Rig {
             };
             // (One it is posed to do something with keeps doing that. How it
             // stands is a pose too as it sits, not as it lies.)
-            let [stands, lying] = [true, false].map(|stands| self.arm_posed(arm, t, stands));
-            let posed = stands + (lying - stands) * down;
+            let posed = |t: f64| {
+                let [stands, lying] = [true, false].map(|stands| self.arm_posed(arm, t, stands));
+                stands + (lying - stands) * down
+            };
+            // (That changes while its hand is where it takes or leaves something:
+            // it goes there from where it was, and home to where it will be.)
+            let posed = match self.posed_at(side, t) {
+                Some((was, is, much)) => posed(was) + (posed(is) - posed(was)) * much,
+                None => posed(t),
+            };
             let free = (1.0 - body.aims[arm].map_or(0.0, |a| a.much)) * (1.0 - posed);
             let Some((to, much)) = self.off_the_ground(arm, on, body, &low, t) else {
                 continue;
@@ -1032,6 +1071,26 @@ impl Rig {
             }
         }
         keys
+    }
+
+    /// When how an arm is posed counts, as its hand takes or leaves something at
+    /// `t`: until that is there as it was before it went, and from then on as it will
+    /// be once it is back; and how much of that by now.
+    fn posed_at(&self, side: usize, t: f64) -> Option<(f64, f64, f64)> {
+        let keys = self.spots(side);
+        let k = keys.iter().rposition(|k| k.0 <= t)?;
+        let there = |k: usize| keys.get(k).is_some_and(|k| matches!(k.1, Spot::At(_)));
+        let free = |k: Option<usize>| Some(keys.get(k?)?).filter(|k| matches!(k.1, Spot::Free)).map(|k| k.0);
+        match (there(k), there(k + 1)) {
+            (false, true) => free(Some(k)).map(|t| (t, t, 0.0)),
+            (true, false) => free(Some(k + 1)).map(|t| (t, t, 1.0)),
+            (true, true) => {
+                let much = smooth((t - keys[k].0) / (keys[k + 1].0 - keys[k].0).max(1e-9));
+                let [was, is] = [k.checked_sub(1), Some(k + 2)].map(|k| free(k).unwrap_or(t));
+                Some((was, is, much))
+            }
+            (false, false) => None,
+        }
     }
 
     /// When a hand goes to where something has it, or comes from there, that does

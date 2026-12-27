@@ -1087,6 +1087,7 @@ impl Rig {
             looks: [upper_looks, lower_looks],
             ends: [u, l],
             hand: 1.0,
+            other: 0.0,
         }
     }
 

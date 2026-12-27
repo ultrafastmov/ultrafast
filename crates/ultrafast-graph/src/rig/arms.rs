@@ -70,6 +70,9 @@ pub(super) struct Bent {
     pub ends: [P; 2],
     /// How long its hand is drawn.
     pub hand: f64,
+    /// 0..1, how much it is folded that has its elbow on the other side: it counts as
+    /// one that bends as it usually does from some of that on.
+    pub other: f64,
 }
 
 /// The second bone of an arm.
@@ -218,6 +221,7 @@ impl Supple {
                 looks: [1.0; 2],
                 ends: [upper, whole],
                 hand: 1.0,
+                other: 0.0,
             };
         }
         // Where the elbow is, along the way there and beside it: turned round
@@ -231,7 +235,9 @@ impl Supple {
         let (mut way, mut top, mut bottom) = (way, way + beside.atan2(along), way + (-beside).atan2(past));
         let (mut a, mut b) = (along.hypot(beside), past.hypot(beside));
         // (A folded arm bends as it usually does, its hand before or behind.)
-        let side = if folds > 0.3 { -bend.signum() * down } else { side };
+        let usual = -bend.signum() * down;
+        let other = smooth(folds / 0.3) * smooth(-side * usual);
+        let side = if folds > 0.3 { usual } else { side };
         if folds > 0.0 {
             let on = |way: f64, long: f64| [way.cos() * long, way.sin() * long];
             let ahead = smooth((d[0] / (long[0] + long[1]) - AHEAD.0) / (AHEAD.1 - AHEAD.0));
@@ -268,6 +274,7 @@ impl Supple {
             looks: [upper_looks, lower_looks],
             ends: [upper, whole],
             hand,
+            other,
         }
     }
 
@@ -293,6 +300,7 @@ impl Supple {
 
 #[cfg(test)]
 mod tests {
+    use super::super::acts::tests::jumps;
     use super::super::tests::{rig, spot};
     use super::*;
 
@@ -317,6 +325,26 @@ mod tests {
                     let r = rig(&format!(r#"{more},"elbow_near":{side}"#));
                     assert!(off(&r, to) < 0.6, "{deg} {far} {side}: {}", off(&r, to));
                 }
+            }
+        }
+    }
+
+    /// The elbow of a hand that is behind is on the other side of the way there. As that
+    /// hand comes to its shoulder, brought only some of the way, its arm folds as it
+    /// usually does without a leap.
+    #[test]
+    fn an_arm_folds_from_behind_without_a_leap() {
+        for (elbows, mix) in [("free", 0.5), ("free", 0.8), ("loose", 0.3), ("loose", 0.8)] {
+            for deg in (150..=210).step_by(15) {
+                let a = f64::from(deg).to_radians();
+                let at = |far: f64| format!("[{},{}]", far * a.cos(), -150.0 + far * a.sin());
+                let r = rig(&format!(
+                    r#""stretch":1.15,"rise":1,"elbows":"{elbows}","lean":0,"reach_mix_arm":{mix},
+                    "reach_arm":{{"keys":[[0,{}],[1,{}]]}}"#,
+                    at(56.0),
+                    at(6.0)
+                ));
+                assert_eq!(jumps(&r, 0.0, 1.0), Vec::new(), "{elbows} {mix} {deg}");
             }
         }
     }

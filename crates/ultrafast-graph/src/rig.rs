@@ -3147,6 +3147,7 @@ impl Rig {
                     looks: [1.0; 2],
                     ends: [u, l],
                     hand: 1.0,
+                    other: 0.0,
                 }
             };
             let brought = |does: bool| {
@@ -3219,6 +3220,7 @@ impl Rig {
                     looks: long,
                     ends: [u, l],
                     hand,
+                    other,
                 } = there;
                 if let Some(b) = self.child[low].filter(|_| self.supple.loose) {
                     looks[b] += (hand - looks[b]) * w;
@@ -3232,41 +3234,52 @@ impl Rig {
                 let straight = match (side.is_some(), self.deep.is_some()) {
                     (true, false) => {
                         let back = 1.0 - smooth((toward(behind, way - angle(u)).abs() - 1.0) / 0.5);
-                        1.0 - smooth((long[0].min(long[1]) - 0.3 - 0.35 * back) / 0.3)
+                        1.0 - (1.0 - other) * smooth((long[0].min(long[1]) - 0.3 - 0.35 * back) / 0.3)
                     }
                     (true, true) => 1.0,
                     (false, _) => 0.0,
                 };
                 let (was, along) = joints(&out[b], &said[low], short[low] * looks[low]);
                 let turn = out[b].turn;
-                if straight < 1.0 {
+                // (How far its joints turn on all of the way there, and how long both
+                // bones are before it: so it goes there unless that is straight.)
+                let (long_was, looked) = (out[b].scale[1] / looks[b], [looks[b], looks[low]]);
+                let mut joined: Option<(f64, f64, Said)> = None;
+                // (Counted on from what brought it before, taken straight or not.)
+                let swings = (arm && self.deep.is_none()).then(|| {
+                    let was = *swing.get_or_insert_with(|| shoulder(turn, behind));
+                    let (was, now) = match round.filter(|_| slot == 2) {
+                        // Counted on round with the throw, not from `behind`.
+                        Some((k, upper)) => {
+                            let a = upper + body.tipped + 0.75 * PI + angle(u);
+                            let was = a + toward(a, was);
+                            let to = swing_to(way - angle(u), top - way, behind) + TAU * k;
+                            (was, was + (to - was) * w)
+                        }
+                        None => (was, swung(was, way - angle(u), top - way, w, behind)),
+                    };
+                    swing = Some(now);
+                    now - was
+                });
+                if straight < 1.0 || swings.is_some() {
                     let as_much = |was: f64, now: f64| was + (now - was) * w;
                     out[b].scale[1] *= as_much(looks[b], long[0]) / looks[b];
                     (looks[b], looks[low]) = (as_much(looks[b], long[0]), as_much(looks[low], long[1]));
                     // (A point on the joint is brought by the upper bone alone:
                     // the lower one keeps its bend.)
                     let lower = length(l) > 1e-6;
-                    if arm {
-                        let was = *swing.get_or_insert_with(|| shoulder(out[b].turn, behind));
-                        let (was, now) = match round.filter(|_| slot == 2) {
-                            // Counted on round with the throw, not from `behind`.
-                            Some((k, upper)) => {
-                                let a = upper + body.tipped + 0.75 * PI + angle(u);
-                                let was = a + toward(a, was);
-                                let to = swing_to(way - angle(u), top - way, behind) + TAU * k;
-                                (was, was + (to - was) * w)
-                            }
-                            None => (was, swung(was, way - angle(u), top - way, w, behind)),
-                        };
-                        out[b].turn += now - was;
-                        swing = Some(now);
-                        if slot == 2 {
-                            lined = now - was;
-                        }
-                        let side = bend.signum() * FRAC_PI_2 * past;
-                        let fold = side + toward(side, bottom - top);
+                    if let Some(swings) = swings {
+                        out[b].turn += swings;
+                        let usual = bend.signum() * FRAC_PI_2 * past;
+                        let fold = usual + toward(usual, bottom - top);
                         if lower {
-                            said[low].folds[slot] = Some((fold - toward(angle(u), angle(l)), w));
+                            let fold = fold - toward(angle(u), angle(l));
+                            joined = side.map(|_| (swings / w.max(1e-9), fold, said[low]));
+                            said[low].folds[slot] = Some((fold, w));
+                        }
+                        if slot == 2 {
+                            lined = swings;
+                            said[low].carried(lined);
                         }
                     } else {
                         out[b].turn = mixed(out[b].turn, top - angle(u), w);
@@ -3275,10 +3288,31 @@ impl Rig {
                         }
                     }
                 }
+                let bends = add(at, turned(u, top - angle(u)));
+                let goes = [bends, add(bends, drawn(ends[1], short[low] * long[1], there.fore()))];
+                let (is, _) = joints(&out[b], &said[low], short[low] * looks[low]);
+                // (Nor does an arm swing through the ground on its way.)
+                let straight = match joined {
+                    Some((swings, fold, before)) => {
+                        let end = |w: f64| {
+                            let as_much = |k: usize| looked[k] + (long[k] - looked[k]) * w;
+                            let is = Placed {
+                                turn: turn + swings * w,
+                                scale: [1.0, long_was * as_much(0)],
+                                ..out[b]
+                            };
+                            let mut of: Said = before;
+                            of.folds[slot] = Some((fold, w));
+                            if slot == 2 {
+                                of.carried(swings * w);
+                            }
+                            joints(&is, &of, short[low] * as_much(1)).0[1]
+                        };
+                        1.0 - (1.0 - straight) * (1.0 - self.digs(at, end, t))
+                    }
+                    None => straight,
+                };
                 if straight > 0.0 {
-                    let bends = add(at, turned(u, top - angle(u)));
-                    let goes = [bends, add(bends, drawn(ends[1], short[low] * long[1], there.fore()))];
-                    let (is, _) = joints(&out[b], &said[low], short[low] * looks[low]);
                     let [bends, ends_at] = std::array::from_fn(|k| {
                         let there = body::mid(was[k], goes[k], w);
                         body::mid(is[k], there, straight)
@@ -3290,9 +3324,20 @@ impl Rig {
                     (out[b].at, out[b].turn, out[b].scale[1]) = (add(at, aside), is, upper);
                     let (long, fore, aside) = view::look_aside(ends[1], sub(ends_at, bends), all);
                     (looks[b], looks[low]) = (upper / short[b], long / short[low]);
-                    (said[low].held[slot], said[low].folds) = (Some((fore, 1.0)), [None; 3]);
                     said[low].aside = aside;
-                    swing = None;
+                    // (Seen from the side it goes on by its joints from there, each as
+                    // much further as it is.)
+                    if let Some(swings) = swings {
+                        let further = toward(turn + swings, is);
+                        swing = swing.map(|a| a + further);
+                        if slot == 2 {
+                            lined += further;
+                            said[low].carried(further);
+                        }
+                        said[low].off[slot] = toward(self.goes_on(low, is, body, &said[low]), fore);
+                    } else {
+                        (said[low].held[slot], said[low].folds) = (Some((fore, 1.0)), [None; 3]);
+                    }
                     // (A forearm that points to us is turned any way as we see
                     // it: its hand goes from how it was to how it is there.)
                     if let (Some(hand), Some(side), true) = (self.child[low], side, self.deep.is_some()) {
@@ -3307,9 +3352,6 @@ impl Rig {
                         let way = self.way(b, slot, t, (from, to), when, how);
                         let d = way.unwrap_or_else(|| self.before_it(b, from, to));
                         said[hand].base = Some(from + d * w);
-                    }
-                    if slot == 2 && straight < 1.0 {
-                        lined = toward(turn, out[b].turn);
                     }
                 }
             };
@@ -3359,12 +3401,8 @@ impl Rig {
             }
             // An arm that is pointed keeps the bend it is pointed with at the
             // elbow and wrist, however far what it reaches with a line turns it.
-            if arm && lined != 0.0 {
-                for k in [Some(low), self.child[low]].into_iter().flatten() {
-                    if let Some((a, _)) = said[k].held[0].as_mut() {
-                        *a += lined;
-                    }
-                }
+            if let Some(hand) = self.child[low].filter(|_| arm && lined != 0.0) {
+                said[hand].carried(lined);
             }
         }
         out
@@ -3387,9 +3425,12 @@ impl Rig {
         for (a, w) in said.held.into_iter().flatten() {
             facing = mixed(facing, a, w);
         }
-        for (a, w) in said.folds.into_iter().flatten() {
-            let own = toward(base, facing);
-            facing = base + own + (a - own) * w;
+        for (fold, off) in said.folds.into_iter().zip(said.off) {
+            if let Some((a, w)) = fold {
+                let own = toward(base, facing);
+                facing = base + own + (a - own) * w;
+            }
+            facing += off;
         }
         facing
     }
@@ -3471,6 +3512,8 @@ struct Said {
     held: [Option<(f64, f64)>; 3],
     /// An arm's second bone, from the first: an elbow bends one way only.
     folds: [Option<(f64, f64)>; 3],
+    /// How much further it is turned than that, each time.
+    off: [f64; 3],
     /// How much further than its forearm lets it a hand that is kept turned is
     /// turned, for its point to be there.
     more: [Option<(f64, f64)>; 3],
@@ -3478,6 +3521,15 @@ struct Said {
     aside: P,
     /// What it goes on from, when that isn't how the bone it is on is turned.
     base: Option<f64>,
+}
+
+impl Said {
+    /// What it is pointed with goes round with its arm.
+    fn carried(&mut self, by: f64) {
+        if let Some((a, _)) = self.held[0].as_mut() {
+            *a += by;
+        }
+    }
 }
 
 /// What an arm or a leg brings, and where.
