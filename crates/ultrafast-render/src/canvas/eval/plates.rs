@@ -97,7 +97,7 @@ struct Finder<'a> {
 
 impl Look {
     /// The innermost scope both are in.
-    fn both(&self, a: u32, b: u32) -> u32 {
+    pub(super) fn both(&self, a: u32, b: u32) -> u32 {
         let up = |s: u32| std::iter::successors(Some(s), |&s| (s != 0).then(|| self.scopes[s as usize].parent));
         let of: Vec<u32> = up(a).collect();
         up(b).find(|s| of.contains(s)).unwrap_or(0)

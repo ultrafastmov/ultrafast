@@ -360,7 +360,11 @@ fast drawn one by one, and are.
   once and put where they are at each sample, where that is less work
   (`canvas/eval/plates.rs`); so is a picture on a canvas that goes no farther
   than its texture holds (`carry.rs`). Those are read by a curve through their
-  texels, which keeps them sharp. A canvas on which all of this comes to the
+  texels, which keeps them sharp. A blur of a scene cut at the frame's edge
+  stays in frame coordinates even when all its layers move together. When a
+  few layers move over a single scene, the canvas can average that scene
+  before adding the layers. This lets the scene and its glow share one
+  picture. A canvas on which all of this comes to the
   same as in the last frame (its camera stands still, say) is not drawn again.
   Other threads help where there is much of it (`helpers.rs`): with the
   outlines, and by looking at the large canvases of a frame side by side.

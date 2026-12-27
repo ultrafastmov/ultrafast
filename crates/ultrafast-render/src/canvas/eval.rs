@@ -732,6 +732,26 @@ impl Look {
         self.shown().any(|x| x.each && of(x) == Some(k))
     }
 
+    /// Whether all of it that moves, and its pictures `over`, lies over its
+    /// pictures `under`.
+    pub fn lies_over(&self, over: &[usize], under: &[usize]) -> bool {
+        let among = |x: &Thing, of: &[usize]| self.shows(x).is_some_and(|k| of.contains(&(k as usize)));
+        // The scope those below are in so far, and whether anything was over them.
+        let (mut below, mut above) = (None, false);
+        self.shown().all(|x| {
+            if among(x, under) {
+                below = Some(below.map_or(x.scope, |s| self.both(s, x.scope)));
+                return !above && !x.each;
+            }
+            if !x.each && !among(x, over) {
+                return true;
+            }
+            above = true;
+            // (Two that are joined by a function of both don't lie over one another.)
+            below.is_some_and(|s| self.scopes[self.both(s, x.scope) as usize].kind & 127 != paint::BOTH)
+        })
+    }
+
     fn shown(&self) -> impl Iterator<Item = &Thing> {
         self.things.iter().filter(|x| !x.gone)
     }

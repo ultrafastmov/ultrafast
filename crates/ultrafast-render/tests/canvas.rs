@@ -1668,11 +1668,26 @@ fn a_film_shows_the_pictures_its_glows_are_made_of() {
     for (t, steps) in [(0.2, true), (0.5, true), (1.0, false), (1.5, true), (1.8, false)] {
         let (worst, off, report) = both(&d, t, 2);
         assert_eq!(report.mb_samples > 1, steps, "at {t}");
-        assert!(
-            worst <= 4 && off < 40,
-            "at {t}: worst {worst}, {off} off by more than 2"
-        );
         let (alone, _) = renderer(true).render_rgba8(&d, t).unwrap();
+        if t == 0.5 {
+            // The word and the shot move together. The glow is made once,
+            // from the averaged shot. Only where the word's edge crosses
+            // something moving can the two averages disagree appreciably.
+            assert_eq!(report.mb_once, 1);
+            assert!(worst <= 18 && off < 80, "worst {worst}, {off} off by more than 2");
+            let exact = averaged(&d, t, report.mb_samples);
+            for (i, (a, b)) in alone.iter().zip(exact).enumerate() {
+                let x = (i / 4 % W as usize).abs_diff(100);
+                let y = (i / 4 / W as usize).abs_diff(90);
+                let edge = x.abs_diff(51) <= 3 && y <= 19 || y.abs_diff(17) <= 2 && x <= 54;
+                assert!(edge || a.abs_diff(b) <= 4, "off the word at {x}, {y}");
+            }
+        } else {
+            assert!(
+                worst <= 4 && off < 40,
+                "at {t}: worst {worst}, {off} off by more than 2"
+            );
+        }
         let (drawn, _) = film.render_rgba8(&d, t).unwrap();
         assert!(alone == drawn, "after other frames, at {t}");
     }

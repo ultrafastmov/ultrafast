@@ -3460,7 +3460,9 @@ impl Renderer {
     /// its average: so do a picture's glow and all else that is made of one
     /// thing that moves, whichever way it is put together again.) A few layers
     /// that meet are averaged each on its own, as they are in films drawn layer
-    /// by layer ([`MB_SAMPLE_COMPOSITE`]), unless a canvas moves one of them.
+    /// by layer ([`MB_SAMPLE_COMPOSITE`]), unless a canvas moves one of them. So
+    /// are a few that a canvas lays over the picture of a whole scene, as a film
+    /// does its words over a shot.
     fn sample_what_meets(&self, plan: &Plan, live: &[bool], here: &mut [bool]) {
         let ng = plan.groups.len();
         let drawn = |g: usize| live[g] && !plan.post[g];
@@ -3493,8 +3495,20 @@ impl Renderer {
                 _ => here[g] as usize,
             };
             layers[g] = of.iter().fold(own, |n, &i| n.saturating_add(layers[i]));
+            // (What a canvas shows of others is one layer there, however many it is made
+            // of.)
+            let few = || {
+                let scenes = || of.iter().filter(|&&i| layers[i] >= MB_SAMPLE_COMPOSITE);
+                if own + of.len() >= MB_SAMPLE_COMPOSITE || scenes().count() != 1 {
+                    return false;
+                }
+                let scene = |(_, i): &(usize, usize)| layers[from[*i]] >= MB_SAMPLE_COMPOSITE;
+                let (under, over): (Vec<_>, Vec<_>) = moving(g).partition(scene);
+                let [over, under] = [over, under].map(|all| all.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
+                self.canvases.lies_over(plan, g, &over, &under)
+            };
             meets[g] = of.len() + here[g] as usize > 1
-                && (layers[g] >= MB_SAMPLE_COMPOSITE
+                && (layers[g] >= MB_SAMPLE_COMPOSITE && !few()
                     || moving(g).any(|(k, _)| self.canvases.moves_picture(plan, g, k)));
             from[g] = match of[..] {
                 [one] if !here[g] => one,
