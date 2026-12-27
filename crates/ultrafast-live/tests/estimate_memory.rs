@@ -115,11 +115,11 @@ fn what_the_heaviest_frame_begins_with_is_named() {
     assert!(m.worker_bytes > m.least_bytes, "{m:?}");
 }
 
-/// Four one-second shots of `layers` turning layers over a still one each,
-/// with motion blur: every frame lets go of what its samples drew, which
-/// lives on while it is in flight, and what earlier shots drew is kept
+/// Four shots of `layers` turning layers over a still one each, `long` seconds
+/// every one, with motion blur: every frame lets go of what its samples drew,
+/// which lives on while it is in flight, and what earlier shots drew is kept
 /// while there is room.
-fn shots(layers: usize) -> Document {
+fn shots(layers: usize, long: usize, [width, height]: [u32; 2]) -> Document {
     let mut nodes = json!({"paper": {"op": "solid", "params": {"color": "#303030"}}});
     let mut below = "paper".to_string();
     for s in 0..4 {
@@ -138,13 +138,13 @@ fn shots(layers: usize) -> Document {
             // (A blur reads what it blurs from a texture.)
             nodes[id("soft")] = json!({"op": "blur", "inputs": {"source": fg}, "params": {"radius": 3}});
             nodes[id("lay")] = json!({"op": "over", "inputs": {"fg": id("soft"), "bg": below},
-                "timing": {"in": s, "out": s + 1}});
+                "timing": {"in": s * long, "out": (s + 1) * long}});
             below = id("lay");
         }
     }
     Document::from_json(
-        &json!({"version": 1, "format": {"width": 1280, "height": 720, "fps": 30, "duration": 4,
-            "motion_blur": {"samples": 4}}, "output": below, "nodes": nodes})
+        &json!({"version": 1, "format": {"width": width, "height": height, "fps": 30,
+            "duration": 4 * long, "motion_blur": {"samples": 4}}, "output": below, "nodes": nodes})
         .to_string(),
     )
     .unwrap()
@@ -176,41 +176,45 @@ fn exported(r: &mut Renderer, doc: &Document) -> u64 {
     took
 }
 
-#[test]
-fn a_worker_takes_what_an_export_takes() {
+/// What `uf estimate --memory` says the frames of `doc` take, and an export takes,
+/// in MiB; and how many frames it measured.
+fn estimated_and_exported(doc: &Document) -> (u64, u64, u32) {
     let mut r = Renderer::new(Device::new().unwrap()).unwrap();
-    let doc = shots(8);
-    let took = exported(&mut r, &doc);
-    let m = estimate(
-        &mut r,
-        &doc,
-        &Options {
-            samples: 8,
-            memory: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .memory
-    .unwrap();
-    let frames = m.worker_bytes - own_bytes(&Target::of(&doc.format));
+    let took = exported(&mut r, doc);
+    let opts = Options {
+        memory: true,
+        ..Default::default()
+    };
+    let m = estimate(&mut r, doc, &opts).unwrap().memory.unwrap();
+    let own = own_bytes(&Target::of(&doc.format));
     let mb = |b: u64| b >> 20;
+    let says = mb(m.worker_bytes - own);
     eprintln!(
-        "export {} MiB, estimate {} MiB ({} MiB keeping nothing) at {:.2} s",
+        "export {} MiB, estimate {says} MiB ({} MiB keeping nothing) at {:.2} s, {} frames measured",
         mb(took),
-        mb(frames),
-        mb(m.least_bytes - own_bytes(&Target::of(&doc.format))),
-        m.at
-    );
-    // (The textures frames give back wait to be used again, up to a limit:
-    // an export that draws every frame fills more of that than the frames
-    // an estimate draws.)
-    assert!(
-        frames > took / 20 * 17 && frames < took / 20 * 23,
-        "the estimate's {} MiB against the export's {} MiB",
-        mb(frames),
-        mb(took)
+        mb(m.least_bytes - own),
+        m.at,
+        m.measured_frames
     );
     // What the frames in flight and earlier shots hold is part of it.
     assert!(m.least_bytes <= m.worker_bytes, "{m:?}");
+    (says, mb(took), m.measured_frames)
+}
+
+#[test]
+fn a_worker_takes_what_an_export_takes() {
+    // A short film's frames are all drawn.
+    let (says, took, frames) = estimated_and_exported(&shots(8, 1, [1280, 720]));
+    assert_eq!(frames, 120);
+    assert!(says > took / 20 * 19 && says < took / 20 * 22, "{says} of {took} MiB");
+}
+
+#[test]
+fn a_long_films_worker_too() {
+    // (The textures frames give back wait to be used again, up to a limit:
+    // an export that draws every frame fills more of that than the frames
+    // an estimate draws.)
+    let (says, took, frames) = estimated_and_exported(&shots(4, 3, [640, 360]));
+    assert!(frames < 120, "{frames} frames measured");
+    assert!(says > took / 20 * 16 && says < took / 20 * 24, "{says} of {took} MiB");
 }

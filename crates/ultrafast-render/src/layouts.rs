@@ -244,7 +244,45 @@ pub(crate) fn look_through(doc: &Document, base: &Path) -> Found {
     found
 }
 
+/// Tells those who lay out ahead that nobody draws any more (also when what is
+/// drawn falls over).
+struct End<'a>(&'a AtomicBool);
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Renderer {
+    /// Does `work`, which draws some frames of `doc`, while others lay out what it
+    /// says it will come to ([`Layouts::on_the_way`]). It is told how many of the
+    /// film's windows they lay out side by side: none, if it is all in one.
+    pub fn while_laid_out<T>(&mut self, doc: &Document, work: impl FnOnce(&mut Self, &Layouts, usize) -> T) -> T {
+        let all = Arc::new(Layouts::new());
+        let own = self.layouts.replace(all.clone());
+        let (base, named) = (self.base_dir.clone(), self.doc_fonts.clone());
+        let ahead = match starts(doc, all.shots_for(doc, 0.0, true).doc.is_none()).len() {
+            1 => 0,
+            n => side_by_side().min(n - 1),
+        };
+        let ends = AtomicBool::new(false);
+        let done = std::thread::scope(|s| {
+            let _end = End(&ends);
+            for _ in 0..ahead {
+                s.spawn(|| {
+                    let goes_on = || !ends.load(Ordering::Relaxed);
+                    let ahead = || all.ahead(doc, &base, &named, goes_on);
+                    // (Whoever comes to what this fell over says why.)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ahead));
+                });
+            }
+            work(self, &all, ahead)
+        });
+        self.layouts = own;
+        done
+    }
+
     /// What is wrong with `doc`, and an error if it can't be drawn. Its first frame
     /// is, small (its long side at most 320 px) and without motion blur: everything
     /// a document can get wrong shows (nodes that don't plan, shaders that don't
@@ -310,13 +348,6 @@ impl Renderer {
         };
         let ends = AtomicBool::new(false);
         std::thread::scope(|s| {
-            // (Also when what is done here falls over.)
-            struct End<'a>(&'a AtomicBool);
-            impl Drop for End<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Relaxed);
-                }
-            }
             let _end = End(&ends);
             let mut next = starts[1..].iter();
             next.by_ref().take(ahead).for_each(|&from| all.come_to(from));

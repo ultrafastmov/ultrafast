@@ -759,6 +759,15 @@ fn own_bytes(raster: &[Option<Placed>], borrowed: &[bool], g: usize) -> u64 {
     }
 }
 
+/// GPU memory a renderer holds from earlier frames ([`Renderer::keeps`]), in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Keeps {
+    /// Layers that neither the last frame nor the one before it drew.
+    pub unused: u64,
+    /// The buffers its kernels work in: as large as any frame needed them yet.
+    pub work: u64,
+}
+
 /// What the groups of a frame keep for the next one though nothing more reads it
 /// in theirs.
 #[derive(Default)]
@@ -2725,14 +2734,11 @@ impl Renderer {
         })
     }
 
-    /// Keeps frame-to-frame GPU memory under the budget, and a sixteenth of
-    /// the GPU free for the frames and programs that come next: while
-    /// resident slots and kept raster textures exceed it, the ones no frame
-    /// needed lately are given back, oldest first. Their groups' caches are
-    /// dropped, so they render again when next needed.
-    fn trim_slots(&mut self, active: &mut Active) {
+    /// The bytes of the slots and raster textures `active` holds, and those of them
+    /// that neither the last frame nor the one before it used: when it was used
+    /// last, the slot or group, its bytes.
+    fn held_and_cold(&self, active: &Active) -> (u64, Vec<(u64, Result<usize, usize>, u64)>) {
         let slot_bytes = tex_bytes(active.slot_desc);
-        // (last used, slot or group, bytes)
         let mut held = 0u64;
         let mut cold: Vec<(u64, Result<usize, usize>, u64)> = Vec::new();
         for s in 0..active.slots.len() {
@@ -2752,6 +2758,25 @@ impl Renderer {
                 }
             }
         }
+        (held, cold)
+    }
+
+    /// What it holds from earlier frames though the last one doesn't need it.
+    pub fn keeps(&self) -> Keeps {
+        let cold = self.active.as_ref().map(|a| self.held_and_cold(a).1);
+        Keeps {
+            unused: cold.iter().flatten().map(|(_, _, bytes)| bytes).sum(),
+            work: self.canvases.painter.bytes() + self.stacks.bytes() + self.acc.bytes(),
+        }
+    }
+
+    /// Keeps frame-to-frame GPU memory under the budget, and a sixteenth of
+    /// the GPU free for the frames and programs that come next: while
+    /// resident slots and kept raster textures exceed it, the ones no frame
+    /// needed lately are given back, oldest first. Their groups' caches are
+    /// dropped, so they render again when next needed.
+    fn trim_slots(&mut self, active: &mut Active) {
+        let (mut held, mut cold) = self.held_and_cold(active);
         let m = self.device.memory_state();
         let short = (m.total / 16).saturating_sub(m.free());
         let budget = self.slot_budget.min(held.saturating_sub(short));

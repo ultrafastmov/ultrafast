@@ -7,9 +7,11 @@
 //! with it, on the GPU it would render on.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::{Range, RangeInclusive};
 use std::time::Instant;
 use ultrafast_graph::{Document, Format};
-use ultrafast_render::{Mode, Renderer, WINDOW};
+use ultrafast_render::{Keeps, Mode, Renderer, WINDOW};
 
 /// How many rendered minutes one minute of output counts as at this size:
 /// 720p and below half, up to 1080p one, 4K three (and larger frames in
@@ -51,7 +53,8 @@ pub struct Options {
     pub from: Option<f64>,
     pub to: Option<f64>,
     /// Frames to time, spread evenly over the range (every frame of a
-    /// range with fewer than twice as many).
+    /// range with fewer than twice as many; with `memory` two of every twelve
+    /// at most).
     pub samples: u32,
     /// The price of a rendered minute, for a service that bills; `None`
     /// (the default) quotes no price.
@@ -164,69 +167,91 @@ pub fn own_bytes(target: &crate::output::Target) -> u64 {
     (96 << 20) + encoder
 }
 
-/// The frames whose memory has been measured, each drawn as an export
-/// draws it: after the frames before it, which the GPU still holds (what a
-/// frame lets go of lives on until its slot in the ring of frames in flight
-/// comes round again).
+/// So many frames are in flight at once in an export: what a frame lets go of
+/// lives on until its slot in the ring comes round again.
+const RING: u64 = ultrafast_gpu::FRAMES_IN_FLIGHT as u64;
+
+/// Draws frames of an export as it draws them, and sees what memory they take.
 struct Probe<'a> {
     renderer: &'a mut Renderer,
     doc: &'a Document,
     fps: f64,
-    first: u64,
-    /// The last frame drawn, while frames are drawn in order.
-    at: Option<u64>,
-    /// Device memory each frame takes at its peak in an export.
-    peaks: std::collections::BTreeMap<u64, u64>,
-    /// The same with nothing kept from other frames but what it reuses.
-    least: std::collections::BTreeMap<u64, u64>,
-    /// What an export keeps from earlier frames at frames measured on their
-    /// own: as at the frame they were found next to.
-    kept: std::collections::BTreeMap<u64, u64>,
+    /// The frames of the export.
+    all: Range<u64>,
+    /// The film is drawn from windows of it (see [`WINDOW`]).
+    windowed: bool,
+    /// The last frame drawn, and what it peaked at.
+    last: Option<(u64, u64)>,
+    /// The places the export was followed to.
+    places: BTreeMap<u64, Place>,
+    /// The frames whose memory was measured.
+    measured: BTreeSet<u64>,
     /// Frames submitted and not yet waited for, as many as an export keeps
     /// (a GPU waited on frame by frame clocks down), and whether each is
     /// timed.
-    inflight: std::collections::VecDeque<(ultrafast_gpu::Submitted, bool)>,
+    inflight: VecDeque<(ultrafast_gpu::Submitted, bool)>,
     /// GPU milliseconds of the frames timed, and how many.
     gpu_ms: f64,
     timed: u32,
-    /// While `Some`: the layers the frames drawn hold at their peaks (see
-    /// [`held_by_layer`]).
-    layers: Option<Vec<(String, u64)>>,
+}
+
+/// Device memory at a frame's peak, and what was kept from earlier frames.
+#[derive(Clone, Copy)]
+struct Place {
+    peak: u64,
+    keeps: Keeps,
+}
+
+/// The heaviest frame around the place `by`: what it peaks at in the export, and
+/// what it takes keeping as little as it can, with the layers it holds then.
+struct Heaviest {
+    at: u64,
+    peak: u64,
+    by: Place,
+    least: u64,
+    layers: Vec<(String, u64)>,
+}
+
+impl Heaviest {
+    fn new(at: u64, peak: u64, by: Place) -> Self {
+        Self {
+            at,
+            peak,
+            by,
+            least: 0,
+            layers: Vec::new(),
+        }
+    }
 }
 
 impl Probe<'_> {
-    /// Draws frame `f` after the frames before it that are still in flight
-    /// when it is drawn (from the last one drawn, going on in order), and
-    /// returns the device memory it peaked at; `time`: its GPU time counts.
+    /// The frames drawn from the same window of the film as `f`: each window
+    /// holds what it alone holds.
+    fn window(&self, f: u64) -> Range<u64> {
+        if !self.windowed {
+            return self.all.clone();
+        }
+        let of = |f: u64| (f as f64 / self.fps / WINDOW) as u64;
+        let starts = |w: u64| {
+            let near = (w as f64 * WINDOW * self.fps) as u64;
+            (near.saturating_sub(1)..).find(|f| of(*f) >= w).unwrap_or(near)
+        };
+        starts(of(f)).max(self.all.start)..starts(of(f) + 1).min(self.all.end)
+    }
+
+    /// Draws frame `f` after whatever was drawn last, and returns the device
+    /// memory it peaked at; `time`: its GPU time counts.
     fn draw(&mut self, f: u64, time: bool) -> Result<u64, String> {
         let device = self.renderer.device().clone();
-        let ring = ultrafast_gpu::FRAMES_IN_FLIGHT;
-        let mut from = f.saturating_sub(ring as u64 - 1).max(self.first);
-        if let Some(at) = self.at.filter(|at| *at < f) {
-            from = from.max(at + 1);
+        device.take_frame_peak();
+        let drawn = self.renderer.submit_frame(self.doc, f as f64 / self.fps, false);
+        let (sub, _) = drawn.map_err(|e| e.to_string())?;
+        let peak = device.take_frame_peak();
+        self.last = Some((f, peak));
+        self.inflight.push_back((sub, time));
+        while self.inflight.len() as u64 >= RING {
+            self.take()?;
         }
-        let mut peak = 0;
-        for k in from..=f {
-            device.take_frame_peak();
-            let (sub, _) = self
-                .renderer
-                .submit_frame(self.doc, k as f64 / self.fps, false)
-                .map_err(|e| e.to_string())?;
-            peak = device.take_frame_peak();
-            // A frame's peak can be as it begins, holding the layers of the
-            // frame before it (and what that one still held of the one
-            // before), before it lets go of the ones it doesn't draw.
-            if k + 1 >= f
-                && let Some(seen) = &mut self.layers
-            {
-                held_by_layer(seen, self.renderer.memory_by_layer());
-            }
-            self.inflight.push_back((sub, time && k == f));
-            while self.inflight.len() >= ring {
-                self.take()?;
-            }
-        }
-        self.at = Some(f);
         Ok(peak)
     }
 
@@ -242,56 +267,192 @@ impl Probe<'_> {
         Ok(())
     }
 
-    /// Frame `f` drawn as the export gets to it, keeping what it keeps.
-    fn in_order(&mut self, f: u64, time: bool) -> Result<(), String> {
-        let peak = self.draw(f, time)?;
-        self.peaks.insert(f, peak);
+    fn note(&mut self, f: u64, peak: u64) {
+        let keeps = self.renderer.keeps();
+        self.places.insert(f, Place { peak, keeps });
+        self.measured.insert(f);
+    }
+
+    /// Follows the export to frame `f`: drawn after the frames before it that are
+    /// in flight then. Times it and the one before it, if that comes after its own.
+    fn come_to(&mut self, f: u64) -> Result<(), String> {
+        let next = self.last.map_or(0, |(at, _)| at + 1);
+        let from = f.saturating_sub(RING - 1).max(self.window(f).start).max(next).min(f);
+        let mut peak = 0;
+        for k in from..=f {
+            peak = self.draw(k, k + 1 >= f && (k > from || k == next))?;
+        }
+        self.note(f, peak);
         Ok(())
     }
 
-    /// What frame `f` takes with nothing kept from other frames but what it
-    /// reuses from the ones just before it (drawn again, keeping no more
-    /// than each one uses).
-    fn least(&mut self, f: u64) -> Result<u64, String> {
-        if let Some(b) = self.least.get(&f) {
-            return Ok(*b);
+    /// Follows it to frame `f` without the frames before it: those in flight are
+    /// others of the film. If it is heavier than they are and may be among the
+    /// heaviest, the next ones up to `end` too, until all in flight are of its own.
+    fn glance(&mut self, f: u64, end: u64) -> Result<(), String> {
+        let window = self.window(f);
+        let before = self.last.filter(|(at, _)| window.contains(at));
+        let before = before.map_or(0, |(_, peak)| peak);
+        let most = self.places.values().map(|p| p.peak).max().unwrap_or(0);
+        let (mut at, mut peak) = (f, self.draw(f, false)?);
+        if peak > before / 10 * 11 && peak > most / 10 * 7 {
+            for k in f + 1..end.min(f + RING) {
+                let next = self.draw(k, false)?;
+                if next > peak {
+                    (at, peak) = (k, next);
+                }
+            }
         }
-        self.renderer.set_frugal();
-        self.at = None;
-        let b = self.draw(f, false)?;
-        self.at = None;
-        self.least.insert(f, b);
-        Ok(b)
+        self.note(at, peak);
+        Ok(())
     }
 
-    /// What an export keeps from earlier frames at `f`, a frame measured.
-    fn kept(&mut self, f: u64) -> Result<u64, String> {
-        if let Some(b) = self.kept.get(&f) {
-            return Ok(*b);
-        }
-        let b = self.peaks[&f].saturating_sub(self.least(f)?);
-        self.kept.insert(f, b);
-        Ok(b)
-    }
-
-    /// Frame `f` near frame `by`, which an export comes to with as much
-    /// kept.
-    fn near(&mut self, f: u64, by: u64) -> Result<(), String> {
-        if self.peaks.contains_key(&f) {
+    /// Goes back to the place `by`: on the way the export took, if what it held
+    /// there is gone since (its window's last few places before it).
+    fn back_to(&mut self, by: u64) -> Result<(), String> {
+        const WAY: usize = 8;
+        let window = self.window(by);
+        if self.last.is_some_and(|(at, _)| window.contains(&at)) {
             return Ok(());
         }
-        let kept = self.kept(by)?;
-        let least = self.least(f)?;
-        self.peaks.insert(f, least + kept);
-        self.kept.insert(f, kept);
+        let way: Vec<u64> = self
+            .places
+            .range(window.start..by)
+            .rev()
+            .take(WAY)
+            .map(|(f, _)| *f)
+            .collect();
+        for f in way.into_iter().rev() {
+            self.draw(f, false)?;
+        }
         Ok(())
     }
 
-    /// The frames measured heaviest.
-    fn top(&self, n: usize) -> Vec<u64> {
-        let mut v: Vec<(&u64, &u64)> = self.peaks.iter().collect();
-        v.sort_by_key(|(f, peak)| (std::cmp::Reverse(**peak), **f));
-        v.into_iter().take(n).map(|(f, _)| *f).collect()
+    /// The heaviest of the frames `all` near a place, drawn one after another (after
+    /// those before them that are in flight then), and what it peaks at in an export
+    /// that comes to that place with `keeps`.
+    fn run(&mut self, all: RangeInclusive<u64>, keeps: Keeps) -> Result<(u64, u64), String> {
+        let from = all.start().saturating_sub(RING).max(self.window(*all.start()).start);
+        let mut heaviest = (*all.start(), 0);
+        let mut had = self.renderer.keeps().work;
+        for f in from..=*all.end() {
+            let peak = self.draw(f, false)?;
+            if !all.contains(&f) {
+                had = self.renderer.keeps().work;
+                continue;
+            }
+            self.measured.insert(f);
+            let now = self.renderer.keeps();
+            // (What grows here grows there as well.)
+            let work = match now.work > had {
+                true => now.work.max(keeps.work),
+                false => keeps.work,
+            };
+            let peak = (peak + keeps.unused + work).saturating_sub(now.unused + now.work);
+            if peak > heaviest.1 {
+                heaviest = (f, peak);
+            }
+        }
+        Ok(heaviest)
+    }
+
+    /// Draws `h` again keeping no more than the next frame reuses.
+    fn least(&mut self, h: &mut Heaviest) -> Result<(), String> {
+        self.renderer.set_frugal();
+        let keeps = Keeps {
+            unused: 0,
+            ..h.by.keeps
+        };
+        // A frame's peak can be as it begins, holding the layers of the frame
+        // before it (and what that one still held of the one before), before it
+        // lets go of the ones it doesn't draw.
+        if h.at > self.window(h.at).start {
+            self.run(h.at - 1..=h.at - 1, keeps)?;
+            held_by_layer(&mut h.layers, self.renderer.memory_by_layer());
+        }
+        let peak = self.draw(h.at, false)?;
+        let now = self.renderer.keeps();
+        h.least = (peak + keeps.work).saturating_sub(now.unused + now.work);
+        held_by_layer(&mut h.layers, self.renderer.memory_by_layer());
+        h.layers.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        Ok(())
+    }
+
+    /// The place followed to that is heaviest, of those outside `looked`.
+    fn heaviest(&self, looked: &[RangeInclusive<u64>]) -> Option<(u64, u64)> {
+        let left = |f: &u64| !looked.iter().any(|r| r.contains(f));
+        let all = self.places.iter().filter(|(f, _)| left(f));
+        all.max_by_key(|(f, p)| (p.peak, std::cmp::Reverse(**f)))
+            .map(|(f, p)| (*f, p.peak))
+    }
+
+    /// Looks for the heaviest frame around the place `by`, between the places on
+    /// either side of it in its window: closer and closer, and at last at all of
+    /// them one after another. `None` where that is not worth the search: it comes
+    /// to less than `worth` without what was in flight as the export was followed
+    /// to it.
+    fn around(&mut self, by: u64, worth: u64) -> Result<Option<Heaviest>, String> {
+        /// So near nothing is left out.
+        const NEAR: u64 = 4;
+        /// What is no more than this lighter is as heavy.
+        const SAME: f64 = 0.98;
+        self.back_to(by)?;
+        let place = self.places[&by];
+        let (_, own) = self.run(by..=by, place.keeps)?;
+        if own < worth {
+            return Ok(None);
+        }
+        let within = self.window(by);
+        let below = self.places.range(within.start..by).next_back();
+        let above = self.places.range(by + 1..within.end).next();
+        let ends = (
+            below.map_or(within.start, |(f, _)| *f),
+            above.map_or(within.end - 1, |(f, _)| *f),
+        );
+        let mut seen = BTreeMap::from([(by, own)]);
+        let mut best = by;
+        let all = loop {
+            let below = seen.range(..best).next_back().map_or(ends.0, |(f, _)| *f);
+            let above = seen.range(best + 1..).next().map_or(ends.1, |(f, _)| *f);
+            let halfway = [best - (best - below) / 2, best + (above - best) / 2];
+            let far = halfway.into_iter().filter(|f| f.abs_diff(best) > NEAR);
+            let far: Vec<u64> = far.collect();
+            if far.is_empty() {
+                break (below + 1).min(best)..=(above.saturating_sub(1)).max(best);
+            }
+            for f in &far {
+                let (_, peak) = self.run(*f..=*f, place.keeps)?;
+                seen.insert(*f, peak);
+            }
+            let was = best;
+            let heavier = |f: &u64| (seen[f], std::cmp::Reverse(*f));
+            best = far.iter().copied().chain([best]).max_by_key(heavier).unwrap_or(best);
+            // (Wherever it is looked at it is the same.)
+            let same = |f: &u64| seen[f] as f64 >= SAME * seen[&best] as f64;
+            if same(&was) && far.iter().all(same) {
+                break best..=best;
+            }
+        };
+        let (at, peak) = self.run(all, place.keeps)?;
+        // (Nor is it lighter than the place was as the export was followed there.)
+        let (peak, at) = (peak, at).max((place.peak, by));
+        Ok(Some(Heaviest::new(at, peak, place)))
+    }
+
+    /// From the place `by` on both ways as far as places get lighter: none of these
+    /// is the heaviest of those around it.
+    fn hill(&self, by: u64) -> RangeInclusive<u64> {
+        const SAME: f64 = 0.98;
+        let falls = |side: &mut dyn Iterator<Item = (&u64, &Place)>| {
+            let mut least = self.places[&by].peak;
+            let falls = side.take_while(|(_, p)| {
+                let goes_on = p.peak as f64 * SAME <= least as f64;
+                least = least.min(p.peak);
+                goes_on
+            });
+            falls.last().map_or(by, |(f, _)| *f)
+        };
+        falls(&mut self.places.range(..by).rev())..=falls(&mut self.places.range(by + 1..))
     }
 }
 
@@ -336,55 +497,79 @@ pub(crate) fn cuts(doc: &Document, fps: f64, first: u64, last: u64) -> Vec<u64> 
     at
 }
 
-/// The middle frame of every stretch of `first..last` between two times
-/// where a node's window opens or closes, or a shot of the film's
-/// sequences starts or ends (the longest `most` of them).
-fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: u64) -> Vec<u64> {
+/// The stretches of `first..last` between two times where a node's window opens
+/// or closes, or a shot of the film's sequences starts or ends, a long one in
+/// parts of [`LONG`] at most: the longest `most` of them, those first that are the
+/// longest of their shot.
+fn between_cuts(doc: &Document, fps: f64, first: u64, last: u64, most: usize) -> Vec<(u64, u64)> {
     let mut at = cuts(doc, fps, first, last);
     let shots = doc.shot_times().into_iter().flat_map(|(a, b)| [a, b]);
-    at.extend(
-        shots
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(|s| (s * fps).round() as u64)
-            .filter(|f| (first..last).contains(f)),
-    );
+    let mut shots: Vec<u64> = shots
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| (s * fps).round() as u64)
+        .filter(|f| (first..last).contains(f))
+        .collect();
+    at.extend(&shots);
     at.extend([first, last]);
     at.sort_unstable();
     at.dedup();
-    let mut spans: Vec<(u64, u64)> = at.windows(2).map(|w| (w[0], w[1])).collect();
-    spans.sort_by_key(|(a, b)| std::cmp::Reverse(b - a));
-    spans.truncate(most as usize);
-    let mut frames: Vec<u64> = spans.into_iter().map(|(a, b)| (a + b) / 2).collect();
-    frames.sort_unstable();
-    frames
+    shots.sort_unstable();
+    // (So that those of a very long film go to all of it.)
+    let long = ((LONG * fps) as u64).max((last - first) / most.max(1) as u64).max(1);
+    let parts = |a: u64, b: u64| {
+        let n = (b - a).div_ceil(long);
+        (0..n).map(move |k| (a + (b - a) * k / n, a + (b - a) * (k + 1) / n))
+    };
+    let spans = at.windows(2).flat_map(|w| parts(w[0], w[1]));
+    let mut spans: Vec<((u64, u64), bool)> = spans.map(|s| (s, false)).collect();
+    let mut longest: std::collections::HashMap<usize, (u64, u64)> = Default::default();
+    let length = |(a, b): (u64, u64)| b - a;
+    for (s, _) in &spans {
+        let shot = longest.entry(shots.partition_point(|f| *f <= s.0)).or_insert(*s);
+        if length(*s) > length(*shot) {
+            *shot = *s;
+        }
+    }
+    for (s, of_shot) in &mut spans {
+        *of_shot = longest.values().any(|l| l == s);
+    }
+    spans.sort_by_key(|(s, of_shot)| std::cmp::Reverse((*of_shot, length(*s))));
+    spans.truncate(most);
+    let mut spans: Vec<(u64, u64)> = spans.into_iter().map(|(s, _)| s).collect();
+    spans.sort_unstable();
+    spans
 }
 
-/// The heaviest frame found: device bytes at its peak in an export, and
-/// with nothing kept from other frames.
-struct Heaviest {
-    at: u64,
-    most: u64,
-    least: u64,
-    largest: Vec<(String, u64)>,
-}
+/// Seconds a film goes on without a look at what it takes, at the most.
+const LONG: f64 = 4.0;
+/// A film of no more frames is followed from the first to the last: a search
+/// would hardly take fewer.
+const WHOLE: u64 = 120;
+/// A short film has one place of the evenly spread ones for so many frames.
+const EVERY: u64 = 12;
+/// Around so many of the heaviest places a heavier frame is looked for, if they are
+/// no lighter than this part of the heaviest.
+const TOPS: usize = 3;
+const NEARLY: f64 = 0.85;
 
 /// Finds the heaviest of frames `first..last` in an export and what it
-/// takes: evenly spread samples and one in every shot, in order, keeping
-/// what an export keeps (so what it holds from earlier frames of their
-/// window builds up as it does), then closer and closer around the
-/// heaviest of them. The evenly spread samples are timed as well (GPU
-/// milliseconds a frame, frames timed).
+/// takes: follows the export to evenly spread places and to one in every shot,
+/// in order, keeping what an export keeps (so what it holds from earlier frames
+/// of their window builds up as it does), then looks closer and closer around the
+/// heaviest of them. The evenly spread ones are timed as well (GPU milliseconds a
+/// frame, frames timed). However long the film is, that comes to a few hundred
+/// frames; a short one is drawn whole. `empty`: what the GPU held before the first
+/// frame.
 fn measure_memory(
     renderer: &mut Renderer,
     doc: &Document,
     target: &crate::output::Target,
-    first: u64,
-    last: u64,
+    (first, last): (u64, u64),
     samples: u64,
-) -> Result<(Memory, f64, u32), String> {
-    renderer.release_gpu();
+    empty: u64,
+    comes_to: &dyn Fn(f64, Option<f64>),
+) -> Result<(Memory, (f64, u32)), String> {
     let device = renderer.device().clone();
-    let empty = device.memory_live();
     let budget = renderer.slot_budget();
     // As an export: nothing kept for seeking back.
     renderer.set_sequential(true);
@@ -395,92 +580,73 @@ fn measure_memory(
         renderer,
         doc,
         fps,
-        first,
-        at: None,
-        peaks: Default::default(),
-        least: Default::default(),
-        kept: Default::default(),
+        all: first..last,
+        windowed: !doc.shot_times().is_empty(),
+        last: None,
+        places: Default::default(),
+        measured: Default::default(),
         inflight: Default::default(),
         gpu_ms: 0.0,
         timed: 0,
-        layers: None,
     };
     let measured = (|| -> Result<Heaviest, String> {
-        // Evenly spread frames and the middle of every stretch between two
-        // cuts (however short), in order.
-        let evenly: Vec<u64> = (0..n).map(|k| first + total * (2 * k + 1) / (2 * n)).collect();
-        let mut order: Vec<(u64, bool)> = evenly.iter().map(|f| (*f, true)).collect();
-        order.extend(
-            between_cuts(doc, fps, first, last, 4 * n)
-                .into_iter()
-                .map(|f| (f, false)),
-        );
-        // (A frame both evenly spread and between cuts is timed.)
-        order.sort_unstable_by_key(|(f, timed)| (*f, !*timed));
-        order.dedup_by_key(|(f, _)| *f);
-        for (f, time) in order {
-            p.in_order(f, time)?;
-        }
-        // Closer and closer around each of the three heaviest in turn, each
-        // frame drawn on its own with as much kept as at the frame it is
-        // found next to. A long film's frames are drawn from windows of it
-        // (see `Renderer::window_at`), each holding what it alone holds:
-        // frames are looked for in the window of the one they are near.
-        let windowed = !doc.shot_times().is_empty();
-        let window_of = |f: u64| {
-            let of = |f: u64| (f as f64 / fps / WINDOW).floor();
-            let w = of(f);
-            let (mut lo, mut hi) = (first, last);
-            if windowed {
-                lo = lo.max((w * WINDOW * fps).floor() as u64);
-                hi = hi.min(((w + 1.0) * WINDOW * fps).ceil() as u64);
-                while of(lo) < w {
-                    lo += 1;
-                }
-                while hi > lo + 1 && of(hi - 1) > w {
-                    hi -= 1;
-                }
-            }
-            lo..hi
+        // Evenly spread places, two frames timed in each, and a glance at the
+        // middle of every stretch between two cuts (however short; of a long one,
+        // of every part) that has no such place, in order.
+        let whole = total <= WHOLE;
+        let places = match whole {
+            true => total,
+            false => n.div_ceil(2).min(total.div_ceil(EVERY)),
         };
-        let mut tops = p.top(3);
-        tops.sort_unstable();
-        for mut best in tops {
-            let w = window_of(best);
-            let mut step = total / n / 2;
-            while step >= 1 {
-                let around = [best.saturating_sub(step).max(w.start), (best + step).min(w.end - 1)];
-                for f in around {
-                    p.near(f, best)?;
-                }
-                best = [best, around[0], around[1]]
-                    .into_iter()
-                    .max_by_key(|f| (p.peaks[f], std::cmp::Reverse(*f)))
-                    .unwrap();
-                step /= 2;
+        let evenly = (0..places).map(|k| first + total * (2 * k + 1) / (2 * places));
+        let mut order: Vec<(u64, Option<u64>)> = evenly.map(|f| (f, None)).collect();
+        for (a, b) in between_cuts(doc, fps, first, last, 4 * n as usize) {
+            if !order.iter().any(|(f, end)| end.is_none() && (a..b).contains(f)) {
+                order.push(((a + b) / 2, Some(b)));
             }
         }
-        let at = p.top(1).first().copied().unwrap_or(first);
-        // Drawn on its own (again) for the layers it holds at its peak.
-        let inherited = p.kept.get(&at).copied();
-        p.least.remove(&at);
-        p.layers = Some(Vec::new());
-        let least = p.least(at)?;
-        let kept = inherited.unwrap_or(p.peaks[&at].saturating_sub(least));
-        let mut largest = p.layers.take().unwrap_or_default();
-        largest.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-        largest.truncate(5);
+        order.sort_unstable();
+        for (f, end) in order {
+            // (From the last window it goes back to the heaviest.)
+            let back = p.heaviest(&[]).filter(|_| p.window(f).end == last);
+            comes_to(f as f64 / fps, back.map(|(f, _)| f as f64 / fps));
+            match end {
+                None => p.come_to(f)?,
+                Some(end) => p.glance(f, end)?,
+            }
+        }
+        // Closer and closer around the heaviest, and around the next that are
+        // elsewhere and nearly as heavy.
+        let most = p.heaviest(&[]).map_or(0, |(_, peak)| peak);
+        let nearly = |peak: u64| (peak as f64 * NEARLY) as u64;
+        let mut looked = Vec::new();
+        let mut found: Vec<Heaviest> = Vec::new();
+        if let (true, Some((at, peak))) = (whole, p.heaviest(&[])) {
+            found.push(Heaviest::new(at, peak, p.places[&at]));
+        }
+        while !whole
+            && found.len() < TOPS
+            && looked.len() < 2 * TOPS
+            && let Some((by, _)) = p.heaviest(&looked).filter(|(_, peak)| *peak >= nearly(most))
+        {
+            let own = found.iter().map(|h| h.peak).max().unwrap_or(0);
+            match p.around(by, nearly(own))? {
+                Some(h) => {
+                    looked.push(p.hill(by));
+                    found.push(h);
+                }
+                None => looked.push(by..=by),
+            }
+        }
+        let heavier = |h: &Heaviest| (h.peak, std::cmp::Reverse(h.at));
+        let mut h = found.into_iter().max_by_key(heavier).ok_or("no frame to measure")?;
+        p.least(&mut h)?;
         while !p.inflight.is_empty() {
             p.take()?;
         }
-        Ok(Heaviest {
-            at,
-            most: least + kept,
-            least,
-            largest,
-        })
+        Ok(h)
     })();
-    let measured_frames = p.peaks.len() as u32;
+    let measured_frames = p.measured.len() as u32;
     let (gpu_ms, timed) = (p.gpu_ms, p.timed);
     for (sub, _) in p.inflight {
         let _ = sub.wait();
@@ -488,24 +654,117 @@ fn measure_memory(
     renderer.set_sequential(false);
     renderer.set_slot_budget(budget);
     renderer.release_gpu();
-    let h = measured?;
+    let mut h = measured?;
+    h.layers.truncate(5);
     // Each worker's queue has buffers of its own, as this renderer's has.
     let own = own_bytes(target);
     let least_bytes = h.least.saturating_sub(empty) + own;
-    let worker_bytes = h.most.saturating_sub(empty) + own;
+    let worker_bytes = h.peak.max(h.least).saturating_sub(empty) + own;
     let m = device.memory_state();
     let free = m.free() + device.memory_live();
     let memory = Memory {
         worker_bytes,
         least_bytes,
         at: h.at as f64 / fps,
-        largest: h.largest,
+        largest: h.layers,
         total_bytes: m.total,
         free_bytes: free,
         workers: workers_that_fit(least_bytes, worker_bytes - least_bytes, free, m.total),
         measured_frames,
     };
-    Ok((memory, gpu_ms / timed.max(1) as f64, timed))
+    Ok((memory, (gpu_ms / timed.max(1) as f64, timed)))
+}
+
+/// Draws the frame `first`: it pays for planning, compiles and opening media,
+/// what a caller waits before the first byte (seconds). And warms the GPU up.
+fn first_frame(renderer: &mut Renderer, doc: &Document, fps: f64, first: u64, total: u64) -> Result<f64, String> {
+    let mut draw = |f: u64| {
+        renderer
+            .submit_frame(doc, f as f64 / fps, false)
+            .and_then(|(sub, _)| sub.wait().map_err(Into::into))
+            .map_err(|e| e.to_string())
+    };
+    let t0 = Instant::now();
+    draw(first)?;
+    let first_byte = t0.elapsed().as_secs_f64();
+    // A GPU that was idle runs its first frames at low clocks: warm it
+    // up (untimed) for a moment first, as an export's first frames do.
+    let warm = Instant::now();
+    let mut frame = first;
+    while warm.elapsed().as_secs_f64() < 0.2 && frame < first + 30.min(total) {
+        draw(frame)?;
+        frame += 1;
+    }
+    Ok(first_byte)
+}
+
+/// GPU milliseconds a frame of `first..last` takes, and of how many frames
+/// that is.
+fn time_frames(
+    renderer: &mut Renderer,
+    doc: &Document,
+    fps: f64,
+    (first, last): (u64, u64),
+    samples: u64,
+    comes_to: &dyn Fn(f64, Option<f64>),
+) -> Result<(f64, u32), String> {
+    // The frames to time: all of them for a short range, otherwise one
+    // in the middle of each of `samples` equal spans (a film's cost
+    // swings frame to frame: motion blur takes more samples on fast
+    // moves, layers come and go). Each timed frame follows its own
+    // previous frame, untimed, so it costs what it does in an export
+    // (layers that held still are reused, a simulation has caught up).
+    let total = last - first;
+    let samples = samples.min(total);
+    let plan: Vec<(u64, bool)> = if total <= samples * 2 {
+        (first..last).map(|f| (f, true)).collect()
+    } else {
+        (0..samples)
+            .flat_map(|k| {
+                let f = first + ((k as f64 + 0.5) * total as f64 / samples as f64) as u64;
+                let f = f.clamp(first + 1, last - 1);
+                [(f - 1, false), (f, true)]
+            })
+            .collect()
+    };
+    // A few frames in flight, as an export keeps them: a GPU waited on
+    // frame by frame clocks down.
+    const IN_FLIGHT: usize = 3;
+    let mut gpu_ms = 0.0;
+    let mut timed = 0u32;
+    let mut inflight = VecDeque::new();
+    let mut take = |sub: ultrafast_gpu::Submitted, timed_frame: bool| -> Result<(), String> {
+        let ms = sub.wait().map_err(|e| e.to_string())?.gpu_ms;
+        if timed_frame {
+            gpu_ms += ms;
+            timed += 1;
+        }
+        Ok(())
+    };
+    for (frame, timed_frame) in plan {
+        let t = frame as f64 / fps;
+        comes_to(t, None);
+        renderer.set_run_up(!timed_frame);
+        let (sub, _) = renderer.submit_frame(doc, t, false).map_err(|e| e.to_string())?;
+        inflight.push_back((sub, timed_frame));
+        while inflight.len() >= IN_FLIGHT {
+            let (sub, timed_frame) = inflight.pop_front().unwrap();
+            take(sub, timed_frame)?;
+        }
+    }
+    for (sub, timed_frame) in inflight {
+        take(sub, timed_frame)?;
+    }
+    drop(take);
+    if timed == 0 {
+        // A one-frame range: its only frame was the seek.
+        let (sub, _) = renderer
+            .submit_frame(doc, first as f64 / fps, false)
+            .map_err(|e| e.to_string())?;
+        gpu_ms += sub.wait().map_err(|e| e.to_string())?.gpu_ms;
+        timed = 1;
+    }
+    Ok((gpu_ms / timed as f64, timed))
 }
 
 /// Estimates a render of `doc` on `renderer` (whose base directory is set
@@ -552,109 +811,29 @@ pub fn estimate(renderer: &mut Renderer, doc: &Document, opts: &Options) -> Resu
     if target.video.is_some() && !target.native_size(&fmt) {
         renderer.set_output_size(Some((target.width, target.height)));
     }
-    let result = (|| -> Result<(f64, Option<(f64, u32)>), String> {
-        // The first frame pays for planning, compiles and opening media:
-        // what a caller waits before the first byte.
-        let t0 = Instant::now();
-        renderer
-            .submit_frame(doc, time_of(first), false)
-            .and_then(|(sub, _)| sub.wait().map_err(Into::into))
-            .map_err(|e| e.to_string())?;
-        let first_byte = t0.elapsed().as_secs_f64();
-        // A GPU that was idle runs its first frames at low clocks: warm it
-        // up (untimed) for a moment first, as an export's first frames do.
-        let warm = Instant::now();
-        let mut frame = first;
-        while warm.elapsed().as_secs_f64() < 0.2 && frame < first + 30.min(total) {
-            let (sub, _) = renderer
-                .submit_frame(doc, time_of(frame), false)
-                .map_err(|e| e.to_string())?;
-            sub.wait().map_err(|e| e.to_string())?;
-            frame += 1;
-        }
+    // (What comes next is laid out meanwhile, as in an export.)
+    let measured = renderer.while_laid_out(doc, |renderer, layouts, beside| {
+        let comes_to =
+            |t: f64, then: Option<f64>| layouts.on_the_way(t, (t + beside as f64 * WINDOW).min(time_of(last)), then);
+        comes_to(time_of(first), None);
         if opts.memory {
-            // Timed as the memory is measured, in order as an export goes.
-            return Ok((first_byte, None));
+            renderer.release_gpu();
         }
-
-        // The frames to time: all of them for a short range, otherwise one
-        // in the middle of each of `samples` equal spans (a film's cost
-        // swings frame to frame: motion blur takes more samples on fast
-        // moves, layers come and go). Each timed frame follows its own
-        // previous frame, untimed, so it costs what it does in an export
-        // (layers that held still are reused, a simulation has caught up).
-        let samples = (opts.samples.max(1) as u64).min(total);
-        let plan: Vec<(u64, bool)> = if total <= samples * 2 {
-            (first..last).map(|f| (f, true)).collect()
-        } else {
-            (0..samples)
-                .flat_map(|k| {
-                    let f = first + ((k as f64 + 0.5) * total as f64 / samples as f64) as u64;
-                    let f = f.clamp(first + 1, last - 1);
-                    [(f - 1, false), (f, true)]
-                })
-                .collect()
-        };
-        // A few frames in flight, as an export keeps them: a GPU waited on
-        // frame by frame clocks down.
-        const IN_FLIGHT: usize = 3;
-        let mut gpu_ms = 0.0;
-        let mut timed = 0u32;
-        let mut inflight = std::collections::VecDeque::new();
-        let mut take = |sub: ultrafast_gpu::Submitted, timed_frame: bool| -> Result<(), String> {
-            let ms = sub.wait().map_err(|e| e.to_string())?.gpu_ms;
-            if timed_frame {
-                gpu_ms += ms;
-                timed += 1;
-            }
-            Ok(())
-        };
-        for (frame, timed_frame) in plan {
-            renderer.set_run_up(!timed_frame);
-            let (sub, _) = renderer
-                .submit_frame(doc, time_of(frame), false)
-                .map_err(|e| e.to_string())?;
-            inflight.push_back((sub, timed_frame));
-            while inflight.len() >= IN_FLIGHT {
-                let (sub, timed_frame) = inflight.pop_front().unwrap();
-                take(sub, timed_frame)?;
-            }
+        let empty = renderer.device().memory_live();
+        let first_byte = first_frame(renderer, doc, fps, first, total)?;
+        let samples = opts.samples.max(1) as u64;
+        if opts.memory {
+            // (Timed as the memory is measured, in order as an export goes.)
+            let (memory, timed) = measure_memory(renderer, doc, &target, (first, last), samples, empty, &comes_to)?;
+            return Ok((first_byte, timed, Some(memory)));
         }
-        for (sub, timed_frame) in inflight {
-            take(sub, timed_frame)?;
-        }
-        drop(take);
-        if timed == 0 {
-            // A one-frame range: its only frame was the seek.
-            let (sub, _) = renderer
-                .submit_frame(doc, time_of(first), false)
-                .map_err(|e| e.to_string())?;
-            gpu_ms += sub.wait().map_err(|e| e.to_string())?.gpu_ms;
-            timed = 1;
-        }
-        Ok((first_byte, Some((gpu_ms / timed as f64, timed))))
-    })();
+        let timed = time_frames(renderer, doc, fps, (first, last), samples, &comes_to)?;
+        Ok::<_, String>((first_byte, timed, None))
+    });
     renderer.set_run_up(false);
-    let memory = match (&result, opts.memory) {
-        (Ok(_), true) => Some(measure_memory(
-            renderer,
-            doc,
-            &target,
-            first,
-            last,
-            opts.samples.max(1) as u64,
-        )),
-        _ => None,
-    };
     renderer.set_mode(prev_mode);
     renderer.set_output_size(own_size);
-    let (first_byte_s, timing) = result?;
-    let memory = memory.transpose()?;
-    let ((ms_per_frame, sampled_frames), memory) = match (timing, memory) {
-        (Some(t), m) => (t, m.map(|m| m.0)),
-        (None, Some((m, ms, n))) => ((ms, n), Some(m)),
-        (None, None) => unreachable!("timed with the memory"),
-    };
+    let (first_byte_s, (ms_per_frame, sampled_frames), memory) = measured?;
     Ok(Estimate {
         minutes: price.minutes,
         usd: opts.usd_per_minute.map(|rate| price.minutes * rate),
@@ -780,19 +959,28 @@ mod tests {
             "b":{"op":"over","inputs":{"fg":"a","bg":"a"},"timing":{"in":13,"out":13.1}}}}"#,
         )
         .unwrap();
-        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 100), [30, 90, 255, 391, 496]);
+        // (A long stretch in parts of four seconds at most.)
+        let first = [(0, 60), (60, 120), (120, 210), (210, 300), (300, 390)];
+        let all = [&first[..], &[(390, 393), (393, 496), (496, 600)]].concat();
+        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 100), all);
         // The longest, when there are too many.
-        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 2), [255, 496]);
-        assert_eq!(between_cuts(&doc, 30.0, 100, 110, 100), [105]);
+        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 2), [(120, 390), (393, 600)]);
+        assert_eq!(between_cuts(&doc, 30.0, 100, 110, 100), [(100, 110)]);
         // The shots of the film's sequence too.
         let doc = Document::from_json(
             r#"{"version":1,"format":{"width":64,"height":64,"fps":30,"duration":20},"output":"g","nodes":{
             "a":{"op":"solid","params":{}},
             "s":{"op":"sequence","items":[{"source":"a","duration":2},{"source":"a","duration":8},{"source":"a"}]},
-            "g":{"op":"grain","inputs":{"source":"s"}}}}"#,
+            "w":{"op":"solid","params":{},"timing":{"in":4,"out":7}},
+            "o":{"op":"over","inputs":{"fg":"w","bg":"s"}},
+            "g":{"op":"grain","inputs":{"source":"o"}}}}"#,
         )
         .unwrap();
-        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 100), [30, 180, 450]);
+        let last = [(300, 400), (400, 500), (500, 600)];
+        let all = [&[(0, 60), (60, 120), (120, 210), (210, 300)], &last[..]].concat();
+        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 100), all);
+        // The longest of each shot first, however short they are.
+        assert_eq!(between_cuts(&doc, 30.0, 0, 600, 3), [(0, 60), (120, 210), (300, 450)]);
     }
 
     #[test]

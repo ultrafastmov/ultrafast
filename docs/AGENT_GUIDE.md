@@ -267,13 +267,14 @@ composite first when only the frame matters. A layer faded out entirely
 (opacity 0) is not drawn and takes nothing.
 
 Before a long export, `ultrafast estimate film.json --size 4k --memory` finds
-the heaviest frame (every shot is looked at), names the layers holding most on
-it, and says what a worker takes there: at its most, as the export's "peak GPU
-memory" will say (the frames in flight, and what it keeps from earlier frames
-while there is room), and keeping nothing for later frames, which is what is
-left when the GPU runs short. It says how many workers fit in what is free
-now: `--workers N` needs N times what one takes keeping nothing, and workers
-share a third of the GPU for what they keep.
+the heaviest frame (every shot is looked at, in some hundreds of frames at
+most), names the layers holding most on it, and says what a worker takes there:
+at its most, as the export's "peak GPU memory" will say, to a fifth or so (the
+frames in flight, and what it keeps from earlier frames while there is room),
+and keeping nothing for later frames, which is what is left when the GPU runs
+short. It says how many workers fit in what is free now: `--workers N` needs N
+times what one takes keeping nothing, and workers share a third of the GPU for
+what they keep.
 
 An export's workers draw different parts of the film side by side, up to eight
 of them (one for every two threads of the processor): one alone leaves the GPU
